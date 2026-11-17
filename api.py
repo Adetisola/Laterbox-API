@@ -53,7 +53,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=security.get_cors_origins(),
     allow_methods=["GET", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Firebase-AppCheck"],
 )
 
 
@@ -61,6 +61,8 @@ app.add_middleware(
 async def add_security_headers(request: Request, call_next) -> Response:
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if getattr(request.state, "legacy_auth_deprecated", False):
+        response.headers.setdefault("Deprecation", "true")
     return response
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="

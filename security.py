@@ -2,12 +2,23 @@
 import os
 import re
 import secrets
-from typing import List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set
 
-from fastapi import HTTPException, Request
+import httpx
+import jwt
+from fastapi import HTTPException, Request, Response
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+APPCHECK_JWKS_URL = "https://firebaseappcheck.googleapis.com/v1/jwks"
+_JWKS_TTL_SECONDS = 3600.0
+_JWKS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
+
+_jwks_lock = threading.Lock()
+_jwks_cache: Optional[Dict[str, Any]] = None
+_jwks_fetched_at: float = 0.0
 
 
 def is_truthy_env(name: str, default: bool = False) -> bool:
@@ -27,12 +38,115 @@ def get_admin_token() -> Optional[str]:
     return val or get_api_key()
 
 
+def get_firebase_project_number() -> Optional[str]:
+    val = os.environ.get("FIREBASE_PROJECT_NUMBER", "").strip()
+    return val or None
+
+
+def get_allowed_appcheck_app_ids() -> Set[str]:
+    raw = os.environ.get("MOVIEBOX_APPCHECK_ALLOWED_APP_IDS", "").strip()
+    if not raw:
+        return set()
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
 def get_cors_origins() -> List[str]:
     raw = os.environ.get("MOVIEBOX_CORS_ORIGINS", "").strip()
     if not raw:
         return ["*"]
     origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
     return origins or ["*"]
+
+
+def reset_jwks_cache() -> None:
+    global _jwks_cache, _jwks_fetched_at
+    with _jwks_lock:
+        _jwks_cache = None
+        _jwks_fetched_at = 0.0
+
+
+def _fetch_appcheck_jwks() -> Dict[str, Any]:
+    with httpx.Client(timeout=5.0) as client:
+        resp = client.get(APPCHECK_JWKS_URL)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+            raise ValueError("Invalid App Check JWKS payload")
+        return payload
+
+
+def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
+    global _jwks_cache, _jwks_fetched_at
+    now = time.monotonic()
+    with _jwks_lock:
+        if (
+            not force_refresh
+            and _jwks_cache is not None
+            and (now - _jwks_fetched_at) < _JWKS_TTL_SECONDS
+        ):
+            return _jwks_cache
+        if (
+            force_refresh
+            and _jwks_cache is not None
+            and (now - _jwks_fetched_at) < _JWKS_MIN_REFRESH_INTERVAL_SECONDS
+        ):
+            return _jwks_cache
+
+    fresh = _fetch_appcheck_jwks()
+    with _jwks_lock:
+        _jwks_cache = fresh
+        _jwks_fetched_at = time.monotonic()
+    return fresh
+
+
+def verify_app_check_token(
+    token: str,
+    project_number: str,
+    allowed_app_ids: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    if not token:
+        raise ValueError("Missing App Check token")
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"Malformed App Check header: {exc}") from exc
+
+    alg = header.get("alg")
+    if alg != "RS256":
+        raise ValueError("Unsupported App Check signing algorithm")
+    kid = header.get("kid")
+    if not kid:
+        raise ValueError("App Check token missing kid")
+
+    jwks_data = _get_jwks(force_refresh=False)
+    jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
+    signing_key = next((k for k in jwk_set.keys if k.key_id == kid), None)
+    if signing_key is None:
+        jwks_data = _get_jwks(force_refresh=True)
+        jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
+        signing_key = next((k for k in jwk_set.keys if k.key_id == kid), None)
+    if signing_key is None:
+        raise ValueError("Unknown App Check signing key")
+
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=f"projects/{project_number}",
+            issuer=f"https://firebaseappcheck.googleapis.com/{project_number}",
+            options={"require": ["exp", "iss", "aud", "sub"]},
+            leeway=30,
+        )
+    except jwt.PyJWTError as exc:
+        raise ValueError(f"App Check verification failed: {exc}") from exc
+
+    if allowed_app_ids:
+        sub = str(claims.get("sub") or claims.get("app_id") or "").strip()
+        if sub not in allowed_app_ids:
+            raise ValueError("App Check token subject is not in allowed app IDs")
+
+    return claims
 
 
 def _extract_presented_token(request: Request) -> Optional[str]:
@@ -47,20 +161,67 @@ def _extract_presented_token(request: Request) -> Optional[str]:
     return None
 
 
-def require_api_auth(request: Request) -> None:
-    """Enforces optional MOVIEBOX_API_KEY (or fail-closed MOVIEBOX_REQUIRE_AUTH=1)."""
+def require_api_auth(request: Request, response: Response) -> None:
+    """Enforces Firebase App Check and/or legacy MOVIEBOX_API_KEY dual-accept."""
     configured_key = get_api_key()
+    project_number = get_firebase_project_number()
     require_auth = is_truthy_env("MOVIEBOX_REQUIRE_AUTH", default=False)
-    if require_auth and not configured_key:
+    require_appcheck = is_truthy_env("MOVIEBOX_REQUIRE_APPCHECK", default=False)
+    allow_legacy = is_truthy_env("MOVIEBOX_ALLOW_LEGACY_API_KEY", default=True)
+    allowed_app_ids = get_allowed_appcheck_app_ids()
+
+    if require_appcheck and not project_number and (not allow_legacy or not configured_key):
         raise HTTPException(
             status_code=503,
-            detail="API authentication is required but MOVIEBOX_API_KEY is not configured.",
+            detail="Firebase App Check is required but FIREBASE_PROJECT_NUMBER is not configured.",
         )
-    if not configured_key:
+
+    if require_auth and not configured_key and not project_number:
+        raise HTTPException(
+            status_code=503,
+            detail="API authentication is required but no verifier or MOVIEBOX_API_KEY is configured.",
+        )
+
+    # Open dev mode only when neither auth nor key/project verifier is configured/required
+    if not require_auth and not require_appcheck and not configured_key and not project_number:
         return
-    presented = _extract_presented_token(request)
-    if not presented or not secrets.compare_digest(presented, configured_key):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    app_check_token = request.headers.get("x-firebase-appcheck", "").strip()
+    legacy_token = _extract_presented_token(request)
+    app_check_error: Optional[str] = None
+
+    if app_check_token:
+        if not project_number:
+            app_check_error = "Firebase App Check verifier is not configured on the server"
+        else:
+            try:
+                verify_app_check_token(
+                    app_check_token,
+                    project_number=project_number,
+                    allowed_app_ids=allowed_app_ids or None,
+                )
+                request.state.auth_method = "appcheck"
+                request.state.legacy_auth_deprecated = False
+                return
+            except Exception as exc:
+                app_check_error = str(exc)
+
+    can_accept_legacy = (
+        allow_legacy
+        and not require_appcheck
+        and configured_key is not None
+        and legacy_token is not None
+        and secrets.compare_digest(legacy_token, configured_key)
+    )
+    if can_accept_legacy:
+        request.state.auth_method = "legacy_api_key"
+        request.state.legacy_auth_deprecated = True
+        response.headers["Deprecation"] = "true"
+        return
+
+    if app_check_error:
+        raise HTTPException(status_code=401, detail=f"Unauthorized: {app_check_error}")
+    raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 def require_diagnostics_auth(request: Request) -> None:
@@ -83,3 +244,4 @@ def validate_subject_id(subject_id: str) -> str:
     if not _SUBJECT_ID_RE.match(clean):
         raise HTTPException(status_code=400, detail="Invalid subject_id")
     return clean
+
