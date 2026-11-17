@@ -1,0 +1,12 @@
+.venv
+venv
+env
+.pytest_cache
+__pycache__
+tests
+.env
+.env.*
+.git
+railway.json
+Procfile
+CONTRIBUTING.md

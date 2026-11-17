@@ -2,23 +2,30 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
+
+import proxy_config
+import security
+
+logger = logging.getLogger("moviebox_api")
 
 try:
     from curl_cffi import requests as cr
-except ImportError:
+except Exception:
     cr = None
-    import httpx
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -31,18 +38,30 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
+_DISABLE_DOCS = security.is_truthy_env("MOVIEBOX_DISABLE_DOCS", default=False)
+
 app = FastAPI(
     title="MovieBox 1080p API",
     description="REST API for MovieBox with 1080p Stream & Subtitle Extraction",
-    version="2.5.0"
+    version="2.5.0",
+    docs_url=None if _DISABLE_DOCS else "/docs",
+    redoc_url=None if _DISABLE_DOCS else "/redoc",
+    openapi_url=None if _DISABLE_DOCS else "/openapi.json",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=security.get_cors_origins(),
+    allow_methods=["GET", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next) -> Response:
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
@@ -192,60 +211,157 @@ def extract_policy_resource(sign_cookie: str | None) -> str | None:
                 pass
     return None
 
+def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _upstream_timeout() -> int:
+    return _int_env("MOVIEBOX_UPSTREAM_TIMEOUT", default=20, minimum=3, maximum=45)
+
+
+def _web_domain_timeout() -> int:
+    return _int_env("MOVIEBOX_WEB_DOMAIN_TIMEOUT", default=5, minimum=1, maximum=15)
+
+
+def _web_stream_budget() -> int:
+    return _int_env("MOVIEBOX_WEB_STREAM_BUDGET_SEC", default=16, minimum=2, maximum=45)
+
+
 class MovieBoxEngine:
-    _instance = None
+    _instance: Optional["MovieBoxEngine"] = None
+    _instance_lock = threading.Lock()
 
     def __init__(self):
         self.device_id = generate_device_id()
         self.bearer_token: Optional[str] = None
+        # Optional egress proxy (MOVIEBOX_PROXY_URL); applies to all upstream requests via this session only.
+        self.proxy_url = proxy_config.get_proxy_url()
+        self._token_lock = threading.Lock()
+        self._thread_local = threading.local()
+        self.http_backend = "curl_cffi" if cr else "httpx"
+
+    def _create_session(self):
+        timeout = _upstream_timeout()
         if cr:
-            self.session = cr.Session(impersonate="chrome120")
-        else:
-            self.session = httpx.Client(timeout=25, follow_redirects=True)
+            try:
+                client = cr.Session(impersonate="chrome120", **proxy_config.curl_cffi_kwargs(self.proxy_url))
+                self.http_backend = "curl_cffi"
+                return client
+            except Exception as exc:
+                logger.warning("curl_cffi session init failed (%s); falling back to httpx", type(exc).__name__)
+        self.http_backend = "httpx"
+        return httpx.Client(timeout=timeout, follow_redirects=True, **proxy_config.httpx_kwargs(self.proxy_url))
+
+    @property
+    def session(self):
+        client = getattr(self._thread_local, "session", None)
+        if client is None:
+            client = self._create_session()
+            self._thread_local.session = client
+        return client
+
+    @session.setter
+    def session(self, value) -> None:
+        self._thread_local.session = value
+
+    def reset_session(self) -> None:
+        client = getattr(self._thread_local, "session", None)
+        self._thread_local.session = None
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        with cls._instance_lock:
+            if cls._instance is not None:
+                cls._instance.reset_session()
+            cls._instance = None
 
     @classmethod
     def get_instance(cls) -> "MovieBoxEngine":
-        if cls._instance is None:
-            cls._instance = MovieBoxEngine()
-        return cls._instance
+        desired_proxy = proxy_config.get_proxy_url()
+        with cls._instance_lock:
+            if cls._instance is None or cls._instance.proxy_url != desired_proxy:
+                cls._instance = MovieBoxEngine()
+            return cls._instance
 
-    def bootstrap_token(self, force: bool = False) -> str:
-        if self.bearer_token and not force:
-            return self.bearer_token
-        headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
-        resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=20)
-        x_user = resp.headers.get("x-user")
-        if not x_user:
-            raise HTTPException(status_code=502, detail="Failed to bootstrap MovieBox token")
-        token_data = json.loads(x_user)
-        token = token_data.get("token")
-        if not token:
-            raise HTTPException(status_code=502, detail="Empty token in upstream header")
-        self.bearer_token = token
-        return token
+    def bootstrap_token(self, force: bool = False, stale_token: Optional[str] = None) -> str:
+        with self._token_lock:
+            if self.bearer_token and not force:
+                return self.bearer_token
+            if force and stale_token and self.bearer_token and self.bearer_token != stale_token:
+                return self.bearer_token
+
+            headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
+            timeout = _upstream_timeout()
+            resp = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=timeout)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("bootstrap_token transport error (attempt=%d): %s", attempt + 1, type(exc).__name__)
+                    self.reset_session()
+            if resp is None:
+                raise HTTPException(status_code=502, detail=f"Failed to connect for MovieBox token ({type(last_exc).__name__})")
+
+            x_user = resp.headers.get("x-user")
+            if not x_user:
+                raise HTTPException(status_code=502, detail="Failed to bootstrap MovieBox token")
+            try:
+                token_data = json.loads(x_user)
+            except Exception:
+                raise HTTPException(status_code=502, detail="Invalid token payload in upstream header")
+            token = token_data.get("token")
+            if not token:
+                raise HTTPException(status_code=502, detail="Empty token in upstream header")
+            self.bearer_token = token
+            return token
 
     def api_request(self, method: str, path_or_url: str, body_dict: Optional[Dict[str, Any]] = None, use_token: bool = True, retry_auth: bool = True) -> Dict[str, Any]:
         if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
             full_url = path_or_url
         else:
             full_url = f"{NATIVE_API_BASE}{path_or_url}"
-        if use_token and not self.bearer_token:
-            self.bootstrap_token()
+
+        used_token: Optional[str] = None
+        if use_token:
+            used_token = self.bearer_token or self.bootstrap_token()
+
         body_str = json.dumps(body_dict, separators=(",", ":")) if body_dict is not None else None
         headers = build_auth_headers(
             method=method,
             url=full_url,
             body=body_str,
-            token=self.bearer_token if use_token else None,
+            token=used_token,
             device_id=self.device_id,
         )
         data_bytes = body_str.encode("utf-8") if body_str is not None else None
-        if method.upper() == "POST":
-            resp = self.session.post(full_url, headers=headers, data=data_bytes, timeout=25)
-        else:
-            resp = self.session.get(full_url, headers=headers, timeout=25)
-        if resp.status_code in (401, 441) and retry_auth:
-            self.bootstrap_token(force=True)
+        timeout = _upstream_timeout()
+        try:
+            if method.upper() == "POST":
+                resp = self.session.post(full_url, headers=headers, data=data_bytes, timeout=timeout)
+            else:
+                resp = self.session.get(full_url, headers=headers, timeout=timeout)
+        except Exception as exc:
+            logger.warning("api_request transport error (%s %s): %s", method.upper(), path_or_url, type(exc).__name__)
+            self.reset_session()
+            raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(exc).__name__})")
+
+        if resp.status_code in (401, 441) and retry_auth and use_token:
+            self.bootstrap_token(force=True, stale_token=used_token)
             return self.api_request(method, path_or_url, body_dict, use_token, retry_auth=False)
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"API returned HTTP {resp.status_code}")
@@ -326,8 +442,13 @@ class MovieBoxEngine:
         token = self.bootstrap_token()
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
+        domain_timeout = _web_domain_timeout()
+        deadline = time.monotonic() + _web_stream_budget()
 
         for domain in WEB_DOMAINS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
             play_url = (
                 f"{domain}/wefeed-h5api-bff/subject/play?"
                 f"subjectId={subject_id}&se={season}&ep={episode}&detailPath={detail_path}&"
@@ -346,7 +467,7 @@ class MovieBoxEngine:
                 "Authorization": f"Bearer {token}",
             }
             try:
-                resp = self.session.get(play_url, headers=headers, timeout=12)
+                resp = self.session.get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
@@ -504,9 +625,16 @@ class MovieBoxEngine:
 
         return subs
 
-engine = MovieBoxEngine.get_instance()
+_DEFAULT_ENGINE = MovieBoxEngine.get_instance()
+engine = _DEFAULT_ENGINE
 
-@app.get("/", response_class=HTMLResponse)
+
+def _get_engine() -> MovieBoxEngine:
+    if engine is not _DEFAULT_ENGINE:
+        return engine
+    return MovieBoxEngine.get_instance()
+
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(security.require_api_auth)])
 async def dashboard():
     html_content = """<!DOCTYPE html>
 <html lang="en">
@@ -764,7 +892,7 @@ async def dashboard():
                 <span class="pill active">1080p Online</span>
             </div>
             <div>
-                <a class="btn-ghost" href="/docs" target="_blank">Swagger Docs</a>
+                __DOCS_BUTTON__
             </div>
         </header>
 
@@ -1032,20 +1160,52 @@ async def dashboard():
 </body>
 </html>
 """
-    return HTMLResponse(content=html_content)
+    docs_button = "" if _DISABLE_DOCS else '<a class="btn-ghost" href="/docs" target="_blank">Swagger Docs</a>'
+    return HTMLResponse(content=html_content.replace("__DOCS_BUTTON__", docs_button))
 
-@app.get("/search")
-def search(q: str = Query(..., min_length=1), page: int = 1, per_page: int = 20):
-    return {"query": q, "page": page, "results": engine.search(q, page=page, per_page=per_page)}
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
-@app.get("/search/suggest")
-def search_suggest(q: str = Query(..., min_length=1)):
+
+@app.get("/diagnostics/egress", dependencies=[Depends(security.require_diagnostics_auth)])
+def diagnostics_egress(probe: bool = False):
+    """Disabled by default unless MOVIEBOX_ENABLE_DIAGNOSTICS=1 and valid token provided.
+    Never exposes credentials."""
+    current_engine = _get_engine()
+    _ = current_engine.session
+    info: Dict[str, Any] = {
+        "proxy": proxy_config.redacted_description(current_engine.proxy_url),
+        "http_client": current_engine.http_backend,
+        "warm_token_cached": bool(current_engine.bearer_token),
+    }
+    if probe:
+        try:
+            info["egress_ip"] = current_engine.session.get("https://api.ipify.org?format=json", timeout=10).json().get("ip")
+        except Exception as exc:
+            info["probe_error"] = type(exc).__name__
+    return info
+
+
+@app.get("/search", dependencies=[Depends(security.require_api_auth)])
+def search(
+    q: str = Query(..., min_length=1, max_length=120),
+    page: int = Query(1, ge=1, le=500),
+    per_page: int = Query(20, ge=1, le=50),
+):
+    return {"query": q, "page": page, "results": _get_engine().search(q, page=page, per_page=per_page)}
+
+
+@app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
+def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
     url = f"{API_BASE}/subject/search-suggest"
     headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+    current_engine = _get_engine()
     try:
-        resp = engine.session.post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=15)
+        resp = current_engine.session.post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
         raw = resp.json().get("data", {}).get("items", [])
-    except Exception:
+    except Exception as exc:
+        logger.warning("search_suggest upstream failed: %s", type(exc).__name__)
         raw = []
     suggestions = []
     for item in raw:
@@ -1057,42 +1217,80 @@ def search_suggest(q: str = Query(..., min_length=1)):
         })
     return {"suggestions": suggestions}
 
-@app.get("/detail/{subject_id}")
+
+@app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_detail(subject_id: str):
-    return engine.get_details(subject_id)
+    clean_id = security.validate_subject_id(subject_id)
+    return _get_engine().get_details(clean_id)
 
-@app.get("/episodes/{subject_id}")
+
+@app.get("/episodes/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_episodes(subject_id: str):
-    return {"subject_id": subject_id, "seasons": engine.get_episodes(subject_id)}
+    clean_id = security.validate_subject_id(subject_id)
+    return {"subject_id": clean_id, "seasons": _get_engine().get_episodes(clean_id)}
 
-@app.get("/api/stream/{subject_id}")
-def get_streams(subject_id: str, se: int = 0, ep: int = 0, detail_path: Optional[str] = None):
-    streams = engine.get_streams(subject_id, season=se, episode=ep, detail_path=detail_path)
+
+@app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
+def get_streams(
+    subject_id: str,
+    se: int = Query(0, ge=0, le=200),
+    ep: int = Query(0, ge=0, le=2000),
+    detail_path: Optional[str] = Query(None, max_length=256),
+):
+    clean_id = security.validate_subject_id(subject_id)
+    streams = _get_engine().get_streams(clean_id, season=se, episode=ep, detail_path=detail_path)
     return {
-        "subject_id": subject_id,
+        "subject_id": clean_id,
         "season": se,
         "episode": ep,
         "count": len(streams),
         "streams": streams
     }
 
-@app.get("/api/stream/{subject_id}/captions")
-def get_captions(subject_id: str, se: int = 0, ep: int = 0, stream_id: Optional[str] = None):
-    subs = engine.get_subtitles(subject_id, stream_id=stream_id, season=se, episode=ep)
+
+@app.get("/api/stream/{subject_id}/captions", dependencies=[Depends(security.require_api_auth)])
+def get_captions(
+    subject_id: str,
+    se: int = Query(0, ge=0, le=200),
+    ep: int = Query(0, ge=0, le=2000),
+    stream_id: Optional[str] = Query(None, max_length=64),
+):
+    clean_id = security.validate_subject_id(subject_id)
+    subs = _get_engine().get_subtitles(clean_id, stream_id=stream_id, season=se, episode=ep)
     return {
-        "subject_id": subject_id,
+        "subject_id": clean_id,
         "season": se,
         "episode": ep,
         "count": len(subs),
         "captions": subs
     }
 
-@app.get("/movies")
-def get_movies(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
+
+def _fetch_filter_catalogue(tab_id: int, page: int, per_page: int, sort: str) -> Dict[str, Any]:
     url = f"{API_BASE}/subject/filter"
-    payload = {"tabId": 2, "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"}, "page": page, "perPage": per_page}
-    resp = engine.session.post(url, headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}, json=payload, timeout=20)
-    data = resp.json().get("data", {})
+    payload = {
+        "tabId": tab_id,
+        "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"},
+        "page": page,
+        "perPage": per_page,
+    }
+    current_engine = _get_engine()
+    try:
+        resp = current_engine.session.post(
+            url,
+            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            json=payload,
+            timeout=_upstream_timeout(),
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Upstream filter returned HTTP {resp.status_code}")
+        data = resp.json().get("data", {})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("catalogue upstream error (tab=%s): %s", tab_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
+
     raw = data.get("items") or data.get("subjects") or []
     return {
         "page": page,
@@ -1111,35 +1309,43 @@ def get_movies(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
         ]
     }
 
-@app.get("/tv-series")
-def get_tv_series(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
-    url = f"{API_BASE}/subject/filter"
-    payload = {"tabId": 5, "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"}, "page": page, "perPage": per_page}
-    resp = engine.session.post(url, headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}, json=payload, timeout=20)
-    data = resp.json().get("data", {})
-    raw = data.get("items") or data.get("subjects") or []
-    return {
-        "page": page,
-        "per_page": per_page,
-        "total": data.get("pager", {}).get("totalCount") or len(raw),
-        "items": [
-            {
-                "title": s.get("title"),
-                "subject_id": str(s.get("subjectId")),
-                "detail_path": s.get("detailPath"),
-                "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
-                "rating": s.get("imdbRatingValue"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None
-            }
-            for s in raw
-        ]
-    }
 
-@app.get("/home")
+@app.get("/movies", dependencies=[Depends(security.require_api_auth)])
+def get_movies(
+    page: int = Query(1, ge=1, le=500),
+    per_page: int = Query(24, ge=1, le=50),
+    sort: str = Query("RECOMMEND", max_length=32),
+):
+    return _fetch_filter_catalogue(tab_id=2, page=page, per_page=per_page, sort=sort)
+
+
+@app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
+def get_tv_series(
+    page: int = Query(1, ge=1, le=500),
+    per_page: int = Query(24, ge=1, le=50),
+    sort: str = Query("RECOMMEND", max_length=32),
+):
+    return _fetch_filter_catalogue(tab_id=5, page=page, per_page=per_page, sort=sort)
+
+
+@app.get("/home", dependencies=[Depends(security.require_api_auth)])
 def get_home():
     url = f"{API_BASE}/home?host=moviebox.ph"
-    resp = engine.session.get(url, headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}, timeout=20)
-    return resp.json()
+    current_engine = _get_engine()
+    try:
+        resp = current_engine.session.get(
+            url,
+            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            timeout=_upstream_timeout(),
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {resp.status_code}")
+        return resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("home upstream error: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
 
 if __name__ == "__main__":
     import uvicorn
