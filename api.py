@@ -1266,14 +1266,263 @@ def get_captions(
     }
 
 
-def _fetch_filter_catalogue(tab_id: int, page: int, per_page: int, sort: str) -> Dict[str, Any]:
+_CATALOGUE_SORT_MAP = {
+    "Hottest": "Hottest",
+    "HOTTEST": "Hottest",
+    "POPULAR": "Hottest",
+    "Latest": "Latest",
+    "LATEST": "Latest",
+    "NEWEST": "Latest",
+    "Rating": "Rating",
+    "RATING": "Rating",
+    "TOP_RATED": "Rating",
+    "RANKING": "Rating",
+    "ForYou": "ForYou",
+    "FORYOU": "ForYou",
+    "FOR_YOU": "ForYou",
+    "RECOMMEND": "ForYou",
+}
+
+VERIFIED_CATALOGUE_GENRES = (
+    "Action",
+    "Adventure",
+    "Animation",
+    "Biography",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Family",
+    "History",
+    "Horror",
+    "Music",
+    "Musical",
+    "Mystery",
+    "Romance",
+    "Sci-Fi",
+    "Sport",
+    "Thriller",
+    "War",
+    "Western",
+)
+_GENRE_ALLOWLIST_MAP = {g.lower(): g for g in VERIFIED_CATALOGUE_GENRES}
+
+VERIFIED_CATALOGUE_COUNTRIES = (
+    "United States",
+    "India",
+    "Korea",
+    "United Kingdom",
+    "Japan",
+    "Nigeria",
+)
+_COUNTRY_ALLOWLIST_MAP = {
+    **{c.lower(): c for c in VERIFIED_CATALOGUE_COUNTRIES},
+    "south korea": "Korea",
+}
+_CLASSIFY_ALLOWLIST_MAP = {
+    "hindi dub": "Hindi dub",
+}
+_VALID_SUBJECT_TYPES = {1, 2}
+_EXCLUDED_HOME_OP_TYPES = {"SPORT_LIVE", "FILTER"}
+
+
+def _normalize_optional_filter(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    clean = value.strip()
+    if not clean or clean.lower() == "all":
+        return None
+    return clean
+
+
+def _validate_sort(sort: Optional[str]) -> str:
+    clean = _normalize_optional_filter(sort)
+    if clean is None:
+        return "ForYou"
+    mapped = _CATALOGUE_SORT_MAP.get(clean) or _CATALOGUE_SORT_MAP.get(clean.upper())
+    if not mapped:
+        raise HTTPException(status_code=400, detail=f"Unsupported sort parameter: {clean}")
+    return mapped
+
+
+def _validate_genre(genre: Optional[str]) -> Optional[str]:
+    clean = _normalize_optional_filter(genre)
+    if clean is None:
+        return None
+    mapped = _GENRE_ALLOWLIST_MAP.get(clean.lower())
+    if not mapped:
+        raise HTTPException(status_code=400, detail=f"Unsupported genre filter: {clean}")
+    return mapped
+
+
+def _validate_country(country: Optional[str]) -> Optional[str]:
+    clean = _normalize_optional_filter(country)
+    if clean is None:
+        return None
+    mapped = _COUNTRY_ALLOWLIST_MAP.get(clean.lower())
+    if not mapped:
+        raise HTTPException(status_code=400, detail=f"Unsupported country filter: {clean}")
+    return mapped
+
+
+def _validate_year(year: Optional[str]) -> Optional[str]:
+    clean = _normalize_optional_filter(year)
+    if clean is None:
+        return None
+    if not re.fullmatch(r"\d{4}", clean):
+        raise HTTPException(status_code=400, detail="year must be a 4-digit year (YYYY)")
+    year_num = int(clean)
+    if year_num < 1900 or year_num > 2100:
+        raise HTTPException(status_code=400, detail="year is out of valid range (1900-2100)")
+    return clean
+
+
+def _validate_classify(classify: Optional[str]) -> Optional[str]:
+    clean = _normalize_optional_filter(classify)
+    if clean is None:
+        return None
+    mapped = _CLASSIFY_ALLOWLIST_MAP.get(clean.lower())
+    if not mapped:
+        raise HTTPException(status_code=400, detail=f"Unsupported classify filter: {clean}")
+    return mapped
+
+
+def _coerce_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
+def _matches_home_kind(subject_type: Optional[int], kind: Optional[str]) -> bool:
+    if subject_type not in _VALID_SUBJECT_TYPES:
+        return False
+    if kind == "movie":
+        return subject_type == 1
+    if kind == "tv":
+        return subject_type == 2
+    return True
+
+
+def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None) -> Dict[str, Any]:
+    data = raw_payload.get("data")
+    if not isinstance(data, dict):
+        return raw_payload
+
+    operating_list = data.get("operatingList")
+    if not isinstance(operating_list, list):
+        return raw_payload
+
+    filtered_ops: List[Dict[str, Any]] = []
+    for op in operating_list:
+        if not isinstance(op, dict):
+            continue
+        op_type = str(op.get("type") or "").strip().upper()
+        if op_type in _EXCLUDED_HOME_OP_TYPES or (op_type != "BANNER" and "filters" in op and not op.get("subjects")):
+            continue
+
+        if op_type == "BANNER" or isinstance(op.get("banner"), dict):
+            banner_obj = op.get("banner")
+            if not isinstance(banner_obj, dict):
+                continue
+            raw_items = banner_obj.get("items") or []
+            kept_banner_items = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else None
+                src = sub or entry
+                sid_raw = src.get("subjectId") if src.get("subjectId") is not None else entry.get("subjectId")
+                sid_str = str(sid_raw).strip() if sid_raw is not None else ""
+                stype = _coerce_int(src.get("subjectType") if src.get("subjectType") is not None else entry.get("subjectType"))
+                external_url = str(entry.get("url") or "").strip()
+                if not sid_str or sid_str == "0" or external_url:
+                    continue
+                if not _matches_home_kind(stype, kind):
+                    continue
+                kept_banner_items.append(entry)
+
+            if kept_banner_items:
+                updated_op = dict(op)
+                updated_banner = dict(banner_obj)
+                updated_banner["items"] = kept_banner_items
+                updated_op["banner"] = updated_banner
+                updated_op["section_kind"] = "banner"
+                filtered_ops.append(updated_op)
+            continue
+
+        raw_subjects = op.get("subjects")
+        if not isinstance(raw_subjects, list) or not raw_subjects:
+            continue
+
+        kept_subjects = []
+        for sub in raw_subjects:
+            if not isinstance(sub, dict):
+                continue
+            sid_raw = sub.get("subjectId") or sub.get("subject_id")
+            sid_str = str(sid_raw).strip() if sid_raw is not None else ""
+            stype = _coerce_int(sub.get("subjectType"))
+            if not sid_str or sid_str == "0":
+                continue
+            if not _matches_home_kind(stype, kind):
+                continue
+            kept_subjects.append(sub)
+
+        if not kept_subjects:
+            continue
+
+        updated_op = dict(op)
+        updated_op["subjects"] = kept_subjects
+        updated_op["section_kind"] = "upcoming" if op_type == "APPOINTMENT_LIST" else "rail"
+        filtered_ops.append(updated_op)
+
+    updated_data = dict(data)
+    updated_data["operatingList"] = filtered_ops
+    updated_data["genres"] = list(VERIFIED_CATALOGUE_GENRES)
+    result = dict(raw_payload)
+    result["data"] = updated_data
+    return result
+
+
+def _fetch_filter_catalogue(
+    channel_id: int,
+    page: int,
+    per_page: int,
+    sort: Optional[str] = "ForYou",
+    genre: Optional[str] = None,
+    country: Optional[str] = None,
+    year: Optional[str] = None,
+    classify: Optional[str] = None,
+) -> Dict[str, Any]:
+    validated_sort = _validate_sort(sort)
+    validated_genre = _validate_genre(genre)
+    validated_country = _validate_country(country)
+    validated_year = _validate_year(year)
+    validated_classify = _validate_classify(classify)
+
+    # Upstream subject/filter returns 0 items for genre="Western" combined with sort="Hottest" (M0 probe).
+    if validated_genre == "Western" and validated_sort == "Hottest":
+        validated_sort = "ForYou"
+
     url = f"{API_BASE}/subject/filter"
-    payload = {
-        "tabId": tab_id,
-        "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"},
+    payload: Dict[str, Any] = {
+        "channelId": channel_id,
+        "sort": validated_sort,
         "page": page,
         "perPage": per_page,
     }
+    if validated_genre:
+        payload["genre"] = validated_genre
+    if validated_country:
+        payload["country"] = validated_country
+    if validated_year:
+        payload["year"] = validated_year
+    if validated_classify:
+        payload["classify"] = validated_classify
+
     current_engine = _get_engine()
     try:
         resp = current_engine.session.post(
@@ -1288,7 +1537,7 @@ def _fetch_filter_catalogue(tab_id: int, page: int, per_page: int, sort: str) ->
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("catalogue upstream error (tab=%s): %s", tab_id, type(exc).__name__)
+        logger.warning("catalogue upstream error (channel=%s): %s", channel_id, type(exc).__name__)
         raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
 
     raw = data.get("items") or data.get("subjects") or []
@@ -1296,14 +1545,27 @@ def _fetch_filter_catalogue(tab_id: int, page: int, per_page: int, sort: str) ->
         "page": page,
         "per_page": per_page,
         "total": data.get("pager", {}).get("totalCount") or len(raw),
+        "filters_applied": {
+            "channel_id": channel_id,
+            "sort": validated_sort,
+            "genre": validated_genre,
+            "country": validated_country,
+            "year": validated_year,
+            "classify": validated_classify,
+        },
         "items": [
             {
                 "title": s.get("title"),
                 "subject_id": str(s.get("subjectId")),
+                "subject_type": s.get("subjectType"),
                 "detail_path": s.get("detailPath"),
                 "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
+                "cover_width": s.get("cover", {}).get("width") if isinstance(s.get("cover"), dict) else None,
+                "cover_height": s.get("cover", {}).get("height") if isinstance(s.get("cover"), dict) else None,
                 "rating": s.get("imdbRatingValue"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None
+                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+                "genre": s.get("genre"),
+                "country": s.get("countryName"),
             }
             for s in raw
         ]
@@ -1314,22 +1576,55 @@ def _fetch_filter_catalogue(tab_id: int, page: int, per_page: int, sort: str) ->
 def get_movies(
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
-    sort: str = Query("RECOMMEND", max_length=32),
+    sort: str = Query("ForYou", max_length=32),
+    genre: Optional[str] = Query(None, max_length=64),
+    country: Optional[str] = Query(None, max_length=64),
+    year: Optional[str] = Query(None, max_length=16),
+    classify: Optional[str] = Query(None, max_length=32),
 ):
-    return _fetch_filter_catalogue(tab_id=2, page=page, per_page=per_page, sort=sort)
+    return _fetch_filter_catalogue(
+        channel_id=1,
+        page=page,
+        per_page=per_page,
+        sort=sort,
+        genre=genre,
+        country=country,
+        year=year,
+        classify=classify,
+    )
 
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
 def get_tv_series(
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
-    sort: str = Query("RECOMMEND", max_length=32),
+    sort: str = Query("ForYou", max_length=32),
+    genre: Optional[str] = Query(None, max_length=64),
+    country: Optional[str] = Query(None, max_length=64),
+    year: Optional[str] = Query(None, max_length=16),
+    classify: Optional[str] = Query(None, max_length=32),
 ):
-    return _fetch_filter_catalogue(tab_id=5, page=page, per_page=per_page, sort=sort)
+    return _fetch_filter_catalogue(
+        channel_id=2,
+        page=page,
+        per_page=per_page,
+        sort=sort,
+        genre=genre,
+        country=country,
+        year=year,
+        classify=classify,
+    )
 
 
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
-def get_home():
+def get_home(kind: Optional[str] = Query(None, max_length=16)):
+    normalized_kind: Optional[str] = None
+    if kind is not None and kind.strip():
+        clean_kind = kind.strip().lower()
+        if clean_kind not in ("movie", "tv"):
+            raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
+        normalized_kind = clean_kind
+
     url = f"{API_BASE}/home?host=moviebox.ph"
     current_engine = _get_engine()
     try:
@@ -1340,7 +1635,7 @@ def get_home():
         )
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {resp.status_code}")
-        return resp.json()
+        return _filter_home_payload(resp.json(), kind=normalized_kind)
     except HTTPException:
         raise
     except Exception as exc:
