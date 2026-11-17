@@ -391,24 +391,196 @@ class MovieBoxEngine:
             })
         return results
 
+    @staticmethod
+    def _normalize_image_meta(raw: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(raw, dict):
+            url = str(raw.get("url") or "").strip()
+            if not url:
+                return None
+            return {
+                "url": url,
+                "width": _coerce_int(raw.get("width")),
+                "height": _coerce_int(raw.get("height")),
+                "blur_hash": str(raw.get("blurHash") or raw.get("blur_hash") or "").strip() or None,
+            }
+        if isinstance(raw, str) and raw.strip():
+            return {"url": raw.strip(), "width": None, "height": None, "blur_hash": None}
+        return None
+
+    @staticmethod
+    def _parse_all_ep(raw_all_ep: Any, max_ep: Optional[int] = None) -> List[int]:
+        parsed: List[int] = []
+        seen = set()
+        if isinstance(raw_all_ep, str) and raw_all_ep.strip():
+            for token in raw_all_ep.split(","):
+                tok = token.strip()
+                if tok.isdigit():
+                    ep_num = int(tok)
+                    if ep_num > 0 and ep_num not in seen:
+                        seen.add(ep_num)
+                        parsed.append(ep_num)
+        elif isinstance(raw_all_ep, list):
+            for entry in raw_all_ep:
+                ep_num = _coerce_int(entry)
+                if ep_num is not None and ep_num > 0 and ep_num not in seen:
+                    seen.add(ep_num)
+                    parsed.append(ep_num)
+        if not parsed and max_ep is not None and max_ep > 0:
+            return list(range(1, max_ep + 1))
+        return parsed
+
+    def _fetch_h5_detail(self, subject_id: str) -> Dict[str, Any]:
+        url = f"{API_BASE}/detail?subjectId={subject_id}"
+        headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+        try:
+            resp = self.session.get(url, headers=headers, timeout=min(10, _upstream_timeout()))
+            if resp.status_code == 200:
+                payload = resp.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            logger.debug("h5 detail fetch failed (%s): %s", subject_id, type(exc).__name__)
+        return {}
+
+    def _fetch_h5_related(self, subject_id: str) -> List[Dict[str, Any]]:
+        url = f"{API_BASE}/subject/detail-rec?subjectId={subject_id}"
+        headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+        try:
+            resp = self.session.get(url, headers=headers, timeout=min(8, _upstream_timeout()))
+            if resp.status_code == 200:
+                payload = resp.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                raw_items = data.get("items") if isinstance(data, dict) else None
+                if isinstance(raw_items, list):
+                    return [item for item in raw_items if isinstance(item, dict)]
+        except Exception as exc:
+            logger.debug("h5 related fetch failed (%s): %s", subject_id, type(exc).__name__)
+        return []
+
     def get_details(self, subject_id: str) -> Dict[str, Any]:
-        url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
-        data = self.api_request("GET", url).get("data", {})
-        detail_url_str = data.get("detailUrl", "")
+        native_data: Dict[str, Any] = {}
+        native_error: Optional[HTTPException] = None
+        try:
+            url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
+            raw_native = self.api_request("GET", url).get("data", {})
+            if isinstance(raw_native, dict):
+                native_data = raw_native
+        except HTTPException as exc:
+            native_error = exc
+        except Exception as exc:
+            native_error = HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
+
+        h5_data = self._fetch_h5_detail(subject_id)
+        h5_subject = h5_data.get("subject") if isinstance(h5_data.get("subject"), dict) else {}
+
+        if not native_data and not h5_subject:
+            if native_error is not None:
+                raise native_error
+            raise HTTPException(status_code=502, detail="Failed to fetch subject details")
+
+        data = {**h5_subject, **native_data}
+        if not native_data.get("cover") and h5_subject.get("cover"):
+            data["cover"] = h5_subject.get("cover")
+        if not native_data.get("stills") and h5_subject.get("stills"):
+            data["stills"] = h5_subject.get("stills")
+        if not native_data.get("dubs") and h5_subject.get("dubs"):
+            data["dubs"] = h5_subject.get("dubs")
+
+        detail_url_str = data.get("detailUrl") or data.get("detailPath") or ""
         detail_path = detail_url_str.split("/")[-1] if "/" in detail_url_str else detail_url_str
+
+        cover_meta = self._normalize_image_meta(data.get("cover"))
+        stills_meta = self._normalize_image_meta(data.get("stills") or h5_subject.get("stills"))
+
+        raw_stars = h5_data.get("stars") if isinstance(h5_data.get("stars"), list) else data.get("staffList") or []
+        stars: List[Dict[str, Any]] = []
+        seen_staff = set()
+        for star in raw_stars:
+            if not isinstance(star, dict):
+                continue
+            name = str(star.get("name") or "").strip()
+            if not name:
+                continue
+            sid = str(star.get("staffId") or star.get("id") or "").strip() or None
+            dedup_key = (sid or "", name.lower(), str(star.get("character") or "").lower())
+            if dedup_key in seen_staff:
+                continue
+            seen_staff.add(dedup_key)
+            stars.append({
+                "staff_id": sid,
+                "staff_type": _coerce_int(star.get("staffType")),
+                "name": name,
+                "character": str(star.get("character") or "").strip() or None,
+                "avatar_url": str(star.get("avatarUrl") or "").strip() or None,
+                "detail_path": str(star.get("detailPath") or "").strip() or None,
+            })
+
+        h5_seasons_raw = (
+            h5_data.get("resource", {}).get("seasons", [])
+            if isinstance(h5_data.get("resource"), dict)
+            else []
+        )
+        seasons = []
+        for s in h5_seasons_raw:
+            if not isinstance(s, dict):
+                continue
+            se_num = _coerce_int(s.get("se"))
+            if se_num is None or se_num <= 0:
+                continue
+            max_ep = _coerce_int(s.get("maxEp")) or 0
+            all_ep = self._parse_all_ep(s.get("allEp"), max_ep if max_ep > 0 else None)
+            seasons.append({
+                "season": se_num,
+                "episode_count": max_ep if max_ep > 0 else len(all_ep),
+                "all_ep": all_ep,
+                "resolutions": s.get("resolutions", []),
+            })
+
+        raw_related = self._fetch_h5_related(subject_id)
+        related = []
+        for item in raw_related:
+            rel_id = str(item.get("subjectId") or item.get("subject_id") or "").strip()
+            rel_type = _coerce_int(item.get("subjectType"))
+            if not rel_id or rel_id == "0" or rel_type not in _VALID_SUBJECT_TYPES:
+                continue
+            rel_cover = self._normalize_image_meta(item.get("cover"))
+            rel_stills = self._normalize_image_meta(item.get("stills"))
+            related.append({
+                "subject_id": rel_id,
+                "title": item.get("title"),
+                "subject_type": rel_type,
+                "type": "Movie" if rel_type == 1 else "Series",
+                "cover": rel_cover["url"] if rel_cover else None,
+                "cover_width": rel_cover["width"] if rel_cover else None,
+                "cover_height": rel_cover["height"] if rel_cover else None,
+                "stills": rel_stills,
+                "imdb_rating": item.get("imdbRatingValue"),
+                "release_date": item.get("releaseDate"),
+                "genre": item.get("genre"),
+                "country": item.get("countryName"),
+                "detail_path": item.get("detailPath"),
+            })
+
+        subject_type = _coerce_int(data.get("subjectType")) or 1
         return {
-            "subject_id": str(data.get("subjectId")),
+            "subject_id": str(data.get("subjectId") or subject_id),
             "title": data.get("title"),
-            "subject_type": data.get("subjectType"),
-            "type": "Movie" if data.get("subjectType") == 1 else "Series",
+            "subject_type": subject_type,
+            "type": "Movie" if subject_type == 1 else "Series",
             "description": data.get("description"),
             "release_date": data.get("releaseDate"),
             "duration": data.get("duration"),
             "imdb_rating": data.get("imdbRatingValue"),
+            "imdb_id": data.get("imdbId") or data.get("imdb_id"),
             "genre": data.get("genre"),
             "country": data.get("countryName"),
             "language": data.get("language"),
-            "cover": data.get("cover", {}).get("url") if isinstance(data.get("cover"), dict) else None,
+            "cover": cover_meta["url"] if cover_meta else None,
+            "cover_width": cover_meta["width"] if cover_meta else None,
+            "cover_height": cover_meta["height"] if cover_meta else None,
+            "cover_blur_hash": cover_meta["blur_hash"] if cover_meta else None,
+            "stills": stills_meta,
             "detail_path": detail_path,
             "dubs": [
                 {
@@ -418,21 +590,116 @@ class MovieBoxEngine:
                 }
                 for d in data.get("dubs", [])
                 if isinstance(d, dict)
-            ]
+            ],
+            "stars": stars,
+            "seasons": seasons,
+            "related": related,
         }
 
     def get_episodes(self, subject_id: str) -> List[Dict[str, Any]]:
-        url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
-        res = self.api_request("GET", url)
-        seasons = res.get("data", {}).get("seasons", [])
+        native_seasons: List[Dict[str, Any]] = []
+        native_error: Optional[HTTPException] = None
+        try:
+            url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
+            res = self.api_request("GET", url)
+            raw_seasons = res.get("data", {}).get("seasons", [])
+            if isinstance(raw_seasons, list):
+                native_seasons = [s for s in raw_seasons if isinstance(s, dict)]
+        except HTTPException as exc:
+            native_error = exc
+        except Exception as exc:
+            native_error = HTTPException(status_code=502, detail=f"Native episodes failed ({type(exc).__name__})")
+
+        needs_h5 = not native_seasons or any("allEp" not in s for s in native_seasons)
+        h5_seasons: List[Dict[str, Any]] = []
+        if needs_h5:
+            h5_data = self._fetch_h5_detail(subject_id)
+            raw_h5 = (
+                h5_data.get("resource", {}).get("seasons", [])
+                if isinstance(h5_data.get("resource"), dict)
+                else []
+            )
+            if isinstance(raw_h5, list):
+                h5_seasons = [s for s in raw_h5 if isinstance(s, dict)]
+
+        if not native_seasons and not h5_seasons:
+            if native_error is not None:
+                raise native_error
+            return []
+
+        h5_by_season: Dict[int, Dict[str, Any]] = {}
+        for hs in h5_seasons:
+            se_num = _coerce_int(hs.get("se"))
+            if se_num is not None and se_num > 0:
+                h5_by_season[se_num] = hs
+
+        source_seasons = native_seasons or h5_seasons
         season_list = []
-        for s in seasons:
+        for s in source_seasons:
+            se_num = _coerce_int(s.get("se")) or 1
+            h5_match = h5_by_season.get(se_num, {})
+            max_ep = _coerce_int(s.get("maxEp")) or _coerce_int(h5_match.get("maxEp")) or 1
+            raw_all_ep = s.get("allEp") if s.get("allEp") is not None else h5_match.get("allEp")
+            all_ep = self._parse_all_ep(raw_all_ep, max_ep)
+            resolutions = s.get("resolutions") or h5_match.get("resolutions") or []
             season_list.append({
-                "season": s.get("se", 1),
-                "episode_count": s.get("maxEp", 1),
-                "resolutions": s.get("resolutions", [])
+                "season": se_num,
+                "episode_count": max_ep if max_ep > 0 else len(all_ep),
+                "all_ep": all_ep,
+                "resolutions": resolutions,
             })
         return season_list
+
+    def get_staff_titles(self, staff_id: str, page: int = 1, per_page: int = 24) -> Dict[str, Any]:
+        url = f"{API_BASE}/staff/subject-list?staffId={staff_id}&page={page}&perPage={per_page}"
+        headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+        try:
+            resp = self.session.get(url, headers=headers, timeout=_upstream_timeout())
+            if resp.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
+            data = resp.json().get("data", {})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("staff_titles upstream error (%s): %s", staff_id, type(exc).__name__)
+            raise HTTPException(status_code=502, detail="Failed to fetch staff filmography from upstream")
+
+        raw_items = data.get("items") or data.get("subjectList") or []
+        items = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else entry
+            sid = str(sub.get("subjectId") or sub.get("subject_id") or "").strip()
+            stype = _coerce_int(sub.get("subjectType"))
+            if not sid or sid == "0" or stype not in _VALID_SUBJECT_TYPES:
+                continue
+            cover_meta = self._normalize_image_meta(sub.get("cover"))
+            stills_meta = self._normalize_image_meta(sub.get("stills"))
+            items.append({
+                "title": sub.get("title"),
+                "subject_id": sid,
+                "subject_type": stype,
+                "type": "Movie" if stype == 1 else "Series",
+                "detail_path": sub.get("detailPath"),
+                "cover": cover_meta["url"] if cover_meta else None,
+                "cover_width": cover_meta["width"] if cover_meta else None,
+                "cover_height": cover_meta["height"] if cover_meta else None,
+                "stills": stills_meta,
+                "rating": sub.get("imdbRatingValue"),
+                "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
+                "release_date": sub.get("releaseDate"),
+                "genre": sub.get("genre"),
+                "country": sub.get("countryName"),
+            })
+        pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
+        return {
+            "staff_id": staff_id,
+            "page": page,
+            "per_page": per_page,
+            "total": pager.get("totalCount") or len(items),
+            "items": items,
+        }
 
     def get_streams(self, subject_id: str, season: int = 0, episode: int = 0, detail_path: Optional[str] = None) -> List[Dict[str, Any]]:
         if not detail_path:
@@ -1232,6 +1499,16 @@ def get_episodes(subject_id: str):
     return {"subject_id": clean_id, "seasons": _get_engine().get_episodes(clean_id)}
 
 
+@app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])
+def get_staff_titles(
+    staff_id: str,
+    page: int = Query(1, ge=1, le=200),
+    per_page: int = Query(24, ge=1, le=50),
+):
+    clean_staff_id = security.validate_staff_id(staff_id)
+    return _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+
+
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_streams(
     subject_id: str,
@@ -1564,6 +1841,7 @@ def _fetch_filter_catalogue(
                 "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
                 "cover_width": s.get("cover", {}).get("width") if isinstance(s.get("cover"), dict) else None,
                 "cover_height": s.get("cover", {}).get("height") if isinstance(s.get("cover"), dict) else None,
+                "stills": MovieBoxEngine._normalize_image_meta(s.get("stills")),
                 "rating": s.get("imdbRatingValue"),
                 "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
                 "genre": s.get("genre"),

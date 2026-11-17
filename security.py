@@ -239,9 +239,19 @@ def require_diagnostics_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+_STAFF_ID_RE = re.compile(r"^\d{1,32}$")
+
+
 def validate_subject_id(subject_id: str) -> str:
     clean = (subject_id or "").strip()
     if not _SUBJECT_ID_RE.match(clean):
         raise HTTPException(status_code=400, detail="Invalid subject_id")
+    return clean
+
+
+def validate_staff_id(staff_id: str) -> str:
+    clean = (staff_id or "").strip()
+    if not _STAFF_ID_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid staff_id")
     return clean
 

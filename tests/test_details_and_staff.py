@@ -1,0 +1,295 @@
+from fastapi.testclient import TestClient
+
+import api
+
+
+class _MockResp:
+    def __init__(self, status_code=200, json_data=None):
+        self.status_code = status_code
+        self._json = json_data if json_data is not None else {}
+
+    def json(self):
+        return self._json
+
+
+def test_detail_enriches_stars_stills_seasons_all_ep_and_related(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            assert "/subject-api/get?subjectId=6207982430134357800" in path_or_url
+            return {
+                "data": {
+                    "subjectId": 6207982430134357800,
+                    "title": "Breaking Bad",
+                    "subjectType": 2,
+                    "description": "A chemistry teacher turns to cooking.",
+                    "releaseDate": "2008-01-20",
+                    "duration": 2700,
+                    "imdbRatingValue": "9.5",
+                    "imdbId": "tt0903747",
+                    "genre": "Crime,Drama",
+                    "countryName": "United States",
+                    "language": "English",
+                    "cover": {"url": "https://cdn.example/poster.jpg", "width": 400, "height": 600, "blurHash": "L01"},
+                    "detailUrl": "https://moviebox.ph/detail/breaking-bad",
+                    "dubs": [{"subjectId": 99, "lanName": "Spanish", "language": "es"}],
+                }
+            }
+
+        class _H5Session:
+            def get(self, url, headers=None, timeout=None):
+                if "/detail?" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "subject": {
+                                    "stills": {
+                                        "url": "https://cdn.example/still.jpg",
+                                        "width": 1375,
+                                        "height": 773,
+                                        "blurHash": "L99",
+                                    }
+                                },
+                                "stars": [
+                                    {
+                                        "staffId": "101",
+                                        "staffType": 1,
+                                        "name": "Bryan Cranston",
+                                        "character": "Walter White",
+                                        "avatarUrl": "https://cdn.example/bryan.jpg",
+                                        "detailPath": "bryan-cranston",
+                                    },
+                                    {
+                                        "staffId": "102",
+                                        "staffType": 2,
+                                        "name": "Vince Gilligan",
+                                        "character": "",
+                                        "avatarUrl": "",
+                                    },
+                                ],
+                                "resource": {
+                                    "seasons": [
+                                        {
+                                            "se": 1,
+                                            "maxEp": 7,
+                                            "allEp": "1,2,4,5,6,7",
+                                            "resolutions": [{"resolution": 1080}],
+                                        }
+                                    ]
+                                },
+                            }
+                        },
+                    )
+                if "/subject/detail-rec" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "items": [
+                                    {
+                                        "subjectId": 555,
+                                        "subjectType": 2,
+                                        "title": "Better Call Saul",
+                                        "cover": {"url": "https://cdn.example/bcs.jpg", "width": 300, "height": 450},
+                                        "stills": {"url": "https://cdn.example/bcs_still.jpg", "width": 1280, "height": 720},
+                                        "imdbRatingValue": "9.0",
+                                        "releaseDate": "2015-02-08",
+                                        "genre": "Crime,Drama",
+                                        "detailPath": "better-call-saul",
+                                    },
+                                    {
+                                        "subjectId": 888,
+                                        "subjectType": 7,
+                                        "title": "Filtered Short",
+                                    },
+                                ]
+                            }
+                        },
+                    )
+                return _MockResp(404)
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/detail/6207982430134357800")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["subject_id"] == "6207982430134357800"
+        assert body["imdb_id"] == "tt0903747"
+        assert body["cover"] == "https://cdn.example/poster.jpg"
+        assert body["cover_width"] == 400
+        assert body["cover_height"] == 600
+        assert body["stills"] == {
+            "url": "https://cdn.example/still.jpg",
+            "width": 1375,
+            "height": 773,
+            "blur_hash": "L99",
+        }
+        assert len(body["stars"]) == 2
+        assert body["stars"][0] == {
+            "staff_id": "101",
+            "staff_type": 1,
+            "name": "Bryan Cranston",
+            "character": "Walter White",
+            "avatar_url": "https://cdn.example/bryan.jpg",
+            "detail_path": "bryan-cranston",
+        }
+        assert body["seasons"][0]["all_ep"] == [1, 2, 4, 5, 6, 7]
+        assert len(body["related"]) == 1
+        assert body["related"][0]["subject_id"] == "555"
+        assert body["related"][0]["stills"]["url"] == "https://cdn.example/bcs_still.jpg"
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_episodes_merges_h5_all_ep_and_falls_back_when_native_403(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def failing_api_request(*args, **kwargs):
+            raise api.HTTPException(status_code=502, detail="API returned HTTP 403")
+
+        class _H5Session:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(
+                    200,
+                    {
+                        "data": {
+                            "resource": {
+                                "seasons": [
+                                    {"se": 1, "maxEp": 7, "allEp": "1,2,4,5,6,7", "resolutions": []},
+                                ]
+                            }
+                        }
+                    },
+                )
+
+        monkeypatch.setattr(eng, "api_request", failing_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/episodes/6207982430134357800")
+        assert resp.status_code == 200
+        seasons = resp.json()["seasons"]
+        assert len(seasons) == 1
+        assert seasons[0]["season"] == 1
+        assert seasons[0]["episode_count"] == 7
+        assert seasons[0]["all_ep"] == [1, 2, 4, 5, 6, 7]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_staff_titles_validates_id_and_filters_subject_types(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        class _StaffSession:
+            def get(self, url, headers=None, timeout=None):
+                assert "staffId=101" in url
+                return _MockResp(
+                    200,
+                    {
+                        "data": {
+                            "pager": {"totalCount": 2},
+                            "items": [
+                                {
+                                    "subjectId": 6207982430134357800,
+                                    "subjectType": 2,
+                                    "title": "Breaking Bad",
+                                    "cover": {"url": "https://cdn.example/bb.jpg", "width": 400, "height": 600},
+                                    "releaseDate": "2008-01-20",
+                                    "imdbRatingValue": "9.5",
+                                    "genre": "Crime,Drama",
+                                },
+                                {
+                                    "subjectId": 999,
+                                    "subjectType": 7,
+                                    "title": "Short Clip",
+                                },
+                            ],
+                        }
+                    },
+                )
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _StaffSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        assert client.get("/staff/not-numeric/titles").status_code == 400
+
+        resp = client.get("/staff/101/titles?page=1&per_page=20")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["staff_id"] == "101"
+        assert len(body["items"]) == 1
+        assert body["items"][0]["subject_id"] == "6207982430134357800"
+        assert body["items"][0]["title"] == "Breaking Bad"
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_detail_falls_back_to_h5_when_native_fails(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def failing_api_request(*args, **kwargs):
+            raise api.HTTPException(status_code=502, detail="API returned HTTP 403")
+
+        class _H5Session:
+            def get(self, url, headers=None, timeout=None):
+                if "/detail?" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "subject": {
+                                    "subjectId": 8906247916759695608,
+                                    "subjectType": 1,
+                                    "title": "Avatar",
+                                    "description": "Pandora.",
+                                    "releaseDate": "2009-12-18",
+                                    "duration": 9720,
+                                    "imdbRatingValue": "7.9",
+                                    "genre": "Action,Sci-Fi",
+                                    "countryName": "United States",
+                                    "cover": {"url": "https://cdn.example/avatar.jpg", "width": 400, "height": 600},
+                                    "stills": {"url": "https://cdn.example/avatar_still.jpg", "width": 1024, "height": 428},
+                                    "detailPath": "avatar",
+                                },
+                                "stars": [],
+                            }
+                        },
+                    )
+                return _MockResp(200, {"data": {"items": []}})
+
+        monkeypatch.setattr(eng, "api_request", failing_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/detail/8906247916759695608")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["title"] == "Avatar"
+        assert body["type"] == "Movie"
+        assert body["cover"] == "https://cdn.example/avatar.jpg"
+        assert body["stills"]["url"] == "https://cdn.example/avatar_still.jpg"
+    finally:
+        api.MovieBoxEngine.reset_instance()
