@@ -418,6 +418,64 @@ class MovieBoxEngine:
         return None
 
     @staticmethod
+    def _normalize_trailer_meta(
+        raw_trailer: Any,
+        expected_subject_id: str,
+        fallback_url: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        video_url: Optional[str] = None
+        duration_sec: Optional[int] = None
+        width: Optional[int] = None
+        height: Optional[int] = None
+        cover_url: Optional[str] = None
+
+        if isinstance(raw_trailer, dict):
+            trailer_sid = str(
+                raw_trailer.get("subjectId") or raw_trailer.get("subject_id") or ""
+            ).strip()
+            if trailer_sid and trailer_sid != "0" and trailer_sid != str(expected_subject_id).strip():
+                return None
+
+            video_addr = raw_trailer.get("videoAddress")
+            if isinstance(video_addr, dict):
+                video_url = str(video_addr.get("url") or "").strip() or None
+                duration_sec = _coerce_int(video_addr.get("duration") or raw_trailer.get("duration"))
+                width = _coerce_int(video_addr.get("width"))
+                height = _coerce_int(video_addr.get("height"))
+            if not video_url:
+                video_url = str(raw_trailer.get("url") or raw_trailer.get("videoUrl") or "").strip() or None
+            if duration_sec is None:
+                duration_sec = _coerce_int(raw_trailer.get("duration") or raw_trailer.get("duration_sec"))
+            cover_meta = MovieBoxEngine._normalize_image_meta(raw_trailer.get("cover"))
+            if cover_meta:
+                cover_url = cover_meta["url"]
+
+        if not video_url and isinstance(fallback_url, str):
+            video_url = fallback_url.strip() or None
+
+        if not video_url or not video_url.lower().startswith(("http://", "https://")):
+            return None
+
+        return {
+            "url": video_url,
+            "duration_sec": duration_sec,
+            "width": width,
+            "height": height,
+            "cover": cover_url,
+            "headers": {
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://moviebox.ph/",
+                "Origin": "https://moviebox.ph",
+            },
+            "videoAddress": {
+                "url": video_url,
+                "duration": duration_sec,
+                "width": width,
+                "height": height,
+            },
+        }
+
+    @staticmethod
     def _parse_all_ep(raw_all_ep: Any, max_ep: Optional[int] = None) -> List[int]:
         parsed: List[int] = []
         seen = set()
@@ -496,6 +554,8 @@ class MovieBoxEngine:
             data["stills"] = h5_subject.get("stills")
         if not native_data.get("dubs") and h5_subject.get("dubs"):
             data["dubs"] = h5_subject.get("dubs")
+        if not native_data.get("trailer") and h5_subject.get("trailer"):
+            data["trailer"] = h5_subject.get("trailer")
 
         detail_url_str = data.get("detailUrl") or data.get("detailPath") or ""
         detail_path = detail_url_str.split("/")[-1] if "/" in detail_url_str else detail_url_str
@@ -572,9 +632,15 @@ class MovieBoxEngine:
                 "detail_path": item.get("detailPath"),
             })
 
+        resolved_subject_id = str(data.get("subjectId") or subject_id)
+        trailer_meta = self._normalize_trailer_meta(
+            data.get("trailer") or h5_data.get("trailer"),
+            expected_subject_id=resolved_subject_id,
+            fallback_url=data.get("trailerUrl") or data.get("trailer_url"),
+        )
         subject_type = _coerce_int(data.get("subjectType")) or 1
         return {
-            "subject_id": str(data.get("subjectId") or subject_id),
+            "subject_id": resolved_subject_id,
             "title": data.get("title"),
             "subject_type": subject_type,
             "type": "Movie" if subject_type == 1 else "Series",
@@ -592,6 +658,8 @@ class MovieBoxEngine:
             "cover_blur_hash": cover_meta["blur_hash"] if cover_meta else None,
             "stills": stills_meta,
             "detail_path": detail_path,
+            "trailer": trailer_meta,
+            "trailer_url": trailer_meta["url"] if trailer_meta else None,
             "dubs": [
                 {
                     "subject_id": str(d.get("subjectId")),

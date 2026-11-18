@@ -379,3 +379,70 @@ def test_episode_sizes_resolves_progressive_qualities_and_caches_streams(monkeyp
     finally:
         api.MovieBoxEngine.reset_instance()
 
+
+def test_detail_extracts_normalized_trailer_and_rejects_mismatched_subject(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            if "subjectId=101" in path_or_url:
+                return {
+                    "data": {
+                        "subjectId": 101,
+                        "title": "Dune: Part Two",
+                        "subjectType": 1,
+                        "trailer": {
+                            "subjectId": 101,
+                            "duration": 145,
+                            "cover": {"url": "https://cdn.example/dune_trailer.jpg"},
+                            "videoAddress": {
+                                "url": "https://cdn.example/dune_trailer.mp4",
+                                "duration": 145,
+                                "width": 1280,
+                                "height": 720,
+                            },
+                        },
+                    }
+                }
+            return {
+                "data": {
+                    "subjectId": 202,
+                    "title": "Other Movie",
+                    "subjectType": 1,
+                    "trailer": {
+                        "subjectId": 999,
+                        "videoAddress": {"url": "https://cdn.example/wrong_trailer.mp4"},
+                    },
+                }
+            }
+
+        class _H5Session:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(200, {"data": {"subject": {}, "items": []}})
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        ok_resp = client.get("/detail/101")
+        assert ok_resp.status_code == 200
+        ok_body = ok_resp.json()
+        assert ok_body["trailer_url"] == "https://cdn.example/dune_trailer.mp4"
+        assert ok_body["trailer"]["url"] == "https://cdn.example/dune_trailer.mp4"
+        assert ok_body["trailer"]["videoAddress"]["url"] == "https://cdn.example/dune_trailer.mp4"
+        assert ok_body["trailer"]["duration_sec"] == 145
+        assert ok_body["trailer"]["headers"]["Referer"] == "https://moviebox.ph/"
+
+        mismatch_resp = client.get("/detail/202")
+        assert mismatch_resp.status_code == 200
+        mismatch_body = mismatch_resp.json()
+        assert mismatch_body["trailer"] is None
+        assert mismatch_body["trailer_url"] is None
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
