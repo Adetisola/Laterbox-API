@@ -255,6 +255,7 @@ class MovieBoxEngine:
         self.proxy_url = proxy_config.get_proxy_url()
         self._token_lock = threading.Lock()
         self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._marker_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Optional[int]]]] = {}
         self._stream_cache_lock = threading.Lock()
         self._thread_local = threading.local()
         self.http_backend = "curl_cffi" if cr else "httpx"
@@ -393,9 +394,12 @@ class MovieBoxEngine:
                 "type": "Movie" if sub.get("subjectType") == 1 else "Series",
                 "subject_type": sub.get("subjectType"),
                 "release_date": sub.get("releaseDate"),
+                "duration": sub.get("duration"),
                 "imdb_rating": sub.get("imdbRatingValue"),
                 "genre": sub.get("genre"),
+                "country": sub.get("countryName"),
                 "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
+                "stills": self._normalize_image_meta(sub.get("stills")),
                 "detail_path": sub.get("detailPath"),
                 "language": sub.get("language")
             })
@@ -639,6 +643,7 @@ class MovieBoxEngine:
             fallback_url=data.get("trailerUrl") or data.get("trailer_url"),
         )
         subject_type = _coerce_int(data.get("subjectType")) or 1
+        detail_markers = self._extract_playback_markers(data)
         return {
             "subject_id": resolved_subject_id,
             "title": data.get("title"),
@@ -660,6 +665,10 @@ class MovieBoxEngine:
             "detail_path": detail_path,
             "trailer": trailer_meta,
             "trailer_url": trailer_meta["url"] if trailer_meta else None,
+            "intro_start_ms": detail_markers["intro_start_ms"],
+            "intro_end_ms": detail_markers["intro_end_ms"],
+            "recap_start_ms": detail_markers["recap_start_ms"],
+            "recap_end_ms": detail_markers["recap_end_ms"],
             "dubs": [
                 {
                     "subject_id": str(d.get("subjectId")),
@@ -767,6 +776,8 @@ class MovieBoxEngine:
                 "rating": sub.get("imdbRatingValue"),
                 "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
                 "release_date": sub.get("releaseDate"),
+                "duration": sub.get("duration"),
+                "language": sub.get("language"),
                 "genre": sub.get("genre"),
                 "country": sub.get("countryName"),
             })
@@ -777,6 +788,80 @@ class MovieBoxEngine:
             "per_page": per_page,
             "total": pager.get("totalCount") or len(items),
             "items": items,
+        }
+
+    @staticmethod
+    def _extract_marker_pair(
+        raw: Dict[str, Any],
+        prefix: str,
+    ) -> Tuple[Optional[int], Optional[int]]:
+        if not isinstance(raw, dict):
+            return None, None
+        start_ms = _coerce_int(raw.get(f"{prefix}_start_ms") if raw.get(f"{prefix}_start_ms") is not None else raw.get(f"{prefix}StartMs"))
+        end_ms = _coerce_int(raw.get(f"{prefix}_end_ms") if raw.get(f"{prefix}_end_ms") is not None else raw.get(f"{prefix}EndMs"))
+        if start_ms is None or end_ms is None:
+            camel_start = raw.get(f"{prefix}Start") if raw.get(f"{prefix}Start") is not None else raw.get(f"{prefix}_start")
+            camel_end = raw.get(f"{prefix}End") if raw.get(f"{prefix}End") is not None else raw.get(f"{prefix}_end")
+            s_val = _coerce_int(camel_start)
+            e_val = _coerce_int(camel_end)
+            if s_val is not None and e_val is not None:
+                if max(s_val, e_val) > 3600:
+                    start_ms, end_ms = s_val, e_val
+                else:
+                    start_ms, end_ms = s_val * 1000, e_val * 1000
+        if (start_ms is None or end_ms is None) and isinstance(raw.get(prefix), dict):
+            nested = raw[prefix]
+            ns_ms = _coerce_int(nested.get("start_ms") if nested.get("start_ms") is not None else nested.get("startMs"))
+            ne_ms = _coerce_int(nested.get("end_ms") if nested.get("end_ms") is not None else nested.get("endMs"))
+            if ns_ms is not None and ne_ms is not None:
+                start_ms, end_ms = ns_ms, ne_ms
+            else:
+                ns = _coerce_int(nested.get("start") if nested.get("start") is not None else nested.get("startSec"))
+                ne = _coerce_int(nested.get("end") if nested.get("end") is not None else nested.get("endSec"))
+                if ns is not None and ne is not None:
+                    if max(ns, ne) > 3600:
+                        start_ms, end_ms = ns, ne
+                    else:
+                        start_ms, end_ms = ns * 1000, ne * 1000
+        if start_ms is not None and end_ms is not None and start_ms >= 0 and end_ms > start_ms:
+            return start_ms, end_ms
+        return None, None
+
+    @classmethod
+    def _extract_playback_markers(cls, raw: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+        if not isinstance(raw, dict):
+            return {
+                "intro_start_ms": None,
+                "intro_end_ms": None,
+                "recap_start_ms": None,
+                "recap_end_ms": None,
+            }
+        intro_s, intro_e = cls._extract_marker_pair(raw, "intro")
+        recap_s, recap_e = cls._extract_marker_pair(raw, "recap")
+        return {
+            "intro_start_ms": intro_s,
+            "intro_end_ms": intro_e,
+            "recap_start_ms": recap_s,
+            "recap_end_ms": recap_e,
+        }
+
+    def get_playback_markers(
+        self,
+        subject_id: str,
+        season: int = 0,
+        episode: int = 0,
+    ) -> Dict[str, Optional[int]]:
+        cache_key = (str(subject_id), int(season), int(episode))
+        now = time.monotonic()
+        with self._stream_cache_lock:
+            cached = self._marker_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
+        return {
+            "intro_start_ms": None,
+            "intro_end_ms": None,
+            "recap_start_ms": None,
+            "recap_end_ms": None,
         }
 
     @staticmethod
@@ -825,6 +910,12 @@ class MovieBoxEngine:
         token = self.bootstrap_token()
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
+        markers: Dict[str, Optional[int]] = {
+            "intro_start_ms": None,
+            "intro_end_ms": None,
+            "recap_start_ms": None,
+            "recap_end_ms": None,
+        }
         domain_timeout = _web_domain_timeout()
         deadline = time.monotonic() + _web_stream_budget()
 
@@ -854,6 +945,10 @@ class MovieBoxEngine:
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
+                extracted_web_markers = self._extract_playback_markers(data)
+                for mk, mv in extracted_web_markers.items():
+                    if mv is not None and markers[mk] is None:
+                        markers[mk] = mv
                 raw_streams = data.get("streams", [])
                 dash_items = data.get("dash", [])
 
@@ -917,6 +1012,10 @@ class MovieBoxEngine:
         try:
             native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
             native_data = self.api_request("GET", native_url).get("data", {})
+            extracted_native_markers = self._extract_playback_markers(native_data)
+            for mk, mv in extracted_native_markers.items():
+                if mv is not None and markers[mk] is None:
+                    markers[mk] = mv
             for st in native_data.get("streams", []):
                 raw_url = st.get("url")
                 if not raw_url or "b164fbfb4347792950bdfbfb563d39d9" in raw_url:
@@ -950,8 +1049,9 @@ class MovieBoxEngine:
             pass
 
         streams.sort(key=lambda s: s["quality_value"], reverse=True)
-        if streams:
-            with self._stream_cache_lock:
+        with self._stream_cache_lock:
+            self._marker_cache[cache_key] = (now + self._STREAM_CACHE_TTL_SEC, dict(markers))
+            if streams:
                 if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
                     expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= now]
                     for k in expired_keys:
@@ -1760,13 +1860,16 @@ def get_streams(
     detail_path: Optional[str] = Query(None, max_length=256),
 ):
     clean_id = security.validate_subject_id(subject_id)
-    streams = _get_engine().get_streams(clean_id, season=se, episode=ep, detail_path=detail_path)
+    current_engine = _get_engine()
+    streams = current_engine.get_streams(clean_id, season=se, episode=ep, detail_path=detail_path)
+    markers = current_engine.get_playback_markers(clean_id, season=se, episode=ep)
     return {
         "subject_id": clean_id,
         "season": se,
         "episode": ep,
         "count": len(streams),
-        "streams": streams
+        "streams": streams,
+        **markers,
     }
 
 
@@ -2087,6 +2190,9 @@ def _fetch_filter_catalogue(
                 "stills": MovieBoxEngine._normalize_image_meta(s.get("stills")),
                 "rating": s.get("imdbRatingValue"),
                 "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+                "release_date": s.get("releaseDate"),
+                "duration": s.get("duration"),
+                "language": s.get("language"),
                 "genre": s.get("genre"),
                 "country": s.get("countryName"),
             }

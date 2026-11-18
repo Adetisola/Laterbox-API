@@ -72,6 +72,9 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
         assert body["items"][0]["subject_id"] == "123456"
         assert body["items"][0]["genre"] == "Action,Drama"
         assert body["items"][0]["country"] == "Korea"
+        assert body["items"][0]["release_date"] == "2024-05-01"
+        assert body["items"][0]["duration"] is None
+        assert body["items"][0]["language"] is None
 
         # K-Drama normalization + TV channelId=2
         r_tv = client.get("/tv-series?sort=TOP_RATED&genre=Drama&country=South%20Korea&classify=hindi%20dub")

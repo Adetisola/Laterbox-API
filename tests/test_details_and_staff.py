@@ -442,7 +442,68 @@ def test_detail_extracts_normalized_trailer_and_rejects_mismatched_subject(monke
         mismatch_body = mismatch_resp.json()
         assert mismatch_body["trailer"] is None
         assert mismatch_body["trailer_url"] is None
+        assert mismatch_body["intro_start_ms"] is None
+        assert mismatch_body["intro_end_ms"] is None
+        assert mismatch_body["recap_start_ms"] is None
+        assert mismatch_body["recap_end_ms"] is None
     finally:
         api.MovieBoxEngine.reset_instance()
+
+
+def test_stream_passes_through_optional_intro_recap_markers_and_returns_none_when_absent(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            if "subjectId=101" in path_or_url:
+                return {
+                    "data": {
+                        "introStart": 15,
+                        "introEnd": 85,
+                        "recap": {"start_ms": 0, "end_ms": 12000},
+                        "streams": [
+                            {"id": "1", "url": "https://cdn.example/with_markers.mp4", "format": "MP4", "resolution": 720, "size": 104857600}
+                        ],
+                    }
+                }
+            return {
+                "data": {
+                    "streams": [
+                        {"id": "2", "url": "https://cdn.example/no_markers.mp4", "format": "MP4", "resolution": 720, "size": 104857600}
+                    ]
+                }
+            }
+
+        class _NoWebSession:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(404)
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _NoWebSession())
+        eng.reset_session()
+        eng.bearer_token = "tok"
+        client = TestClient(api.app)
+
+        with_markers = client.get("/api/stream/101?se=1&ep=2&detail_path=sample")
+        assert with_markers.status_code == 200
+        body = with_markers.json()
+        assert body["intro_start_ms"] == 15_000
+        assert body["intro_end_ms"] == 85_000
+        assert body["recap_start_ms"] == 0
+        assert body["recap_end_ms"] == 12_000
+
+        without_markers = client.get("/api/stream/202?se=1&ep=1&detail_path=sample")
+        assert without_markers.status_code == 200
+        body2 = without_markers.json()
+        assert body2["intro_start_ms"] is None
+        assert body2["intro_end_ms"] is None
+        assert body2["recap_start_ms"] is None
+        assert body2["recap_end_ms"] is None
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
 
 
