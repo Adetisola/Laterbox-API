@@ -24,6 +24,10 @@ Hardened FastAPI backend powering Laterbox Movies, adapted from [walterwhite-69/
 - **Serverless & Container Readiness (`api.py`, `main.py`, `vercel.json`, `railway.json`)**:
   - Thread-local upstream HTTP sessions + lock-guarded token bootstrapping so concurrent FastAPI worker threads stay safe without assuming persistent cross-invocation state.
   - Configurable upstream/web-domain timeout budgets (`MOVIEBOX_UPSTREAM_TIMEOUT`, `MOVIEBOX_WEB_DOMAIN_TIMEOUT`, `MOVIEBOX_WEB_STREAM_BUDGET_SEC`) to avoid exhausting serverless execution limits across fallback web domains.
+- **Authenticated Laterbox App Updater (`updates.py`)**:
+  - Serves `GET /updates/laterbox/latest` (latest stable release metadata + inline `delta-manifest.json`) and `GET /updates/laterbox/assets/{asset_id}/download-url` (short-lived pre-signed GitHub CDN redirect URL) behind Firebase App Check (`security.require_api_auth`), working whether `Adetisola/Laterbox` is public or private.
+  - Supports GitHub App installation authentication (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`) and read-only fine-grained PAT (`GITHUB_RELEASE_TOKEN`), requiring only `Contents: Read-only`.
+  - Implements in-memory TTL caching, single-flight request deduplication, ETag (`If-None-Match` -> `304`) revalidation, primary/secondary rate-limit handling (`403`/`429`/`Retry-After`/`X-RateLimit-Reset`), stale cache fallback, and bounded exponential backoff with jitter.
 
 ---
 
@@ -43,6 +47,13 @@ Copy `.env.example` to `.env` for local runs (never commit `.env`):
 | `MOVIEBOX_UPSTREAM_TIMEOUT` | `20` | Upstream HTTP request timeout in seconds (`3..45`) |
 | `MOVIEBOX_WEB_DOMAIN_TIMEOUT` | `5` | Per-domain timeout in seconds when probing fallback web stream hosts (`1..15`) |
 | `MOVIEBOX_WEB_STREAM_BUDGET_SEC` | `16` | Total wall-clock budget in seconds for probing `WEB_DOMAINS` in `/api/stream/{id}` (`2..45`) |
+| `LATERBOX_GITHUB_REPO` | `Adetisola/Laterbox` | Target GitHub repository (`owner/repo`) for in-app updates |
+| `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` / `GITHUB_APP_PRIVATE_KEY` | unset | Preferred GitHub App credentials (`Contents: Read-only`) |
+| `GITHUB_RELEASE_TOKEN` | unset | Alternative fine-grained PAT scoped to `Adetisola/Laterbox` (`Contents: Read-only`) |
+| `LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB` | `0` | Set `1` only for unauthenticated public-repo mode without credentials |
+| `LATERBOX_RELEASE_CACHE_TTL_SEC` | `300` | Fresh cache TTL in seconds for `/releases/latest` metadata |
+| `LATERBOX_RELEASE_MANUAL_REFRESH_COOLDOWN_SEC` | `15` | Minimum interval between manual `?refresh=1` ETag revalidations |
+| `LATERBOX_GITHUB_WEBHOOK_SECRET` | unset | Optional webhook HMAC-SHA256 secret for `POST /updates/laterbox/cache/invalidate` |
 
 ---
 
@@ -161,7 +172,10 @@ Do **not** embed `MOVIEBOX_API_KEY` inside the Android APK. Configure the deploy
 | `/detail/{subject_id}` | `GET` | API key | Metadata, cover, genres, and dubs |
 | `/episodes/{subject_id}` | `GET` | API key | Season & episode breakdown |
 | `/api/stream/{subject_id}` | `GET` | API key | MP4 & DASH playback sources (`se`, `ep`, `detail_path`) |
-| `/api/stream/{subject_id}/captions` | `GET` | API key | Subtitle tracks (`se`, `ep`, `stream_id`) |
+| `/api/stream/{subject_id}/captions` | `GET` | App Check / Key | Subtitle tracks (`se`, `ep`, `stream_id`) |
+| `/updates/laterbox/latest` | `GET` | App Check / Key | Cached latest release metadata & inline `delta-manifest.json` |
+| `/updates/laterbox/assets/{asset_id}/download-url` | `GET` | App Check / Key | Short-lived pre-signed GitHub CDN download URL (no credentials exposed) |
+| `/updates/laterbox/cache/invalidate` | `POST` | Webhook HMAC / Admin | Immediately clears release metadata cache |
 | `/diagnostics/egress` | `GET` | Disabled by default (`404`) | Redacted proxy/client/egress status when `MOVIEBOX_ENABLE_DIAGNOSTICS=1` |
 
 ---

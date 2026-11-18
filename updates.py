@@ -1,0 +1,939 @@
+"""Authenticated, rate-limit-resilient GitHub Releases update service for Laterbox."""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import re
+import secrets
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+import httpx
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+
+import security
+
+logger = logging.getLogger("laterbox_updates")
+
+router = APIRouter(prefix="/updates/laterbox", tags=["updates"])
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_API_BASE = "https://api.github.com"
+_GITHUB_API_VERSION = "2022-11-28"
+_DEFAULT_REPO = "Adetisola/Laterbox"
+_DEFAULT_CACHE_TTL_SEC = 300.0
+_DEFAULT_MANUAL_REFRESH_COOLDOWN_SEC = 15.0
+_DEFAULT_STALE_MAX_AGE_SEC = 86400.0
+_DEFAULT_MANIFEST_CACHE_TTL_SEC = 86400.0
+_DEFAULT_DOWNLOAD_URL_TTL_SEC = 60
+
+_ALLOWED_ASSET_HOST_SUFFIXES = (
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    ".githubusercontent.com",
+    ".blob.core.windows.net",
+    ".amazonaws.com",
+)
+
+
+class _UpdateUpstreamError(Exception):
+    """Structured upstream error converted cleanly to HTTPException."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        retry_after_seconds: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.retry_after_seconds = retry_after_seconds
+
+    def to_http_exception(self) -> HTTPException:
+        detail: Dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+        }
+        headers: Dict[str, str] = {}
+        if self.retry_after_seconds is not None and self.retry_after_seconds > 0:
+            detail["retry_after_seconds"] = self.retry_after_seconds
+            headers["Retry-After"] = str(self.retry_after_seconds)
+        return HTTPException(
+            status_code=self.status_code,
+            detail=detail,
+            headers=headers or None,
+        )
+
+
+class _FlightEntry:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+
+
+class _SingleFlight:
+    """Deduplicates concurrent upstream requests on the same key."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flights: Dict[str, _FlightEntry] = {}
+
+    def do(self, key: str, fn: Callable[[], Any]) -> Any:
+        with self._lock:
+            existing = self._flights.get(key)
+            if existing is None:
+                entry = _FlightEntry()
+                self._flights[key] = entry
+                is_leader = True
+            else:
+                entry = existing
+                is_leader = False
+
+        if not is_leader:
+            entry.event.wait()
+            if entry.error is not None:
+                raise entry.error
+            return entry.result
+
+        try:
+            entry.result = fn()
+            return entry.result
+        except BaseException as exc:
+            entry.error = exc
+            raise
+        finally:
+            with self._lock:
+                if self._flights.get(key) is entry:
+                    del self._flights[key]
+            entry.event.set()
+
+
+_single_flight = _SingleFlight()
+_state_lock = threading.Lock()
+
+_installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}
+_release_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
+_manifest_cache: Dict[int, Dict[str, Any]] = {}  # {asset_id: {manifest, fetched_at}}
+_rate_limit_until_by_repo: Dict[str, Tuple[float, int]] = {}  # {repo: (monotonic_until, retry_after_sec)}
+
+
+def reset_update_caches() -> None:
+    """Clears all cached GitHub auth tokens, release metadata, manifests, and cooldowns."""
+    with _state_lock:
+        _installation_token_cache.clear()
+        _release_cache.clear()
+        _manifest_cache.clear()
+        _rate_limit_until_by_repo.clear()
+
+
+def _get_repo_slug() -> str:
+    raw = os.environ.get("LATERBOX_GITHUB_REPO", _DEFAULT_REPO).strip() or _DEFAULT_REPO
+    if not _REPO_RE.match(raw):
+        raise _UpdateUpstreamError(
+            500,
+            "invalid_server_config",
+            "Server repository configuration is invalid.",
+        )
+    return raw
+
+
+def _float_env(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+        return max(min_val, min(max_val, parsed))
+    except ValueError:
+        return default
+
+
+def _create_github_http_client(follow_redirects: bool = False) -> httpx.Client:
+    timeout_sec = _float_env("LATERBOX_GITHUB_TIMEOUT_SEC", 12.0, 2.0, 30.0)
+    return httpx.Client(
+        timeout=httpx.Timeout(timeout_sec, connect=5.0),
+        follow_redirects=follow_redirects,
+    )
+
+
+def _decode_private_key_pem(raw_key: str) -> str:
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        raise _UpdateUpstreamError(
+            503,
+            "github_auth_failed",
+            "GitHub App private key is not configured.",
+        )
+    # Strip surrounding quotes if pasted with quotes
+    if (cleaned.startswith('"') and cleaned.endswith('"')) or (
+        cleaned.startswith("'") and cleaned.endswith("'")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    if "\\n" in cleaned and "\n" not in cleaned:
+        cleaned = cleaned.replace("\\n", "\n")
+    if "-----BEGIN" not in cleaned:
+        try:
+            decoded = base64.b64decode(cleaned).decode("utf-8").strip()
+            if "-----BEGIN" in decoded:
+                cleaned = decoded
+        except Exception as exc:
+            raise _UpdateUpstreamError(
+                503,
+                "github_auth_failed",
+                "GitHub App private key format is invalid.",
+            ) from exc
+    return cleaned
+
+
+def _mint_github_app_jwt(app_id: str, private_key_pem: str) -> str:
+    now = int(time.time())
+    payload = {
+        "iat": now - 60,
+        "exp": now + 540,  # 9 minutes (GitHub maximum is 10 minutes)
+        "iss": app_id,
+    }
+    try:
+        return jwt.encode(payload, private_key_pem, algorithm="RS256")
+    except Exception as exc:
+        logger.warning("Failed to sign GitHub App JWT: %s", type(exc).__name__)
+        raise _UpdateUpstreamError(
+            503,
+            "github_auth_failed",
+            "GitHub App signing key could not be loaded.",
+        ) from exc
+
+
+def _parse_iso_epoch(raw_ts: Optional[str]) -> Optional[float]:
+    if not raw_ts or not isinstance(raw_ts, str):
+        return None
+    normalized = raw_ts.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return None
+
+
+def _get_installation_access_token(
+    app_id: str,
+    installation_id: str,
+    private_key_raw: str,
+    force_refresh: bool = False,
+) -> str:
+    cache_key = f"{app_id}:{installation_id}"
+    now_epoch = time.time()
+
+    with _state_lock:
+        if (
+            not force_refresh
+            and _installation_token_cache.get("cache_key") == cache_key
+            and _installation_token_cache.get("token")
+            and float(_installation_token_cache.get("expires_at_epoch", 0.0)) - 300.0 > now_epoch
+        ):
+            return str(_installation_token_cache["token"])
+
+    def _exchange() -> str:
+        inner_now = time.time()
+        with _state_lock:
+            if (
+                not force_refresh
+                and _installation_token_cache.get("cache_key") == cache_key
+                and _installation_token_cache.get("token")
+                and float(_installation_token_cache.get("expires_at_epoch", 0.0)) - 300.0 > inner_now
+            ):
+                return str(_installation_token_cache["token"])
+
+        pem = _decode_private_key_pem(private_key_raw)
+        app_jwt = _mint_github_app_jwt(app_id, pem)
+        url = f"{_GITHUB_API_BASE}/app/installations/{installation_id}/access_tokens"
+        headers = {
+            "Authorization": f"Bearer {app_jwt}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": _GITHUB_API_VERSION,
+            "User-Agent": "Laterbox-Update-Service",
+        }
+        try:
+            with _create_github_http_client(follow_redirects=False) as client:
+                resp = client.post(url, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise _UpdateUpstreamError(
+                504,
+                "github_upstream_error",
+                "Timed out authenticating with GitHub.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"Failed to connect to GitHub authentication endpoint ({type(exc).__name__}).",
+            ) from exc
+
+        if resp.status_code in (401, 403, 404, 422):
+            logger.warning("GitHub App token exchange rejected with HTTP %s", resp.status_code)
+            raise _UpdateUpstreamError(
+                502,
+                "github_auth_failed",
+                "GitHub App authentication failed. Verify App ID, installation ID, and permissions.",
+            )
+        if resp.status_code == 429:
+            retry_after = _parse_retry_after_seconds(resp) or 60
+            raise _UpdateUpstreamError(
+                429,
+                "github_rate_limited",
+                "GitHub authentication rate limit reached. Please try again shortly.",
+                retry_after_seconds=retry_after,
+            )
+        if resp.status_code not in (200, 201):
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"GitHub App token endpoint returned HTTP {resp.status_code}.",
+            )
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                "GitHub App token response was malformed.",
+            ) from exc
+
+        token = str(data.get("token") or "").strip()
+        if not token:
+            raise _UpdateUpstreamError(
+                502,
+                "github_auth_failed",
+                "GitHub App token response did not contain an access token.",
+            )
+
+        expires_at_epoch = _parse_iso_epoch(data.get("expires_at")) or (time.time() + 3600.0)
+        with _state_lock:
+            _installation_token_cache["cache_key"] = cache_key
+            _installation_token_cache["token"] = token
+            _installation_token_cache["expires_at_epoch"] = expires_at_epoch
+        return token
+
+    flight_key = f"gh_app_token:{cache_key}:{'force' if force_refresh else 'cached'}"
+    return _single_flight.do(flight_key, _exchange)
+
+
+def _resolve_github_auth(force_refresh_app_token: bool = False) -> Tuple[Optional[str], str]:
+    """
+    Resolves GitHub authentication strategy.
+    Returns (bearer_token_or_none, auth_mode).
+    """
+    app_id = os.environ.get("GITHUB_APP_ID", "").strip()
+    install_id = os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip()
+    private_key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "").strip()
+
+    has_any_app_var = bool(app_id or install_id or private_key)
+    has_all_app_vars = bool(app_id and install_id and private_key)
+
+    pat = (
+        os.environ.get("GITHUB_RELEASE_TOKEN", "").strip()
+        or os.environ.get("LATERBOX_GITHUB_TOKEN", "").strip()
+    )
+
+    if has_all_app_vars:
+        if not install_id.isdigit() or not app_id.isdigit():
+            raise _UpdateUpstreamError(
+                503,
+                "github_auth_failed",
+                "GitHub App ID or installation ID format is invalid.",
+            )
+        token = _get_installation_access_token(
+            app_id=app_id,
+            installation_id=install_id,
+            private_key_raw=private_key,
+            force_refresh=force_refresh_app_token,
+        )
+        return token, "github_app"
+
+    if has_any_app_var and not pat:
+        raise _UpdateUpstreamError(
+            503,
+            "github_auth_failed",
+            "Incomplete GitHub App configuration on update server.",
+        )
+
+    if pat:
+        return pat, "pat"
+
+    if security.is_truthy_env("LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB", default=False):
+        return None, "unauthenticated"
+
+    raise _UpdateUpstreamError(
+        503,
+        "github_auth_failed",
+        "GitHub release authentication is not configured on the server.",
+    )
+
+
+def _invalidate_cached_app_token() -> None:
+    with _state_lock:
+        _installation_token_cache.clear()
+
+
+def _parse_int_header(resp: httpx.Response, name: str) -> Optional[int]:
+    raw = resp.headers.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _parse_retry_after_seconds(resp: httpx.Response) -> Optional[int]:
+    retry_after = _parse_int_header(resp, "Retry-After")
+    if retry_after is not None and retry_after > 0:
+        return min(retry_after, 3600)
+    reset_epoch = _parse_int_header(resp, "X-RateLimit-Reset")
+    if reset_epoch is not None:
+        delta = reset_epoch - int(time.time())
+        if delta > 0:
+            return min(delta, 3600)
+    return None
+
+
+def _is_rate_limit_response(resp: httpx.Response) -> bool:
+    if resp.status_code == 429:
+        return True
+    if resp.status_code != 403:
+        return False
+    remaining = _parse_int_header(resp, "X-RateLimit-Remaining")
+    if remaining == 0:
+        return True
+    if resp.headers.get("Retry-After"):
+        return True
+    try:
+        body_msg = str((resp.json() or {}).get("message") or "").lower()
+    except Exception:
+        body_msg = (resp.text or "").lower()
+    return any(
+        marker in body_msg
+        for marker in ("rate limit", "secondary rate", "abuse detection", "too many requests")
+    )
+
+
+def _github_request(
+    method: str,
+    url: str,
+    *,
+    repo: str,
+    accept: str = "application/vnd.github+json",
+    extra_headers: Optional[Dict[str, str]] = None,
+    follow_redirects: bool = False,
+) -> httpx.Response:
+    """
+    Executes an authenticated GitHub API request with bounded exponential backoff + jitter
+    on transient 5xx / transport failures and one-time App token refresh on unexpected 401.
+    """
+    max_attempts = 3
+    app_token_refreshed = False
+
+    for attempt in range(max_attempts):
+        token, auth_mode = _resolve_github_auth(force_refresh_app_token=app_token_refreshed)
+        headers: Dict[str, str] = {
+            "Accept": accept,
+            "X-GitHub-Api-Version": _GITHUB_API_VERSION,
+            "User-Agent": "Laterbox-Update-Service",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        try:
+            with _create_github_http_client(follow_redirects=follow_redirects) as client:
+                resp = client.request(method, url, headers=headers)
+        except httpx.TimeoutException as exc:
+            if attempt + 1 < max_attempts:
+                _sleep_backoff(attempt)
+                continue
+            raise _UpdateUpstreamError(
+                504,
+                "github_upstream_error",
+                "Timed out communicating with GitHub Releases API.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            if attempt + 1 < max_attempts:
+                _sleep_backoff(attempt)
+                continue
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"Failed to connect to GitHub Releases API ({type(exc).__name__}).",
+            ) from exc
+
+        if resp.status_code == 401:
+            if auth_mode == "github_app" and not app_token_refreshed:
+                _invalidate_cached_app_token()
+                app_token_refreshed = True
+                continue
+            raise _UpdateUpstreamError(
+                502,
+                "github_auth_failed",
+                "GitHub authentication failed while accessing release data.",
+            )
+
+        if _is_rate_limit_response(resp):
+            retry_after = _parse_retry_after_seconds(resp) or 60
+            # Brief secondary rate limit can be retried once with jitter inside request budget
+            if attempt + 1 < max_attempts and retry_after <= 2:
+                time.sleep(float(retry_after) + random.uniform(0.05, 0.25))
+                continue
+            with _state_lock:
+                _rate_limit_until_by_repo[repo] = (
+                    time.monotonic() + min(float(retry_after), 900.0),
+                    retry_after,
+                )
+            raise _UpdateUpstreamError(
+                429,
+                "github_rate_limited",
+                "GitHub API rate limit reached. Please try again later.",
+                retry_after_seconds=retry_after,
+            )
+
+        if resp.status_code == 403:
+            raise _UpdateUpstreamError(
+                502,
+                "github_auth_failed",
+                "GitHub rejected access to repository releases (insufficient permissions).",
+            )
+
+        if resp.status_code in (500, 502, 503, 504) and attempt + 1 < max_attempts:
+            _sleep_backoff(attempt)
+            continue
+
+        if resp.status_code >= 500:
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"GitHub server returned HTTP {resp.status_code}.",
+            )
+
+        return resp
+
+    raise _UpdateUpstreamError(
+        502,
+        "github_upstream_error",
+        "GitHub request failed after retries.",
+    )
+
+
+def _sleep_backoff(attempt: int) -> None:
+    delay = min(2.0, (0.25 * (2**attempt)) + random.uniform(0.05, 0.25))
+    time.sleep(delay)
+
+
+def _verify_repo_access_on_404(
+    repo: str,
+    not_found_code: str = "release_not_found",
+    not_found_msg: str = "No published stable release found in repository.",
+) -> None:
+    """
+    On private repos, GitHub returns 404 when the token/App lacks repo access or Contents permission.
+    Probe `/repos/{repo}/releases?per_page=1` to distinguish permission failure from missing release/asset.
+    """
+    url = f"{_GITHUB_API_BASE}/repos/{repo}/releases?per_page=1"
+    resp = _github_request("GET", url, repo=repo)
+    if resp.status_code == 200:
+        raise _UpdateUpstreamError(
+            404,
+            not_found_code,
+            not_found_msg,
+        )
+    raise _UpdateUpstreamError(
+        502,
+        "github_auth_failed",
+        "Unable to access repository releases; check GitHub credentials and Contents read permission.",
+    )
+
+
+def _validate_signed_asset_redirect_url(location: str) -> str:
+    clean = (location or "").strip()
+    if not clean:
+        raise _UpdateUpstreamError(
+            502,
+            "github_upstream_error",
+            "GitHub asset endpoint returned an empty redirect location.",
+        )
+    parsed = urlsplit(clean)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise _UpdateUpstreamError(
+            502,
+            "github_upstream_error",
+            "GitHub asset redirect URL is not valid HTTPS.",
+        )
+    host = (parsed.hostname or "").lower()
+    is_allowed_host = any(
+        host == suffix.lstrip(".") or host.endswith(suffix)
+        for suffix in _ALLOWED_ASSET_HOST_SUFFIXES
+    )
+    if not is_allowed_host:
+        raise _UpdateUpstreamError(
+            502,
+            "github_upstream_error",
+            "GitHub asset redirect pointed to an unexpected host.",
+        )
+    return clean
+
+
+def _resolve_asset_redirect_url(repo: str, asset_id: int) -> str:
+    url = f"{_GITHUB_API_BASE}/repos/{repo}/releases/assets/{asset_id}"
+    resp = _github_request(
+        "GET",
+        url,
+        repo=repo,
+        accept="application/octet-stream",
+        follow_redirects=False,
+    )
+    if resp.status_code in (301, 302, 303, 307, 308):
+        location = resp.headers.get("Location") or ""
+        return _validate_signed_asset_redirect_url(location)
+    if resp.status_code == 404:
+        _verify_repo_access_on_404(
+            repo,
+            not_found_code="asset_not_found",
+            not_found_msg=f"Release asset {asset_id} was not found.",
+        )
+    raise _UpdateUpstreamError(
+        502,
+        "github_upstream_error",
+        f"GitHub asset resolution returned unexpected HTTP {resp.status_code}.",
+    )
+
+
+def _fetch_delta_manifest_for_asset(repo: str, asset_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    now = time.monotonic()
+    manifest_ttl = _float_env("LATERBOX_MANIFEST_CACHE_TTL_SEC", _DEFAULT_MANIFEST_CACHE_TTL_SEC, 60.0, 604800.0)
+    with _state_lock:
+        cached = _manifest_cache.get(asset_id)
+        if cached and (now - cached["fetched_at"]) < manifest_ttl:
+            return cached["manifest"], cached.get("error")
+
+    def _load() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        signed_url = _resolve_asset_redirect_url(repo, asset_id)
+        # Fetch pre-signed CDN object WITHOUT Authorization header so no GitHub token is ever sent to CDN
+        try:
+            with _create_github_http_client(follow_redirects=True) as client:
+                cdn_resp = client.get(
+                    signed_url,
+                    headers={"User-Agent": "Laterbox-Update-Service", "Accept": "application/json"},
+                )
+        except httpx.TimeoutException:
+            return None, "Timed out downloading delta-manifest.json"
+        except httpx.HTTPError as exc:
+            return None, f"Failed downloading delta-manifest.json ({type(exc).__name__})"
+
+        if cdn_resp.status_code not in (200, 206):
+            return None, f"delta-manifest.json download returned HTTP {cdn_resp.status_code}"
+
+        try:
+            parsed = cdn_resp.json()
+        except Exception:
+            return None, "delta-manifest.json is malformed JSON"
+
+        if not isinstance(parsed, dict) or not parsed.get("targetVersion"):
+            return None, "delta-manifest.json is missing required fields"
+
+        with _state_lock:
+            _manifest_cache[asset_id] = {
+                "manifest": parsed,
+                "error": None,
+                "fetched_at": time.monotonic(),
+            }
+        return parsed, None
+
+    return _single_flight.do(f"manifest:{repo}:{asset_id}", _load)
+
+
+def _clean_version(raw: str) -> str:
+    clean = (raw or "").strip()
+    for prefix in ("Letterbox version ", "Laterbox version ", "Version ", "version ", "v", "V"):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix):]
+    return clean.strip()
+
+
+def _normalize_release_payload(
+    repo: str,
+    release_json: Dict[str, Any],
+) -> Dict[str, Any]:
+    if not isinstance(release_json, dict):
+        raise _UpdateUpstreamError(
+            502,
+            "invalid_release_metadata",
+            "GitHub release payload is malformed.",
+        )
+
+    tag_name = str(release_json.get("tag_name") or "").strip()
+    if not tag_name:
+        raise _UpdateUpstreamError(
+            502,
+            "invalid_release_metadata",
+            "GitHub release payload is missing tag_name.",
+        )
+
+    raw_assets = release_json.get("assets")
+    if raw_assets is None:
+        raw_assets = []
+    if not isinstance(raw_assets, list):
+        raise _UpdateUpstreamError(
+            502,
+            "invalid_release_metadata",
+            "GitHub release assets payload is malformed.",
+        )
+
+    normalized_assets: List[Dict[str, Any]] = []
+    manifest_asset_id: Optional[int] = None
+
+    for item in raw_assets:
+        if not isinstance(item, dict):
+            continue
+        asset_id = item.get("id")
+        name = str(item.get("name") or "").strip()
+        size = int(item.get("size") or 0)
+        content_type = str(item.get("content_type") or "application/octet-stream")
+        if not isinstance(asset_id, int) or asset_id <= 0 or not name:
+            continue
+        if name.lower() == "delta-manifest.json":
+            manifest_asset_id = asset_id
+        normalized_assets.append(
+            {
+                "id": asset_id,
+                "name": name,
+                "size": size,
+                "content_type": content_type,
+                "download_path": f"/updates/laterbox/assets/{asset_id}/download-url",
+            }
+        )
+
+    delta_manifest: Optional[Dict[str, Any]] = None
+    delta_manifest_error: Optional[str] = None
+    if manifest_asset_id is not None:
+        delta_manifest, delta_manifest_error = _fetch_delta_manifest_for_asset(repo, manifest_asset_id)
+
+    payload: Dict[str, Any] = {
+        "repo": repo,
+        "release_id": release_json.get("id"),
+        "tag_name": tag_name,
+        "version": _clean_version(tag_name),
+        "name": str(release_json.get("name") or tag_name),
+        "body": str(release_json.get("body") or ""),
+        "html_url": str(release_json.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag_name}"),
+        "published_at": release_json.get("published_at"),
+        "draft": bool(release_json.get("draft", False)),
+        "prerelease": bool(release_json.get("prerelease", False)),
+        "assets": normalized_assets,
+        "delta_manifest": delta_manifest,
+    }
+    if delta_manifest_error:
+        payload["delta_manifest_error"] = delta_manifest_error
+    return payload
+
+
+def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[Dict[str, Any], str]:
+    cache_ttl = _float_env("LATERBOX_RELEASE_CACHE_TTL_SEC", _DEFAULT_CACHE_TTL_SEC, 5.0, 3600.0)
+    manual_cooldown = _float_env(
+        "LATERBOX_RELEASE_MANUAL_REFRESH_COOLDOWN_SEC",
+        _DEFAULT_MANUAL_REFRESH_COOLDOWN_SEC,
+        0.0,
+        300.0,
+    )
+    stale_max_age = _float_env(
+        "LATERBOX_RELEASE_STALE_MAX_AGE_SEC",
+        _DEFAULT_STALE_MAX_AGE_SEC,
+        60.0,
+        604800.0,
+    )
+
+    now = time.monotonic()
+    with _state_lock:
+        cached = _release_cache.get(repo)
+        cooldown_entry = _rate_limit_until_by_repo.get(repo)
+
+    if cached:
+        age = now - cached["fetched_at"]
+        since_last_check = now - cached["last_upstream_check_at"]
+        if (not force_refresh and age < cache_ttl) or (force_refresh and since_last_check < manual_cooldown):
+            return cached["payload"], "hit"
+
+    if cooldown_entry and now < cooldown_entry[0]:
+        retry_after = max(1, int(cooldown_entry[0] - now))
+        if cached and (now - cached["fetched_at"]) <= stale_max_age:
+            return cached["payload"], "stale"
+        raise _UpdateUpstreamError(
+            429,
+            "github_rate_limited",
+            "GitHub API rate limit cooldown active. Please try again shortly.",
+            retry_after_seconds=retry_after,
+        )
+
+    def _fetch() -> Tuple[Dict[str, Any], str]:
+        inner_now = time.monotonic()
+        with _state_lock:
+            inner_cached = _release_cache.get(repo)
+            if inner_cached:
+                inner_age = inner_now - inner_cached["fetched_at"]
+                inner_since_check = inner_now - inner_cached["last_upstream_check_at"]
+                if (not force_refresh and inner_age < cache_ttl) or (
+                    force_refresh and inner_since_check < manual_cooldown
+                ):
+                    return inner_cached["payload"], "hit"
+
+        extra_headers: Dict[str, str] = {}
+        cached_etag = inner_cached.get("etag") if inner_cached else None
+        if cached_etag:
+            extra_headers["If-None-Match"] = cached_etag
+
+        url = f"{_GITHUB_API_BASE}/repos/{repo}/releases/latest"
+        try:
+            resp = _github_request("GET", url, repo=repo, extra_headers=extra_headers)
+        except _UpdateUpstreamError as exc:
+            # Never swallow auth errors into stale cache; surface misconfigured/revoked credentials immediately.
+            if exc.code != "github_auth_failed" and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max_age:
+                logger.warning(
+                    "Serving stale release cache for %s after upstream error (%s)",
+                    repo,
+                    exc.code,
+                )
+                return inner_cached["payload"], "stale"
+            raise
+
+        check_ts = time.monotonic()
+        if resp.status_code == 304 and inner_cached:
+            with _state_lock:
+                if repo in _release_cache:
+                    _release_cache[repo]["fetched_at"] = check_ts
+                    _release_cache[repo]["last_upstream_check_at"] = check_ts
+                    if resp.headers.get("ETag"):
+                        _release_cache[repo]["etag"] = resp.headers["ETag"]
+            return inner_cached["payload"], "revalidated"
+
+        if resp.status_code == 404:
+            _verify_repo_access_on_404(repo)
+
+        if resp.status_code != 200:
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"GitHub latest release endpoint returned HTTP {resp.status_code}.",
+            )
+
+        try:
+            release_json = resp.json()
+        except Exception as exc:
+            raise _UpdateUpstreamError(
+                502,
+                "invalid_release_metadata",
+                "GitHub latest release response contained invalid JSON.",
+            ) from exc
+
+        normalized = _normalize_release_payload(repo, release_json)
+        etag = resp.headers.get("ETag", "").strip() or None
+        with _state_lock:
+            _release_cache[repo] = {
+                "etag": etag,
+                "payload": normalized,
+                "fetched_at": check_ts,
+                "last_upstream_check_at": check_ts,
+                "cached_epoch": int(time.time()),
+            }
+        return normalized, "miss"
+
+    return _single_flight.do(f"latest_release:{repo}:{'refresh' if force_refresh else 'std'}", _fetch)
+
+
+def _require_invalidation_auth(request: Request, body_bytes: bytes) -> None:
+    webhook_secret = os.environ.get("LATERBOX_GITHUB_WEBHOOK_SECRET", "").strip()
+    sig_header = request.headers.get("x-hub-signature-256", "").strip()
+    if webhook_secret and sig_header.startswith("sha256="):
+        expected = "sha256=" + hmac.new(
+            webhook_secret.encode("utf-8"),
+            body_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        if secrets.compare_digest(sig_header, expected):
+            return
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    admin_token = security.get_admin_token()
+    presented = security._extract_presented_token(request)
+    if admin_token and presented and secrets.compare_digest(presented, admin_token):
+        return
+    raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@router.get("/latest", dependencies=[Depends(security.require_api_auth)])
+def get_latest_release(
+    response: Response,
+    refresh: bool = Query(False),
+):
+    repo = _get_repo_slug()
+    try:
+        payload, cache_status = _get_latest_release_cached(repo, force_refresh=refresh)
+    except _UpdateUpstreamError as exc:
+        raise exc.to_http_exception() from exc
+
+    with _state_lock:
+        entry = _release_cache.get(repo, {})
+        cached_epoch = entry.get("cached_epoch") or int(time.time())
+
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Laterbox-Cache"] = cache_status
+    result = dict(payload)
+    result["cache"] = {
+        "status": cache_status,
+        "cached_at": cached_epoch,
+    }
+    return result
+
+
+@router.get("/assets/{asset_id}/download-url", dependencies=[Depends(security.require_api_auth)])
+def get_release_asset_download_url(
+    asset_id: int,
+    response: Response,
+):
+    if asset_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid asset_id")
+
+    repo = _get_repo_slug()
+    try:
+        signed_url = _resolve_asset_redirect_url(repo, asset_id)
+    except _UpdateUpstreamError as exc:
+        raise exc.to_http_exception() from exc
+
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "asset_id": asset_id,
+        "download_url": signed_url,
+        "expires_in_seconds": _DEFAULT_DOWNLOAD_URL_TTL_SEC,
+        "supports_range": True,
+    }
+
+
+@router.post("/cache/invalidate")
+async def invalidate_update_cache(request: Request):
+    body_bytes = await request.body()
+    _require_invalidation_auth(request, body_bytes)
+    reset_update_caches()
+    return {"status": "ok", "invalidated": True}

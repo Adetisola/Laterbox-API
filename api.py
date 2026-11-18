@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, Response
 
 import proxy_config
 import security
+import updates
 
 logger = logging.getLogger("moviebox_api")
 
@@ -64,6 +65,9 @@ async def add_security_headers(request: Request, call_next) -> Response:
     if getattr(request.state, "legacy_auth_deprecated", False):
         response.headers.setdefault("Deprecation", "true")
     return response
+
+
+app.include_router(updates.router)
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
