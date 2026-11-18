@@ -527,3 +527,159 @@ def test_unexpected_asset_redirect_host_is_rejected(monkeypatch):
     resp = client.get("/updates/laterbox/assets/9001/download-url", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 502
     assert resp.json()["detail"]["code"] == "github_upstream_error"
+
+
+def _make_stateless_ghs_token(seed: str = "1") -> str:
+    header = "ghs_" + ("eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9")
+    payload = "eyJpc3MiOiJnaXRodWIiLCJzdWIiOiJpbnN0YWxsYXRpb246MTgzNDA1MTU4IiwiaWF0IjoxNzk1MDI2MDAwLCJleHAiOjE3OTUwMjk2MDAsInBlcm1pc3Npb25zIjp7ImNvbnRlbnRzIjoicmVhZCIsIm1ldGFkYXRhIjoicmVhZCJ9fQ"
+    sig_pad = (seed * 300)[: 520 - len(header) - len(payload) - 2]
+    token = f"{header}.{payload}.{sig_pad}"
+    assert 510 <= len(token) <= 530
+    return token
+
+
+def test_installation_token_supports_both_legacy_and_stateless_formats(monkeypatch):
+    legacy_token = "ghs_legacy40charInstallationToken0123456"
+    assert len(legacy_token) == 40
+    stateless_token = _make_stateless_ghs_token("AbCdEf0123456789")
+    assert len(stateless_token) == 520
+
+    for issued_token in (legacy_token, stateless_token):
+        updates.reset_update_caches()
+        appcheck = _configure_appcheck_env(monkeypatch)
+        priv_key, pem = _generate_pem_keypair()
+        monkeypatch.delenv("GITHUB_RELEASE_TOKEN", raising=False)
+        monkeypatch.setenv("GITHUB_APP_ID", "5820691")
+        monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "183405158")
+        monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", pem)
+
+        exchange_count = {"n": 0}
+        seen_bearer_tokens = []
+
+        def handler(method, url, headers, kwargs):
+            req = httpx.Request(method, url)
+            assert "X-GitHub-Stateless-S2S-Token" not in headers
+            if url == "https://api.github.com/app/installations/183405158/access_tokens":
+                exchange_count["n"] += 1
+                app_jwt = headers["Authorization"].removeprefix("Bearer ")
+                decoded = jwt.decode(app_jwt, priv_key.public_key(), algorithms=["RS256"])
+                assert decoded["iss"] == "5820691"
+                return httpx.Response(
+                    201,
+                    json={
+                        "token": issued_token,
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                    request=req,
+                )
+            if url.endswith("/releases/latest"):
+                seen_bearer_tokens.append(headers.get("Authorization"))
+                assert headers.get("Authorization") == f"Bearer {issued_token}"
+                return httpx.Response(200, json=_sample_release_json(), headers={"ETag": '"v54"'}, request=req)
+            if url.endswith("/releases/assets/9002"):
+                seen_bearer_tokens.append(headers.get("Authorization"))
+                assert headers.get("Authorization") == f"Bearer {issued_token}"
+                return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/manifest-54"}, request=req)
+            if url.endswith("/releases/assets/9001"):
+                seen_bearer_tokens.append(headers.get("Authorization"))
+                assert headers.get("Authorization") == f"Bearer {issued_token}"
+                return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/apk-54"}, request=req)
+            if url == "https://objects.githubusercontent.com/manifest-54":
+                assert "Authorization" not in headers
+                return httpx.Response(200, json=_sample_manifest_json(), request=req)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
+        client = TestClient(api.app)
+
+        rel = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
+        assert rel.status_code == 200
+        rel_body = rel.json()
+        assert rel_body["version"] == "1.0.54"
+        assert rel_body["delta_manifest"]["targetVersion"] == "1.0.54"
+        assert issued_token not in json.dumps(rel_body)
+
+        dl = client.get("/updates/laterbox/assets/9001/download-url", headers={"X-Firebase-AppCheck": appcheck})
+        assert dl.status_code == 200
+        dl_body = dl.json()
+        assert dl_body["download_url"] == "https://objects.githubusercontent.com/apk-54"
+        assert issued_token not in json.dumps(dl_body)
+
+        # Release metadata + manifest asset + APK asset all reused the single cached installation token
+        assert exchange_count["n"] == 1
+        assert seen_bearer_tokens == [f"Bearer {issued_token}"] * 3
+
+
+def test_stateless_and_legacy_token_expiration_triggers_fresh_exchange(monkeypatch):
+    from datetime import datetime, timezone
+
+    legacy_token = "ghs_legacy40charInstallationToken0123456"
+    stateless_token_1 = _make_stateless_ghs_token("FirstTokenSeed")
+    stateless_token_2 = _make_stateless_ghs_token("SecondTokenSeed")
+
+    for near_expiry_tok, refreshed_tok in (
+        (legacy_token, stateless_token_1),
+        (stateless_token_1, stateless_token_2),
+    ):
+        updates.reset_update_caches()
+        appcheck = _configure_appcheck_env(monkeypatch)
+        _, pem = _generate_pem_keypair()
+        monkeypatch.delenv("GITHUB_RELEASE_TOKEN", raising=False)
+        monkeypatch.setenv("GITHUB_APP_ID", "5820691")
+        monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "183405158")
+        monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", pem)
+        monkeypatch.setenv("LATERBOX_RELEASE_MANUAL_REFRESH_COOLDOWN_SEC", "0")
+
+        base_now = time.time()
+        first_exp_iso = datetime.fromtimestamp(base_now + 600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        second_exp_iso = datetime.fromtimestamp(base_now + 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        minted = []
+
+        def handler(method, url, headers, kwargs):
+            req = httpx.Request(method, url)
+            if url == "https://api.github.com/app/installations/183405158/access_tokens":
+                if not minted:
+                    minted.append(near_expiry_tok)
+                    return httpx.Response(
+                        201,
+                        json={"token": near_expiry_tok, "expires_at": first_exp_iso},
+                        request=req,
+                    )
+                minted.append(refreshed_tok)
+                return httpx.Response(
+                    201,
+                    json={"token": refreshed_tok, "expires_at": second_exp_iso},
+                    request=req,
+                )
+            if url.endswith("/releases/latest"):
+                expected = minted[-1]
+                assert headers.get("Authorization") == f"Bearer {expected}"
+                return httpx.Response(200, json=_sample_release_json(), headers={"ETag": '"e1"'}, request=req)
+            if url.endswith("/releases/assets/9002"):
+                expected = minted[-1]
+                assert headers.get("Authorization") == f"Bearer {expected}"
+                return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/m"}, request=req)
+            if url.endswith("/releases/assets/9001"):
+                expected = minted[-1]
+                assert headers.get("Authorization") == f"Bearer {expected}"
+                return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/apk"}, request=req)
+            if url == "https://objects.githubusercontent.com/m":
+                return httpx.Response(200, json=_sample_manifest_json(), request=req)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
+        client = TestClient(api.app)
+
+        # While >300s remains on token, both /releases/latest and manifest resolution reuse near_expiry_tok
+        r1 = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
+        assert r1.status_code == 200
+        assert minted == [near_expiry_tok]
+
+        # Simulate entering the 300s proactive refresh window (~200s remaining)
+        with updates._state_lock:
+            updates._installation_token_cache["expires_at_epoch"] = time.time() + 200.0
+
+        r2 = client.get("/updates/laterbox/assets/9001/download-url", headers={"X-Firebase-AppCheck": appcheck})
+        assert r2.status_code == 200
+        assert minted == [near_expiry_tok, refreshed_tok]
+
