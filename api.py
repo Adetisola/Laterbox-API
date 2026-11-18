@@ -9,7 +9,8 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -244,12 +245,17 @@ class MovieBoxEngine:
     _instance: Optional["MovieBoxEngine"] = None
     _instance_lock = threading.Lock()
 
+    _STREAM_CACHE_TTL_SEC = 900.0
+    _STREAM_CACHE_MAX_ENTRIES = 512
+
     def __init__(self):
         self.device_id = generate_device_id()
         self.bearer_token: Optional[str] = None
         # Optional egress proxy (MOVIEBOX_PROXY_URL); applies to all upstream requests via this session only.
         self.proxy_url = proxy_config.get_proxy_url()
         self._token_lock = threading.Lock()
+        self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._stream_cache_lock = threading.Lock()
         self._thread_local = threading.local()
         self.http_backend = "curl_cffi" if cr else "httpx"
 
@@ -705,7 +711,43 @@ class MovieBoxEngine:
             "items": items,
         }
 
-    def get_streams(self, subject_id: str, season: int = 0, episode: int = 0, detail_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _extract_stream_quality(st: Dict[str, Any], default_tag: str = "unknown") -> Tuple[int, str]:
+        raw_res = (
+            st.get("resolutions")
+            if st.get("resolutions") is not None
+            else (
+                st.get("resolution")
+                if st.get("resolution") is not None
+                else (st.get("definition") if st.get("definition") is not None else st.get("quality"))
+            )
+        )
+        res_str = str(raw_res).strip() if raw_res is not None else ""
+        if not res_str:
+            res_str = default_tag
+        quality_val = 0
+        for q in (2160, 1440, 1080, 720, 480, 360, 240):
+            if str(q) in res_str:
+                quality_val = q
+                break
+        return quality_val, res_str
+
+    def get_streams(
+        self,
+        subject_id: str,
+        season: int = 0,
+        episode: int = 0,
+        detail_path: Optional[str] = None,
+        use_cache: bool = True,
+    ) -> List[Dict[str, Any]]:
+        cache_key = (str(subject_id), int(season), int(episode))
+        now = time.monotonic()
+        if use_cache:
+            with self._stream_cache_lock:
+                cached = self._stream_cache.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    return [dict(item) for item in cached[1]]
+
         if not detail_path:
             try:
                 details = self.get_details(subject_id)
@@ -753,14 +795,9 @@ class MovieBoxEngine:
                         if not url or url in seen_urls:
                             continue
                         seen_urls.add(url)
-                        res_str = str(st.get("resolutions", "unknown"))
-                        size_bytes = int(st.get("size") or 0)
-                        size_mb = size_bytes / (1024 * 1024) if size_bytes else 0
-                        quality_val = 0
-                        for q in (2160, 1440, 1080, 720, 480, 360, 240):
-                            if str(q) in res_str:
-                                quality_val = q
-                                break
+                        quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
+                        size_bytes = _coerce_int(st.get("size")) or 0
+                        size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
                         streams.append({
                             "source": f"Web CDN ({domain})",
                             "format": st.get("format", "MP4"),
@@ -769,6 +806,7 @@ class MovieBoxEngine:
                             "resolution_tag": res_str,
                             "url": url,
                             "size_mb": round(size_mb, 1),
+                            "size_bytes": size_bytes,
                             "codec": st.get("codecName"),
                             "duration_sec": st.get("duration"),
                             "headers": {
@@ -794,6 +832,7 @@ class MovieBoxEngine:
                                 "resolution_tag": res_tag,
                                 "url": final_url,
                                 "size_mb": 0,
+                                "size_bytes": 0,
                                 "codec": "hevc/h264",
                                 "duration_sec": None,
                                 "cookie": cookie,
@@ -820,14 +859,9 @@ class MovieBoxEngine:
                 if final_url in seen_urls:
                     continue
                 seen_urls.add(final_url)
-                res_str = str(st.get("resolutions", ""))
-                quality_val = 0
-                for q in (2160, 1440, 1080, 720, 480, 360, 240):
-                    if str(q) in res_str:
-                        quality_val = q
-                        break
-                size_bytes = int(st.get("size") or 0)
-                size_mb = size_bytes / (1024 * 1024) if size_bytes else 0
+                quality_val, res_str = self._extract_stream_quality(st, default_tag="")
+                size_bytes = _coerce_int(st.get("size")) or 0
+                size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
                 streams.append({
                     "source": "Mobile Native CDN",
                     "format": "DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
@@ -836,6 +870,7 @@ class MovieBoxEngine:
                     "resolution_tag": res_str,
                     "url": final_url,
                     "size_mb": round(size_mb, 1),
+                    "size_bytes": size_bytes,
                     "codec": st.get("codecName"),
                     "duration_sec": st.get("duration"),
                     "headers": {
@@ -847,7 +882,120 @@ class MovieBoxEngine:
             pass
 
         streams.sort(key=lambda s: s["quality_value"], reverse=True)
+        if streams:
+            with self._stream_cache_lock:
+                if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
+                    expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= now]
+                    for k in expired_keys:
+                        self._stream_cache.pop(k, None)
+                    if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
+                        oldest_key = min(self._stream_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._stream_cache.pop(oldest_key, None)
+                self._stream_cache[cache_key] = (now + self._STREAM_CACHE_TTL_SEC, [dict(item) for item in streams])
         return streams
+
+    def get_season_episode_sizes(
+        self,
+        subject_id: str,
+        season: int = 1,
+        episodes: Optional[List[int]] = None,
+        detail_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target_episodes: List[int] = []
+        if episodes:
+            seen_eps = set()
+            for ep in episodes:
+                if isinstance(ep, int) and 1 <= ep <= 2000 and ep not in seen_eps:
+                    seen_eps.add(ep)
+                    target_episodes.append(ep)
+        if not target_episodes:
+            try:
+                seasons = self.get_episodes(subject_id)
+                season_obj = next((s for s in seasons if s.get("season") == season), None)
+                if season_obj:
+                    all_ep = season_obj.get("all_ep") or []
+                    if all_ep:
+                        target_episodes = [int(e) for e in all_ep if isinstance(e, int) and e > 0]
+                    elif (season_obj.get("episode_count") or 0) > 0:
+                        target_episodes = list(range(1, int(season_obj["episode_count"]) + 1))
+            except Exception:
+                pass
+        target_episodes = sorted(target_episodes)[:30]
+
+        resolved_dp = detail_path
+        if resolved_dp is None:
+            try:
+                resolved_dp = self.get_details(subject_id).get("detail_path", "")
+            except Exception:
+                resolved_dp = ""
+
+        def _fetch_episode_meta(ep_num: int) -> Dict[str, Any]:
+            try:
+                ep_streams = self.get_streams(
+                    subject_id=subject_id,
+                    season=season,
+                    episode=ep_num,
+                    detail_path=resolved_dp,
+                    use_cache=True,
+                )
+            except Exception:
+                ep_streams = []
+
+            by_quality: Dict[int, Dict[str, Any]] = {}
+            for st in ep_streams:
+                fmt = str(st.get("format") or "MP4").upper()
+                if fmt in ("DASH", "HLS"):
+                    continue
+                q_val = _coerce_int(st.get("quality_value")) or 0
+                if q_val <= 0:
+                    continue
+                size_mb = float(st.get("size_mb") or 0.0)
+                size_bytes = _coerce_int(st.get("size_bytes")) or int(size_mb * 1024 * 1024)
+                existing = by_quality.get(q_val)
+                if existing is None or (size_mb > 0 and existing.get("size_mb", 0) <= 0):
+                    by_quality[q_val] = {
+                        "quality": f"{q_val}p",
+                        "quality_value": q_val,
+                        "size_mb": round(size_mb, 1),
+                        "size_bytes": size_bytes,
+                        "format": fmt,
+                    }
+
+            sorted_qualities = [by_quality[q] for q in sorted(by_quality.keys(), reverse=True)]
+            sizes_mb = {
+                str(item["quality_value"]): item["size_mb"]
+                for item in sorted_qualities
+                if item["size_mb"] > 0
+            }
+            return {
+                "season": season,
+                "episode": ep_num,
+                "title": f"Episode {ep_num}",
+                "qualities": sorted_qualities,
+                "sizes_mb": sizes_mb,
+            }
+
+        episode_entries: List[Dict[str, Any]] = []
+        if target_episodes:
+            max_workers = min(4, len(target_episodes))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
+
+        all_qualities = sorted(
+            {
+                q_item["quality_value"]
+                for ep_entry in episode_entries
+                for q_item in ep_entry.get("qualities", [])
+                if q_item.get("quality_value", 0) > 0
+            },
+            reverse=True,
+        )
+        return {
+            "subject_id": str(subject_id),
+            "season": season,
+            "available_qualities": all_qualities,
+            "episodes": episode_entries,
+        }
 
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
         subs: List[Dict[str, Any]] = []
@@ -1501,6 +1649,29 @@ def get_detail(subject_id: str):
 def get_episodes(subject_id: str):
     clean_id = security.validate_subject_id(subject_id)
     return {"subject_id": clean_id, "seasons": _get_engine().get_episodes(clean_id)}
+
+
+@app.get("/episodes/{subject_id}/sizes", dependencies=[Depends(security.require_api_auth)])
+def get_episode_sizes(
+    subject_id: str,
+    se: int = Query(1, ge=1, le=200),
+    eps: Optional[str] = Query(None, max_length=256),
+    detail_path: Optional[str] = Query(None, max_length=256),
+):
+    clean_id = security.validate_subject_id(subject_id)
+    parsed_eps: Optional[List[int]] = None
+    if eps and eps.strip():
+        parsed_eps = []
+        for token in eps.split(","):
+            val = _coerce_int(token.strip())
+            if val is not None and 1 <= val <= 2000:
+                parsed_eps.append(val)
+    return _get_engine().get_season_episode_sizes(
+        clean_id,
+        season=se,
+        episodes=parsed_eps,
+        detail_path=detail_path,
+    )
 
 
 @app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])

@@ -293,3 +293,89 @@ def test_detail_falls_back_to_h5_when_native_fails(monkeypatch):
         assert body["stills"]["url"] == "https://cdn.example/avatar_still.jpg"
     finally:
         api.MovieBoxEngine.reset_instance()
+
+
+def test_episode_sizes_resolves_progressive_qualities_and_caches_streams(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+        eng.bearer_token = "warm-token"
+
+        upstream_play_calls = []
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            if "season-info" in path_or_url:
+                return {
+                    "data": {
+                        "seasons": [
+                            {"se": 1, "maxEp": 2, "allEp": "1,2", "resolutions": [{"resolution": 1080}, {"resolution": 720}]}
+                        ]
+                    }
+                }
+            if "play-info" in path_or_url:
+                upstream_play_calls.append(path_or_url)
+                ep = 1 if "ep=1" in path_or_url else 2
+                mb_1080 = 420 * 1024 * 1024 if ep == 1 else 390 * 1024 * 1024
+                mb_720 = 210 * 1024 * 1024 if ep == 1 else 195 * 1024 * 1024
+                return {
+                    "data": {
+                        "streams": [
+                            {
+                                "url": f"https://cdn.example/s1e{ep}_1080.mp4",
+                                "format": "MP4",
+                                "resolution": 1080,
+                                "size": mb_1080,
+                                "codecName": "h264",
+                                "duration": 2700,
+                            },
+                            {
+                                "url": f"https://cdn.example/s1e{ep}_720.mp4",
+                                "format": "MP4",
+                                "resolutions": "720p",
+                                "size": mb_720,
+                                "codecName": "h264",
+                                "duration": 2700,
+                            },
+                            {
+                                "url": f"https://cdn.example/s1e{ep}.mpd",
+                                "format": "DASH",
+                                "resolutions": "1080",
+                                "size": 0,
+                            },
+                        ]
+                    }
+                }
+            return {"data": {}}
+
+        class _NoWebSession:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(404)
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _NoWebSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/episodes/6207982430134357800/sizes?se=1&detail_path=breaking-bad")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["subject_id"] == "6207982430134357800"
+        assert body["season"] == 1
+        assert body["available_qualities"] == [1080, 720]
+        assert len(body["episodes"]) == 2
+        assert body["episodes"][0]["episode"] == 1
+        assert body["episodes"][0]["sizes_mb"] == {"1080": 420.0, "720": 210.0}
+        assert body["episodes"][1]["episode"] == 2
+        assert body["episodes"][1]["sizes_mb"] == {"1080": 390.0, "720": 195.0}
+        assert len(upstream_play_calls) == 2
+
+        # Second call for episode 1 via /api/stream or /episodes/.../sizes hits TTL cache without new upstream play calls
+        resp_cached = client.get("/api/stream/6207982430134357800?se=1&ep=1&detail_path=breaking-bad")
+        assert resp_cached.status_code == 200
+        assert resp_cached.json()["count"] == 3
+        assert len(upstream_play_calls) == 2
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
