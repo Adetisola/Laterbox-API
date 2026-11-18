@@ -149,6 +149,16 @@ def test_appcheck_verification_claims_and_jwks_caching(monkeypatch):
     wrong_app = _mint_appcheck_token(priv1, kid="kid-1", app_id="1:936855916350:android:otherapp")
     assert client.get("/search?q=avatar", headers={"X-Firebase-AppCheck": wrong_app}).status_code == 401
 
+    # 5b. Invalid signature (wrong private key for known kid) -> 401
+    wrong_priv, _ = _generate_rsa_jwk("kid-1")
+    bad_sig = _mint_appcheck_token(wrong_priv, kid="kid-1")
+    assert client.get("/search?q=avatar", headers={"X-Firebase-AppCheck": bad_sig}).status_code == 401
+
+    # 5c. Malformed token & non-RS256 algorithm -> 401
+    assert client.get("/search?q=avatar", headers={"X-Firebase-AppCheck": "not-a-jwt"}).status_code == 401
+    hs_token = jwt.encode({"sub": "1:936855916350:android:faef1568ffc100c3a4a66f"}, "secret", algorithm="HS256", headers={"kid": "kid-1"})
+    assert client.get("/search?q=avatar", headers={"X-Firebase-AppCheck": hs_token}).status_code == 401
+
     # 6. Key rotation: unknown kid forces JWKS refresh once past min-refresh window
     current_keys.append(jwk2)
     security._jwks_fetched_at -= 120.0
@@ -169,6 +179,10 @@ def test_dual_accept_legacy_deprecation_and_strict_appcheck_cutover(monkeypatch)
     priv1, jwk1 = _generate_rsa_jwk("kid-cutover")
     monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk1]})
     monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv(
+        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
+        "1:936855916350:android:faef1568ffc100c3a4a66f",
+    )
     monkeypatch.setenv("MOVIEBOX_API_KEY", "legacy-secret")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "1")
     monkeypatch.delenv("MOVIEBOX_REQUIRE_APPCHECK", raising=False)
@@ -177,13 +191,18 @@ def test_dual_accept_legacy_deprecation_and_strict_appcheck_cutover(monkeypatch)
 
     client = TestClient(api.app)
 
+    # Neither App Check nor legacy key -> 401
+    assert client.get("/search?q=avatar").status_code == 401
+
     # Dual-accept accepts legacy X-API-Key with Deprecation header
     legacy_resp = client.get("/search?q=avatar", headers={"X-API-Key": "legacy-secret"})
     assert legacy_resp.status_code == 200
     assert legacy_resp.headers.get("deprecation") == "true"
 
-    # Strict App Check cutover rejects legacy X-API-Key while allowing valid App Check
+    # Strict App Check cutover rejects legacy X-API-Key and missing token while allowing valid App Check
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    assert client.get("/search?q=avatar").status_code == 401
     assert client.get("/search?q=avatar", headers={"X-API-Key": "legacy-secret"}).status_code == 401
 
     valid_token = _mint_appcheck_token(priv1, kid="kid-cutover")

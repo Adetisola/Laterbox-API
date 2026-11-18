@@ -135,16 +135,21 @@ def verify_app_check_token(
             algorithms=["RS256"],
             audience=f"projects/{project_number}",
             issuer=f"https://firebaseappcheck.googleapis.com/{project_number}",
-            options={"require": ["exp", "iss", "aud", "sub"]},
+            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             leeway=30,
         )
     except jwt.PyJWTError as exc:
         raise ValueError(f"App Check verification failed: {exc}") from exc
 
-    if allowed_app_ids:
-        sub = str(claims.get("sub") or claims.get("app_id") or "").strip()
-        if sub not in allowed_app_ids:
-            raise ValueError("App Check token subject is not in allowed app IDs")
+    iat = claims.get("iat")
+    if not isinstance(iat, (int, float)) or iat > time.time() + 30:
+        raise ValueError("App Check token issuance time is invalid")
+
+    sub = str(claims.get("sub") or claims.get("app_id") or "").strip()
+    if not sub:
+        raise ValueError("App Check token missing subject")
+    if allowed_app_ids and sub not in allowed_app_ids:
+        raise ValueError("App Check token subject is not in allowed app IDs")
 
     return claims
 
