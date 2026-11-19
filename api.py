@@ -78,6 +78,8 @@ API_BASE = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
 NATIVE_API_BASE = "https://api3.aoneroom.com"
 BOOTSTRAP_HOST = "https://apig.inmoviebox.com"
 BOOTSTRAP_URL = f"{BOOTSTRAP_HOST}/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
+H5_BOOTSTRAP_HOST = "https://h5-api.aoneroom.com"
+H5_BOOTSTRAP_URL = f"{API_BASE}/home?host=moviebox.ph"
 
 WEB_DOMAINS = [
     "https://123moviesfree.club",
@@ -241,6 +243,10 @@ def _web_stream_budget() -> int:
     return _int_env("MOVIEBOX_WEB_STREAM_BUDGET_SEC", default=16, minimum=2, maximum=45)
 
 
+def _bootstrap_fallback_ttl_sec() -> int:
+    return _int_env("MOVIEBOX_BOOTSTRAP_FALLBACK_TTL_SEC", default=900, minimum=30, maximum=7200)
+
+
 class MovieBoxEngine:
     _instance: Optional["MovieBoxEngine"] = None
     _instance_lock = threading.Lock()
@@ -254,6 +260,10 @@ class MovieBoxEngine:
         # Optional egress proxy (MOVIEBOX_PROXY_URL); applies to all upstream requests via this session only.
         self.proxy_url = proxy_config.get_proxy_url()
         self._token_lock = threading.Lock()
+        self._active_bootstrap_strategy: str = "primary"
+        self._fallback_expires_at: float = 0.0
+        self._last_bootstrap_outcome: Optional[str] = None
+        self._last_bootstrap_classification: Optional[str] = None
         self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
         self._marker_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Optional[int]]]] = {}
         self._stream_cache_lock = threading.Lock()
@@ -308,6 +318,183 @@ class MovieBoxEngine:
                 cls._instance = MovieBoxEngine()
             return cls._instance
 
+    @staticmethod
+    def _header_ci(headers: Any, name: str) -> Optional[str]:
+        if not headers:
+            return None
+        target = name.lower()
+        if hasattr(headers, "items"):
+            for key, val in headers.items():
+                if str(key).lower() == target:
+                    return str(val) if val is not None else None
+        if hasattr(headers, "get"):
+            val = headers.get(name)
+            return str(val) if val is not None else None
+        return None
+
+    @classmethod
+    def _extract_x_user_token(cls, headers: Any) -> Tuple[Optional[str], Optional[str]]:
+        raw = cls._header_ci(headers, "x-user")
+        if raw is None or not raw.strip():
+            return None, "missing_x_user"
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            return None, "invalid_x_user_json"
+        if not isinstance(payload, dict):
+            return None, "invalid_x_user_json"
+        token = payload.get("token")
+        if not isinstance(token, str) or not token.strip():
+            return None, "empty_x_user_token"
+        return token.strip(), None
+
+    @classmethod
+    def _parse_retry_after_sec(cls, headers: Any, max_wait: float = 3.0) -> Optional[float]:
+        raw = cls._header_ci(headers, "retry-after")
+        if not raw:
+            return None
+        try:
+            seconds = float(raw.strip())
+        except ValueError:
+            return None
+        if seconds <= 0:
+            return None
+        return min(seconds, max_wait)
+
+    @classmethod
+    def _classify_bootstrap_response(
+        cls,
+        resp: Any,
+        expected_host: str,
+    ) -> Tuple[Optional[str], str, Dict[str, Any]]:
+        status = getattr(resp, "status_code", None)
+        headers = getattr(resp, "headers", {}) or {}
+        content_type = cls._header_ci(headers, "content-type") or "unknown"
+        resp_url = str(getattr(resp, "url", "") or "")
+        final_host = urlsplit(resp_url).netloc if resp_url else expected_host
+        redirected = bool(getattr(resp, "history", None)) or (
+            bool(final_host) and final_host.lower() != expected_host.lower()
+        )
+        raw_x_user = cls._header_ci(headers, "x-user")
+        has_x_user = bool(raw_x_user and raw_x_user.strip())
+
+        token: Optional[str] = None
+        if status in (401, 403):
+            classification = "http_403_blocked" if status == 403 else "http_401_unauthorized"
+        elif status == 429:
+            classification = "http_429_rate_limited"
+        elif isinstance(status, int) and 500 <= status <= 599:
+            classification = "http_5xx"
+        elif isinstance(status, int) and 300 <= status < 400:
+            classification = "http_redirect"
+        elif status != 200:
+            classification = f"http_{status}"
+        else:
+            token, token_err = cls._extract_x_user_token(headers)
+            if token_err is not None:
+                if "text/html" in content_type.lower() or redirected:
+                    classification = "challenge_or_unexpected_html"
+                else:
+                    classification = token_err
+            else:
+                classification = "ok"
+
+        meta = {
+            "status": status,
+            "content_type": content_type.split(";", 1)[0].strip() or "unknown",
+            "final_host": final_host or expected_host,
+            "redirected": redirected,
+            "has_x_user": has_x_user,
+        }
+        return token, classification, meta
+
+    def _attempt_bootstrap_strategy(
+        self,
+        strategy: str,
+        timeout: int,
+    ) -> Tuple[Optional[str], str, Optional[float]]:
+        if strategy == "primary":
+            url = BOOTSTRAP_URL
+            expected_host = urlsplit(BOOTSTRAP_URL).netloc
+            headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
+        else:
+            url = H5_BOOTSTRAP_URL
+            expected_host = urlsplit(H5_BOOTSTRAP_URL).netloc
+            headers = {
+                "User-Agent": WEB_USER_AGENT,
+                "Accept": "application/json",
+                "Referer": "https://moviebox.ph/",
+            }
+
+        last_classification = "transport_error"
+        retry_after_hint: Optional[float] = None
+
+        for attempt in range(1, 3):
+            t0 = time.monotonic()
+            try:
+                resp = self.session.get(url, headers=headers, timeout=timeout)
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                last_classification = f"transport_{type(exc).__name__}"
+                logger.warning(
+                    "bootstrap attempt strategy=%s attempt=%d host=%s status=none content_type=none "
+                    "final_host=%s redirected=False has_x_user=False classification=%s latency_ms=%d "
+                    "http_backend=%s proxy_enabled=%s error=%s",
+                    strategy,
+                    attempt,
+                    expected_host,
+                    expected_host,
+                    last_classification,
+                    latency_ms,
+                    self.http_backend,
+                    bool(self.proxy_url),
+                    type(exc).__name__,
+                )
+                self.reset_session()
+                if attempt < 2:
+                    time.sleep(0.15)
+                continue
+
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            token, classification, meta = self._classify_bootstrap_response(resp, expected_host)
+            last_classification = classification
+            logger.info(
+                "bootstrap attempt strategy=%s attempt=%d host=%s status=%s content_type=%s "
+                "final_host=%s redirected=%s has_x_user=%s classification=%s latency_ms=%d "
+                "http_backend=%s proxy_enabled=%s error=none",
+                strategy,
+                attempt,
+                expected_host,
+                meta["status"],
+                meta["content_type"],
+                meta["final_host"],
+                meta["redirected"],
+                meta["has_x_user"],
+                classification,
+                latency_ms,
+                self.http_backend,
+                bool(self.proxy_url),
+            )
+            if token:
+                return token, "ok", None
+
+            if classification == "http_429_rate_limited":
+                retry_after_hint = self._parse_retry_after_sec(getattr(resp, "headers", None))
+                # Do not hammer primary if rate-limited; only do one bounded wait+retry on fallback.
+                if strategy == "h5_fallback" and attempt < 2 and retry_after_hint is not None:
+                    time.sleep(retry_after_hint)
+                    continue
+                return None, classification, retry_after_hint
+
+            if classification == "http_5xx" and attempt < 2:
+                time.sleep(0.2)
+                continue
+
+            # 401, 403, redirects, challenge pages, missing/invalid/empty x-user: do not blindly retry.
+            return None, classification, None
+
+        return None, last_classification, retry_after_hint
+
     def bootstrap_token(self, force: bool = False, stale_token: Optional[str] = None) -> str:
         with self._token_lock:
             if self.bearer_token and not force:
@@ -315,33 +502,64 @@ class MovieBoxEngine:
             if force and stale_token and self.bearer_token and self.bearer_token != stale_token:
                 return self.bearer_token
 
-            headers = build_auth_headers("GET", BOOTSTRAP_URL, device_id=self.device_id)
             timeout = _upstream_timeout()
-            resp = None
-            last_exc: Optional[Exception] = None
-            for attempt in range(2):
-                try:
-                    resp = self.session.get(BOOTSTRAP_URL, headers=headers, timeout=timeout)
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning("bootstrap_token transport error (attempt=%d): %s", attempt + 1, type(exc).__name__)
-                    self.reset_session()
-            if resp is None:
-                raise HTTPException(status_code=502, detail=f"Failed to connect for MovieBox token ({type(last_exc).__name__})")
+            now = time.monotonic()
+            use_cached_fallback = (
+                self._active_bootstrap_strategy == "h5_fallback"
+                and now < self._fallback_expires_at
+            )
+            strategies = ["h5_fallback", "primary"] if use_cached_fallback else ["primary", "h5_fallback"]
 
-            x_user = resp.headers.get("x-user")
-            if not x_user:
-                raise HTTPException(status_code=502, detail="Failed to bootstrap MovieBox token")
-            try:
-                token_data = json.loads(x_user)
-            except Exception:
+            outcomes: Dict[str, str] = {}
+            retry_after_sec: Optional[float] = None
+            for strategy in strategies:
+                token, classification, hint = self._attempt_bootstrap_strategy(strategy, timeout=timeout)
+                outcomes[strategy] = classification
+                if hint is not None:
+                    retry_after_sec = hint
+                if token:
+                    self.bearer_token = token
+                    if strategy == "primary":
+                        self._active_bootstrap_strategy = "primary"
+                        self._fallback_expires_at = 0.0
+                        self._last_bootstrap_outcome = "primary_ok"
+                    else:
+                        self._active_bootstrap_strategy = "h5_fallback"
+                        ttl = float(_bootstrap_fallback_ttl_sec())
+                        if retry_after_sec is not None:
+                            ttl = max(ttl, retry_after_sec)
+                        self._fallback_expires_at = time.monotonic() + ttl
+                        self._last_bootstrap_outcome = "h5_fallback_ok"
+                    self._last_bootstrap_classification = outcomes.get("primary") or classification
+                    return token
+
+            self.bearer_token = None
+            primary_cls = outcomes.get("primary", "unknown")
+            h5_cls = outcomes.get("h5_fallback", "unknown")
+            self._last_bootstrap_outcome = "failed"
+            self._last_bootstrap_classification = f"primary={primary_cls};h5={h5_cls}"
+
+            if all(c.startswith("transport_") for c in outcomes.values()):
+                err_name = primary_cls.removeprefix("transport_")
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to connect for MovieBox token ({err_name})",
+                )
+            if "http_429_rate_limited" in outcomes.values():
+                headers = {"Retry-After": str(int(round(retry_after_sec)))} if retry_after_sec else None
+                raise HTTPException(
+                    status_code=503,
+                    detail="Upstream service is rate-limiting requests. Please try again shortly.",
+                    headers=headers,
+                )
+            if primary_cls == "invalid_x_user_json" and h5_cls == "invalid_x_user_json":
                 raise HTTPException(status_code=502, detail="Invalid token payload in upstream header")
-            token = token_data.get("token")
-            if not token:
+            if primary_cls == "empty_x_user_token" and h5_cls == "empty_x_user_token":
                 raise HTTPException(status_code=502, detail="Empty token in upstream header")
-            self.bearer_token = token
-            return token
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to bootstrap MovieBox token ({primary_cls}/{h5_cls})",
+            )
 
     def api_request(self, method: str, path_or_url: str, body_dict: Optional[Dict[str, Any]] = None, use_token: bool = True, retry_auth: bool = True) -> Dict[str, Any]:
         if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
@@ -363,22 +581,55 @@ class MovieBoxEngine:
         )
         data_bytes = body_str.encode("utf-8") if body_str is not None else None
         timeout = _upstream_timeout()
-        try:
-            if method.upper() == "POST":
-                resp = self.session.post(full_url, headers=headers, data=data_bytes, timeout=timeout)
-            else:
-                resp = self.session.get(full_url, headers=headers, timeout=timeout)
-        except Exception as exc:
-            logger.warning("api_request transport error (%s %s): %s", method.upper(), path_or_url, type(exc).__name__)
-            self.reset_session()
-            raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(exc).__name__})")
+        method_upper = method.upper()
+        max_attempts = 2 if method_upper == "GET" else 1
+        resp = None
+        last_exc: Optional[Exception] = None
 
-        if resp.status_code in (401, 441) and retry_auth and use_token:
-            self.bootstrap_token(force=True, stale_token=used_token)
-            return self.api_request(method, path_or_url, body_dict, use_token, retry_auth=False)
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"API returned HTTP {resp.status_code}")
-        return resp.json()
+        for attempt in range(1, max_attempts + 1):
+            try:
+                if method_upper == "POST":
+                    resp = self.session.post(full_url, headers=headers, data=data_bytes, timeout=timeout)
+                else:
+                    resp = self.session.get(full_url, headers=headers, timeout=timeout)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("api_request transport error (%s %s attempt=%d): %s", method_upper, path_or_url, attempt, type(exc).__name__)
+                self.reset_session()
+                if attempt < max_attempts:
+                    time.sleep(0.15)
+                    continue
+                raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(exc).__name__})")
+
+            if resp.status_code in (401, 441) and retry_auth and use_token:
+                self.bootstrap_token(force=True, stale_token=used_token)
+                return self.api_request(method, path_or_url, body_dict, use_token, retry_auth=False)
+
+            if resp.status_code in (502, 503, 504) and attempt < max_attempts:
+                logger.warning("api_request transient status (%s %s status=%d attempt=%d)", method_upper, path_or_url, resp.status_code, attempt)
+                time.sleep(0.2)
+                continue
+
+            if resp.status_code == 429:
+                retry_after = self._parse_retry_after_sec(getattr(resp, "headers", None))
+                resp_headers = {"Retry-After": str(int(round(retry_after)))} if retry_after else None
+                logger.warning("api_request non-200 (%s %s): status=429", method_upper, path_or_url)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Upstream service is rate-limiting requests. Please try again shortly.",
+                    headers=resp_headers,
+                )
+
+            if resp.status_code != 200:
+                logger.warning("api_request non-200 (%s %s): status=%d", method_upper, path_or_url, resp.status_code)
+                raise HTTPException(status_code=502, detail=f"Upstream API returned HTTP {resp.status_code}")
+
+            try:
+                return resp.json()
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Invalid JSON from upstream API ({type(exc).__name__})")
+
+        raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(last_exc).__name__ if last_exc else 'unknown'})")
 
     def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
         payload = {"keyword": query, "page": page, "perPage": per_page}
@@ -931,6 +1182,7 @@ class MovieBoxEngine:
         }
         domain_timeout = _web_domain_timeout()
         deadline = time.monotonic() + _web_stream_budget()
+        refreshed_web_token = False
 
         for domain in WEB_DOMAINS:
             remaining = deadline - time.monotonic()
@@ -955,6 +1207,14 @@ class MovieBoxEngine:
             }
             try:
                 resp = self.session.get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                if resp.status_code in (401, 441) and not refreshed_web_token:
+                    refreshed_web_token = True
+                    token = self.bootstrap_token(force=True, stale_token=token)
+                    headers["Authorization"] = f"Bearer {token}"
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        break
+                    resp = self.session.get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
@@ -1780,6 +2040,9 @@ def diagnostics_egress(probe: bool = False):
         "proxy": proxy_config.redacted_description(current_engine.proxy_url),
         "http_client": current_engine.http_backend,
         "warm_token_cached": bool(current_engine.bearer_token),
+        "bootstrap_strategy": current_engine._active_bootstrap_strategy,
+        "last_bootstrap_outcome": current_engine._last_bootstrap_outcome,
+        "last_bootstrap_classification": current_engine._last_bootstrap_classification,
     }
     if probe:
         try:
