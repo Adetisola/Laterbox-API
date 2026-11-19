@@ -386,13 +386,26 @@ class MovieBoxEngine:
         data = self.api_request("POST", url, body_dict=payload).get("data", {})
         raw_items = data.get("items", []) or data.get("list", [])
         results = []
+        seen_ids = set()
         for item in raw_items:
-            sub = item.get("subject", item)
+            if not isinstance(item, dict):
+                continue
+            sub = item.get("subject") if isinstance(item.get("subject"), dict) else item
+            raw_sid = sub.get("subjectId") or sub.get("subject_id")
+            sid_str = str(raw_sid).strip() if raw_sid is not None else ""
+            if not sid_str or sid_str == "0" or sid_str.lower() == "none":
+                continue
+            if sid_str in seen_ids:
+                continue
+            stype = _coerce_int(sub.get("subjectType"))
+            if stype is not None and stype not in _VALID_SUBJECT_TYPES:
+                continue
+            seen_ids.add(sid_str)
             results.append({
-                "subject_id": str(sub.get("subjectId")),
+                "subject_id": sid_str,
                 "title": sub.get("title"),
-                "type": "Movie" if sub.get("subjectType") == 1 else "Series",
-                "subject_type": sub.get("subjectType"),
+                "type": "Movie" if stype == 1 else "Series",
+                "subject_type": stype,
                 "release_date": sub.get("releaseDate"),
                 "duration": sub.get("duration"),
                 "imdb_rating": sub.get("imdbRatingValue"),
@@ -1797,12 +1810,25 @@ def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
         logger.warning("search_suggest upstream failed: %s", type(exc).__name__)
         raw = []
     suggestions = []
+    seen_entries = set()
     for item in raw:
-        sub = item.get("subject") or {}
+        if not isinstance(item, dict):
+            continue
+        sub = item.get("subject") if isinstance(item.get("subject"), dict) else {}
+        title = str(sub.get("title") or item.get("word") or item.get("title") or "").strip()
+        if not title:
+            continue
+        raw_sid = sub.get("subjectId") if sub.get("subjectId") is not None else item.get("subjectId")
+        sid_str = str(raw_sid).strip() if raw_sid is not None else ""
+        subject_id = sid_str if sid_str and sid_str != "0" and sid_str.lower() != "none" else None
+        dedupe_key = (subject_id or "", title.lower())
+        if dedupe_key in seen_entries:
+            continue
+        seen_entries.add(dedupe_key)
         suggestions.append({
-            "title": sub.get("title") or item.get("word") or item.get("title"),
+            "title": title,
             "slug": sub.get("detailPath") or item.get("detailPath"),
-            "subject_id": str(sub.get("subjectId") or item.get("subjectId"))
+            "subject_id": subject_id,
         })
     return {"suggestions": suggestions}
 
@@ -1909,7 +1935,9 @@ _CATALOGUE_SORT_MAP = {
 }
 
 VERIFIED_CATALOGUE_GENRES = (
+    "Anime",
     "Action",
+    "Action & Adventure",
     "Adventure",
     "Animation",
     "Biography",
@@ -1920,17 +1948,27 @@ VERIFIED_CATALOGUE_GENRES = (
     "Family",
     "History",
     "Horror",
+    "Kids",
     "Music",
     "Musical",
     "Mystery",
     "Romance",
     "Sci-Fi",
+    "Sci-Fi & Fantasy",
     "Sport",
     "Thriller",
     "War",
     "Western",
 )
-_GENRE_ALLOWLIST_MAP = {g.lower(): g for g in VERIFIED_CATALOGUE_GENRES}
+_GENRE_ALLOWLIST_MAP = {
+    **{g.lower(): g for g in VERIFIED_CATALOGUE_GENRES},
+    # Map legacy "Fantasy" queries to MovieBox's verified "Sci-Fi & Fantasy" catalogue label.
+    "fantasy": "Sci-Fi & Fantasy",
+}
+_MOVIES_CHANNEL_GENRE_FALLBACK = {
+    "Sci-Fi & Fantasy": "Sci-Fi",
+    "Action & Adventure": "Action",
+}
 
 VERIFIED_CATALOGUE_COUNTRIES = (
     "United States",
@@ -1947,7 +1985,7 @@ _COUNTRY_ALLOWLIST_MAP = {
 _CLASSIFY_ALLOWLIST_MAP = {
     "hindi dub": "Hindi dub",
 }
-_VALID_SUBJECT_TYPES = {1, 2}
+_VALID_SUBJECT_TYPES = {1, 2, 7}
 _EXCLUDED_HOME_OP_TYPES = {"SPORT_LIVE", "FILTER"}
 
 
@@ -2028,7 +2066,7 @@ def _matches_home_kind(subject_type: Optional[int], kind: Optional[str]) -> bool
     if kind == "movie":
         return subject_type == 1
     if kind == "tv":
-        return subject_type == 2
+        return subject_type in (2, 7)
     return True
 
 
@@ -2132,6 +2170,10 @@ def _fetch_filter_catalogue(
     if validated_genre == "Western" and validated_sort == "Hottest":
         validated_sort = "ForYou"
 
+    upstream_genre = validated_genre
+    if channel_id == 1 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
+        upstream_genre = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
+
     url = f"{API_BASE}/subject/filter"
     payload: Dict[str, Any] = {
         "channelId": channel_id,
@@ -2139,8 +2181,8 @@ def _fetch_filter_catalogue(
         "page": page,
         "perPage": per_page,
     }
-    if validated_genre:
-        payload["genre"] = validated_genre
+    if upstream_genre:
+        payload["genre"] = upstream_genre
     if validated_country:
         payload["country"] = validated_country
     if validated_year:
@@ -2166,22 +2208,20 @@ def _fetch_filter_catalogue(
         raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
 
     raw = data.get("items") or data.get("subjects") or []
-    return {
-        "page": page,
-        "per_page": per_page,
-        "total": data.get("pager", {}).get("totalCount") or len(raw),
-        "filters_applied": {
-            "channel_id": channel_id,
-            "sort": validated_sort,
-            "genre": validated_genre,
-            "country": validated_country,
-            "year": validated_year,
-            "classify": validated_classify,
-        },
-        "items": [
+    deduped_items = []
+    seen_ids = set()
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        raw_sid = s.get("subjectId") or s.get("subject_id")
+        sid_str = str(raw_sid).strip() if raw_sid is not None else ""
+        if not sid_str or sid_str == "0" or sid_str.lower() == "none" or sid_str in seen_ids:
+            continue
+        seen_ids.add(sid_str)
+        deduped_items.append(
             {
                 "title": s.get("title"),
-                "subject_id": str(s.get("subjectId")),
+                "subject_id": sid_str,
                 "subject_type": s.get("subjectType"),
                 "detail_path": s.get("detailPath"),
                 "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
@@ -2196,8 +2236,20 @@ def _fetch_filter_catalogue(
                 "genre": s.get("genre"),
                 "country": s.get("countryName"),
             }
-            for s in raw
-        ]
+        )
+    return {
+        "page": page,
+        "per_page": per_page,
+        "total": data.get("pager", {}).get("totalCount") or len(deduped_items),
+        "filters_applied": {
+            "channel_id": channel_id,
+            "sort": validated_sort,
+            "genre": validated_genre,
+            "country": validated_country,
+            "year": validated_year,
+            "classify": validated_classify,
+        },
+        "items": deduped_items,
     }
 
 

@@ -89,11 +89,20 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
             "classify": "Hindi dub",
         }
 
-        # Western + Hottest quirk automatically falls back to ForYou
-        r_western = client.get("/movies?sort=Hottest&genre=Western")
-        assert r_western.status_code == 200
-        assert captured_posts[-1][1]["sort"] == "ForYou"
-        assert captured_posts[-1][1]["genre"] == "Western"
+        # Anime & Sci-Fi & Fantasy support across TV and Movies
+        r_anime_movies = client.get("/movies?genre=anime")
+        assert r_anime_movies.status_code == 200
+        assert captured_posts[-1][1]["genre"] == "Anime"
+
+        r_fantasy_tv = client.get("/tv-series?genre=Fantasy")
+        assert r_fantasy_tv.status_code == 200
+        assert r_fantasy_tv.json()["filters_applied"]["genre"] == "Sci-Fi & Fantasy"
+        assert captured_posts[-1][1]["genre"] == "Sci-Fi & Fantasy"
+
+        r_scifi_fantasy_movies = client.get("/movies?genre=Sci-Fi%20%26%20Fantasy")
+        assert r_scifi_fantasy_movies.status_code == 200
+        assert r_scifi_fantasy_movies.json()["filters_applied"]["genre"] == "Sci-Fi & Fantasy"
+        assert captured_posts[-1][1]["genre"] == "Sci-Fi"
     finally:
         api.MovieBoxEngine.reset_instance()
 
@@ -105,7 +114,7 @@ def test_catalogue_rejects_unverified_or_free_text_filters(monkeypatch):
         monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
         client = TestClient(api.app)
 
-        assert client.get("/movies?genre=Fantasy").status_code == 400
+        assert client.get("/movies?genre=SpaceOpera").status_code == 400
         assert client.get("/movies?country=Atlantis").status_code == 400
         assert client.get("/movies?year=2020_2025").status_code == 400
         assert client.get("/movies?sort=RANDOM").status_code == 400
@@ -114,7 +123,7 @@ def test_catalogue_rejects_unverified_or_free_text_filters(monkeypatch):
         api.MovieBoxEngine.reset_instance()
 
 
-def test_home_excludes_sports_promo_filters_short_tv_and_supports_kind_filter(monkeypatch):
+def test_home_retains_short_tv_excludes_sports_and_promo_and_supports_kind_filter(monkeypatch):
     api.MovieBoxEngine.reset_instance()
     try:
         monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
@@ -175,7 +184,8 @@ def test_home_excludes_sports_promo_filters_short_tv_and_supports_kind_filter(mo
                         "subjects": [
                             {"subjectId": "333", "subjectType": 1, "title": "Hit Movie"},
                             {"subjectId": "444", "subjectType": 2, "title": "Hit Show"},
-                            {"subjectId": "778", "subjectType": 7, "title": "Leaked Short"},
+                            {"subjectId": "778", "subjectType": 7, "title": "Short TV Show"},
+                            {"subjectId": "998", "subjectType": 9, "title": "Live Sport Subject"},
                         ],
                     },
                     {
@@ -198,22 +208,86 @@ def test_home_excludes_sports_promo_filters_short_tv_and_supports_kind_filter(mo
         all_resp = client.get("/home")
         assert all_resp.status_code == 200
         ops = all_resp.json()["data"]["operatingList"]
-        assert [op["type"] for op in ops] == ["BANNER", "SUBJECTS_MOVIE", "APPOINTMENT_LIST"]
+        assert [op["type"] for op in ops] == ["BANNER", "SUBJECTS_MOVIE", "SUBJECTS_MOVIE", "APPOINTMENT_LIST"]
         assert ops[0]["section_kind"] == "banner"
         assert [b["subjectId"] for b in ops[0]["banner"]["items"]] == ["111", "222"]
-        assert [s["subjectId"] for s in ops[1]["subjects"]] == ["333", "444"]
-        assert ops[1]["section_kind"] == "rail"
-        assert ops[2]["section_kind"] == "upcoming"
+        assert [s["subjectId"] for s in ops[1]["subjects"]] == ["777"]
+        assert [s["subjectId"] for s in ops[2]["subjects"]] == ["333", "444", "778"]
+        assert ops[2]["section_kind"] == "rail"
+        assert ops[3]["section_kind"] == "upcoming"
+        assert "Anime" in all_resp.json()["data"]["genres"]
+        assert "Sci-Fi & Fantasy" in all_resp.json()["data"]["genres"]
         assert "Western" in all_resp.json()["data"]["genres"]
-        assert "Fantasy" not in all_resp.json()["data"]["genres"]
 
         tv_resp = client.get("/home?kind=tv")
         assert tv_resp.status_code == 200
         tv_ops = tv_resp.json()["data"]["operatingList"]
-        assert [op["type"] for op in tv_ops] == ["BANNER", "SUBJECTS_MOVIE"]
+        assert [op["type"] for op in tv_ops] == ["BANNER", "SUBJECTS_MOVIE", "SUBJECTS_MOVIE"]
         assert [b["subjectId"] for b in tv_ops[0]["banner"]["items"]] == ["222"]
-        assert [s["subjectId"] for s in tv_ops[1]["subjects"]] == ["444"]
+        assert [s["subjectId"] for s in tv_ops[1]["subjects"]] == ["777"]
+        assert [s["subjectId"] for s in tv_ops[2]["subjects"]] == ["444", "778"]
+
+        movie_resp = client.get("/home?kind=movie")
+        assert movie_resp.status_code == 200
+        movie_ops = movie_resp.json()["data"]["operatingList"]
+        assert [op["type"] for op in movie_ops] == ["BANNER", "SUBJECTS_MOVIE", "APPOINTMENT_LIST"]
+        assert [s["subjectId"] for s in movie_ops[1]["subjects"]] == ["333"]
 
         assert client.get("/home?kind=short").status_code == 400
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_search_suggest_returns_null_for_keyword_items_and_search_deduplicates(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        class _SearchSession:
+            def post(self, url, headers=None, json=None, data=None, timeout=None):
+                if "search-suggest" in url:
+                    return _RecordingResponse(
+                        status_code=200,
+                        json_data={
+                            "data": {
+                                "items": [
+                                    {"type": 0, "word": "Avengers: Doomsday", "subject": None},
+                                    {"type": 1, "subject": {"subjectId": 42, "title": "The Avengers", "detailPath": "avengers"}},
+                                ]
+                            }
+                        },
+                    )
+                return _RecordingResponse(status_code=200, json_data={})
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            return {
+                "data": {
+                    "items": [
+                        {"subjectId": 101, "title": "Solo Leveling", "subjectType": 2, "genre": "Anime"},
+                        {"subjectId": 101, "title": "Solo Leveling", "subjectType": 2, "genre": "Anime"},
+                        {"subjectId": 202, "title": "Short Anime", "subjectType": 7, "genre": "Anime"},
+                        {"subjectId": None, "title": "Broken", "subjectType": 1},
+                    ]
+                }
+            }
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _SearchSession())
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        sug_resp = client.get("/search/suggest?q=av")
+        assert sug_resp.status_code == 200
+        suggestions = sug_resp.json()["suggestions"]
+        assert suggestions[0] == {"title": "Avengers: Doomsday", "slug": None, "subject_id": None}
+        assert suggestions[1] == {"title": "The Avengers", "slug": "avengers", "subject_id": "42"}
+
+        search_resp = client.get("/search?q=solo")
+        assert search_resp.status_code == 200
+        results = search_resp.json()["results"]
+        assert [r["subject_id"] for r in results] == ["101", "202"]
+        assert results[1]["type"] == "Series"
     finally:
         api.MovieBoxEngine.reset_instance()

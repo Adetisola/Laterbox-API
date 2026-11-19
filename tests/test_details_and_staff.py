@@ -104,8 +104,8 @@ def test_detail_enriches_stars_stills_seasons_all_ep_and_related(monkeypatch):
                                     },
                                     {
                                         "subjectId": 888,
-                                        "subjectType": 7,
-                                        "title": "Filtered Short",
+                                        "subjectType": 9,
+                                        "title": "Filtered Sport",
                                     },
                                 ]
                             }
@@ -204,7 +204,7 @@ def test_staff_titles_validates_id_and_filters_subject_types(monkeypatch):
                     200,
                     {
                         "data": {
-                            "pager": {"totalCount": 2},
+                            "pager": {"totalCount": 3},
                             "items": [
                                 {
                                     "subjectId": 6207982430134357800,
@@ -216,9 +216,14 @@ def test_staff_titles_validates_id_and_filters_subject_types(monkeypatch):
                                     "genre": "Crime,Drama",
                                 },
                                 {
-                                    "subjectId": 999,
+                                    "subjectId": 777,
                                     "subjectType": 7,
-                                    "title": "Short Clip",
+                                    "title": "Short Drama",
+                                },
+                                {
+                                    "subjectId": 999,
+                                    "subjectType": 9,
+                                    "title": "Live Sport Event",
                                 },
                             ],
                         }
@@ -235,9 +240,9 @@ def test_staff_titles_validates_id_and_filters_subject_types(monkeypatch):
         assert resp.status_code == 200
         body = resp.json()
         assert body["staff_id"] == "101"
-        assert len(body["items"]) == 1
-        assert body["items"][0]["subject_id"] == "6207982430134357800"
+        assert [item["subject_id"] for item in body["items"]] == ["6207982430134357800", "777"]
         assert body["items"][0]["title"] == "Breaking Bad"
+        assert body["items"][1]["type"] == "Series"
     finally:
         api.MovieBoxEngine.reset_instance()
 
