@@ -683,3 +683,122 @@ def test_stateless_and_legacy_token_expiration_triggers_fresh_exchange(monkeypat
         assert r2.status_code == 200
         assert minted == [near_expiry_tok, refreshed_tok]
 
+
+def test_rolling_manifest_serialization_and_updated_at_refresh_invalidation(monkeypatch):
+    updates.reset_update_caches()
+    appcheck = _configure_appcheck_env(monkeypatch)
+    monkeypatch.setenv("GITHUB_RELEASE_TOKEN", "valid-pat")
+    monkeypatch.setenv("LATERBOX_RELEASE_CACHE_TTL_SEC", "300")
+    monkeypatch.setenv("LATERBOX_RELEASE_MANUAL_REFRESH_COOLDOWN_SEC", "0")
+
+    patches = []
+    release_assets = [
+        {"id": 9501, "name": "Laterbox-ARM64.apk", "size": 61658218, "content_type": "application/vnd.android.package-archive"},
+        {"id": 9502, "name": "Laterbox-ARM32.apk", "size": 55004494, "content_type": "application/vnd.android.package-archive"},
+        {"id": 9503, "name": "Laterbox-Universal.apk", "size": 105159854, "content_type": "application/vnd.android.package-archive"},
+        {"id": 9599, "name": "delta-manifest.json", "size": 4096, "content_type": "application/json", "updated_at": "2026-11-18T23:45:54Z"},
+    ]
+    aid = 9600
+    for minor in range(50, 55):
+        ver = f"1.0.{minor}"
+        for label, arch, apk_name in (
+            ("ARM32", "armeabi-v7a", "Laterbox-ARM32.apk"),
+            ("ARM64", "arm64-v8a", "Laterbox-ARM64.apk"),
+            ("Universal", "universal", "Laterbox-Universal.apk"),
+        ):
+            aid += 1
+            patch_filename = f"Laterbox-{label}-{ver}-to-1.0.55.patch"
+            release_assets.append(
+                {"id": aid, "name": patch_filename, "size": 4000000 + minor, "content_type": "application/octet-stream"}
+            )
+            patches.append(
+                {
+                    "architecture": arch,
+                    "baseArchitecture": arch,
+                    "architectureLabel": label,
+                    "baseVersion": ver,
+                    "baseVersionCode": 160 + minor,
+                    "baseApkSha256": f"{minor}" * 32,
+                    "targetApkFilename": apk_name,
+                    "targetApkSha256": "b" * 64,
+                    "targetApkSize": 60000000,
+                    "patchFilename": patch_filename,
+                    "patchSha256": "c" * 64,
+                    "patchSize": 4000000 + minor,
+                    "patchAlgorithm": "BSDIFF40",
+                }
+            )
+
+    state = {
+        "updated_at": "2026-11-18T23:45:54Z",
+        "etag": '"etag-55-v1"',
+        "manifest_version": 1,
+        "manifest_fetch_count": 0,
+    }
+
+    def handler(method, url, headers, kwargs):
+        req = httpx.Request(method, url)
+        if url.endswith("/releases/latest"):
+            assets = [dict(a) for a in release_assets]
+            for a in assets:
+                if a["id"] == 9599:
+                    a["updated_at"] = state["updated_at"]
+            return httpx.Response(
+                200,
+                json={
+                    "id": 555055,
+                    "tag_name": "v1.0.55",
+                    "name": "Laterbox v1.0.55",
+                    "body": "Release 1.0.55",
+                    "html_url": "https://github.com/Adetisola/Laterbox/releases/tag/v1.0.55",
+                    "published_at": "2026-11-18T23:45:54Z",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": assets,
+                },
+                headers={"ETag": state["etag"]},
+                request=req,
+            )
+        if url.endswith("/releases/assets/9599"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/m55"}, request=req)
+        if url == "https://objects.githubusercontent.com/m55":
+            state["manifest_fetch_count"] += 1
+            active_patches = patches[-3:] if state["manifest_version"] == 1 else patches
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 1,
+                    "targetVersion": "1.0.55",
+                    "targetVersionCode": 168,
+                    "generatedAt": 1795045554000 + state["manifest_fetch_count"],
+                    "patches": active_patches,
+                },
+                request=req,
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
+    client = TestClient(api.app)
+
+    r1 = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert len(body1["delta_manifest"]["patches"]) == 3
+    assert state["manifest_fetch_count"] == 1
+
+    # Simulate replacing delta-manifest.json on the same asset id (new updated_at & ETag) + ?refresh=1
+    state["updated_at"] = "2026-11-19T00:30:00Z"
+    state["etag"] = '"etag-55-v2"'
+    state["manifest_version"] = 2
+
+    r2 = client.get("/updates/laterbox/latest?refresh=1", headers={"X-Firebase-AppCheck": appcheck})
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert state["manifest_fetch_count"] == 2
+    assert len(body2["delta_manifest"]["patches"]) == 15
+    base_versions = {p["baseVersion"] for p in body2["delta_manifest"]["patches"]}
+    assert base_versions == {"1.0.50", "1.0.51", "1.0.52", "1.0.53", "1.0.54"}
+    assert "GITHUB_RELEASE_TOKEN" not in json.dumps(body2)
+    assert "valid-pat" not in json.dumps(body2)
+
+

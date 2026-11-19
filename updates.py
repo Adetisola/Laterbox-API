@@ -622,12 +622,23 @@ def _resolve_asset_redirect_url(repo: str, asset_id: int) -> str:
     )
 
 
-def _fetch_delta_manifest_for_asset(repo: str, asset_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def _fetch_delta_manifest_for_asset(
+    repo: str,
+    asset_id: int,
+    *,
+    asset_updated_at: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     now = time.monotonic()
     manifest_ttl = _float_env("LATERBOX_MANIFEST_CACHE_TTL_SEC", _DEFAULT_MANIFEST_CACHE_TTL_SEC, 60.0, 604800.0)
     with _state_lock:
         cached = _manifest_cache.get(asset_id)
-        if cached and (now - cached["fetched_at"]) < manifest_ttl:
+        if (
+            not force_refresh
+            and cached
+            and (now - cached["fetched_at"]) < manifest_ttl
+            and (asset_updated_at is None or cached.get("updated_at") == asset_updated_at)
+        ):
             return cached["manifest"], cached.get("error")
 
     def _load() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -659,11 +670,13 @@ def _fetch_delta_manifest_for_asset(repo: str, asset_id: int) -> Tuple[Optional[
             _manifest_cache[asset_id] = {
                 "manifest": parsed,
                 "error": None,
+                "updated_at": asset_updated_at,
                 "fetched_at": time.monotonic(),
             }
         return parsed, None
 
-    return _single_flight.do(f"manifest:{repo}:{asset_id}", _load)
+    flight_key = f"manifest:{repo}:{asset_id}:{'refresh' if force_refresh else 'std'}"
+    return _single_flight.do(flight_key, _load)
 
 
 def _clean_version(raw: str) -> str:
@@ -677,6 +690,8 @@ def _clean_version(raw: str) -> str:
 def _normalize_release_payload(
     repo: str,
     release_json: Dict[str, Any],
+    *,
+    force_refresh_manifest: bool = False,
 ) -> Dict[str, Any]:
     if not isinstance(release_json, dict):
         raise _UpdateUpstreamError(
@@ -705,6 +720,7 @@ def _normalize_release_payload(
 
     normalized_assets: List[Dict[str, Any]] = []
     manifest_asset_id: Optional[int] = None
+    manifest_asset_updated_at: Optional[str] = None
 
     for item in raw_assets:
         if not isinstance(item, dict):
@@ -717,6 +733,8 @@ def _normalize_release_payload(
             continue
         if name.lower() == "delta-manifest.json":
             manifest_asset_id = asset_id
+            raw_updated = str(item.get("updated_at") or "").strip()
+            manifest_asset_updated_at = raw_updated or None
         normalized_assets.append(
             {
                 "id": asset_id,
@@ -730,7 +748,12 @@ def _normalize_release_payload(
     delta_manifest: Optional[Dict[str, Any]] = None
     delta_manifest_error: Optional[str] = None
     if manifest_asset_id is not None:
-        delta_manifest, delta_manifest_error = _fetch_delta_manifest_for_asset(repo, manifest_asset_id)
+        delta_manifest, delta_manifest_error = _fetch_delta_manifest_for_asset(
+            repo,
+            manifest_asset_id,
+            asset_updated_at=manifest_asset_updated_at,
+            force_refresh=force_refresh_manifest,
+        )
 
     payload: Dict[str, Any] = {
         "repo": repo,
@@ -821,13 +844,37 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
 
         check_ts = time.monotonic()
         if resp.status_code == 304 and inner_cached:
+            refreshed_payload = dict(inner_cached["payload"])
+            manifest_asset = next(
+                (
+                    a
+                    for a in refreshed_payload.get("assets") or []
+                    if isinstance(a, dict) and str(a.get("name") or "").lower() == "delta-manifest.json"
+                ),
+                None,
+            )
+            if manifest_asset is not None and (
+                force_refresh or (refreshed_payload.get("delta_manifest") is None and refreshed_payload.get("delta_manifest_error"))
+            ):
+                dm, dm_err = _fetch_delta_manifest_for_asset(
+                    repo,
+                    int(manifest_asset["id"]),
+                    force_refresh=True,
+                )
+                refreshed_payload["delta_manifest"] = dm
+                if dm_err:
+                    refreshed_payload["delta_manifest_error"] = dm_err
+                else:
+                    refreshed_payload.pop("delta_manifest_error", None)
+
             with _state_lock:
                 if repo in _release_cache:
+                    _release_cache[repo]["payload"] = refreshed_payload
                     _release_cache[repo]["fetched_at"] = check_ts
                     _release_cache[repo]["last_upstream_check_at"] = check_ts
                     if resp.headers.get("ETag"):
                         _release_cache[repo]["etag"] = resp.headers["ETag"]
-            return inner_cached["payload"], "revalidated"
+            return refreshed_payload, "revalidated"
 
         if resp.status_code == 404:
             _verify_repo_access_on_404(repo)
@@ -848,7 +895,11 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
                 "GitHub latest release response contained invalid JSON.",
             ) from exc
 
-        normalized = _normalize_release_payload(repo, release_json)
+        normalized = _normalize_release_payload(
+            repo,
+            release_json,
+            force_refresh_manifest=force_refresh,
+        )
         etag = resp.headers.get("ETag", "").strip() or None
         with _state_lock:
             _release_cache[repo] = {
