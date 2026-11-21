@@ -2133,6 +2133,29 @@ def get_episode_sizes(
     )
 
 
+@app.get("/episodes/{subject_id}/metadata", dependencies=[Depends(security.require_api_auth)])
+def get_episode_metadata(
+    subject_id: str,
+    se: int = Query(1, ge=1, le=200),
+    imdb_id: Optional[str] = Query(None, max_length=32),
+):
+    import metadata_enrichment
+
+    clean_id = security.validate_subject_id(subject_id)
+    resolved_imdb = metadata_enrichment.normalize_imdb_id(imdb_id)
+    if not resolved_imdb:
+        try:
+            details = _get_engine().get_details(clean_id)
+            resolved_imdb = metadata_enrichment.normalize_imdb_id(details.get("imdb_id"))
+        except Exception:
+            resolved_imdb = None
+    return metadata_enrichment.resolve_season_episode_metadata(
+        subject_id=clean_id,
+        season=se,
+        imdb_id=resolved_imdb,
+    )
+
+
 @app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])
 def get_staff_titles(
     staff_id: str,
