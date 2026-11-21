@@ -1,0 +1,396 @@
+"""Backend AI chat orchestrator with SSE streaming, Gemini Google Search grounding, capability awareness, and action handshake."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field
+
+from ai import capability_manifest, titles, voice_policy
+from config import service as config_service
+
+logger = logging.getLogger("laterbox_ai.orchestrator")
+
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+_ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*(\[[\s\S]*?\])\s*\[/ACTIONS\]", re.IGNORECASE)
+
+ACTION_CATEGORY_MAP: Dict[str, str] = {
+    "SEARCH_LINKS": "NAVIGATION_DISCOVERY",
+    "OPEN_LINK_DETAIL": "NAVIGATION_DISCOVERY",
+    "OPEN_DOWNLOADS": "NAVIGATION_DISCOVERY",
+    "OPEN_YOUTUBE_TRANSCRIPTS": "NAVIGATION_DISCOVERY",
+    "OPEN_COLLECTIONS": "NAVIGATION_DISCOVERY",
+    "OPEN_SETTINGS": "NAVIGATION_DISCOVERY",
+    "RUN_HEALTH_CHECK": "NAVIGATION_DISCOVERY",
+    "OPEN_MOVIES_HOME": "NAVIGATION_DISCOVERY",
+    "SEARCH_MOVIES": "NAVIGATION_DISCOVERY",
+    "OPEN_MOVIE_DETAIL": "NAVIGATION_DISCOVERY",
+    "OPEN_MOVIE_PLAYER": "PLAYBACK_CONTROL",
+    "RETRY_INSPECTION": "LIBRARY_MANAGEMENT",
+    "RETRY_DOWNLOAD": "LIBRARY_MANAGEMENT",
+    "REFRESH_METADATA": "LIBRARY_MANAGEMENT",
+    "TOGGLE_MOVIE_WATCHLIST": "LIBRARY_MANAGEMENT",
+    "ADD_MOVIE_TO_COLLECTION": "LIBRARY_MANAGEMENT",
+    "MARK_MOVIE_WATCHED": "LIBRARY_MANAGEMENT",
+    "SCHEDULE_MOVIE_REMINDER": "REMINDER_MANAGEMENT",
+    "MUTE_SERIES_REMINDERS": "REMINDER_MANAGEMENT",
+    "RENAME_CONVERSATION": "CONVERSATION_MANAGEMENT",
+    "DELETE_CONVERSATION": "CONVERSATION_MANAGEMENT",
+    "DELETE_DOWNLOAD": "LIBRARY_MANAGEMENT",
+}
+
+ALWAYS_AUTO_ALLOWED_CATEGORIES = {"NAVIGATION_DISCOVERY", "PLAYBACK_CONTROL"}
+IRREVERSIBLE_DESTRUCTIVE_ACTIONS = {"DELETE_CONVERSATION", "DELETE_DOWNLOAD"}
+
+
+class ChatTurnInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    role: str = Field(pattern="^(user|model)$")
+    text: str = Field(min_length=1, max_length=16000)
+
+
+class ChatStreamRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    conversationId: str = Field(min_length=1, max_length=128)
+    messages: List[ChatTurnInput] = Field(min_length=1, max_length=32)
+    runtimeSnapshot: Optional[capability_manifest.RuntimeCapabilitySnapshot] = None
+    runtimeContextBlock: str = Field(default="", max_length=32000)
+    actionSpecBlock: str = Field(default="", max_length=8000)
+    grantedCategories: List[str] = Field(default_factory=list)
+    enableWebSearch: bool = True
+
+
+class ActionResultReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conversationId: str = Field(min_length=1, max_length=128)
+    actionType: str = Field(min_length=1, max_length=64)
+    category: Optional[str] = Field(default=None, max_length=64)
+    status: str = Field(pattern="^(executed|denied|failed)$")
+    detail: str = Field(default="", max_length=500)
+
+
+def get_gemini_chat_model() -> str:
+    val = os.environ.get("GEMINI_MODEL", "").strip()
+    return val or DEFAULT_GEMINI_CHAT_MODEL
+
+
+def redact_sensitive_text(text: str, api_key: Optional[str] = None) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_KEY]", cleaned)
+    return cleaned
+
+
+def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Extract optional [ACTIONS] JSON block from model output and strip it from display text."""
+    raw = (full_text or "").strip()
+    match = _ACTIONS_BLOCK_RE.search(raw)
+    if not match:
+        partial_idx = raw.find("[ACTIONS]")
+        if partial_idx >= 0:
+            return raw[:partial_idx].strip(), []
+        return raw, []
+
+    actions: List[Dict[str, Any]] = []
+    try:
+        parsed = json.loads(match.group(1))
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, dict) and isinstance(entry.get("type"), str):
+                    actions.append(entry)
+    except Exception:
+        actions = []
+
+    display = (raw[: match.start()] + raw[match.end() :]).strip()
+    return display, actions
+
+
+def classify_action_approval(
+    action: Dict[str, Any],
+    granted_categories: List[str],
+) -> Tuple[str, bool]:
+    action_type = str(action.get("type") or "").strip().upper()
+    category = ACTION_CATEGORY_MAP.get(action_type, "LIBRARY_MANAGEMENT")
+    if action_type in IRREVERSIBLE_DESTRUCTIVE_ACTIONS:
+        return category, True
+    if category in ALWAYS_AUTO_ALLOWED_CATEGORIES:
+        return category, False
+    if category in granted_categories:
+        return category, False
+    return category, True
+
+
+def _format_sse_event(event_name: str, data: Dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _maybe_fetch_catalog_context(last_user_prompt: str) -> str:
+    """Safely inspect active catalog items matching a recommendation/search prompt without failing the chat."""
+    lower = (last_user_prompt or "").lower()
+    triggers = ("movie", "series", "show", "watch", "recommend", "film", "stream", "catalog", "similar")
+    if not any(t in lower for t in triggers):
+        return ""
+    # Extract 1-3 meaningful search tokens
+    stop = {"movie", "movies", "series", "shows", "show", "watch", "recommend", "something", "about", "laterbox", "with", "like", "good", "best", "find"}
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", lower) if len(tok) >= 3 and tok not in stop][:3]
+    if not tokens:
+        return ""
+    query = " ".join(tokens)
+    try:
+        import api as main_api
+
+        engine = main_api._get_engine()
+        raw = engine.search(query=query, page=1, per_page=5)
+        items = raw.get("items") if isinstance(raw, dict) else None
+        if not isinstance(items, list) or not items:
+            return ""
+        lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
+        for item in items[:5]:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("subjectId") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not sid or not title:
+                continue
+            release = str(item.get("releaseDate") or "")[:4]
+            stype = "TV Series" if str(item.get("subjectType") or "") == "2" else "Movie"
+            lines.append(f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"')
+        return "\n".join(lines) if len(lines) > 1 else ""
+    except Exception:
+        return ""
+
+
+def _build_gemini_payload(
+    request: ChatStreamRequest,
+    system_instruction: str,
+) -> Dict[str, Any]:
+    contents = [
+        {"role": turn.role, "parts": [{"text": turn.text}]}
+        for turn in request.messages[-16:]
+    ]
+    payload: Dict[str, Any] = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.65,
+            "maxOutputTokens": 1280,
+        },
+    }
+    if request.enableWebSearch:
+        payload["tools"] = [{"google_search": {}}]
+    return payload
+
+
+async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
+    remote_cfg = None
+    try:
+        remote_cfg = config_service.get_config_repository().get_published().config
+    except Exception:
+        remote_cfg = None
+
+    cap_eval = capability_manifest.evaluate_capabilities(
+        runtime=request.runtimeSnapshot,
+        remote_config=remote_cfg,
+    )
+
+    yield _format_sse_event(
+        "response_start",
+        {
+            "conversationId": request.conversationId,
+            "manifestRevision": cap_eval["manifestRevision"],
+            "manifestSynced": cap_eval["manifestSynced"],
+            "voicePolicyVersion": voice_policy.VOICE_POLICY_VERSION,
+        },
+    )
+
+    api_key = titles.get_gemini_api_key()
+    if not api_key:
+        yield _format_sse_event(
+            "response_error",
+            {
+                "code": "AI_NOT_CONFIGURED",
+                "message": "Laterbox Assistant isn't configured on this server yet.",
+                "retryable": False,
+            },
+        )
+        return
+
+    last_user_prompt = next(
+        (m.text for m in reversed(request.messages) if m.role == "user"),
+        "",
+    )
+    catalog_context = _maybe_fetch_catalog_context(last_user_prompt)
+    combined_runtime_context = "\n\n".join(
+        block for block in (request.runtimeContextBlock.strip(), catalog_context) if block
+    )
+
+    system_instruction = voice_policy.build_system_prompt(
+        effective_capabilities_block=cap_eval["summaryBlock"],
+        runtime_context_block=combined_runtime_context,
+        action_spec_block=request.actionSpecBlock,
+        external_search_enabled=request.enableWebSearch,
+    )
+
+    model = get_gemini_chat_model()
+    url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
+    payload = _build_gemini_payload(request, system_instruction)
+
+    accumulated_raw: List[str] = []
+    sent_display_len = 0
+    grounding_sources: List[Dict[str, str]] = []
+    seen_urls: set[str] = set()
+    finish_reason: Optional[str] = None
+
+    try:
+        timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "POST",
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    err_clean = redact_sensitive_text(err_body, api_key)[:200]
+                    logger.warning("Gemini stream returned HTTP %s: %s", resp.status_code, err_clean)
+                    code = "UPSTREAM_RATE_LIMIT" if resp.status_code == 429 else "UPSTREAM_ERROR"
+                    msg = (
+                        "Laterbox Assistant is busy right now. Please try again in a moment."
+                        if resp.status_code == 429
+                        else "Unable to reach the assistant right now. Please try again."
+                    )
+                    yield _format_sse_event(
+                        "response_error",
+                        {"code": code, "message": msg, "retryable": resp.status_code in (429, 500, 502, 503, 504)},
+                    )
+                    return
+
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk_json = json.loads(data_str)
+                    except Exception:
+                        continue
+
+                    candidates = chunk_json.get("candidates") or []
+                    if not candidates or not isinstance(candidates[0], dict):
+                        continue
+                    cand = candidates[0]
+                    if cand.get("finishReason"):
+                        finish_reason = str(cand["finishReason"])
+
+                    grounding_meta = cand.get("groundingMetadata") or {}
+                    for chunk_src in grounding_meta.get("groundingChunks") or []:
+                        web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
+                        if isinstance(web, dict):
+                            src_url = str(web.get("uri") or "").strip()
+                            src_title = str(web.get("title") or "").strip()
+                            if src_url.startswith("https://") and src_url not in seen_urls:
+                                seen_urls.add(src_url)
+                                grounding_sources.append({"title": src_title or src_url, "url": src_url})
+
+                    parts = ((cand.get("content") or {}).get("parts")) or []
+                    delta_text = "".join(
+                        str(p.get("text", ""))
+                        for p in parts
+                        if isinstance(p, dict) and p.get("text")
+                    )
+                    if delta_text:
+                        accumulated_raw.append(delta_text)
+                        current_full = "".join(accumulated_raw)
+                        # Avoid flashing trailing [ACTIONS]...[/ACTIONS] markup live
+                        visible_end = current_full.find("[ACTIONS]")
+                        safe_slice_end = visible_end if visible_end >= 0 else len(current_full)
+                        # Also hold back a partial "[ACT" prefix right at the tail
+                        if visible_end < 0:
+                            last_bracket = current_full.rfind("[")
+                            if last_bracket >= 0 and "[ACTIONS]".startswith(current_full[last_bracket:]):
+                                safe_slice_end = last_bracket
+                        if safe_slice_end > sent_display_len:
+                            new_chunk = redact_sensitive_text(current_full[sent_display_len:safe_slice_end], api_key)
+                            sent_display_len = safe_slice_end
+                            if new_chunk:
+                                yield _format_sse_event("text_delta", {"chunk": new_chunk})
+
+        full_text = redact_sensitive_text("".join(accumulated_raw), api_key)
+        display_text, parsed_actions = extract_actions_and_display_text(full_text)
+
+        if not display_text and finish_reason == "SAFETY":
+            yield _format_sse_event(
+                "response_error",
+                {
+                    "code": "SAFETY_BLOCKED",
+                    "message": "That request couldn't be answered safely. Try rephrasing your question.",
+                    "retryable": False,
+                },
+            )
+            return
+
+        granted_upper = [c.strip().upper() for c in request.grantedCategories]
+        for action in parsed_actions:
+            category, requires_approval = classify_action_approval(action, granted_upper)
+            yield _format_sse_event(
+                "action_proposed",
+                {
+                    "action": action,
+                    "category": category,
+                    "requiresApproval": requires_approval,
+                },
+            )
+            if requires_approval:
+                yield _format_sse_event(
+                    "approval_required",
+                    {"action": action, "category": category},
+                )
+
+        yield _format_sse_event(
+            "response_complete",
+            {
+                "fullText": full_text,
+                "displayText": display_text,
+                "actions": parsed_actions,
+                "webGrounded": len(grounding_sources) > 0,
+                "groundingSources": grounding_sources[:5],
+            },
+        )
+    except httpx.TimeoutException:
+        yield _format_sse_event(
+            "response_error",
+            {
+                "code": "TIMEOUT",
+                "message": "The assistant took too long to respond. Please try again.",
+                "retryable": True,
+            },
+        )
+    except Exception as exc:
+        logger.exception("Unexpected error during AI chat stream: %s", exc)
+        yield _format_sse_event(
+            "response_error",
+            {
+                "code": "INTERNAL_ERROR",
+                "message": "Something went wrong while generating a reply.",
+                "retryable": True,
+            },
+        )

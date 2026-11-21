@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import security
-from ai import capability_manifest, titles, voice_policy
+from ai import capability_manifest, orchestrator, titles, voice_policy
 from config import service as config_service
 
 router = APIRouter(prefix="/ai/v1", tags=["ai"])
@@ -74,3 +75,28 @@ def post_generate_title(body: TitleGenerateRequest):
         current_title=body.currentTitle,
     )
     return {"title": title, "source": source}
+
+
+@router.post("/chat/stream", dependencies=[Depends(security.require_api_auth)])
+async def post_chat_stream(body: orchestrator.ChatStreamRequest):
+    return StreamingResponse(
+        orchestrator.stream_chat_events(body),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat/action-result", dependencies=[Depends(security.require_api_auth)])
+def post_chat_action_result(body: orchestrator.ActionResultReport):
+    return {
+        "accepted": True,
+        "conversationId": body.conversationId,
+        "actionType": body.actionType,
+        "category": body.category,
+        "status": body.status,
+    }
+
