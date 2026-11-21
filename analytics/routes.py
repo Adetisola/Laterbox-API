@@ -1,0 +1,29 @@
+"""FastAPI routes for anonymous analytics ingestion and Control Centre admin overview."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query
+
+import security
+from analytics.models import AnalyticsIngestRequest, AnalyticsRange
+from analytics.repository import get_analytics_repository
+from config import auth as config_auth
+from config.models import AdminPrincipal
+
+ingest_router = APIRouter(prefix="/analytics/v1", tags=["analytics"])
+admin_router = APIRouter(prefix="/config/v1/admin/analytics", tags=["analytics-admin"])
+
+
+@ingest_router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
+def post_analytics_ingest(body: AnalyticsIngestRequest):
+    repo = get_analytics_repository()
+    return repo.ingest_events(body.events)
+
+
+@admin_router.get("/overview")
+def get_admin_analytics_overview(
+    range: AnalyticsRange = Query(default="7d"),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    repo = get_analytics_repository()
+    return repo.get_overview(range_key=range)

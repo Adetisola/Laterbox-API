@@ -22,6 +22,7 @@ import proxy_config
 import security
 import updates
 from ai import routes as ai_routes
+from analytics import routes as analytics_routes
 from config import routes as config_routes
 
 logger = logging.getLogger("moviebox_api")
@@ -73,6 +74,8 @@ async def add_security_headers(request: Request, call_next) -> Response:
 app.include_router(updates.router)
 app.include_router(config_routes.router)
 app.include_router(ai_routes.router)
+app.include_router(analytics_routes.ingest_router)
+app.include_router(analytics_routes.admin_router)
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
