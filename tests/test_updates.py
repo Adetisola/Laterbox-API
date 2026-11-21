@@ -802,3 +802,76 @@ def test_rolling_manifest_serialization_and_updated_at_refresh_invalidation(monk
     assert "valid-pat" not in json.dumps(body2)
 
 
+def test_distribution_cutover_rotates_asset_ids_and_clears_stale_cache(monkeypatch):
+    """
+    Simulates migrating Adetisola/Laterbox from the legacy source repository to a
+    newly created artifact-only distribution repository where every release asset receives
+    new GitHub asset IDs and sanitized release notes.
+    """
+    updates.reset_update_caches()
+    appcheck = _configure_appcheck_env(monkeypatch)
+    monkeypatch.setenv("LATERBOX_GITHUB_REPO", "Adetisola/Laterbox")
+    monkeypatch.setenv("LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB", "1")
+    monkeypatch.setenv("MOVIEBOX_ADMIN_TOKEN", "cutover-admin-secret")
+    for var in ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_RELEASE_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    phase = {"cutover": False}
+
+    def handler(method, url, headers, kwargs):
+        req = httpx.Request(method, url)
+        if url.endswith("/repos/Adetisola/Laterbox/releases/latest"):
+            if not phase["cutover"]:
+                return httpx.Response(
+                    200,
+                    json=_sample_release_json(tag="v1.0.61", asset_id=11001, manifest_asset_id=11002),
+                    headers={"ETag": '"old-repo-v61"'},
+                    request=req,
+                )
+            return httpx.Response(
+                200,
+                json=_sample_release_json(tag="v1.0.61", asset_id=88001, manifest_asset_id=88002),
+                headers={"ETag": '"new-dist-v61"'},
+                request=req,
+            )
+        if url.endswith("/releases/assets/11002"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/old-m61"}, request=req)
+        if url.endswith("/releases/assets/88002"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/new-m61"}, request=req)
+        if url == "https://objects.githubusercontent.com/old-m61":
+            return httpx.Response(200, json=_sample_manifest_json("1.0.61"), request=req)
+        if url == "https://objects.githubusercontent.com/new-m61":
+            return httpx.Response(200, json=_sample_manifest_json("1.0.61"), request=req)
+        if url.endswith("/releases/assets/88001"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/new-apk-61"}, request=req)
+        if url.endswith("/releases/assets/11001"):
+            return httpx.Response(404, json={"message": "Not Found"}, request=req)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
+    client = TestClient(api.app)
+
+    before = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
+    assert before.status_code == 200
+    assert before.json()["assets"][0]["id"] == 11001
+
+    # Perform simulated repository cutover and invalidate stale cache
+    phase["cutover"] = True
+    inv = client.post(
+        "/updates/laterbox/cache/invalidate",
+        headers={"Authorization": "Bearer cutover-admin-secret"},
+    )
+    assert inv.status_code == 200
+
+    after = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
+    assert after.status_code == 200
+    asset_ids = {a["name"]: a["id"] for a in after.json()["assets"]}
+    assert asset_ids["Laterbox-ARM64.apk"] == 88001
+    assert asset_ids["delta-manifest.json"] == 88002
+
+    dl = client.get("/updates/laterbox/assets/88001/download-url", headers={"X-Firebase-AppCheck": appcheck})
+    assert dl.status_code == 200
+    assert dl.json()["download_url"] == "https://objects.githubusercontent.com/new-apk-61"
+
+
+
