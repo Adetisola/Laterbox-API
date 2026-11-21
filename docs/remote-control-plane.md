@@ -42,3 +42,6 @@ FIREBASE_SERVICE_ACCOUNT_JSON=/path/to/service-account.json \
 Set **either**:
 - `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64 service account JSON), **or**
 - `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`
+
+If your Firebase project uses a named Firestore database instead of `(default)` (for example, `ai-studio-97c6d26f-0c18-4b05-a3c8-5b44b0cc8827`), also set:
+- `LATERBOX_FIRESTORE_DATABASE_ID=<database-name>`

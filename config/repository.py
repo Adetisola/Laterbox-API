@@ -285,6 +285,9 @@ class FirestoreConfigRepository:
         if fb_firestore is None:
             raise HTTPException(status_code=503, detail="Firestore SDK is unavailable.")
         app = get_firebase_app()
+        database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
+        if database_id:
+            return fb_firestore.client(app=app, database_id=database_id)
         return fb_firestore.client(app=app)
 
     def _config_collection(self, db: Any):
