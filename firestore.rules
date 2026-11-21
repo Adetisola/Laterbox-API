@@ -1,0 +1,22 @@
+rules_version = '2';
+
+// Laterbox Remote Control Plane Firestore Security Rules.
+// All configuration reads and administrative writes are routed exclusively through
+// the trusted FastAPI backend using Firebase Admin SDK service credentials.
+// Direct client access from Android or browser clients is unconditionally denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /laterbox_config/{docId} {
+      allow read, write: if false;
+    }
+    match /laterbox_config_revisions/{revId} {
+      allow read, write: if false;
+    }
+    match /laterbox_config_audit/{eventId} {
+      allow read, write: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

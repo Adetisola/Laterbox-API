@@ -1,0 +1,416 @@
+"""Strongly typed, versioned configuration models and allowlists for the Laterbox Remote Control Plane."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+CONFIG_SCHEMA_VERSION = 1
+
+MaintenanceMode = Literal["none", "partial", "full"]
+AnnouncementSeverity = Literal["info", "warning", "critical"]
+UiComponentType = Literal[
+    "announcement_banner",
+    "hero_carousel",
+    "content_rail",
+    "featured_callout_card",
+]
+UiSurface = Literal["inbox", "movies"]
+AllowedDestination = Literal[
+    "movies",
+    "downloads",
+    "collections",
+    "inbox",
+    "archive",
+    "settings",
+]
+AllowedRailId = Literal[
+    "continue_watching",
+    "watchlist",
+    "recently_viewed",
+    "because_you_watched",
+    "quick_picks",
+    "recently_added",
+    "top_rated",
+    "newest",
+    "discovery_sections",
+]
+
+
+class FeatureSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    default_enabled: bool
+    description: str
+    min_supported_version_code: int = 62
+    safe_to_disable: bool = True
+    fallback_behaviour: str
+
+
+ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
+    "movies_tv_enabled": FeatureSpec(
+        key="movies_tv_enabled",
+        default_enabled=True,
+        description="Controls access to the Movies & TV discovery hub and tab.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Hides Movies & TV tab while keeping local Inbox, Reader, Collections, and Downloads active.",
+    ),
+    "provider_moviebox_enabled": FeatureSpec(
+        key="provider_moviebox_enabled",
+        default_enabled=True,
+        description="Enables live MovieBox streaming catalogue and playback resolution.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Falls back to Internet Archive, TV Series Guide, and already-downloaded local files.",
+    ),
+    "provider_internet_archive_enabled": FeatureSpec(
+        key="provider_internet_archive_enabled",
+        default_enabled=True,
+        description="Enables Internet Archive public-domain movies provider.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Skips Internet Archive queries and retains cached/local entries.",
+    ),
+    "provider_tvmaze_enabled": FeatureSpec(
+        key="provider_tvmaze_enabled",
+        default_enabled=True,
+        description="Enables TVMaze series metadata and episode guide provider.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Skips TVMaze series metadata lookups while preserving local library entries.",
+    ),
+    "movies_recommendations_enabled": FeatureSpec(
+        key="movies_recommendations_enabled",
+        default_enabled=True,
+        description="Shows Because You Watched, Surprise Me, and Quick Picks recommendation rails.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Omits recommendation rails without affecting Watchlist, Continue Watching, or Catalogue browsing.",
+    ),
+    "ai_assistant_enabled": FeatureSpec(
+        key="ai_assistant_enabled",
+        default_enabled=True,
+        description="Enables the optional Gemini-backed Laterbox Assistant dock and chat.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Hides the Assistant action button while keeping local search, saving, and Reader intact.",
+    ),
+    "smart_reminders_enabled": FeatureSpec(
+        key="smart_reminders_enabled",
+        default_enabled=True,
+        description="Enables Smart Digest and contextual reminder scheduling.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Pauses automated smart digest nudges while preserving user's manual per-link reminders.",
+    ),
+    "player_intro_skip_enabled": FeatureSpec(
+        key="player_intro_skip_enabled",
+        default_enabled=True,
+        description="Shows Skip Intro and Skip Recap overlay controls when verified markers exist.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Plays episodes continuously without displaying skip overlay buttons.",
+    ),
+    "ytdlp_auto_update_enabled": FeatureSpec(
+        key="ytdlp_auto_update_enabled",
+        default_enabled=True,
+        description="Allows background yt-dlp extractor binary update checks.",
+        min_supported_version_code=62,
+        safe_to_disable=True,
+        fallback_behaviour="Uses bundled/installed local yt-dlp runtime without background GitHub checks.",
+    ),
+}
+
+ALLOWLISTED_UI_COMPONENT_TYPES = (
+    "announcement_banner",
+    "hero_carousel",
+    "content_rail",
+    "featured_callout_card",
+)
+
+ALLOWLISTED_RAIL_IDS = (
+    "continue_watching",
+    "watchlist",
+    "recently_viewed",
+    "because_you_watched",
+    "quick_picks",
+    "recently_added",
+    "top_rated",
+    "newest",
+    "discovery_sections",
+)
+
+ALLOWLISTED_DESTINATIONS = (
+    "movies",
+    "downloads",
+    "collections",
+    "inbox",
+    "archive",
+    "settings",
+)
+
+
+class GeneralPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    minRefreshIntervalSeconds: int = Field(default=900, ge=60, le=86400)
+    staleCacheMaxAgeSeconds: int = Field(default=604800, ge=300, le=2592000)
+
+
+class VersionPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    minimumSupportedVersionCode: int = Field(default=0, ge=0, le=1000000)
+    recommendedVersionCode: int = Field(default=0, ge=0, le=1000000)
+    enforcementEnabled: bool = False
+    recommendedTag: str = Field(default="", max_length=32)
+    updateMessage: str = Field(default="", max_length=500)
+
+
+class MaintenanceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    mode: MaintenanceMode = "none"
+    title: str = Field(default="", max_length=120)
+    message: str = Field(default="", max_length=600)
+    allowLocalOfflineAccess: bool = True
+
+
+class AnnouncementItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    title: str = Field(min_length=1, max_length=120)
+    message: str = Field(min_length=1, max_length=500)
+    severity: AnnouncementSeverity = "info"
+    surface: UiSurface = "inbox"
+    dismissible: bool = True
+    actionLabel: str = Field(default="", max_length=40)
+    actionDestination: str = Field(default="", max_length=256)
+    minVersionCode: int = Field(default=0, ge=0, le=1000000)
+    maxVersionCode: int = Field(default=0, ge=0, le=1000000)
+    enabled: bool = True
+
+
+class UiComponentConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    type: UiComponentType
+    surface: UiSurface = "movies"
+    visible: bool = True
+    order: int = Field(default=0, ge=0, le=500)
+    minVersionCode: int = Field(default=0, ge=0, le=1000000)
+    maxVersionCode: int = Field(default=0, ge=0, le=1000000)
+    # Typed component-specific configuration fields
+    railId: Optional[AllowedRailId] = None
+    title: str = Field(default="", max_length=120)
+    subtitle: str = Field(default="", max_length=300)
+    severity: AnnouncementSeverity = "info"
+    dismissible: bool = True
+    maxItems: int = Field(default=12, ge=1, le=50)
+    autoAdvanceMs: int = Field(default=6000, ge=2000, le=30000)
+    actionLabel: str = Field(default="", max_length=40)
+    actionDestination: str = Field(default="", max_length=256)
+
+
+class UiConfiguration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    components: List[UiComponentConfig] = Field(default_factory=list, max_length=20)
+
+
+class ConfigPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schemaVersion: int = Field(default=CONFIG_SCHEMA_VERSION, ge=1, le=CONFIG_SCHEMA_VERSION)
+    expiresAt: Optional[str] = Field(default=None, max_length=64)
+    general: GeneralPolicy = Field(default_factory=GeneralPolicy)
+    versionPolicy: VersionPolicy = Field(default_factory=VersionPolicy)
+    maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
+    features: Dict[str, bool] = Field(default_factory=dict)
+    ui: UiConfiguration = Field(default_factory=UiConfiguration)
+
+
+class AdminPrincipal(BaseModel):
+    uid: str
+    email: str = ""
+    auth_time: Optional[int] = None
+    claims: Dict[str, Any] = Field(default_factory=dict)
+
+
+class PublishedConfigRecord(BaseModel):
+    schemaVersion: int = CONFIG_SCHEMA_VERSION
+    revision: int = 0
+    etag: str
+    publishedAt: str
+    publishedByUid: str = "system"
+    publishedByEmail: str = "system"
+    summary: str = "Initial default configuration"
+    rollbackFromRevision: Optional[int] = None
+    config: ConfigPayload
+
+
+class DraftConfigRecord(BaseModel):
+    schemaVersion: int = CONFIG_SCHEMA_VERSION
+    baseRevision: int = 0
+    updatedAt: str
+    updatedByUid: str = "system"
+    updatedByEmail: str = "system"
+    validationStatus: str = "valid"
+    config: ConfigPayload
+
+
+class RevisionRecord(BaseModel):
+    schemaVersion: int = CONFIG_SCHEMA_VERSION
+    revision: int
+    publishedAt: str
+    publishedByUid: str
+    publishedByEmail: str
+    summary: str
+    rollbackFromRevision: Optional[int] = None
+    config: ConfigPayload
+
+
+class AuditEventRecord(BaseModel):
+    id: str
+    timestamp: str
+    actorUid: str
+    actorEmail: str
+    action: str
+    revision: Optional[int] = None
+    summary: str
+    diffSummary: List[str] = Field(default_factory=list)
+
+
+def default_features_map() -> Dict[str, bool]:
+    return {k: spec.default_enabled for k, spec in ALLOWLISTED_FEATURE_SPECS.items()}
+
+
+def default_ui_configuration() -> UiConfiguration:
+    return UiConfiguration(
+        components=[
+            UiComponentConfig(
+                id="movies_hero_default",
+                type="hero_carousel",
+                surface="movies",
+                visible=True,
+                order=10,
+                maxItems=8,
+                autoAdvanceMs=6000,
+            ),
+            UiComponentConfig(
+                id="rail_continue_watching",
+                type="content_rail",
+                surface="movies",
+                railId="continue_watching",
+                title="Continue Watching",
+                visible=True,
+                order=20,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_watchlist",
+                type="content_rail",
+                surface="movies",
+                railId="watchlist",
+                title="Your Watchlist",
+                visible=True,
+                order=30,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_recently_viewed",
+                type="content_rail",
+                surface="movies",
+                railId="recently_viewed",
+                title="Recently Viewed",
+                visible=True,
+                order=40,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_because_you_watched",
+                type="content_rail",
+                surface="movies",
+                railId="because_you_watched",
+                title="Because You Watched",
+                visible=True,
+                order=50,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_quick_picks",
+                type="content_rail",
+                surface="movies",
+                railId="quick_picks",
+                title="Quick Picks (<90m)",
+                visible=True,
+                order=60,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_recently_added",
+                type="content_rail",
+                surface="movies",
+                railId="recently_added",
+                title="Recently Added",
+                visible=True,
+                order=70,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_top_rated",
+                type="content_rail",
+                surface="movies",
+                railId="top_rated",
+                title="Top Rated",
+                visible=True,
+                order=80,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_newest",
+                type="content_rail",
+                surface="movies",
+                railId="newest",
+                title="Newest",
+                visible=True,
+                order=90,
+                maxItems=15,
+            ),
+            UiComponentConfig(
+                id="rail_discovery_sections",
+                type="content_rail",
+                surface="movies",
+                railId="discovery_sections",
+                title="Curated Discovery",
+                visible=True,
+                order=100,
+                maxItems=20,
+            ),
+        ]
+    )
+
+
+def default_config_payload() -> ConfigPayload:
+    return ConfigPayload(
+        schemaVersion=CONFIG_SCHEMA_VERSION,
+        expiresAt=None,
+        general=GeneralPolicy(),
+        versionPolicy=VersionPolicy(),
+        maintenance=MaintenanceConfig(),
+        announcements=[],
+        features=default_features_map(),
+        ui=default_ui_configuration(),
+    )
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

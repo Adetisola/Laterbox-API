@@ -1,0 +1,244 @@
+"""FastAPI routes for public Android remote configuration and authenticated administrator Control Centre APIs."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Set
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+import security
+from config import auth as config_auth
+from config import service as config_service
+from config.models import AdminPrincipal
+
+router = APIRouter(prefix="/config/v1", tags=["remote-config"])
+
+
+class SessionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idToken: str = Field(min_length=20)
+    expiresHours: int = Field(default=8, ge=1, le=24)
+
+
+class DraftSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    config: Dict[str, Any]
+
+
+class PublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expectedBaseRevision: int = Field(ge=0)
+    summary: str = Field(default="", max_length=240)
+    confirm: bool = True
+
+
+class RollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    targetRevision: int = Field(ge=1)
+    expectedCurrentRevision: int = Field(ge=0)
+    summary: str = Field(default="", max_length=240)
+
+
+def _parse_capabilities_param(raw: Optional[str]) -> Optional[Set[str]]:
+    if raw is None:
+        return None
+    clean = raw.strip()
+    if not clean:
+        return None
+    return {item.strip() for item in clean.split(",") if item.strip()}
+
+
+def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
+    if not if_none_match:
+        return False
+    candidates = [part.strip() for part in if_none_match.split(",")]
+    clean_current = current_etag.removeprefix("W/").strip()
+    for cand in candidates:
+        if cand == "*":
+            return True
+        if cand.removeprefix("W/").strip() == clean_current:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Public Android Configuration Endpoints (Protected by Firebase App Check)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/published", dependencies=[Depends(security.require_api_auth)])
+def get_published_config(
+    request: Request,
+    response: Response,
+    versionCode: Optional[int] = Query(default=None, ge=1, le=1000000),
+    versionName: Optional[str] = Query(default=None, max_length=32),
+    capabilities: Optional[str] = Query(default=None, max_length=1024),
+    refresh: bool = Query(default=False),
+):
+    _ = versionName  # Recorded/accepted for forward compatibility without polluting caches
+    parsed_caps = _parse_capabilities_param(capabilities)
+    payload, etag, cache_status = config_service.build_client_published_payload(
+        client_version_code=versionCode,
+        client_capabilities=parsed_caps,
+        force_refresh=refresh,
+    )
+
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "private, max-age=60"
+    response.headers["X-Laterbox-Config-Cache"] = cache_status
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "private, max-age=60",
+                "X-Laterbox-Config-Cache": cache_status,
+            },
+        )
+    return payload
+
+
+@router.get("/capabilities", dependencies=[Depends(security.require_api_auth)])
+def get_capabilities_catalog():
+    return config_service.get_capabilities_catalog()
+
+
+# ---------------------------------------------------------------------------
+# Administrator Session & Control Centre Endpoints (Firebase Admin Auth)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/admin/session")
+def create_admin_session(request: Request, body: SessionCreateRequest):
+    ip = request.client.host if request.client else "unknown"
+    config_auth.check_rate_limit(f"admin_login:{ip}", max_requests=15, window_seconds=300.0)
+    principal, session_cookie = config_auth.create_admin_session_cookie(
+        body.idToken,
+        expires_hours=body.expiresHours,
+    )
+    return {
+        "status": "ok",
+        "admin": {
+            "uid": principal.uid,
+            "email": principal.email,
+            "authTime": principal.auth_time,
+        },
+        "sessionCookie": session_cookie,
+        "expiresInSeconds": body.expiresHours * 3600,
+    }
+
+
+@router.post("/admin/session/revoke")
+def revoke_admin_session(principal: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    config_auth.revoke_admin_sessions(principal.uid)
+    return {"status": "ok", "revoked": True}
+
+
+@router.get("/admin/me")
+def get_admin_me(principal: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    return {
+        "uid": principal.uid,
+        "email": principal.email,
+        "authTime": principal.auth_time,
+        "admin": True,
+    }
+
+
+@router.get("/admin/overview")
+def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    return config_service.get_admin_overview()
+
+
+@router.get("/admin/capabilities")
+def get_admin_capabilities(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    return config_service.get_capabilities_catalog()
+
+
+@router.get("/admin/published")
+def get_admin_published(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    return config_service.get_config_repository().get_published().model_dump(mode="json")
+
+
+@router.get("/admin/draft")
+def get_admin_draft(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
+    return config_service.get_config_repository().get_draft().model_dump(mode="json")
+
+
+@router.put("/admin/draft")
+def put_admin_draft(
+    body: DraftSaveRequest,
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    saved = config_service.save_draft(body.config, principal)
+    return saved.model_dump(mode="json")
+
+
+@router.post("/admin/draft/validate")
+def validate_admin_draft(
+    body: DraftSaveRequest,
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    return config_service.validate_draft_payload(body.config)
+
+
+@router.post("/admin/publish")
+def publish_admin_draft(
+    body: PublishRequest,
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit publish confirmation is required.")
+    published = config_service.publish_draft(
+        expected_base_revision=body.expectedBaseRevision,
+        summary=body.summary,
+        actor=principal,
+    )
+    return published.model_dump(mode="json")
+
+
+@router.get("/admin/revisions")
+def list_admin_revisions(
+    limit: int = Query(default=30, ge=1, le=100),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    return {
+        "revisions": [r.model_dump(mode="json") for r in config_service.list_revisions(limit=limit)]
+    }
+
+
+@router.get("/admin/revisions/{revision}")
+def get_admin_revision(
+    revision: int,
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    return config_service.get_revision(revision).model_dump(mode="json")
+
+
+@router.post("/admin/rollback")
+def rollback_admin_revision(
+    body: RollbackRequest,
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    published = config_service.rollback_revision(
+        target_revision=body.targetRevision,
+        expected_current_revision=body.expectedCurrentRevision,
+        summary=body.summary,
+        actor=principal,
+    )
+    return published.model_dump(mode="json")
+
+
+@router.get("/admin/audit")
+def list_admin_audit(
+    limit: int = Query(default=50, ge=1, le=200),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    return {
+        "events": [e.model_dump(mode="json") for e in config_service.list_audit_events(limit=limit)]
+    }

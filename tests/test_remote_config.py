@@ -1,0 +1,335 @@
+import copy
+from fastapi.testclient import TestClient
+
+import api
+import security
+from config import auth as config_auth
+from config import service as config_service
+from config.models import AdminPrincipal, default_config_payload
+from config.repository import FirestoreConfigRepository, InMemoryConfigRepository
+from config.validation import validate_config_payload
+from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+
+
+def _setup_appcheck(monkeypatch):
+    security.reset_jwks_cache()
+    priv, jwk = _generate_rsa_jwk("kid-rc")
+    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv(
+        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
+        "1:936855916350:android:faef1568ffc100c3a4a66f",
+    )
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    return _mint_appcheck_token(priv, kid="kid-rc")
+
+
+def _reset_env(repo=None):
+    config_auth.reset_auth_state()
+    config_service.set_config_repository_for_testing(repo or InMemoryConfigRepository())
+
+
+# ---------------------------------------------------------------------------
+# Fake Firestore DB for testing FirestoreConfigRepository transactions
+# ---------------------------------------------------------------------------
+
+
+class _FakeSnap:
+    def __init__(self, doc_id: str, data):
+        self.id = doc_id
+        self._data = copy.deepcopy(data) if data is not None else None
+        self.exists = data is not None
+
+    def to_dict(self):
+        return copy.deepcopy(self._data)
+
+
+class _FakeDocRef:
+    def __init__(self, store: dict, col_name: str, doc_id: str):
+        self._store = store
+        self._col_name = col_name
+        self._doc_id = doc_id
+
+    def get(self, transaction=None):
+        _ = transaction
+        return _FakeSnap(self._doc_id, self._store.setdefault(self._col_name, {}).get(self._doc_id))
+
+    def set(self, data):
+        self._store.setdefault(self._col_name, {})[self._doc_id] = copy.deepcopy(data)
+
+
+class _FakeQuery:
+    def __init__(self, docs, field, direction, limit_n=None):
+        self._docs = docs
+        self._field = field
+        self._desc = str(direction).upper().startswith("DESC")
+        self._limit = limit_n
+
+    def limit(self, n):
+        return _FakeQuery(self._docs, self._field, "DESCENDING" if self._desc else "ASCENDING", n)
+
+    def stream(self):
+        items = sorted(self._docs.items(), key=lambda kv: kv[1].get(self._field, 0), reverse=self._desc)
+        if self._limit:
+            items = items[: self._limit]
+        return [_FakeSnap(k, v) for k, v in items]
+
+
+class _FakeCollection:
+    def __init__(self, store: dict, name: str):
+        self._store = store
+        self._name = name
+
+    def document(self, doc_id: str):
+        return _FakeDocRef(self._store, self._name, doc_id)
+
+    def order_by(self, field: str, direction: str = "ASCENDING"):
+        return _FakeQuery(self._store.get(self._name, {}), field, direction)
+
+
+class _FakeTransaction:
+    def __init__(self, store: dict):
+        self._store = store
+        self._ops = []
+
+    def set(self, doc_ref: _FakeDocRef, data: dict):
+        self._ops.append((doc_ref, copy.deepcopy(data)))
+
+    def commit(self):
+        for ref, data in self._ops:
+            ref.set(data)
+
+
+class _FakeFirestoreDb:
+    def __init__(self):
+        self.store = {}
+
+    def collection(self, name: str):
+        return _FakeCollection(self.store, name)
+
+    def transaction(self):
+        return _FakeTransaction(self.store)
+
+
+class _TransactionalFirestoreRepo(FirestoreConfigRepository):
+    def _run_transaction(self, db, fn):
+        tx = db.transaction()
+        result = fn(tx)
+        tx.commit()
+        return result
+
+
+def test_validation_rejects_invalid_and_unsafe_configurations():
+    base = default_config_payload().model_dump(mode="json")
+
+    bad_feat = copy.deepcopy(base)
+    bad_feat["features"]["arbitrary_unknown_flag"] = False
+    model, errs = validate_config_payload(bad_feat)
+    assert model is None and any(e["field"] == "features" for e in errs)
+
+    bad_ui = copy.deepcopy(base)
+    bad_ui["ui"]["components"].append({"id": "bad", "type": "custom_html_widget", "surface": "inbox"})
+    model, errs = validate_config_payload(bad_ui)
+    assert model is None and errs
+
+    bad_xss = copy.deepcopy(base)
+    bad_xss["maintenance"] = {"enabled": True, "mode": "partial", "title": "<script>alert(1)</script>", "message": "ok", "allowLocalOfflineAccess": True}
+    model, errs = validate_config_payload(bad_xss)
+    assert model is None and any("maintenance" in e["field"] for e in errs)
+
+    bad_ver = copy.deepcopy(base)
+    bad_ver["versionPolicy"] = {"minimumSupportedVersionCode": 70, "recommendedVersionCode": 65, "enforcementEnabled": True, "recommendedTag": "", "updateMessage": ""}
+    model, errs = validate_config_payload(bad_ver)
+    assert model is None and any("minimumSupportedVersionCode" in e["field"] for e in errs)
+
+    bad_dest = copy.deepcopy(base)
+    bad_dest["announcements"] = [{"id": "a1", "title": "Hi", "message": "Msg", "actionDestination": "javascript:alert(1)"}]
+    model, errs = validate_config_payload(bad_dest)
+    assert model is None and any("actionDestination" in e["field"] for e in errs)
+
+
+def test_firestore_repository_transactions_revisions_and_rollback():
+    db = _FakeFirestoreDb()
+    repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
+    admin = AdminPrincipal(uid="admin-1", email="admin@example.com")
+
+    pub0 = repo.get_published()
+    assert pub0.revision == 0
+
+    cfg1 = default_config_payload()
+    cfg1.features["movies_recommendations_enabled"] = False
+    repo.save_draft(cfg1, admin)
+    pub1 = repo.publish_draft(expected_base_revision=0, summary="Disable recs", actor=admin)
+    assert pub1.revision == 1
+    assert pub1.config.features["movies_recommendations_enabled"] is False
+
+    # Stale base revision must fail with 409 Conflict
+    try:
+        repo.publish_draft(expected_base_revision=0, summary="Stale", actor=admin)
+        raise AssertionError("Expected 409 conflict")
+    except Exception as exc:
+        assert getattr(exc, "status_code", None) == 409
+
+    cfg2 = default_config_payload()
+    cfg2.maintenance.enabled = True
+    cfg2.maintenance.mode = "partial"
+    cfg2.maintenance.title = "Catalogue Maintenance"
+    repo.save_draft(cfg2, admin)
+    pub2 = repo.publish_draft(expected_base_revision=1, summary="Enable partial maintenance", actor=admin)
+    assert pub2.revision == 2
+
+    # Rollback to revision 1 creates immutable revision 3
+    pub3 = repo.rollback_to_revision(
+        target_revision=1,
+        expected_current_revision=2,
+        summary="Revert maintenance",
+        actor=admin,
+    )
+    assert pub3.revision == 3
+    assert pub3.rollbackFromRevision == 1
+    assert pub3.config.maintenance.enabled is False
+    assert pub3.config.features["movies_recommendations_enabled"] is False
+
+    revisions = repo.list_revisions()
+    assert [r.revision for r in revisions] == [3, 2, 1]
+    audits = repo.list_audit_events()
+    assert any(a.action == "rollback" and a.revision == 3 for a in audits)
+
+
+def test_public_endpoint_requires_appcheck_and_supports_etag_and_capability_filtering(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    client = TestClient(api.app)
+
+    # Missing App Check rejected
+    assert client.get("/config/v1/published").status_code == 401
+
+    resp = client.get(
+        "/config/v1/published?versionCode=62&versionName=1.0.62&capabilities=feature:movies_tv_enabled,ui:hero_carousel",
+        headers={"X-Firebase-AppCheck": appcheck},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["revision"] == 0
+    assert list(body["features"].keys()) == ["movies_tv_enabled"]
+    assert all(c["type"] == "hero_carousel" for c in body["ui"]["components"])
+    etag = resp.headers["ETag"]
+
+    # Conditional 304 Not Modified
+    not_mod = client.get(
+        "/config/v1/published?versionCode=62&versionName=1.0.62&capabilities=feature:movies_tv_enabled,ui:hero_carousel",
+        headers={"X-Firebase-AppCheck": appcheck, "If-None-Match": etag},
+    )
+    assert not_mod.status_code == 304
+
+
+def test_admin_endpoints_enforce_firebase_admin_claims_distinct_from_appcheck(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    client = TestClient(api.app)
+
+    # App Check alone must NOT grant admin access
+    assert client.get("/config/v1/admin/overview", headers={"X-Firebase-AppCheck": appcheck}).status_code == 401
+
+    # Non-admin Firebase user gets 403 Forbidden
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_id_token",
+        lambda tok: config_auth._principal_from_claims({"uid": "user-1", "email": "user@example.com"}),
+    )
+    assert client.get("/config/v1/admin/overview", headers={"Authorization": "Bearer user-tok"}).status_code == 403
+
+    # Revoked / invalid token gets 401
+    def _raise_revoked(_tok):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=401, detail="Revoked")
+
+    monkeypatch.setattr(config_auth, "verify_firebase_admin_id_token", _raise_revoked)
+    assert client.get("/config/v1/admin/overview", headers={"Authorization": "Bearer revoked-tok"}).status_code == 401
+
+    # Valid admin session cookie succeeds
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(uid="admin-1", email="admin@example.com", claims={"admin": True}),
+    )
+    ok = client.get("/config/v1/admin/overview", headers={"X-Firebase-Session": "valid-cookie"})
+    assert ok.status_code == 200
+    assert ok.json()["publishedRevision"] == 0
+
+
+def test_admin_draft_validate_publish_rollback_and_cache_invalidation(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(uid="admin-9", email="ops@example.com", claims={"admin": True}),
+    )
+    headers = {"X-Firebase-Session": "admin-cookie"}
+    client = TestClient(api.app)
+
+    # Prime public cache
+    p0 = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+    assert p0.status_code == 200 and p0.json()["revision"] == 0
+
+    candidate = default_config_payload().model_dump(mode="json")
+    candidate["features"]["ai_assistant_enabled"] = False
+    candidate["versionPolicy"]["recommendedVersionCode"] = 63
+    candidate["versionPolicy"]["recommendedTag"] = "v1.0.63"
+
+    val = client.post("/config/v1/admin/draft/validate", json={"config": candidate}, headers=headers)
+    assert val.status_code == 200
+    assert val.json()["valid"] is True
+    assert any("ai_assistant_enabled" in d for d in val.json()["diff"])
+
+    saved = client.put("/config/v1/admin/draft", json={"config": candidate}, headers=headers)
+    assert saved.status_code == 200
+
+    pub = client.post(
+        "/config/v1/admin/publish",
+        json={"expectedBaseRevision": 0, "summary": "Disable AI temporarily", "confirm": True},
+        headers=headers,
+    )
+    assert pub.status_code == 200
+    assert pub.json()["revision"] == 1
+
+    # Public endpoint immediately reflects new revision (cache invalidated on publish)
+    p1 = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+    assert p1.status_code == 200
+    assert p1.json()["revision"] == 1
+    assert p1.json()["features"]["ai_assistant_enabled"] is False
+
+    # Audit log is read-only and recorded events
+    audit = client.get("/config/v1/admin/audit", headers=headers)
+    assert audit.status_code == 200
+    assert len(audit.json()["events"]) >= 2
+    assert client.delete("/config/v1/admin/audit", headers=headers).status_code == 405
+
+
+def test_firestore_outage_serves_stale_cache_when_warm_and_503_when_cold(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    client = TestClient(api.app)
+
+    # Warm cache
+    assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
+
+    class _FailingRepo(InMemoryConfigRepository):
+        def get_published(self):
+            raise RuntimeError("Firestore unavailable")
+
+    # Swap repo without clearing cache via internal override + force TTL expiry
+    with config_service._state_lock:
+        config_service._repo_override = _FailingRepo()
+        config_service._published_cache["fetched_at"] -= 3600.0
+
+    stale_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+    assert stale_resp.status_code == 200
+    assert stale_resp.headers.get("X-Laterbox-Config-Cache") == "stale"
+
+    # Cold failure returns 503
+    config_service.reset_config_cache()
+    cold_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+    assert cold_resp.status_code == 503

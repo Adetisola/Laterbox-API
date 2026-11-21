@@ -1,0 +1,299 @@
+"""Cached, single-flight configuration service with ETag support and graceful Firestore fallback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from fastapi import HTTPException
+
+from config.models import (
+    ALLOWLISTED_DESTINATIONS,
+    ALLOWLISTED_FEATURE_SPECS,
+    ALLOWLISTED_RAIL_IDS,
+    ALLOWLISTED_UI_COMPONENT_TYPES,
+    AdminPrincipal,
+    AuditEventRecord,
+    CONFIG_SCHEMA_VERSION,
+    DraftConfigRecord,
+    PublishedConfigRecord,
+    RevisionRecord,
+)
+from config.repository import ConfigRepositoryProtocol, FirestoreConfigRepository
+from config.validation import compute_config_diff, filter_config_for_client, validate_config_payload
+
+logger = logging.getLogger("laterbox_config_service")
+
+
+class _Flight:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+
+
+class _SingleFlight:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flights: Dict[str, _Flight] = {}
+
+    def do(self, key: str, fn):
+        with self._lock:
+            existing = self._flights.get(key)
+            if existing is None:
+                flight = _Flight()
+                self._flights[key] = flight
+                is_leader = True
+            else:
+                flight = existing
+                is_leader = False
+
+        if not is_leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.result
+
+        try:
+            flight.result = fn()
+            return flight.result
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._lock:
+                if self._flights.get(key) is flight:
+                    del self._flights[key]
+            flight.event.set()
+
+
+_state_lock = threading.RLock()
+_single_flight = _SingleFlight()
+_repo_override: Optional[ConfigRepositoryProtocol] = None
+_default_firestore_repo: Optional[FirestoreConfigRepository] = None
+_published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
+
+
+def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
+    global _repo_override, _published_cache
+    with _state_lock:
+        _repo_override = repo
+        _published_cache = None
+
+
+def reset_config_cache() -> None:
+    global _published_cache
+    with _state_lock:
+        _published_cache = None
+
+
+def get_config_repository() -> ConfigRepositoryProtocol:
+    global _default_firestore_repo
+    with _state_lock:
+        if _repo_override is not None:
+            return _repo_override
+        if _default_firestore_repo is None:
+            _default_firestore_repo = FirestoreConfigRepository()
+        return _default_firestore_repo
+
+
+def _float_env(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, float(raw)))
+    except ValueError:
+        return default
+
+
+def get_published_cached(*, force_refresh: bool = False) -> Tuple[PublishedConfigRecord, str]:
+    cache_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 5.0, 3600.0)
+    stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
+    now = time.monotonic()
+
+    with _state_lock:
+        cached = _published_cache
+        if not force_refresh and cached and (now - cached["fetched_at"]) < cache_ttl:
+            return cached["record"], "hit"
+
+    def _load() -> Tuple[PublishedConfigRecord, str]:
+        global _published_cache
+        inner_now = time.monotonic()
+        with _state_lock:
+            inner_cached = _published_cache
+            if not force_refresh and inner_cached and (inner_now - inner_cached["fetched_at"]) < cache_ttl:
+                return inner_cached["record"], "hit"
+
+        repo = get_config_repository()
+        try:
+            record = repo.get_published()
+        except HTTPException:
+            if inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
+                logger.warning("Serving stale cached remote config after repository HTTP error")
+                return inner_cached["record"], "stale"
+            raise
+        except Exception as exc:
+            if inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
+                logger.warning("Serving stale cached remote config after upstream failure: %s", type(exc).__name__)
+                return inner_cached["record"], "stale"
+            logger.error("Failed loading published configuration from Firestore: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="Configuration store is temporarily unavailable.",
+            ) from exc
+
+        with _state_lock:
+            _published_cache = {
+                "record": record,
+                "fetched_at": time.monotonic(),
+            }
+        return record, "miss"
+
+    return _single_flight.do("published_config", _load)
+
+
+def build_client_published_payload(
+    *,
+    client_version_code: Optional[int] = None,
+    client_capabilities: Optional[Set[str]] = None,
+    force_refresh: bool = False,
+) -> Tuple[Dict[str, Any], str, str]:
+    record, cache_status = get_published_cached(force_refresh=force_refresh)
+    filtered_cfg = filter_config_for_client(
+        record.config,
+        client_version_code=client_version_code,
+        client_capabilities=client_capabilities,
+    )
+    response_body: Dict[str, Any] = {
+        "schemaVersion": record.schemaVersion,
+        "revision": record.revision,
+        "publishedAt": record.publishedAt,
+        "expiresAt": filtered_cfg.get("expiresAt"),
+        "general": filtered_cfg["general"],
+        "versionPolicy": filtered_cfg["versionPolicy"],
+        "maintenance": filtered_cfg["maintenance"],
+        "announcements": filtered_cfg["announcements"],
+        "features": filtered_cfg["features"],
+        "ui": filtered_cfg["ui"],
+    }
+    canonical = json.dumps(response_body, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    etag = f'"rev-{record.revision}-{digest}"'
+    return response_body, etag, cache_status
+
+
+def validate_draft_payload(raw_config: Dict[str, Any]) -> Dict[str, Any]:
+    validated, errors = validate_config_payload(raw_config)
+    if errors or validated is None:
+        return {
+            "valid": False,
+            "errors": errors,
+            "diff": [],
+        }
+    published = get_config_repository().get_published()
+    diff = compute_config_diff(published.config, validated)
+    return {
+        "valid": True,
+        "errors": [],
+        "diff": diff,
+        "normalizedConfig": validated.model_dump(mode="json"),
+    }
+
+
+def save_draft(raw_config: Dict[str, Any], actor: AdminPrincipal) -> DraftConfigRecord:
+    validated, errors = validate_config_payload(raw_config)
+    if errors or validated is None:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_configuration", "errors": errors},
+        )
+    return get_config_repository().save_draft(validated, actor)
+
+
+def publish_draft(
+    *,
+    expected_base_revision: int,
+    summary: str,
+    actor: AdminPrincipal,
+) -> PublishedConfigRecord:
+    published = get_config_repository().publish_draft(
+        expected_base_revision=expected_base_revision,
+        summary=summary,
+        actor=actor,
+    )
+    reset_config_cache()
+    return published
+
+
+def rollback_revision(
+    *,
+    target_revision: int,
+    expected_current_revision: int,
+    summary: str,
+    actor: AdminPrincipal,
+) -> PublishedConfigRecord:
+    published = get_config_repository().rollback_to_revision(
+        target_revision=target_revision,
+        expected_current_revision=expected_current_revision,
+        summary=summary,
+        actor=actor,
+    )
+    reset_config_cache()
+    return published
+
+
+def get_admin_overview() -> Dict[str, Any]:
+    repo = get_config_repository()
+    published = repo.get_published()
+    draft = repo.get_draft()
+    audit_events = repo.list_audit_events(limit=10)
+    diff_pending = compute_config_diff(published.config, draft.config)
+    enabled_features = sum(1 for v in published.config.features.values() if v)
+    return {
+        "schemaVersion": CONFIG_SCHEMA_VERSION,
+        "publishedRevision": published.revision,
+        "publishedAt": published.publishedAt,
+        "publishedByEmail": published.publishedByEmail,
+        "publishedSummary": published.summary,
+        "draftBaseRevision": draft.baseRevision,
+        "draftUpdatedAt": draft.updatedAt,
+        "draftUpdatedByEmail": draft.updatedByEmail,
+        "hasUnpublishedChanges": len(diff_pending) > 0,
+        "pendingDiff": diff_pending,
+        "maintenance": published.config.maintenance.model_dump(mode="json"),
+        "versionPolicy": published.config.versionPolicy.model_dump(mode="json"),
+        "enabledFeatureCount": enabled_features,
+        "totalFeatureCount": len(ALLOWLISTED_FEATURE_SPECS),
+        "recentAudit": [ev.model_dump(mode="json") for ev in audit_events],
+    }
+
+
+def get_capabilities_catalog() -> Dict[str, Any]:
+    return {
+        "schemaVersion": CONFIG_SCHEMA_VERSION,
+        "features": [spec.model_dump(mode="json") for spec in ALLOWLISTED_FEATURE_SPECS.values()],
+        "uiComponentTypes": list(ALLOWLISTED_UI_COMPONENT_TYPES),
+        "railIds": list(ALLOWLISTED_RAIL_IDS),
+        "destinations": list(ALLOWLISTED_DESTINATIONS),
+    }
+
+
+def list_revisions(limit: int = 30) -> List[RevisionRecord]:
+    return get_config_repository().list_revisions(limit=limit)
+
+
+def get_revision(revision: int) -> RevisionRecord:
+    rec = get_config_repository().get_revision(revision)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Revision {revision} not found.")
+    return rec
+
+
+def list_audit_events(limit: int = 50) -> List[AuditEventRecord]:
+    return get_config_repository().list_audit_events(limit=limit)
