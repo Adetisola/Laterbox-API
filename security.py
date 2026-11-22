@@ -174,8 +174,137 @@ def _extract_presented_token(request: Request) -> Optional[str]:
     return None
 
 
+_VERSION_POLICY_EXEMPT_EXACT = {
+    "/config/v1/published",
+    "/config/v1/capabilities",
+    "/ai/v1/capabilities/manifest",
+}
+_VERSION_POLICY_EXEMPT_PREFIXES = (
+    "/config/v1/assets/",
+    "/config/v1/admin/",
+    "/updates/",
+    "/analytics/v1/",
+)
+
+
+def _is_version_policy_exempt_path(path: str) -> bool:
+    if path in _VERSION_POLICY_EXEMPT_EXACT:
+        return True
+    return any(path.startswith(prefix) for prefix in _VERSION_POLICY_EXEMPT_PREFIXES)
+
+
+def _parse_client_version_code(request: Request) -> tuple[Optional[int], str]:
+    raw_vcode = (request.headers.get("x-laterbox-version-code") or "").strip()
+    if not raw_vcode:
+        return None, "missing_version"
+    if not raw_vcode.isdigit():
+        return None, "malformed_version"
+    parsed = int(raw_vcode)
+    if parsed <= 0 or parsed > 1_000_000:
+        return None, "malformed_version"
+    return parsed, "present"
+
+
+def enforce_minimum_app_version(request: Request) -> None:
+    """
+    Enforces or monitors the administrator-published minimum supported Android version
+    across covered Android application endpoints, returning HTTP 426 Upgrade Required
+    when active enforcement is enabled and the client is unsupported/missing/malformed.
+    """
+    if request.method == "OPTIONS":
+        return
+    path = request.url.path
+    if _is_version_policy_exempt_path(path):
+        return
+
+    from config import service as config_service
+
+    policy = config_service.get_enforcement_version_policy_if_configured()
+    if policy is None or policy.minimumSupportedVersionCode <= 0:
+        return
+
+    mode = "enforce" if policy.enforcementEnabled else policy.enforcementMode
+    if mode not in ("monitor", "enforce"):
+        return
+
+    parsed_vcode, parse_state = _parse_client_version_code(request)
+    if parse_state != "present":
+        outcome = parse_state
+    elif parsed_vcode is not None and parsed_vcode < policy.minimumSupportedVersionCode:
+        outcome = "below_minimum"
+    else:
+        outcome = "supported"
+
+    if mode == "monitor":
+        try:
+            from analytics.repository import get_analytics_repository
+
+            get_analytics_repository().record_version_enforcement_check(outcome)
+        except Exception:
+            pass
+        return
+
+    # mode == "enforce"
+    if outcome == "supported":
+        return
+
+    try:
+        from analytics.repository import get_analytics_repository
+
+        repo = get_analytics_repository()
+        repo.record_version_enforcement_check(outcome)
+        repo.record_version_enforcement_check("blocked")
+    except Exception:
+        pass
+
+    try:
+        import updates
+
+        hint = updates.get_latest_release_hint_from_cache()
+    except Exception:
+        hint = {}
+
+    min_tag = (policy.minimumSupportedTag or "").strip()
+    min_version = min_tag.lstrip("vV") if min_tag else ""
+    rec_tag = (policy.recommendedTag or "").strip()
+    latest_tag = str(hint.get("latestStableTag") or rec_tag or "").strip()
+    latest_version = str(
+        hint.get("latestStableVersion") or (latest_tag.lstrip("vV") if latest_tag else "")
+    ).strip()
+    update_url = (
+        str(hint["updateUrl"])
+        if hint.get("latestStableTag") and hint.get("updateUrl")
+        else (f"https://laterbox-website.vercel.app/releases/{latest_tag}" if latest_tag else "https://laterbox-website.vercel.app")
+    )
+    custom_msg = (policy.updateMessage or "").strip()
+    min_label = min_tag or f"build {policy.minimumSupportedVersionCode}"
+    target_label = latest_tag or min_label
+    default_msg = (
+        f"This version of Laterbox is no longer supported (minimum required: {min_label}). "
+        f"Please update to {target_label} or newer to continue using online services."
+    )
+
+    raise HTTPException(
+        status_code=426,
+        detail={
+            "code": "UNSUPPORTED_APP_VERSION",
+            "error": "UNSUPPORTED_APP_VERSION",
+            "message": custom_msg or default_msg,
+            "reason": outcome,
+            "minimumSupportedVersionCode": policy.minimumSupportedVersionCode,
+            "minimumSupportedTag": min_tag,
+            "minimumSupportedVersion": min_version,
+            "latestStableTag": latest_tag,
+            "latestStableVersion": latest_version,
+            "updateUrl": update_url,
+            "enforcementMode": "enforce",
+        },
+        headers={"X-Laterbox-Min-Version-Code": str(policy.minimumSupportedVersionCode)},
+    )
+
+
 def require_api_auth(request: Request, response: Response) -> None:
-    """Enforces Firebase App Check and/or legacy MOVIEBOX_API_KEY dual-accept."""
+    """Enforces Firebase App Check and/or legacy MOVIEBOX_API_KEY dual-accept, then checks app version policy."""
     configured_key = get_api_key()
     project_number = get_firebase_project_number()
     require_auth = is_truthy_env("MOVIEBOX_REQUIRE_AUTH", default=False)
@@ -197,6 +326,7 @@ def require_api_auth(request: Request, response: Response) -> None:
 
     # Open dev mode only when neither auth nor key/project verifier is configured/required
     if not require_auth and not require_appcheck and not configured_key and not project_number:
+        enforce_minimum_app_version(request)
         return
 
     app_check_token = request.headers.get("x-firebase-appcheck", "").strip()
@@ -215,6 +345,7 @@ def require_api_auth(request: Request, response: Response) -> None:
                 )
                 request.state.auth_method = "appcheck"
                 request.state.legacy_auth_deprecated = False
+                enforce_minimum_app_version(request)
                 return
             except Exception as exc:
                 app_check_error = str(exc)
@@ -230,6 +361,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.auth_method = "legacy_api_key"
         request.state.legacy_auth_deprecated = True
         response.headers["Deprecation"] = "true"
+        enforce_minimum_app_version(request)
         return
 
     if app_check_error:

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CONFIG_SCHEMA_VERSION = 1
 
 MaintenanceMode = Literal["none", "partial", "full"]
+VersionEnforcementMode = Literal["disabled", "monitor", "enforce"]
 AnnouncementSeverity = Literal["info", "warning", "critical"]
 UiComponentType = Literal[
     "announcement_banner",
@@ -176,8 +177,17 @@ class VersionPolicy(BaseModel):
     minimumSupportedVersionCode: int = Field(default=0, ge=0, le=1000000)
     recommendedVersionCode: int = Field(default=0, ge=0, le=1000000)
     enforcementEnabled: bool = False
+    enforcementMode: VersionEnforcementMode = "disabled"
+    minimumSupportedTag: str = Field(default="", max_length=32)
     recommendedTag: str = Field(default="", max_length=32)
     updateMessage: str = Field(default="", max_length=500)
+
+
+class AnalyticsControlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collectionEnabled: bool = True
+    pausedReason: str = Field(default="", max_length=240)
 
 
 class MaintenanceConfig(BaseModel):
@@ -271,6 +281,7 @@ class ConfigPayload(BaseModel):
     general: GeneralPolicy = Field(default_factory=GeneralPolicy)
     versionPolicy: VersionPolicy = Field(default_factory=VersionPolicy)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    analytics: AnalyticsControlConfig = Field(default_factory=AnalyticsControlConfig)
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
     features: Dict[str, bool] = Field(default_factory=dict)
     ui: UiConfiguration = Field(default_factory=UiConfiguration)
@@ -355,6 +366,7 @@ def default_config_payload() -> ConfigPayload:
         general=GeneralPolicy(),
         versionPolicy=VersionPolicy(),
         maintenance=MaintenanceConfig(),
+        analytics=AnalyticsControlConfig(),
         announcements=[],
         features=default_features_map(),
         ui=default_ui_configuration(),

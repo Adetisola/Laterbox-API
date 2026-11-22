@@ -96,8 +96,17 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                 }
             )
 
-    # Validate version policy semantics
+    # Validate & synchronize version policy semantics
     vp = parsed.versionPolicy
+    raw_vp = raw_payload.get("versionPolicy") if isinstance(raw_payload.get("versionPolicy"), dict) else {}
+    if "enforcementMode" not in raw_vp:
+        vp.enforcementMode = "enforce" if vp.enforcementEnabled else "disabled"
+    else:
+        if vp.enforcementMode == "enforce":
+            vp.enforcementEnabled = True
+        else:
+            vp.enforcementEnabled = False
+
     if (
         vp.minimumSupportedVersionCode > 0
         and vp.recommendedVersionCode > 0
@@ -109,15 +118,23 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                 "message": "minimumSupportedVersionCode cannot exceed recommendedVersionCode.",
             }
         )
-    if vp.enforcementEnabled and vp.minimumSupportedVersionCode <= 0:
+    if (vp.enforcementEnabled or vp.enforcementMode in ("monitor", "enforce")) and vp.minimumSupportedVersionCode <= 0:
         errors.append(
             {
                 "field": "versionPolicy.minimumSupportedVersionCode",
-                "message": "minimumSupportedVersionCode must be > 0 when enforcementEnabled is true.",
+                "message": "minimumSupportedVersionCode must be > 0 when version enforcement or monitoring is enabled.",
             }
         )
-    if _contains_unsafe_markup(vp.updateMessage):
+    if (
+        _contains_unsafe_markup(vp.updateMessage)
+        or _contains_unsafe_markup(vp.minimumSupportedTag)
+        or _contains_unsafe_markup(vp.recommendedTag)
+    ):
         errors.append({"field": "versionPolicy.updateMessage", "message": "HTML/script markup is not permitted."})
+
+    # Validate analytics control settings
+    if _contains_unsafe_markup(parsed.analytics.pausedReason):
+        errors.append({"field": "analytics.pausedReason", "message": "HTML/script markup is not permitted."})
 
     # Validate maintenance semantics
     maint = parsed.maintenance
@@ -311,7 +328,11 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
             "versionPolicy: "
             f"min={previous.versionPolicy.minimumSupportedVersionCode}->{candidate.versionPolicy.minimumSupportedVersionCode}, "
             f"rec={previous.versionPolicy.recommendedVersionCode}->{candidate.versionPolicy.recommendedVersionCode}, "
-            f"enforce={previous.versionPolicy.enforcementEnabled}->{candidate.versionPolicy.enforcementEnabled}"
+            f"mode={previous.versionPolicy.enforcementMode}->{candidate.versionPolicy.enforcementMode}"
+        )
+    if previous.analytics != candidate.analytics:
+        changes.append(
+            f"analytics.collectionEnabled: {previous.analytics.collectionEnabled}->{candidate.analytics.collectionEnabled}"
         )
     if previous.maintenance != candidate.maintenance:
         if (

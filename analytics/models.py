@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ALLOWED_EVENT_TYPES = {
     "app_session_started",
@@ -14,6 +14,17 @@ ALLOWED_EVENT_TYPES = {
     "screen_viewed",
     "feature_used",
     "application_version_seen",
+    "app_error_observed",
+    "performance_metric",
+}
+
+HEARTBEAT_ONLY_EVENT_TYPES = {"app_session_heartbeat"}
+ACTIVITY_EVENT_TYPES = {
+    "app_session_started",
+    "screen_viewed",
+    "feature_used",
+    "app_error_observed",
+    "performance_metric",
 }
 
 ALLOWED_SCREEN_IDS = {
@@ -42,6 +53,23 @@ ALLOWED_FEATURE_IDS = {
     "mini_player": "Mini-Player",
 }
 
+ALLOWED_ERROR_CATEGORIES = {
+    "network_timeout": "Network Timeout",
+    "api_http_error": "Backend Request Error",
+    "playback_error": "Video/Audio Playback Error",
+    "metadata_fetch_error": "Metadata Load Error",
+    "download_error": "Download Failure",
+    "database_error": "Local Storage Error",
+    "unsupported_version_blocked": "Version Blocked (426)",
+}
+
+ALLOWED_PERFORMANCE_METRICS = {
+    "app_startup_ms": "App Startup Time",
+    "config_refresh_ms": "Remote Config Refresh",
+    "player_first_frame_ms": "Player Load Latency",
+    "catalogue_load_ms": "Movies Catalogue Load",
+}
+
 _UUID_OR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 
@@ -61,6 +89,9 @@ class AnalyticsEventInput(BaseModel):
     manifestRevision: str = Field(default="", max_length=48)
     screenId: Optional[str] = Field(default=None, max_length=48)
     featureId: Optional[str] = Field(default=None, max_length=48)
+    errorCategory: Optional[str] = Field(default=None, max_length=48)
+    metricName: Optional[str] = Field(default=None, max_length=48)
+    durationMs: Optional[int] = Field(default=None, ge=0, le=300000)
     timestampMs: int = Field(ge=1_600_000_000_000, le=4_102_444_800_000)
     isOfflineReplay: bool = False
 
@@ -69,7 +100,7 @@ class AnalyticsEventInput(BaseModel):
     def _validate_id_token(cls, v: str) -> str:
         clean = v.strip()
         if not _UUID_OR_TOKEN_RE.match(clean):
-            raise ValueError("Invalid anonymous identifier format.")
+            raise ValueError("Invalid pseudonymous identifier format.")
         return clean
 
     @field_validator("versionName")
@@ -107,6 +138,38 @@ class AnalyticsEventInput(BaseModel):
         if clean not in ALLOWED_FEATURE_IDS:
             raise ValueError(f"Unsupported featureId: {clean}")
         return clean
+
+    @field_validator("errorCategory")
+    @classmethod
+    def _validate_error_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        if clean not in ALLOWED_ERROR_CATEGORIES:
+            raise ValueError(f"Unsupported errorCategory: {clean}")
+        return clean
+
+    @field_validator("metricName")
+    @classmethod
+    def _validate_metric_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        if clean not in ALLOWED_PERFORMANCE_METRICS:
+            raise ValueError(f"Unsupported metricName: {clean}")
+        return clean
+
+    @model_validator(mode="after")
+    def _validate_event_requirements(self) -> "AnalyticsEventInput":
+        if self.eventType == "screen_viewed" and not self.screenId:
+            raise ValueError("screenId is required when eventType is screen_viewed.")
+        if self.eventType == "feature_used" and not self.featureId:
+            raise ValueError("featureId is required when eventType is feature_used.")
+        if self.eventType == "app_error_observed" and not self.errorCategory:
+            raise ValueError("errorCategory is required when eventType is app_error_observed.")
+        if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
+            raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
+        return self
 
 
 class AnalyticsIngestRequest(BaseModel):

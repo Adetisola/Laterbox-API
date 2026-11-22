@@ -8,6 +8,7 @@ import security
 from analytics.models import AnalyticsIngestRequest, AnalyticsRange
 from analytics.repository import get_analytics_repository
 from config import auth as config_auth
+from config import service as config_service
 from config.models import AdminPrincipal
 
 ingest_router = APIRouter(prefix="/analytics/v1", tags=["analytics"])
@@ -16,6 +17,15 @@ admin_router = APIRouter(prefix="/config/v1/admin/analytics", tags=["analytics-a
 
 @ingest_router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
 def post_analytics_ingest(body: AnalyticsIngestRequest):
+    ctl = config_service.get_analytics_control_if_configured()
+    if not ctl.collectionEnabled:
+        return {
+            "acceptedCount": 0,
+            "skippedDuplicates": 0,
+            "liveUpdated": 0,
+            "paused": True,
+            "collectionEnabled": False,
+        }
     repo = get_analytics_repository()
     return repo.ingest_events(body.events)
 
@@ -25,5 +35,9 @@ def get_admin_analytics_overview(
     range: AnalyticsRange = Query(default="4d"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
+    ctl = config_service.get_analytics_control_if_configured()
     repo = get_analytics_repository()
-    return repo.get_overview(range_key=range)
+    overview = repo.get_overview(range_key=range)
+    overview["collectionEnabled"] = bool(ctl.collectionEnabled)
+    overview["pausedReason"] = ctl.pausedReason
+    return overview

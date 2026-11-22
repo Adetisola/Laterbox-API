@@ -18,6 +18,7 @@ from config.models import (
     ALLOWLISTED_RAIL_IDS,
     ALLOWLISTED_UI_COMPONENT_TYPES,
     AdminPrincipal,
+    AnalyticsControlConfig,
     AuditEventRecord,
     CONFIG_SCHEMA_VERSION,
     DraftConfigRecord,
@@ -25,6 +26,7 @@ from config.models import (
     MaintenanceConfig,
     PublishedConfigRecord,
     RevisionRecord,
+    VersionPolicy,
 )
 from config.repository import ConfigRepositoryProtocol, FirestoreConfigRepository
 from config.validation import compute_config_diff, filter_config_for_client, validate_config_payload
@@ -114,14 +116,19 @@ def _float_env(name: str, default: float, min_val: float, max_val: float) -> flo
         return default
 
 
-def get_published_cached(*, force_refresh: bool = False) -> Tuple[PublishedConfigRecord, str]:
-    cache_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 5.0, 3600.0)
+def get_published_cached(
+    *,
+    force_refresh: bool = False,
+    ttl_override_sec: Optional[float] = None,
+) -> Tuple[PublishedConfigRecord, str]:
+    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 5.0, 3600.0)
+    cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, min(default_ttl, ttl_override_sec))
     stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
     now = time.monotonic()
 
     with _state_lock:
         cached = _published_cache
-        if not force_refresh and cached and (now - cached["fetched_at"]) < cache_ttl:
+        if not force_refresh and cached and cache_ttl > 0.0 and (now - cached["fetched_at"]) < cache_ttl:
             return cached["record"], "hit"
 
     def _load() -> Tuple[PublishedConfigRecord, str]:
@@ -129,7 +136,7 @@ def get_published_cached(*, force_refresh: bool = False) -> Tuple[PublishedConfi
         inner_now = time.monotonic()
         with _state_lock:
             inner_cached = _published_cache
-            if not force_refresh and inner_cached and (inner_now - inner_cached["fetched_at"]) < cache_ttl:
+            if not force_refresh and inner_cached and cache_ttl > 0.0 and (inner_now - inner_cached["fetched_at"]) < cache_ttl:
                 return inner_cached["record"], "hit"
 
         repo = get_config_repository()
@@ -160,6 +167,23 @@ def get_published_cached(*, force_refresh: bool = False) -> Tuple[PublishedConfi
     return _single_flight.do("published_config", _load)
 
 
+def _is_repo_configured_fast() -> bool:
+    with _state_lock:
+        return (
+            _repo_override is not None
+            or _published_cache is not None
+            or _default_firestore_repo is not None
+            or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
+            or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
+        )
+
+
+def get_published_policy_cached() -> PublishedConfigRecord:
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 5.0, 0.0, 60.0)
+    record, _ = get_published_cached(ttl_override_sec=policy_ttl)
+    return record
+
+
 def build_client_published_payload(
     *,
     client_version_code: Optional[int] = None,
@@ -180,6 +204,7 @@ def build_client_published_payload(
         "general": filtered_cfg["general"],
         "versionPolicy": filtered_cfg["versionPolicy"],
         "maintenance": filtered_cfg["maintenance"],
+        "analytics": filtered_cfg.get("analytics", {"collectionEnabled": True}),
         "announcements": filtered_cfg["announcements"],
         "features": filtered_cfg["features"],
         "ui": filtered_cfg["ui"],
@@ -280,6 +305,7 @@ def get_admin_overview() -> Dict[str, Any]:
         "pendingDiff": diff_pending,
         "maintenance": published.config.maintenance.model_dump(mode="json"),
         "versionPolicy": published.config.versionPolicy.model_dump(mode="json"),
+        "analytics": published.config.analytics.model_dump(mode="json"),
         "enabledFeatureCount": enabled_features,
         "totalFeatureCount": len(ALLOWLISTED_FEATURE_SPECS),
         "recentAudit": [ev.model_dump(mode="json") for ev in audit_events],
@@ -288,23 +314,43 @@ def get_admin_overview() -> Dict[str, Any]:
 
 def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
     """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
-    with _state_lock:
-        repo_configured = (
-            _repo_override is not None
-            or _published_cache is not None
-            or _default_firestore_repo is not None
-            or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
-            or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
-        )
-    if not repo_configured:
+    if not _is_repo_configured_fast():
         return None
     try:
-        record, _ = get_published_cached()
+        record = get_published_policy_cached()
     except Exception:
         return None
     maint = record.config.maintenance
     if maint.enabled and maint.mode in ("partial", "full"):
         return maint
+    return None
+
+
+def get_analytics_control_if_configured() -> AnalyticsControlConfig:
+    """Return authoritative AnalyticsControlConfig (defaulting enabled=True if store is unconfigured/unavailable)."""
+    if not _is_repo_configured_fast():
+        return AnalyticsControlConfig(collectionEnabled=True)
+    try:
+        record = get_published_policy_cached()
+    except Exception:
+        return AnalyticsControlConfig(collectionEnabled=True)
+    return record.config.analytics
+
+
+def get_enforcement_version_policy_if_configured() -> Optional[VersionPolicy]:
+    """Return active monitor/enforce VersionPolicy if configured and minimumSupportedVersionCode > 0."""
+    if not _is_repo_configured_fast():
+        return None
+    try:
+        record = get_published_policy_cached()
+    except Exception:
+        return None
+    vp = record.config.versionPolicy
+    if vp.minimumSupportedVersionCode <= 0:
+        return None
+    effective_mode = "enforce" if vp.enforcementEnabled else vp.enforcementMode
+    if effective_mode in ("monitor", "enforce"):
+        return vp
     return None
 
 

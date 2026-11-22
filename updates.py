@@ -632,6 +632,7 @@ def _fetch_delta_manifest_for_asset(
     *,
     asset_updated_at: Optional[str] = None,
     force_refresh: bool = False,
+    require_target_version: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     now = time.monotonic()
     manifest_ttl = _float_env("LATERBOX_MANIFEST_CACHE_TTL_SEC", _DEFAULT_MANIFEST_CACHE_TTL_SEC, 60.0, 604800.0)
@@ -655,20 +656,24 @@ def _fetch_delta_manifest_for_asset(
                     headers={"User-Agent": "Laterbox-Update-Service", "Accept": "application/json"},
                 )
         except httpx.TimeoutException:
-            return None, "Timed out downloading delta-manifest.json"
+            return None, "Timed out downloading manifest JSON"
         except httpx.HTTPError as exc:
-            return None, f"Failed downloading delta-manifest.json ({type(exc).__name__})"
+            return None, f"Failed downloading manifest JSON ({type(exc).__name__})"
 
         if cdn_resp.status_code not in (200, 206):
-            return None, f"delta-manifest.json download returned HTTP {cdn_resp.status_code}"
+            return None, f"Manifest JSON download returned HTTP {cdn_resp.status_code}"
 
         try:
             parsed = cdn_resp.json()
         except Exception:
-            return None, "delta-manifest.json is malformed JSON"
+            return None, "Manifest JSON is malformed JSON"
 
-        if not isinstance(parsed, dict) or not parsed.get("targetVersion"):
+        if not isinstance(parsed, dict):
+            return None, "Manifest JSON is not an object"
+        if require_target_version and not parsed.get("targetVersion"):
             return None, "delta-manifest.json is missing required fields"
+        if not require_target_version and not (parsed.get("versionCode") or parsed.get("targetVersionCode")):
+            return None, "release-manifest.json is missing versionCode"
 
         with _state_lock:
             _manifest_cache[asset_id] = {
@@ -1163,6 +1168,23 @@ def _resolve_release_version_code(
         return _VERIFIED_HISTORICAL_VERSION_CODES[tag_name]
 
     assets = [a for a in (rel.get("assets") or []) if isinstance(a, dict)]
+    release_manifest_asset = next(
+        (a for a in assets if str(a.get("name") or "").lower() == "release-manifest.json"),
+        None,
+    )
+    if release_manifest_asset and isinstance(release_manifest_asset.get("id"), int):
+        rm, _ = _fetch_delta_manifest_for_asset(
+            repo,
+            int(release_manifest_asset["id"]),
+            asset_updated_at=release_manifest_asset.get("updated_at"),
+            force_refresh=force_refresh,
+            require_target_version=False,
+        )
+        if rm:
+            raw_code = rm.get("versionCode") or rm.get("targetVersionCode")
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool) and raw_code > 0:
+                return int(raw_code)
+
     manifest_asset = next(
         (a for a in assets if str(a.get("name") or "").lower() == "delta-manifest.json"),
         None,
@@ -1185,6 +1207,42 @@ def _resolve_release_version_code(
     if preferred_apk:
         return _probe_apk_version_code(repo, int(preferred_apk["id"]))
     return None
+
+
+def get_latest_release_hint_from_cache() -> Dict[str, Any]:
+    """Non-blocking helper for 426 Upgrade Required payloads reading only warm memory caches."""
+    repo = _get_repo_slug()
+    with _state_lock:
+        cat = _catalogue_cache.get(repo)
+        if cat:
+            latest = (cat.get("payload") or {}).get("latest")
+            if isinstance(latest, dict) and latest.get("tagName"):
+                tag = str(latest["tagName"])
+                return {
+                    "latestStableTag": tag,
+                    "latestStableVersion": str(latest.get("version") or _clean_version(tag)),
+                    "latestVersionCode": int(latest.get("versionCode") or 0),
+                    "updateUrl": f"https://laterbox-website.vercel.app/releases/{tag}",
+                }
+        rel_entry = _release_cache.get(repo)
+        if rel_entry:
+            rel_payload = rel_entry.get("payload") or {}
+            tag = str(rel_payload.get("tag_name") or "").strip()
+            if tag:
+                dm = rel_payload.get("delta_manifest") or {}
+                vcode = dm.get("targetVersionCode") if isinstance(dm, dict) else 0
+                return {
+                    "latestStableTag": tag,
+                    "latestStableVersion": str(rel_payload.get("version") or _clean_version(tag)),
+                    "latestVersionCode": int(vcode or 0),
+                    "updateUrl": f"https://laterbox-website.vercel.app/releases/{tag}",
+                }
+    return {
+        "latestStableTag": "",
+        "latestStableVersion": "",
+        "latestVersionCode": 0,
+        "updateUrl": "https://laterbox-website.vercel.app",
+    }
 
 
 def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
@@ -1256,7 +1314,9 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
             resolved = [entry for entry in pool.map(_build_entry, raw_releases) if entry is not None]
 
         for idx, item in enumerate(resolved):
-            item["isLatest"] = idx == 0
+            is_latest = idx == 0
+            item["isLatest"] = is_latest
+            item["releaseStatus"] = "latest" if is_latest else "archived"
 
         payload = {
             "repo": repo,

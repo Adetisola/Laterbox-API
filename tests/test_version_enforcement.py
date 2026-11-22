@@ -1,0 +1,278 @@
+"""Tests for server-side minimum supported Android version enforcement, monitor mode, allowlists, and release manifest."""
+
+from __future__ import annotations
+
+import json
+from fastapi.testclient import TestClient
+
+import api
+import updates
+from analytics.repository import InMemoryAnalyticsRepository, set_analytics_repository_for_testing
+from config import auth as config_auth
+from config import service as config_service
+from config.models import AdminPrincipal, default_config_payload
+from config.repository import InMemoryConfigRepository
+
+
+def _publish_version_policy(
+    *,
+    min_code: int,
+    min_tag: str = "",
+    rec_code: int = 0,
+    rec_tag: str = "",
+    mode: str = "disabled",
+    enforce_flag: bool = False,
+    update_message: str = "",
+    base_rev: int = 0,
+):
+    cfg = default_config_payload().model_dump(mode="json")
+    cfg["versionPolicy"] = {
+        "minimumSupportedVersionCode": min_code,
+        "recommendedVersionCode": rec_code,
+        "enforcementEnabled": enforce_flag,
+        "enforcementMode": mode,
+        "minimumSupportedTag": min_tag,
+        "recommendedTag": rec_tag,
+        "updateMessage": update_message,
+    }
+    return config_service.publish_draft(
+        raw_config=cfg,
+        expected_base_revision=base_rev,
+        summary=f"Set version policy mode={mode} min={min_code}",
+        actor=AdminPrincipal(uid="admin_1", email="admin@laterbox.app"),
+    )
+
+
+def test_version_enforcement_monitor_and_enforce_modes_across_routes(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_SHARE_METADATA_KEY", "web-share-secret")
+    monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "0")
+
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    analytics_repo = InMemoryAnalyticsRepository()
+    set_analytics_repository_for_testing(analytics_repo)
+    updates.reset_update_caches()
+    client = TestClient(api.app)
+
+    try:
+        # 1. Monitor mode observes supported, below_minimum, missing, malformed without blocking
+        pub_mon = _publish_version_policy(
+            min_code=195,
+            min_tag="v1.0.64",
+            rec_code=199,
+            rec_tag="v1.0.66",
+            mode="monitor",
+        )
+        assert pub_mon.config.versionPolicy.enforcementMode == "monitor"
+        assert pub_mon.config.versionPolicy.enforcementEnabled is False
+
+        # Trigger covered Android endpoint (/ai/v1/capabilities/evaluate avoids upstream scraping calls)
+        eval_body = {"clientVersionCode": 190, "clientVersionName": "1.0.61"}
+        r_old = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Client": "android", "X-Laterbox-Version-Code": "194"},
+            json=eval_body,
+        )
+        r_missing = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key"},
+            json=eval_body,
+        )
+        r_bad = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "v1.0.64"},
+            json=eval_body,
+        )
+        r_ok = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Client": "android", "X-Laterbox-Version-Code": "198"},
+            json=eval_body,
+        )
+        assert r_old.status_code == 200
+        assert r_missing.status_code == 200
+        assert r_bad.status_code == 200
+        assert r_ok.status_code == 200
+
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+        ov_mon = client.get("/config/v1/admin/analytics/overview").json()
+        assert ov_mon["enforcementMonitoring"]["belowMinimum"] == 1
+        assert ov_mon["enforcementMonitoring"]["missingVersion"] == 1
+        assert ov_mon["enforcementMonitoring"]["malformedVersion"] == 1
+        assert ov_mon["enforcementMonitoring"]["supported"] == 1
+        assert ov_mon["enforcementMonitoring"]["blocked"] == 0
+
+        # 2. Enforce mode returns HTTP 426 Upgrade Required on below_minimum, missing, and malformed
+        pub_enf = _publish_version_policy(
+            min_code=195,
+            min_tag="v1.0.64",
+            rec_code=199,
+            rec_tag="v1.0.66",
+            mode="enforce",
+            update_message="Update to continue using Laterbox.",
+            base_rev=pub_mon.revision,
+        )
+        assert pub_enf.config.versionPolicy.enforcementEnabled is True
+        assert pub_enf.config.versionPolicy.enforcementMode == "enforce"
+
+        for bad_headers in [
+            {"X-API-Key": "test-key", "X-Laterbox-Version-Code": "194"},
+            {"X-API-Key": "test-key"},
+            {"X-API-Key": "test-key", "X-Laterbox-Version-Code": "not-an-int"},
+            {"X-API-Key": "test-key", "X-Laterbox-Version-Code": "0"},
+        ]:
+            blk = client.get("/search?q=inception", headers=bad_headers)
+            assert blk.status_code == 426
+            assert blk.headers.get("X-Laterbox-Min-Version-Code") == "195"
+            detail = blk.json()["detail"]
+            assert detail["code"] == "UNSUPPORTED_APP_VERSION"
+            assert detail["minimumSupportedVersionCode"] == 195
+            assert detail["minimumSupportedTag"] == "v1.0.64"
+            assert detail["latestStableTag"] == "v1.0.66"
+            assert detail["updateUrl"].endswith("/releases/v1.0.66")
+
+        # Missing auth still fails with 401 before 426
+        unauth = client.get("/search?q=inception")
+        assert unauth.status_code == 401
+
+        # Supported version passes cleanly
+        ok_eval = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "195"},
+            json=eval_body,
+        )
+        assert ok_eval.status_code == 200
+
+        # 3. Allowlisted endpoints (health, config bootstrap, analytics, website share, admin) NEVER blocked even on 194
+        assert client.get("/health").status_code == 200
+        assert client.get("/ai/v1/health").status_code == 200
+        assert client.get(
+            "/config/v1/published?versionCode=194",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "194"},
+        ).status_code == 200
+        assert client.get(
+            "/config/v1/capabilities",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "194"},
+        ).status_code == 200
+        assert client.get(
+            "/ai/v1/capabilities/manifest",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "194"},
+        ).status_code == 200
+        assert client.get("/config/v1/admin/published").status_code == 200
+        # Website share endpoint does not carry Android version headers (503/404/200 from upstream is fine, NEVER 426)
+        class _StubEngine:
+            def get_details(self, clean_id: str):
+                return {"subject_type": 1, "title": "Test Title", "description": "Desc"}
+
+        monkeypatch.setattr(api, "_get_engine", lambda: _StubEngine())
+        share_resp = client.get(
+            "/share/v1/title/123",
+            headers={"X-Laterbox-Share-Key": "web-share-secret"},
+        )
+        assert share_resp.status_code == 200
+
+        # 4. Disabling enforcement immediately restores access without stale cache
+        _publish_version_policy(
+            min_code=0,
+            mode="disabled",
+            base_rev=pub_enf.revision,
+        )
+        restored = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Version-Code": "194"},
+            json=eval_body,
+        )
+        assert restored.status_code == 200
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+        updates.reset_update_caches()
+
+
+def test_version_policy_validation_rejects_min_above_recommended_and_missing_code():
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    try:
+        bad = default_config_payload().model_dump(mode="json")
+        bad["versionPolicy"] = {
+            "minimumSupportedVersionCode": 0,
+            "recommendedVersionCode": 199,
+            "enforcementEnabled": False,
+            "enforcementMode": "enforce",
+            "minimumSupportedTag": "",
+            "recommendedTag": "v1.0.66",
+            "updateMessage": "",
+        }
+        v_res = config_service.validate_draft_payload(bad)
+        assert v_res["valid"] is False
+        assert any(e["field"] == "versionPolicy.minimumSupportedVersionCode" for e in v_res["errors"])
+
+        bad["versionPolicy"]["minimumSupportedVersionCode"] = 200
+        v_res2 = config_service.validate_draft_payload(bad)
+        assert v_res2["valid"] is False
+        assert any("exceed recommendedVersionCode" in e["message"] for e in v_res2["errors"])
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+def test_release_catalogue_reads_release_manifest_version_code_first(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB", "1")
+    updates.reset_update_caches()
+
+    class _FakeGitHubClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            return self.request("GET", url, **kwargs)
+
+        def request(self, method, url, headers=None, **kwargs):
+            _ = (headers, kwargs)
+            req = httpx.Request(method, url)
+            if url.endswith("/releases?per_page=100"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "tag_name": "v1.0.67",
+                            "published_at": "2026-11-22T20:00:00Z",
+                            "html_url": "https://github.com/Adetisola/Laterbox/releases/tag/v1.0.67",
+                            "assets": [
+                                {"id": 9991, "name": "release-manifest.json", "updated_at": "2026-11-22T20:00:00Z"},
+                            ],
+                        }
+                    ],
+                    request=req,
+                )
+            if url.endswith("/releases/assets/9991"):
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://objects.githubusercontent.com/rm67"},
+                    request=req,
+                )
+            if url == "https://objects.githubusercontent.com/rm67":
+                return httpx.Response(
+                    200,
+                    json={"schemaVersion": 1, "version": "1.0.67", "versionCode": 205},
+                    request=req,
+                )
+            return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient())
+    try:
+        cat = updates.get_release_catalogue(force_refresh=True)
+        assert len(cat["releases"]) == 1
+        assert cat["releases"][0]["versionCode"] == 205
+        assert cat["releases"][0]["releaseStatus"] == "latest"
+        assert cat["releases"][0]["isLatest"] is True
+    finally:
+        updates.reset_update_caches()

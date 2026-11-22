@@ -60,7 +60,16 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=security.get_cors_origins(),
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Firebase-AppCheck"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-API-Key",
+        "X-Laterbox-Api-Key",
+        "X-Firebase-AppCheck",
+        "X-Laterbox-Client",
+        "X-Laterbox-Version-Code",
+        "X-Laterbox-Version-Name",
+    ],
 )
 
 _MAINTENANCE_EXEMPT_EXACT = {

@@ -325,3 +325,189 @@ def test_analytics_4d_window_upgrades_percentages_expiry_and_empty_periods(monke
         api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
         set_analytics_repository_for_testing(None)
 
+
+def test_analytics_heartbeat_isolation_45d_known_installs_24h_parity_and_pause_resume(monkeypatch):
+    from datetime import datetime, timezone
+    from config import service as config_service
+    from config.models import AdminPrincipal as CfgAdmin
+    from config.models import default_config_payload
+    from config.repository import InMemoryConfigRepository
+
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+
+    # Pick 01:30 UTC so "20h ago" is on the previous UTC day and still inside 24h window.
+    anchor_dt = datetime(2026, 11, 22, 1, 30, 0, tzinfo=timezone.utc)
+    now_ms = int(anchor_dt.timestamp() * 1000)
+
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+
+        # 1. Heartbeat-only install updates knownInstalls & liveActiveSessions, NEVER activeInstalls / totalEvents / DAU
+        hb_res = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_hb_only_1",
+                        "eventType": "app_session_heartbeat",
+                        "installId": "inst_hb_only1",
+                        "sessionId": "sess_hb_only1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "timestampMs": now_ms - 60_000,
+                    },
+                    # 36-day-old install: inside 45d knownInstalls, outside 30d MAU
+                    {
+                        "eventId": "ev_old_36d_1",
+                        "eventType": "app_session_started",
+                        "installId": "inst_old_36d1",
+                        "sessionId": "sess_old_36d1",
+                        "versionCode": 193,
+                        "versionName": "1.0.62",
+                        "timestampMs": now_ms - (36 * 86_400_000),
+                    },
+                    # Previous UTC day (10h ago = 15:30 UTC yesterday): must still be in 24h KPIs + DAU!
+                    {
+                        "eventId": "ev_yest_sess",
+                        "eventType": "app_session_started",
+                        "installId": "inst_active_1",
+                        "sessionId": "sess_active_1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "timestampMs": now_ms - (10 * 3_600_000),
+                    },
+                    {
+                        "eventId": "ev_yest_scrn",
+                        "eventType": "screen_viewed",
+                        "installId": "inst_active_1",
+                        "sessionId": "sess_active_1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "screenId": "player",
+                        "timestampMs": now_ms - (10 * 3_600_000) + 1_000,
+                    },
+                    {
+                        "eventId": "ev_today_err",
+                        "eventType": "app_error_observed",
+                        "installId": "inst_active_1",
+                        "sessionId": "sess_active_1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "errorCategory": "network_timeout",
+                        "timestampMs": now_ms - 30_000,
+                    },
+                    {
+                        "eventId": "ev_today_perf",
+                        "eventType": "performance_metric",
+                        "installId": "inst_active_1",
+                        "sessionId": "sess_active_1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "metricName": "player_first_frame_ms",
+                        "durationMs": 420,
+                        "timestampMs": now_ms - 20_000,
+                    },
+                ]
+            },
+        )
+        assert hb_res.status_code == 200
+        assert hb_res.json()["acceptedCount"] == 6
+
+        ov24 = client.get("/config/v1/admin/analytics/overview?range=24h").json()
+        assert ov24["collectionEnabled"] is True
+        assert ov24["kpis"]["liveActiveSessions"] == 1
+        assert ov24["kpis"]["knownInstalls"] == 3
+        assert ov24["kpis"]["activeInstalls"] == 1  # only inst_active_1 had qualifying activity in 24h!
+        assert ov24["kpis"]["dau"] == 1
+        assert ov24["kpis"]["mau"] == 1  # 36d install excluded from 30d MAU, heartbeat install excluded
+        assert ov24["kpis"]["totalSessions"] == 1  # previous UTC day session included in 24h KPIs!
+        assert ov24["kpis"]["totalScreenViews"] == 1
+        assert ov24["kpis"]["totalEvents"] == 4
+        assert ov24["kpis"]["totalRawSignals"] == 5  # includes heartbeat today, excludes 36d event
+        assert ov24["kpis"]["totalErrors"] == 1
+        assert ov24["topScreens"][0]["id"] == "player"
+        assert ov24["errorsByCategory"][0]["id"] == "network_timeout"
+        assert ov24["performanceMetrics"][0]["id"] == "player_first_frame_ms"
+        assert ov24["performanceMetrics"][0]["avgDurationMs"] == 420
+
+        # 2. Pause collection globally via config publish -> ingest stops writing without failing callers
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["analytics"]["collectionEnabled"] = False
+        cfg["analytics"]["pausedReason"] = "Emergency maintenance test"
+        pub = config_service.publish_draft(
+            raw_config=cfg,
+            expected_base_revision=0,
+            summary="Pause analytics",
+            actor=CfgAdmin(uid="admin_1", email="admin@laterbox.app"),
+        )
+        assert pub.config.analytics.collectionEnabled is False
+
+        paused_resp = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_paused_01",
+                        "eventType": "app_session_started",
+                        "installId": "inst_paused_1",
+                        "sessionId": "sess_paused_1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "timestampMs": now_ms - 5_000,
+                    }
+                ]
+            },
+        )
+        assert paused_resp.status_code == 200
+        assert paused_resp.json()["paused"] is True
+        assert paused_resp.json()["acceptedCount"] == 0
+        ov_paused = client.get("/config/v1/admin/analytics/overview?range=24h").json()
+        assert ov_paused["collectionEnabled"] is False
+        assert ov_paused["kpis"]["knownInstalls"] == 3
+
+        # 3. Resume collection -> ingest works immediately
+        cfg["analytics"]["collectionEnabled"] = True
+        cfg["analytics"]["pausedReason"] = ""
+        config_service.publish_draft(
+            raw_config=cfg,
+            expected_base_revision=pub.revision,
+            summary="Resume analytics",
+            actor=CfgAdmin(uid="admin_1", email="admin@laterbox.app"),
+        )
+        resumed_resp = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_resumed_1",
+                        "eventType": "app_session_started",
+                        "installId": "inst_resumed1",
+                        "sessionId": "sess_resumed1",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "timestampMs": now_ms - 2_000,
+                    }
+                ]
+            },
+        )
+        assert resumed_resp.status_code == 200
+        assert resumed_resp.json()["acceptedCount"] == 1
+        assert client.get("/config/v1/admin/analytics/overview?range=24h").json()["kpis"]["activeInstalls"] == 2
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+
+
