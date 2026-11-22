@@ -874,4 +874,89 @@ def test_distribution_cutover_rotates_asset_ids_and_clears_stale_cache(monkeypat
     assert dl.json()["download_url"] == "https://objects.githubusercontent.com/new-apk-61"
 
 
+def test_admin_release_catalogue_resolves_real_version_codes_without_guessing(monkeypatch):
+    from config import auth as config_auth
+    from config.models import AdminPrincipal
+
+    updates.reset_update_caches()
+    config_auth.reset_auth_state()
+    monkeypatch.setenv("LATERBOX_GITHUB_REPO", "Adetisola/Laterbox")
+    monkeypatch.setenv("LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB", "1")
+
+    calls = {"list": 0, "manifest": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/repos/Adetisola/Laterbox/releases?per_page=100"):
+            calls["list"] += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "tag_name": "v1.0.65",
+                        "published_at": "2026-11-22T12:48:53Z",
+                        "html_url": "https://github.com/Adetisola/Laterbox/releases/tag/v1.0.65",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [{"id": 9101, "name": "delta-manifest.json"}],
+                    },
+                    {
+                        "tag_name": "v1.0.34",
+                        "published_at": "2026-11-21T10:41:41Z",
+                        "html_url": "https://github.com/Adetisola/Laterbox/releases/tag/v1.0.34",
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [{"id": 9034, "name": "Laterbox-Universal.apk"}],
+                    },
+                ],
+                request=req,
+            )
+        if url.endswith("/repos/Adetisola/Laterbox/releases/assets/9101"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/dm-65"}, request=req)
+        if url == "https://objects.githubusercontent.com/dm-65":
+            calls["manifest"] += 1
+            return httpx.Response(200, json={"targetVersion": "1.0.65", "targetVersionCode": 198}, request=req)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    class _FakeGitHubClient:
+        def __init__(self, fn):
+            self._fn = fn
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def request(self, method, url, headers=None):
+            return self._fn(httpx.Request(method, url, headers=headers))
+        def get(self, url, headers=None):
+            return self._fn(httpx.Request("GET", url, headers=headers))
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
+    client = TestClient(api.app)
+
+    # Unauthenticated blocked
+    assert client.get("/config/v1/admin/releases").status_code == 401
+
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+    )
+    res1 = client.get("/config/v1/admin/releases", headers={"X-Firebase-Session": "admin-cookie"})
+    assert res1.status_code == 200
+    body = res1.json()
+    assert body["latest"]["tagName"] == "v1.0.65"
+    assert body["latest"]["versionCode"] == 198
+    assert body["latest"]["supportsRemoteConfig"] is True
+    assert body["releases"][1]["tagName"] == "v1.0.34"
+    assert body["releases"][1]["versionCode"] == 146
+    assert body["releases"][1]["supportsRemoteConfig"] is False
+
+    # Cached hit does not re-hit GitHub
+    res2 = client.get("/config/v1/admin/releases", headers={"X-Firebase-Session": "admin-cookie"})
+    assert res2.status_code == 200
+    assert res2.json()["cache"]["status"] == "hit"
+    assert calls["list"] == 1
+
+
+
 

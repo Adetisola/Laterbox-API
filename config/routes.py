@@ -156,6 +156,24 @@ def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_aut
     return config_service.get_admin_overview()
 
 
+@router.get("/admin/releases")
+def list_admin_releases(
+    refresh: bool = Query(default=False),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    import updates
+
+    try:
+        return updates.get_release_catalogue(force_refresh=refresh)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Unable to load release catalogue: {getattr(exc, 'message', type(exc).__name__)}",
+        ) from exc
+
+
 @router.get("/admin/capabilities")
 def get_admin_capabilities(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return config_service.get_capabilities_catalog()

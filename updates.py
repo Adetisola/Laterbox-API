@@ -128,7 +128,9 @@ _state_lock = threading.Lock()
 
 _installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}
 _release_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
+_catalogue_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
 _manifest_cache: Dict[int, Dict[str, Any]] = {}  # {asset_id: {manifest, fetched_at}}
+_apk_version_cache: Dict[int, Optional[int]] = {}  # {asset_id: versionCode}
 _rate_limit_until_by_repo: Dict[str, Tuple[float, int]] = {}  # {repo: (monotonic_until, retry_after_sec)}
 
 
@@ -137,7 +139,9 @@ def reset_update_caches() -> None:
     with _state_lock:
         _installation_token_cache.clear()
         _release_cache.clear()
+        _catalogue_cache.clear()
         _manifest_cache.clear()
+        _apk_version_cache.clear()
         _rate_limit_until_by_repo.clear()
 
 
@@ -988,3 +992,284 @@ async def invalidate_update_cache(request: Request):
     _require_invalidation_auth(request, body_bytes)
     reset_update_caches()
     return {"status": "ok", "invalidated": True}
+
+
+# Binary-verified Android versionCode values from immutable historical release APKs (v1.0.0–v1.0.34).
+# Releases v1.0.35+ resolve targetVersionCode directly from delta-manifest.json or APK AndroidManifest.xml.
+_VERIFIED_HISTORICAL_VERSION_CODES: Dict[str, int] = {
+    "v1.0.0": 113,
+    "v1.0.1": 114,
+    "v1.0.2": 115,
+    "v1.0.3": 116,
+    "v1.0.4": 118,
+    "v1.0.5": 119,
+    "v1.0.6": 120,
+    "v1.0.7": 121,
+    "v1.0.8": 122,
+    "v1.0.9": 123,
+    "v1.0.10": 124,
+    "v1.0.11": 125,
+    "v1.0.12": 126,
+    "v1.0.13": 127,
+    "v1.0.14": 128,
+    "v1.0.15": 129,
+    "v1.0.16": 130,
+    "v1.0.17": 131,
+    "v1.0.18": 132,
+    "v1.0.19": 133,
+    "v1.0.20": 134,
+    "v1.0.21": 135,
+    "v1.0.22": 136,
+    "v1.0.23": 137,
+    "v1.0.24": 138,
+    "v1.0.25": 139,
+    "v1.0.26": 140,
+    "v1.0.27": 141,
+    "v1.0.28": 142,
+    "v1.0.29": 143,
+    "v1.0.32": 144,
+    "v1.0.33": 145,
+    "v1.0.34": 146,
+}
+
+
+def _semver_tuple(raw_version: str) -> Tuple[int, ...]:
+    nums = [int(part) for part in re.findall(r"\d+", raw_version or "")]
+    return tuple(nums) if nums else (0,)
+
+
+def _parse_axml_version_code(axml: bytes) -> Optional[int]:
+    import struct
+
+    if len(axml) < 16:
+        return None
+    offset = 8
+    res_ids: List[int] = []
+    strings: List[str] = []
+    while offset + 8 <= len(axml):
+        ctype, hdr_size, csize = struct.unpack_from("<HHI", axml, offset)
+        if ctype == 0x0001 and offset + 24 <= len(axml):
+            str_count, _, flags, str_start = struct.unpack_from("<IIII", axml, offset + 8)
+            is_utf8 = bool(flags & 256)
+            pool_start = offset + str_start
+            for i in range(str_count):
+                so = struct.unpack_from("<I", axml, offset + hdr_size + 4 * i)[0]
+                q = pool_start + so
+                if q >= len(axml):
+                    strings.append("")
+                    continue
+                if is_utf8:
+                    q += 2 if (axml[q] & 0x80) else 1
+                    q += 2 if (q < len(axml) and (axml[q] & 0x80)) else 1
+                    end = axml.find(b"\x00", q)
+                    if end < 0:
+                        end = len(axml)
+                    strings.append(axml[q:end].decode("utf-8", errors="replace"))
+                else:
+                    if q + 2 > len(axml):
+                        strings.append("")
+                        continue
+                    u16 = struct.unpack_from("<H", axml, q)[0]
+                    q += 2
+                    strings.append(axml[q : q + 2 * u16].decode("utf-16-le", errors="replace"))
+        elif ctype == 0x0180 and csize >= hdr_size:
+            cnt = (csize - hdr_size) // 4
+            res_ids = list(struct.unpack_from(f"<{cnt}I", axml, offset + hdr_size))
+        elif ctype == 0x0102 and offset + 32 <= len(axml):
+            name_idx = struct.unpack_from("<I", axml, offset + 20)[0]
+            if name_idx < len(strings) and strings[name_idx] == "manifest":
+                acnt = struct.unpack_from("<H", axml, offset + 28)[0]
+                apos = offset + hdr_size
+                for _ in range(acnt):
+                    if apos + 20 > len(axml):
+                        break
+                    aname = struct.unpack_from("<I", axml, apos + 4)[0]
+                    aval = struct.unpack_from("<I", axml, apos + 16)[0]
+                    rid = res_ids[aname] if aname < len(res_ids) else None
+                    sname = strings[aname] if aname < len(strings) else ""
+                    if rid == 0x0101021B or sname == "versionCode":
+                        return int(aval)
+                    apos += 20
+                return None
+        if csize <= 0:
+            break
+        offset += csize
+    return None
+
+
+def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
+    import struct
+    import zlib
+
+    with _state_lock:
+        if asset_id in _apk_version_cache:
+            return _apk_version_cache[asset_id]
+
+    try:
+        signed_url = _resolve_asset_redirect_url(repo, asset_id)
+        with _create_github_http_client(follow_redirects=True) as client:
+            head_resp = client.head(signed_url)
+            total = int(head_resp.headers.get("Content-Length") or 0)
+            if total <= 22:
+                return None
+            tail_start = max(0, total - 65536)
+            tail = client.get(signed_url, headers={"Range": f"bytes={tail_start}-{total - 1}"}).content
+            eocd = tail.rfind(b"PK\x05\x06")
+            if eocd < 0 or eocd + 20 > len(tail):
+                return None
+            cd_size, cd_offset = struct.unpack_from("<II", tail, eocd + 12)
+            if cd_offset >= tail_start and (cd_offset - tail_start + cd_size) <= len(tail):
+                cd = tail[cd_offset - tail_start : cd_offset - tail_start + cd_size]
+            else:
+                cd = client.get(
+                    signed_url,
+                    headers={"Range": f"bytes={cd_offset}-{cd_offset + cd_size - 1}"},
+                ).content
+            p = 0
+            while p + 46 <= len(cd):
+                if cd[p : p + 4] != b"PK\x01\x02":
+                    break
+                comp_method, _, _, _, comp_size, _, fn_len, ex_len, cm_len, _, _, _, lfh_off = struct.unpack_from(
+                    "<HHHIIIHHHHHII", cd, p + 10
+                )
+                fn = cd[p + 46 : p + 46 + fn_len].decode("utf-8", errors="replace")
+                if fn == "AndroidManifest.xml":
+                    blob = client.get(
+                        signed_url,
+                        headers={"Range": f"bytes={lfh_off}-{lfh_off + 30 + fn_len + 512 + comp_size}"},
+                    ).content
+                    lfh_fn_len, lfh_ex_len = struct.unpack_from("<HH", blob, 26)
+                    ds = 30 + lfh_fn_len + lfh_ex_len
+                    raw = blob[ds : ds + comp_size]
+                    axml = zlib.decompress(raw, -15) if comp_method == 8 else raw
+                    vc = _parse_axml_version_code(axml)
+                    with _state_lock:
+                        _apk_version_cache[asset_id] = vc
+                    return vc
+                p += 46 + fn_len + ex_len + cm_len
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_release_version_code(
+    repo: str,
+    rel: Dict[str, Any],
+    *,
+    force_refresh: bool = False,
+) -> Optional[int]:
+    tag_name = str(rel.get("tag_name") or "").strip()
+    if tag_name in _VERIFIED_HISTORICAL_VERSION_CODES:
+        return _VERIFIED_HISTORICAL_VERSION_CODES[tag_name]
+
+    assets = [a for a in (rel.get("assets") or []) if isinstance(a, dict)]
+    manifest_asset = next(
+        (a for a in assets if str(a.get("name") or "").lower() == "delta-manifest.json"),
+        None,
+    )
+    if manifest_asset and isinstance(manifest_asset.get("id"), int):
+        dm, _ = _fetch_delta_manifest_for_asset(
+            repo,
+            int(manifest_asset["id"]),
+            asset_updated_at=manifest_asset.get("updated_at"),
+            force_refresh=force_refresh,
+        )
+        if dm and isinstance(dm.get("targetVersionCode"), int) and dm["targetVersionCode"] > 0:
+            return int(dm["targetVersionCode"])
+
+    apk_assets = [a for a in assets if str(a.get("name") or "").lower().endswith(".apk") and isinstance(a.get("id"), int)]
+    preferred_apk = next(
+        (a for a in apk_assets if "universal" in str(a.get("name") or "").lower()),
+        apk_assets[0] if apk_assets else None,
+    )
+    if preferred_apk:
+        return _probe_apk_version_code(repo, int(preferred_apk["id"]))
+    return None
+
+
+def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    repo = _get_repo_slug()
+    cache_ttl = _float_env("LATERBOX_RELEASE_CACHE_TTL_SEC", _DEFAULT_CACHE_TTL_SEC, 5.0, 3600.0)
+    stale_max_age = _float_env("LATERBOX_RELEASE_STALE_MAX_AGE_SEC", _DEFAULT_STALE_MAX_AGE_SEC, 60.0, 604800.0)
+
+    now = time.monotonic()
+    with _state_lock:
+        cached = _catalogue_cache.get(repo)
+
+    if cached and not force_refresh and (now - cached["fetched_at"]) < cache_ttl:
+        return {**cached["payload"], "cache": {"status": "hit", "cachedAt": cached["cached_epoch"]}}
+
+    def _load() -> Dict[str, Any]:
+        with _state_lock:
+            inner = _catalogue_cache.get(repo)
+            if inner and not force_refresh and (time.monotonic() - inner["fetched_at"]) < cache_ttl:
+                return {**inner["payload"], "cache": {"status": "hit", "cachedAt": inner["cached_epoch"]}}
+
+        url = f"{_GITHUB_API_BASE}/repos/{repo}/releases?per_page=100"
+        try:
+            resp = _github_request("GET", url, repo=repo)
+        except _UpdateUpstreamError:
+            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
+                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            raise
+
+        if resp.status_code != 200:
+            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
+                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                f"GitHub releases list returned HTTP {resp.status_code}.",
+            )
+
+        raw_releases = [
+            r
+            for r in (resp.json() or [])
+            if isinstance(r, dict)
+            and not r.get("draft", False)
+            and not r.get("prerelease", False)
+            and str(r.get("tag_name") or "").strip()
+        ]
+        raw_releases.sort(
+            key=lambda r: _semver_tuple(_clean_version(str(r.get("tag_name") or ""))),
+            reverse=True,
+        )
+
+        def _build_entry(rel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            tag_name = str(rel.get("tag_name") or "").strip()
+            version = _clean_version(tag_name)
+            vcode = _resolve_release_version_code(repo, rel, force_refresh=force_refresh)
+            if vcode is None or vcode <= 0:
+                return None
+            return {
+                "tagName": tag_name,
+                "version": version,
+                "versionCode": vcode,
+                "publishedAt": rel.get("published_at") or "",
+                "htmlUrl": str(rel.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag_name}"),
+                "supportsRemoteConfig": _semver_tuple(version) >= (1, 0, 62),
+            }
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = [entry for entry in pool.map(_build_entry, raw_releases) if entry is not None]
+
+        for idx, item in enumerate(resolved):
+            item["isLatest"] = idx == 0
+
+        payload = {
+            "repo": repo,
+            "releases": resolved,
+            "latest": resolved[0] if resolved else None,
+        }
+        cached_epoch = int(time.time())
+        with _state_lock:
+            _catalogue_cache[repo] = {
+                "payload": payload,
+                "fetched_at": time.monotonic(),
+                "cached_epoch": cached_epoch,
+            }
+        return {**payload, "cache": {"status": "miss", "cachedAt": cached_epoch}}
+
+    return _single_flight.do(f"release_catalogue:{repo}:{'refresh' if force_refresh else 'std'}", _load)
