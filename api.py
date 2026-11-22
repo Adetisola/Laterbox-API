@@ -17,6 +17,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 import proxy_config
 import security
@@ -2103,10 +2104,56 @@ def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
     return {"suggestions": suggestions}
 
 
+class MovieRuntimeLookupItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_id: str = Field(min_length=1, max_length=120)
+    title: Optional[str] = Field(default=None, max_length=300)
+    release_year: Optional[int] = Field(default=None, ge=1888, le=2100)
+    imdb_id: Optional[str] = Field(default=None, max_length=32)
+    tmdb_id: Optional[int] = Field(default=None, ge=1)
+    kind: str = Field(default="movie", max_length=32)
+
+
+class MovieRuntimeBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[MovieRuntimeLookupItem] = Field(min_length=1, max_length=20)
+
+
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_detail(subject_id: str):
     clean_id = security.validate_subject_id(subject_id)
-    return _get_engine().get_details(clean_id)
+    details = _get_engine().get_details(clean_id)
+    if isinstance(details, dict) and details.get("subject_type") == 1:
+        raw_dur = _coerce_int(details.get("duration"))
+        if raw_dur is None or raw_dur <= 0:
+            try:
+                import metadata_enrichment
+
+                release_year = metadata_enrichment._extract_year(details.get("release_date"))
+                runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
+                    subject_id=clean_id,
+                    title=details.get("title"),
+                    release_year=release_year,
+                    imdb_id=details.get("imdb_id"),
+                    kind="movie",
+                )
+                if runtime_min is not None and runtime_min > 0:
+                    details["runtime_minutes"] = runtime_min
+                    details["duration"] = runtime_min * 60
+            except Exception:
+                pass
+    return details
+
+
+@app.post("/movies/metadata/runtimes", dependencies=[Depends(security.require_api_auth)])
+def post_movie_runtimes(body: MovieRuntimeBatchRequest):
+    import metadata_enrichment
+
+    payload_items = [item.model_dump() for item in body.items]
+    runtimes = metadata_enrichment.resolve_movie_runtimes_batch(payload_items, max_items=20)
+    return {"runtimes": runtimes}
 
 
 @app.get("/episodes/{subject_id}", dependencies=[Depends(security.require_api_auth)])

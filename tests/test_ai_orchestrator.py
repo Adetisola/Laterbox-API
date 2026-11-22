@@ -170,3 +170,25 @@ def test_chat_action_result_handshake(monkeypatch):
     ctx = orchestrator.get_recent_action_context("conv_1")
     assert "TOGGLE_MOVIE_WATCHLIST status=executed" in ctx
     assert "DELETE_DOWNLOAD status=denied" in ctx
+
+
+def test_recent_action_results_survive_backend_restart_via_client_receipts():
+    orchestrator._RECENT_ACTION_RESULTS.clear()
+    client_receipts = [
+        orchestrator.RecentActionReceipt(
+            actionId="act_1",
+            actionType="OPEN_MOVIES_HOME",
+            status="executed",
+            detail="Opened Movies & TV",
+        ),
+        orchestrator.RecentActionReceipt(
+            actionId="act_2",
+            actionType="OPEN_MOVIE_PLAYER",
+            status="failed",
+            detail="Player launch failed",
+        ),
+    ]
+    ctx = orchestrator.get_recent_action_context("conv_restart", client_receipts=client_receipts)
+    assert "action=OPEN_MOVIES_HOME status=executed detail=Opened Movies & TV id=act_1" in ctx
+    assert "action=OPEN_MOVIE_PLAYER status=failed detail=Player launch failed id=act_2" in ctx
+

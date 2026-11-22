@@ -15,12 +15,15 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
 _IMDB_RE = re.compile(r"^tt\d{5,12}$", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _TMDB_API_BASE = "https://api.themoviedb.org/3"
 _TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
@@ -33,6 +36,8 @@ _MAX_CACHE_ENTRIES = 512
 _cache_lock = threading.Lock()
 _episode_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 _imdb_lookup_cache: Dict[str, tuple[float, Dict[str, Optional[int]]]] = {}
+_movie_runtime_cache: Dict[str, tuple[float, Dict[str, Optional[int]]]] = {}
+_in_flight_runtime_events: Dict[str, threading.Event] = {}
 
 
 def normalize_imdb_id(raw: Optional[str]) -> Optional[str]:
@@ -41,6 +46,25 @@ def normalize_imdb_id(raw: Optional[str]) -> Optional[str]:
     cleaned = raw.strip().lower()
     if _IMDB_RE.match(cleaned):
         return cleaned
+    return None
+
+
+def _normalize_match_title(raw: Optional[str]) -> str:
+    if not raw or not isinstance(raw, str):
+        return ""
+    decomposed = unicodedata.normalize("NFKD", raw)
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _NON_ALNUM_RE.sub(" ", ascii_only.lower()).strip()
+
+
+def _extract_year(raw_date: Optional[str]) -> Optional[int]:
+    if not raw_date or not isinstance(raw_date, str):
+        return None
+    clean = raw_date.strip()
+    if len(clean) >= 4 and clean[:4].isdigit():
+        year = int(clean[:4])
+        if 1888 <= year <= 2100:
+            return year
     return None
 
 
@@ -57,6 +81,8 @@ def clear_caches() -> None:
     with _cache_lock:
         _episode_cache.clear()
         _imdb_lookup_cache.clear()
+        _movie_runtime_cache.clear()
+        _in_flight_runtime_events.clear()
 
 
 def _cache_get(cache: Dict[str, tuple[float, Any]], key: str) -> Optional[Any]:
@@ -312,3 +338,226 @@ def resolve_season_episode_metadata(
     ttl = _CACHE_HIT_TTL_SEC if ordered else _CACHE_MISS_TTL_SEC
     _cache_set(_episode_cache, cache_key, payload, ttl)
     return payload
+
+
+def _validate_runtime_minutes(raw_runtime: Any) -> Optional[int]:
+    if isinstance(raw_runtime, bool):
+        return None
+    if isinstance(raw_runtime, (int, float)):
+        val = int(raw_runtime)
+        if 1 <= val <= 600:
+            return val
+    return None
+
+
+def _lookup_tmdb_movie_runtime(
+    client: httpx.Client,
+    *,
+    tmdb_key: str,
+    imdb_id: Optional[str],
+    tmdb_id: Optional[int],
+    title: Optional[str],
+    release_year: Optional[int],
+) -> Optional[int]:
+    headers, base_params = _tmdb_request_args(tmdb_key)
+    resolved_tmdb_id: Optional[int] = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+
+    if resolved_tmdb_id is None and imdb_id:
+        id_cache_key = f"tmdb_movie_id:{imdb_id}"
+        cached = _cache_get(_imdb_lookup_cache, id_cache_key)
+        if isinstance(cached, dict):
+            raw_cached = cached.get("tmdb_id")
+            resolved_tmdb_id = raw_cached if isinstance(raw_cached, int) and raw_cached > 0 else None
+        else:
+            find_params = {**base_params, "external_source": "imdb_id"}
+            resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
+            if resp.status_code == 200:
+                data = resp.json() if resp.content else {}
+                movie_results = data.get("movie_results") or []
+                if movie_results and isinstance(movie_results[0], dict):
+                    raw_id = movie_results[0].get("id")
+                    if isinstance(raw_id, int) and raw_id > 0:
+                        resolved_tmdb_id = raw_id
+            _cache_set(
+                _imdb_lookup_cache,
+                id_cache_key,
+                {"tmdb_id": resolved_tmdb_id},
+                _CACHE_HIT_TTL_SEC if resolved_tmdb_id else _CACHE_MISS_TTL_SEC,
+            )
+
+    if resolved_tmdb_id is None and not imdb_id:
+        norm_title = _normalize_match_title(title)
+        if not norm_title or release_year is None or not (1888 <= release_year <= 2100):
+            return None
+        search_params = {
+            **base_params,
+            "query": title.strip(),
+            "year": str(release_year),
+            "include_adult": "false",
+        }
+        search_resp = client.get(f"{_TMDB_API_BASE}/search/movie", headers=headers, params=search_params)
+        if search_resp.status_code != 200:
+            return None
+        search_data = search_resp.json() if search_resp.content else {}
+        results = search_data.get("results") or []
+        exact_candidate_ids: List[int] = []
+        for entry in results:
+            if not isinstance(entry, dict):
+                continue
+            cand_id = entry.get("id")
+            if not isinstance(cand_id, int) or cand_id <= 0:
+                continue
+            cand_year = _extract_year(entry.get("release_date"))
+            if cand_year != release_year:
+                continue
+            t1 = _normalize_match_title(entry.get("title"))
+            t2 = _normalize_match_title(entry.get("original_title"))
+            if norm_title in (t1, t2):
+                exact_candidate_ids.append(cand_id)
+        # Reject ambiguous multi-match candidates to avoid fabricating/mixing runtimes.
+        unique_candidates = list(dict.fromkeys(exact_candidate_ids))
+        if len(unique_candidates) != 1:
+            return None
+        resolved_tmdb_id = unique_candidates[0]
+
+    if resolved_tmdb_id is None:
+        return None
+
+    detail_resp = client.get(
+        f"{_TMDB_API_BASE}/movie/{resolved_tmdb_id}",
+        headers=headers,
+        params=base_params,
+    )
+    if detail_resp.status_code != 200:
+        return None
+    detail_data = detail_resp.json() if detail_resp.content else {}
+    return _validate_runtime_minutes(detail_data.get("runtime"))
+
+
+def resolve_movie_runtime_minutes(
+    *,
+    subject_id: str,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+    http_client_factory: Optional[Callable[[], httpx.Client]] = None,
+) -> Optional[int]:
+    """
+    Strictly resolves verified movie runtime in minutes via TMDB using:
+    1. IMDb ID or TMDB ID when available.
+    2. Unambiguous exact normalized title + exact release year match.
+    Never invents approximations and never applies to TV series or short dramas.
+    """
+    clean_kind = (kind or "movie").strip().lower()
+    if clean_kind not in ("movie", "film", "movies"):
+        return None
+
+    norm_imdb = normalize_imdb_id(imdb_id)
+    valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+    norm_title = _normalize_match_title(title)
+    valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
+
+    if norm_imdb:
+        cache_key = f"movie_rt:imdb:{norm_imdb}"
+    elif valid_tmdb:
+        cache_key = f"movie_rt:tmdb:{valid_tmdb}"
+    elif norm_title and valid_year is not None:
+        cache_key = f"movie_rt:ty:{norm_title}:{valid_year}"
+    else:
+        return None
+
+    cached = _cache_get(_movie_runtime_cache, cache_key)
+    if isinstance(cached, dict):
+        return cached.get("runtime_minutes")
+
+    tmdb_key = (os.getenv("TMDB_API_KEY") or "").strip()
+    if not tmdb_key:
+        return None
+
+    # Deduplicate concurrent lookups for the same cache key.
+    is_owner = False
+    with _cache_lock:
+        existing_event = _in_flight_runtime_events.get(cache_key)
+        if existing_event is None:
+            existing_event = threading.Event()
+            _in_flight_runtime_events[cache_key] = existing_event
+            is_owner = True
+
+    if not is_owner:
+        existing_event.wait(timeout=6.0)
+        after = _cache_get(_movie_runtime_cache, cache_key)
+        return after.get("runtime_minutes") if isinstance(after, dict) else None
+
+    runtime_minutes: Optional[int] = None
+    try:
+        def _default_client() -> httpx.Client:
+            return httpx.Client(timeout=5.0, follow_redirects=True)
+
+        factory = http_client_factory or _default_client
+        with factory() as client:
+            runtime_minutes = _lookup_tmdb_movie_runtime(
+                client,
+                tmdb_key=tmdb_key,
+                imdb_id=norm_imdb,
+                tmdb_id=valid_tmdb,
+                title=title,
+                release_year=valid_year,
+            )
+    except Exception:
+        runtime_minutes = None
+    finally:
+        ttl = _CACHE_HIT_TTL_SEC if runtime_minutes is not None else _CACHE_MISS_TTL_SEC
+        _cache_set(_movie_runtime_cache, cache_key, {"runtime_minutes": runtime_minutes}, ttl)
+        with _cache_lock:
+            ev = _in_flight_runtime_events.pop(cache_key, None)
+            if ev is not None:
+                ev.set()
+
+    return runtime_minutes
+
+
+def resolve_movie_runtimes_batch(
+    items: List[Dict[str, Any]],
+    *,
+    max_items: int = 20,
+    http_client_factory: Optional[Callable[[], httpx.Client]] = None,
+) -> Dict[str, Optional[int]]:
+    """Bounded, deduplicated batch runtime lookup for movies lacking upstream duration."""
+    deduped: List[Dict[str, Any]] = []
+    seen_sids: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        sid = str(raw.get("subject_id") or "").strip()
+        if not sid or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        deduped.append(raw)
+        if len(deduped) >= max_items:
+            break
+
+    if not deduped:
+        return {}
+
+    def _resolve_one(entry: Dict[str, Any]) -> tuple[str, Optional[int]]:
+        sid = str(entry["subject_id"]).strip()
+        rt = resolve_movie_runtime_minutes(
+            subject_id=sid,
+            title=entry.get("title"),
+            release_year=entry.get("release_year"),
+            imdb_id=entry.get("imdb_id"),
+            tmdb_id=entry.get("tmdb_id"),
+            kind=str(entry.get("kind") or "movie"),
+            http_client_factory=http_client_factory,
+        )
+        return sid, rt
+
+    results: Dict[str, Optional[int]] = {}
+    max_workers = min(4, len(deduped))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for sid, rt in pool.map(_resolve_one, deduped):
+            results[sid] = rt
+    return results
+

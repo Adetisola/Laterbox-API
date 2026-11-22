@@ -1,0 +1,308 @@
+"""Tests for FirestoreAnalyticsRepository transactional atomicity, fail-closed deduplication, session concurrency, and expiry."""
+
+from __future__ import annotations
+
+import copy
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import pytest
+from firebase_admin import firestore as fb_firestore
+
+from analytics.models import AnalyticsEventInput, RETENTION_DAYS
+from analytics.repository import FirestoreAnalyticsRepository
+
+
+class _FakeSnapshot:
+    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]]) -> None:
+        self.id = doc_id
+        self._data = copy.deepcopy(data) if data is not None else None
+        self.exists = self._data is not None
+
+    def to_dict(self) -> Optional[Dict[str, Any]]:
+        return copy.deepcopy(self._data) if self._data is not None else None
+
+
+class _FakeDocumentRef:
+    def __init__(self, store: Dict[str, Dict[str, Dict[str, Any]]], col_name: str, doc_id: str) -> None:
+        self._store = store
+        self.col_name = col_name
+        self.id = doc_id
+
+    def get(self, transaction: Any = None) -> _FakeSnapshot:
+        if transaction is not None:
+            return transaction.get_doc(self)
+        data = self._store.get(self.col_name, {}).get(self.id)
+        return _FakeSnapshot(self.id, data)
+
+
+class _FakeQuery:
+    def __init__(self, docs: Dict[str, Dict[str, Any]], field: str, op: str, value: Any) -> None:
+        self._docs = docs
+        self._field = field
+        self._op = op
+        self._value = value
+
+    def stream(self) -> List[_FakeSnapshot]:
+        out = []
+        for doc_id, data in self._docs.items():
+            val = data.get(self._field)
+            if self._op == ">=" and val is not None and val >= self._value:
+                out.append(_FakeSnapshot(doc_id, data))
+        return out
+
+
+class _FakeCollectionRef:
+    def __init__(self, store: Dict[str, Dict[str, Dict[str, Any]]], name: str) -> None:
+        self._store = store
+        self.name = name
+
+    def document(self, doc_id: str) -> _FakeDocumentRef:
+        return _FakeDocumentRef(self._store, self.name, doc_id)
+
+    def where(self, field: str, op: str, value: Any) -> _FakeQuery:
+        return _FakeQuery(self._store.get(self.name, {}), field, op, value)
+
+
+class _FakeTransaction:
+    def __init__(self, db: "_FakeFirestoreDb") -> None:
+        self._db = db
+        self._ops: List[tuple[str, _FakeDocumentRef, Dict[str, Any], bool]] = []
+        self._wrote = False
+
+    def get_doc(self, ref: _FakeDocumentRef) -> _FakeSnapshot:
+        if self._wrote:
+            raise AssertionError("Firestore transactions require all reads before writes")
+        if self._db.fail_on_read_col == ref.col_name:
+            raise RuntimeError("Simulated Firestore read failure")
+        data = self._db.store.get(ref.col_name, {}).get(ref.id)
+        return _FakeSnapshot(ref.id, data)
+
+    def set(self, ref: _FakeDocumentRef, payload: Dict[str, Any], merge: bool = False) -> None:
+        self._wrote = True
+        self._ops.append(("set", ref, copy.deepcopy(payload), merge))
+
+    def run(self, fn: Any) -> Any:
+        result = fn(self)
+        if self._db.fail_on_commit_event_id and any(
+            op[1].col_name.endswith("_analytics_events") and op[1].id == self._db.fail_on_commit_event_id
+            for op in self._ops
+        ):
+            raise RuntimeError("Simulated commit failure")
+        for _, ref, payload, merge in self._ops:
+            col = self._db.store.setdefault(ref.col_name, {})
+            existing = copy.deepcopy(col.get(ref.id, {})) if merge else {}
+            _apply_merge_update(existing, payload)
+            col[ref.id] = existing
+        return result
+
+
+def _apply_merge_update(target: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    for key, val in payload.items():
+        inc_val = getattr(val, "value", None)
+        is_increment = isinstance(val, fb_firestore.Increment)
+        parts = key.split(".")
+        cursor = target
+        for part in parts[:-1]:
+            if part not in cursor or not isinstance(cursor[part], dict):
+                cursor[part] = {}
+            cursor = cursor[part]
+        leaf = parts[-1]
+        if is_increment:
+            cursor[leaf] = int(cursor.get(leaf, 0) or 0) + int(inc_val)
+        else:
+            cursor[leaf] = val
+
+
+class _FakeFirestoreDb:
+    def __init__(self) -> None:
+        self.store: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.fail_on_read_col: Optional[str] = None
+        self.fail_on_commit_event_id: Optional[str] = None
+
+    def collection(self, name: str) -> _FakeCollectionRef:
+        return _FakeCollectionRef(self.store, name)
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction(self)
+
+    def get_all(self, refs: List[_FakeDocumentRef]) -> List[_FakeSnapshot]:
+        return [ref.get() for ref in refs]
+
+
+def _make_event(
+    event_id: str,
+    event_type: str,
+    *,
+    ts_ms: int,
+    install_id: str = "inst_aaaaaaaa",
+    session_id: str = "sess_aaaaaaaa",
+    version_code: int = 64,
+    version_name: str = "1.0.64",
+    screen_id: Optional[str] = None,
+    feature_id: Optional[str] = None,
+    offline_replay: bool = False,
+) -> AnalyticsEventInput:
+    return AnalyticsEventInput(
+        eventId=event_id,
+        eventType=event_type,
+        installId=install_id,
+        sessionId=session_id,
+        versionCode=version_code,
+        versionName=version_name,
+        screenId=screen_id,
+        featureId=feature_id,
+        timestampMs=ts_ms,
+        isOfflineReplay=offline_replay,
+    )
+
+
+def test_firestore_repo_atomic_ingestion_and_duplicate_retries(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    now_ms = int(time.time() * 1000)
+    ev1 = _make_event("ev_fs_0001", "app_session_started", ts_ms=now_ms - 5_000)
+    ev2 = _make_event("ev_fs_0002", "screen_viewed", ts_ms=now_ms - 3_000, screen_id="movies")
+
+    res = repo.ingest_events([ev1, ev2], now_ms=now_ms)
+    assert res == {"acceptedCount": 2, "skippedDuplicates": 0, "liveUpdated": 2}
+
+    # Same-process retry skipped via committed local + durable check
+    retry_local = repo.ingest_events([ev1, ev2], now_ms=now_ms)
+    assert retry_local == {"acceptedCount": 0, "skippedDuplicates": 2, "liveUpdated": 0}
+
+    # Fresh repository instance (simulating serverless restart) still dedupes durably from Firestore
+    repo_fresh = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo_fresh, "_db", lambda: db)
+    retry_fresh = repo_fresh.ingest_events([ev1], now_ms=now_ms)
+    assert retry_fresh == {"acceptedCount": 0, "skippedDuplicates": 1, "liveUpdated": 0}
+
+    ov = repo_fresh.get_overview("7d", now_ms=now_ms)
+    assert ov["kpis"]["totalEvents"] == 2
+    assert ov["kpis"]["totalSessions"] == 1
+    assert ov["kpis"]["totalScreenViews"] == 1
+    assert ov["kpis"]["liveActiveSessions"] == 1
+
+
+def test_firestore_repo_fails_closed_and_rolls_back_on_partial_commit_failure(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    now_ms = int(time.time() * 1000)
+    ev1 = _make_event("ev_fs_ok_1", "app_session_started", ts_ms=now_ms - 4_000)
+    ev2 = _make_event("ev_fs_fail_2", "feature_used", ts_ms=now_ms - 2_000, feature_id="pip_playback")
+
+    db.fail_on_commit_event_id = "ev_fs_fail_2"
+    with pytest.raises(RuntimeError, match="Simulated commit failure"):
+        repo.ingest_events([ev1, ev2], now_ms=now_ms)
+
+    # ev_fs_fail_2 was NOT claimed and its aggregates were NOT incremented
+    assert "ev_fs_ok_1" in db.store["testlb_analytics_events"]
+    assert "ev_fs_fail_2" not in db.store["testlb_analytics_events"]
+
+    # When client retries the failed batch, ev1 is skipped as duplicate and ev2 commits cleanly once!
+    db.fail_on_commit_event_id = None
+    retry_res = repo.ingest_events([ev1, ev2], now_ms=now_ms)
+    assert retry_res == {"acceptedCount": 1, "skippedDuplicates": 1, "liveUpdated": 1}
+
+    ov = repo.get_overview("7d", now_ms=now_ms)
+    assert ov["kpis"]["totalEvents"] == 2
+    assert ov["kpis"]["totalFeatureUses"] == 1
+
+
+def test_firestore_repo_read_storage_error_never_fails_open(monkeypatch):
+    db = _FakeFirestoreDb()
+    db.fail_on_read_col = "testlb_analytics_events"
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    now_ms = int(time.time() * 1000)
+    ev = _make_event("ev_fs_err_1", "app_session_started", ts_ms=now_ms)
+
+    with pytest.raises(RuntimeError, match="Simulated Firestore read failure"):
+        repo.ingest_events([ev], now_ms=now_ms)
+
+    # Local dedupe cache must NOT remember an uncommitted event
+    db.fail_on_read_col = None
+    res = repo.ingest_events([ev], now_ms=now_ms)
+    assert res["acceptedCount"] == 1
+
+
+def test_firestore_repo_session_concurrency_ordering_reactivation_and_expiry(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    now_ms = int(time.time() * 1000)
+    sid = "sess_conc_1"
+
+    # 1. Start at t-20s, end at t-10s
+    repo.ingest_events(
+        [
+            _make_event("ev_conc_01", "app_session_started", session_id=sid, ts_ms=now_ms - 20_000),
+            _make_event("ev_conc_02", "app_session_ended", session_id=sid, ts_ms=now_ms - 10_000),
+        ],
+        now_ms=now_ms,
+    )
+    sess_doc = db.store["testlb_analytics_live_sessions"][sid]
+    assert sess_doc["ended"] is True
+
+    # 2. Out-of-order old heartbeat at t-15s must NOT resurrect ended session
+    res_old_hb = repo.ingest_events(
+        [_make_event("ev_conc_03", "app_session_heartbeat", session_id=sid, ts_ms=now_ms - 15_000)],
+        now_ms=now_ms,
+    )
+    assert res_old_hb["liveUpdated"] == 0
+    assert db.store["testlb_analytics_live_sessions"][sid]["ended"] is True
+
+    # 3. Genuine reactivation at t-5s > endedAtMs reactivates cleanly
+    res_react = repo.ingest_events(
+        [_make_event("ev_conc_04", "app_session_started", session_id=sid, ts_ms=now_ms - 5_000)],
+        now_ms=now_ms,
+    )
+    assert res_react["liveUpdated"] == 1
+    assert db.store["testlb_analytics_live_sessions"][sid]["ended"] is False
+
+    # 4. Stale older end event (t-8s < reactivated heartbeat t-5s) must NOT close reactivated session
+    repo.ingest_events(
+        [_make_event("ev_conc_05", "app_session_ended", session_id=sid, ts_ms=now_ms - 8_000)],
+        now_ms=now_ms,
+    )
+    assert db.store["testlb_analytics_live_sessions"][sid]["ended"] is False
+
+    # 5. Offline replay event does not touch live session, but updates install/version rollups
+    res_replay = repo.ingest_events(
+        [
+            _make_event(
+                "ev_conc_06",
+                "app_session_started",
+                install_id="inst_bbbbbbbb",
+                session_id="sess_offline_2",
+                version_code=63,
+                version_name="1.0.63",
+                ts_ms=now_ms - 3_000,
+                offline_replay=True,
+            )
+        ],
+        now_ms=now_ms,
+    )
+    assert res_replay["liveUpdated"] == 0
+    assert "sess_offline_2" not in db.store["testlb_analytics_live_sessions"]
+
+    # 6. Verify expireAt timestamps are populated ~45 days out on events, installs, and live sessions
+    ev_exp = db.store["testlb_analytics_events"]["ev_conc_01"]["expireAt"]
+    inst_exp = db.store["testlb_analytics_installs"]["inst_aaaaaaaa"]["expireAt"]
+    sess_exp = db.store["testlb_analytics_live_sessions"][sid]["expireAt"]
+    expected_min = datetime.fromtimestamp((now_ms + (RETENTION_DAYS - 1) * 86400 * 1000) / 1000.0, tz=timezone.utc)
+    assert ev_exp >= expected_min
+    assert inst_exp >= expected_min
+    assert sess_exp >= expected_min
+
+    # 7. Version distribution counts distinct installs cleanly
+    ov = repo.get_overview("7d", now_ms=now_ms)
+    assert ov["kpis"]["activeInstalls"] == 2
+    assert sum(v["count"] for v in ov["versionDistribution"]) == 2

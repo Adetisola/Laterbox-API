@@ -57,6 +57,15 @@ class ChatTurnInput(BaseModel):
     text: str = Field(min_length=1, max_length=16000)
 
 
+class RecentActionReceipt(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    actionId: Optional[str] = Field(default=None, max_length=128)
+    actionType: str = Field(min_length=1, max_length=64)
+    status: str = Field(pattern="^(executed|denied|failed)$")
+    detail: str = Field(default="", max_length=500)
+
+
 class ChatStreamRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -66,6 +75,7 @@ class ChatStreamRequest(BaseModel):
     runtimeContextBlock: str = Field(default="", max_length=32000)
     actionSpecBlock: str = Field(default="", max_length=8000)
     grantedCategories: List[str] = Field(default_factory=list)
+    recentActionResults: List[RecentActionReceipt] = Field(default_factory=list, max_length=10)
     enableWebSearch: bool = True
 
 
@@ -80,21 +90,43 @@ class ActionResultReport(BaseModel):
     detail: str = Field(default="", max_length=500)
 
 
-_RECENT_ACTION_RESULTS: Dict[str, List[str]] = {}
+_RECENT_ACTION_RESULTS: Dict[str, List[Dict[str, str]]] = {}
+
+
+def _format_action_receipt_line(
+    *,
+    action_type: str,
+    status: str,
+    detail: str = "",
+    action_id: Optional[str] = None,
+) -> str:
+    clean_id = (action_id or "").strip()
+    clean_detail = detail.strip()
+    parts = [f"- action={action_type}", f"status={status}"]
+    if clean_detail:
+        parts.append(f"detail={clean_detail}")
+    if clean_id:
+        parts.append(f"id={clean_id}")
+    return " ".join(parts)
 
 
 def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
     action_type = report.actionType.strip().upper()
     category = report.category or ACTION_CATEGORY_MAP.get(action_type, "LIBRARY_MANAGEMENT")
     detail = report.detail.strip()
-    summary = (
-        f"- action={action_type} status={report.status}"
-        + (f" detail={detail}" if detail else "")
-    )
+    action_id = (report.actionId or "").strip()
+    entry = {
+        "actionId": action_id,
+        "actionType": action_type,
+        "status": report.status,
+        "detail": detail,
+    }
     bucket = _RECENT_ACTION_RESULTS.setdefault(report.conversationId, [])
-    bucket.append(summary)
-    if len(bucket) > 8:
-        del bucket[:-8]
+    if action_id:
+        bucket[:] = [item for item in bucket if item.get("actionId") != action_id]
+    bucket.append(entry)
+    if len(bucket) > 10:
+        del bucket[:-10]
     if len(_RECENT_ACTION_RESULTS) > 200:
         oldest_key = next(iter(_RECENT_ACTION_RESULTS))
         if oldest_key != report.conversationId:
@@ -120,11 +152,55 @@ def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
     }
 
 
-def get_recent_action_context(conversation_id: str) -> str:
-    entries = _RECENT_ACTION_RESULTS.get(conversation_id)
-    if not entries:
+def get_recent_action_context(
+    conversation_id: str,
+    client_receipts: Optional[List[RecentActionReceipt]] = None,
+) -> str:
+    merged: List[Dict[str, str]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    # Prefer verified local receipts sent by client first, then merge server in-memory receipts.
+    for receipt in (client_receipts or []):
+        action_id = (receipt.actionId or "").strip()
+        action_type = receipt.actionType.strip().upper()
+        status = receipt.status.strip().lower()
+        detail = receipt.detail.strip()
+        dedupe_key = (action_id or detail, action_type, status)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        merged.append(
+            {
+                "actionId": action_id,
+                "actionType": action_type,
+                "status": status,
+                "detail": detail,
+            }
+        )
+
+    for entry in _RECENT_ACTION_RESULTS.get(conversation_id, []):
+        action_id = entry.get("actionId", "").strip()
+        action_type = entry.get("actionType", "").strip().upper()
+        status = entry.get("status", "").strip().lower()
+        detail = entry.get("detail", "").strip()
+        dedupe_key = (action_id or detail, action_type, status)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        merged.append(entry)
+
+    if not merged:
         return ""
-    return "Recent Recorded Device Action Outcomes (treat strictly as factual outcomes):\n" + "\n".join(entries)
+    lines = [
+        _format_action_receipt_line(
+            action_type=item["actionType"],
+            status=item["status"],
+            detail=item.get("detail", ""),
+            action_id=item.get("actionId"),
+        )
+        for item in merged[-10:]
+    ]
+    return "Recent Recorded Device Action Outcomes (treat strictly as factual outcomes):\n" + "\n".join(lines)
 
 
 def get_gemini_chat_model() -> str:
@@ -281,7 +357,10 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         "",
     )
     catalog_context = _maybe_fetch_catalog_context(last_user_prompt)
-    recent_action_context = get_recent_action_context(request.conversationId)
+    recent_action_context = get_recent_action_context(
+        request.conversationId,
+        client_receipts=request.recentActionResults,
+    )
     combined_runtime_context = "\n\n".join(
         block
         for block in (request.runtimeContextBlock.strip(), recent_action_context, catalog_context)

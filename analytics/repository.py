@@ -176,14 +176,16 @@ class InMemoryAnalyticsRepository:
                     elif ev.eventType == "app_session_ended":
                         prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0)) if existing_sess else 0
                         prev_ended = int(existing_sess.get("endedAtMs", 0)) if existing_sess else 0
+                        new_hb = max(effective_ts, prev_hb)
+                        new_ended = max(effective_ts, prev_ended)
                         self._live_sessions[ev.sessionId] = {
                             "sessionId": ev.sessionId,
                             "installId": ev.installId,
                             "versionName": ev.versionName,
                             "versionCode": ev.versionCode,
-                            "lastHeartbeatAtMs": max(effective_ts, prev_hb),
-                            "ended": True,
-                            "endedAtMs": max(effective_ts, prev_ended),
+                            "lastHeartbeatAtMs": new_hb,
+                            "ended": new_ended >= prev_hb,
+                            "endedAtMs": new_ended,
                         }
 
         return {
@@ -383,36 +385,53 @@ class FirestoreAnalyticsRepository:
             return fb_firestore.client(app=app, database_id=database_id)
         return fb_firestore.client(app=app)
 
-    def _remember_event_id_local(self, event_id: str) -> bool:
+    def _is_event_id_seen_local(self, event_id: str) -> bool:
+        with self._dedupe_lock:
+            return event_id in self._seen_set
+
+    def _record_event_id_committed_local(self, event_id: str) -> None:
         with self._dedupe_lock:
             if event_id in self._seen_set:
-                return False
+                return
             if len(self._seen_event_ids) == self._seen_event_ids.maxlen:
                 oldest = self._seen_event_ids.popleft()
                 self._seen_set.discard(oldest)
             self._seen_event_ids.append(event_id)
             self._seen_set.add(event_id)
-            return True
 
-    def _claim_event_id_durable(self, events_col: Any, event_id: str, effective_ts: int) -> bool:
-        if not self._remember_event_id_local(event_id):
-            return False
-        try:
-            doc_ref = events_col.document(event_id)
-            expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
-            if hasattr(doc_ref, "create"):
-                doc_ref.create({"createdAtMs": effective_ts, "expireAt": expire_dt})
-            else:
-                snap = doc_ref.get()
-                if getattr(snap, "exists", False):
-                    return False
-                doc_ref.set({"createdAtMs": effective_ts, "expireAt": expire_dt})
-            return True
-        except Exception as exc:
-            if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
-                return False
-            # Fall back cleanly if a transient/emulator quirk occurs without failing ingest
-            return True
+    def _run_transaction(self, db: Any, fn: Callable[[Any], Any]) -> Any:
+        txn = db.transaction()
+        if fb_firestore is not None and hasattr(txn, "_max_attempts"):
+            @fb_firestore.transactional
+            def _wrapped(transaction: Any) -> Any:
+                return fn(transaction)
+
+            return _wrapped(txn)
+        if hasattr(txn, "run") and callable(txn.run):
+            return txn.run(fn)
+        return fn(txn)
+
+    def _build_daily_increment_payload(self, ev: AnalyticsEventInput, effective_ts: int) -> Dict[str, Any]:
+        day = _day_key(effective_ts)
+        hr = datetime.fromtimestamp(effective_ts / 1000.0, tz=timezone.utc).strftime("%H")
+        inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
+        payload: Dict[str, Any] = {
+            "day": day,
+            "eventsCount": inc(1),
+            f"hourly.{hr}.eventsCount": inc(1),
+        }
+        if ev.eventType == "app_session_started":
+            payload["sessionsStarted"] = inc(1)
+            payload[f"hourly.{hr}.sessionsStarted"] = inc(1)
+        elif ev.eventType == "screen_viewed" and ev.screenId:
+            payload["screenViews"] = inc(1)
+            payload[f"hourly.{hr}.screenViews"] = inc(1)
+            payload[f"screens.{ev.screenId}"] = inc(1)
+        elif ev.eventType == "feature_used" and ev.featureId:
+            payload["featureUses"] = inc(1)
+            payload[f"hourly.{hr}.featureUses"] = inc(1)
+            payload[f"features.{ev.featureId}"] = inc(1)
+        return payload
 
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
@@ -425,122 +444,126 @@ class FirestoreAnalyticsRepository:
         accepted = 0
         duplicates = 0
         live_updated = 0
-        daily_updates: Dict[str, Dict[str, Any]] = {}
-        install_updates: Dict[str, Dict[str, Any]] = {}
 
         for ev in events:
             effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
             if effective_ts is None:
                 continue
-            if not self._claim_event_id_durable(events_col, ev.eventId, effective_ts):
+            if self._is_event_id_seen_local(ev.eventId):
+                duplicates += 1
+                continue
+
+            day = _day_key(effective_ts)
+            expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
+            ev_ref = events_col.document(ev.eventId)
+            daily_ref = daily_col.document(day)
+            inst_ref = installs_col.document(ev.installId)
+            is_live_candidate = (
+                not ev.isOfflineReplay
+                and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS
+                and ev.eventType in (
+                    "app_session_started",
+                    "app_session_heartbeat",
+                    "screen_viewed",
+                    "feature_used",
+                    "app_session_ended",
+                )
+            )
+            sess_ref = live_col.document(ev.sessionId) if is_live_candidate else None
+
+            def _apply_event_txn(transaction: Any) -> tuple[bool, bool]:
+                ev_snap = ev_ref.get(transaction=transaction)
+                if getattr(ev_snap, "exists", False):
+                    ev_data = ev_snap.to_dict() or {}
+                    state = ev_data.get("state")
+                    # Legacy claim docs (no state) or already-applied docs must not be counted twice.
+                    if state is None or state == "applied":
+                        return (False, False)
+
+                inst_snap = inst_ref.get(transaction=transaction)
+                sess_snap = sess_ref.get(transaction=transaction) if sess_ref is not None else None
+
+                # Compute all writes only after all transactional reads have completed.
+                transaction.set(
+                    ev_ref,
+                    {
+                        "createdAtMs": effective_ts,
+                        "state": "applied",
+                        "expireAt": expire_dt,
+                    },
+                )
+
+                transaction.set(daily_ref, self._build_daily_increment_payload(ev, effective_ts), merge=True)
+
+                existing_inst = inst_snap.to_dict() if getattr(inst_snap, "exists", False) else {}
+                prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
+                if not existing_inst or prev_last_seen <= effective_ts:
+                    transaction.set(
+                        inst_ref,
+                        {
+                            "installId": ev.installId,
+                            "lastSeenAtMs": effective_ts,
+                            "lastDay": day,
+                            "versionLabel": _version_key(ev.versionName, ev.versionCode),
+                            "versionName": ev.versionName,
+                            "versionCode": ev.versionCode,
+                            "expireAt": expire_dt,
+                        },
+                        merge=True,
+                    )
+
+                event_live_updated = False
+                if sess_ref is not None:
+                    existing_sess = sess_snap.to_dict() if getattr(sess_snap, "exists", False) else {}
+                    prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0) or 0)
+                    prev_ended_at = int(existing_sess.get("endedAtMs", 0) or 0)
+                    prev_ended = bool(existing_sess.get("ended", False))
+
+                    if ev.eventType == "app_session_ended":
+                        new_hb = max(effective_ts, prev_hb)
+                        new_ended_at = max(effective_ts, prev_ended_at)
+                        transaction.set(
+                            sess_ref,
+                            {
+                                "sessionId": ev.sessionId,
+                                "installId": ev.installId,
+                                "versionName": ev.versionName,
+                                "versionCode": ev.versionCode,
+                                "lastHeartbeatAtMs": new_hb,
+                                "ended": new_ended_at >= prev_hb,
+                                "endedAtMs": new_ended_at,
+                                "expireAt": expire_dt,
+                            },
+                            merge=True,
+                        )
+                    else:
+                        if not (prev_ended and effective_ts <= prev_ended_at):
+                            event_live_updated = True
+                            transaction.set(
+                                sess_ref,
+                                {
+                                    "sessionId": ev.sessionId,
+                                    "installId": ev.installId,
+                                    "versionName": ev.versionName,
+                                    "versionCode": ev.versionCode,
+                                    "lastHeartbeatAtMs": max(effective_ts, prev_hb),
+                                    "ended": False,
+                                    "endedAtMs": prev_ended_at,
+                                    "expireAt": expire_dt,
+                                },
+                                merge=True,
+                            )
+
+                return (True, event_live_updated)
+
+            was_accepted, did_live_update = self._run_transaction(db, _apply_event_txn)
+            self._record_event_id_committed_local(ev.eventId)
+            if not was_accepted:
                 duplicates += 1
                 continue
             accepted += 1
-            day = _day_key(effective_ts)
-            du = daily_updates.setdefault(
-                day,
-                {
-                    "eventsCount": 0,
-                    "sessionsStarted": 0,
-                    "screenViews": 0,
-                    "featureUses": 0,
-                    "screens": {},
-                    "features": {},
-                    "hourly": {},
-                },
-            )
-            du["eventsCount"] += 1
-            hr = datetime.fromtimestamp(effective_ts / 1000.0, tz=timezone.utc).strftime("%H")
-            hr_bucket = du["hourly"].setdefault(hr, {"eventsCount": 0, "sessionsStarted": 0, "screenViews": 0, "featureUses": 0})
-            hr_bucket["eventsCount"] += 1
-
-            v_label = _version_key(ev.versionName, ev.versionCode)
-            prev_inst = install_updates.get(ev.installId)
-            if prev_inst is None or effective_ts >= prev_inst["lastSeenAtMs"]:
-                install_updates[ev.installId] = {
-                    "installId": ev.installId,
-                    "lastSeenAtMs": effective_ts,
-                    "lastDay": day,
-                    "versionLabel": v_label,
-                    "versionName": ev.versionName,
-                    "versionCode": ev.versionCode,
-                    "expireAt": datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc),
-                }
-
-            if ev.eventType == "app_session_started":
-                du["sessionsStarted"] += 1
-                hr_bucket["sessionsStarted"] += 1
-            elif ev.eventType == "screen_viewed" and ev.screenId:
-                du["screenViews"] += 1
-                hr_bucket["screenViews"] += 1
-                du["screens"][ev.screenId] = du["screens"].get(ev.screenId, 0) + 1
-            elif ev.eventType == "feature_used" and ev.featureId:
-                du["featureUses"] += 1
-                hr_bucket["featureUses"] += 1
-                du["features"][ev.featureId] = du["features"].get(ev.featureId, 0) + 1
-
-            if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
-                sess_ref = live_col.document(ev.sessionId)
-                if ev.eventType in ("app_session_started", "app_session_heartbeat", "screen_viewed", "feature_used"):
-                    existing = sess_ref.get()
-                    existing_dict = existing.to_dict() if getattr(existing, "exists", False) else {}
-                    prev_ended_at = int(existing_dict.get("endedAtMs", 0) or 0)
-                    if existing_dict.get("ended") and effective_ts <= prev_ended_at:
-                        continue
-                    live_updated += 1
-                    sess_ref.set(
-                        {
-                            "sessionId": ev.sessionId,
-                            "installId": ev.installId,
-                            "versionName": ev.versionName,
-                            "versionCode": ev.versionCode,
-                            "lastHeartbeatAtMs": max(effective_ts, int(existing_dict.get("lastHeartbeatAtMs", 0) or 0)),
-                            "ended": False,
-                            "endedAtMs": prev_ended_at,
-                        },
-                        merge=True,
-                    )
-                elif ev.eventType == "app_session_ended":
-                    existing = sess_ref.get()
-                    existing_dict = existing.to_dict() if getattr(existing, "exists", False) else {}
-                    prev_hb = int(existing_dict.get("lastHeartbeatAtMs", 0) or 0)
-                    prev_ended = int(existing_dict.get("endedAtMs", 0) or 0)
-                    sess_ref.set(
-                        {
-                            "sessionId": ev.sessionId,
-                            "installId": ev.installId,
-                            "lastHeartbeatAtMs": max(effective_ts, prev_hb),
-                            "ended": True,
-                            "endedAtMs": max(effective_ts, prev_ended),
-                        },
-                        merge=True,
-                    )
-
-        for install_id, inst_doc in install_updates.items():
-            inst_ref = installs_col.document(install_id)
-            existing_inst = inst_ref.get()
-            existing_data = existing_inst.to_dict() if getattr(existing_inst, "exists", False) else {}
-            if existing_data and int(existing_data.get("lastSeenAtMs", 0) or 0) > inst_doc["lastSeenAtMs"]:
-                continue
-            inst_ref.set(inst_doc, merge=True)
-
-        for day, du in daily_updates.items():
-            update_payload: Dict[str, Any] = {
-                "day": day,
-                "eventsCount": fb_firestore.Increment(du["eventsCount"]),
-                "sessionsStarted": fb_firestore.Increment(du["sessionsStarted"]),
-                "screenViews": fb_firestore.Increment(du["screenViews"]),
-                "featureUses": fb_firestore.Increment(du["featureUses"]),
-            }
-            for k, v in du["screens"].items():
-                update_payload[f"screens.{k}"] = fb_firestore.Increment(v)
-            for k, v in du["features"].items():
-                update_payload[f"features.{k}"] = fb_firestore.Increment(v)
-            for hr, hb in du["hourly"].items():
-                for fld, cnt in hb.items():
-                    if cnt:
-                        update_payload[f"hourly.{hr}.{fld}"] = fb_firestore.Increment(cnt)
-            daily_col.document(day).set(update_payload, merge=True)
+            if did_live_update:
+                live_updated += 1
 
         return {
             "acceptedCount": accepted,

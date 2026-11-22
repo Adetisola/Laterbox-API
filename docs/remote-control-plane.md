@@ -45,3 +45,22 @@ Set **either**:
 
 If your Firebase project uses a named Firestore database instead of `(default)` (for example, `ai-studio-97c6d26f-0c18-4b05-a3c8-5b44b0cc8827`), also set:
 - `LATERBOX_FIRESTORE_DATABASE_ID=<database-name>`
+
+## Analytics Retention & Required Firestore TTL Policies
+
+`FirestoreAnalyticsRepository` writes UTC `expireAt` timestamps (`now + 45 days`) on:
+- `<prefix>_analytics_events` (event deduplication claims)
+- `<prefix>_analytics_installs` (anonymous install rollups)
+- `<prefix>_analytics_live_sessions` (5-minute live session state)
+
+Writing `expireAt` alone does **not** delete documents automatically unless Firestore TTL policies are enabled in the Firebase/GCP Console (or via `gcloud firestore fields ttls update`) for the target database:
+- Collection group `<prefix>_analytics_events`, field `expireAt`
+- Collection group `<prefix>_analytics_installs`, field `expireAt`
+- Collection group `<prefix>_analytics_live_sessions`, field `expireAt`
+
+`<prefix>_analytics_daily` holds daily aggregated counts without personal or install identifiers and is queried over 24h/7d/30d windows.
+
+## Metadata Enrichment Environment
+
+- `TMDB_API_KEY` (optional, server-side only): Enables IMDb-keyed episode artwork/metadata enrichment (`/episodes/{subject_id}/metadata`) and verified movie runtime enrichment (`/detail/{subject_id}` and `POST /movies/metadata/runtimes`). Never embedded in Android or browser bundles.
+
