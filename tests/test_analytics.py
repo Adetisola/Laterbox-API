@@ -228,3 +228,100 @@ def test_analytics_rejects_pii_or_unallowlisted_fields(monkeypatch):
         },
     )
     assert bad_screen.status_code == 422
+
+
+def test_analytics_4d_window_upgrades_percentages_expiry_and_empty_periods(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+
+    now_ms = int(time.time() * 1000)
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+
+        # Empty period check (default range should now be 4d)
+        empty_ov = client.get("/config/v1/admin/analytics/overview").json()
+        assert empty_ov["range"] == "4d"
+        assert len(empty_ov["trend"]) == 4
+        assert empty_ov["kpis"]["activeInstalls"] == 0
+        assert empty_ov["versionDistribution"] == []
+        assert empty_ov["missingVersionInstallCount"] == 0
+        assert empty_ov["ttlPolicyConfirmed"] is False
+
+        # Multiple installs on same version + upgrade within same window + expired (>45d) event
+        expired_ts = now_ms - (46 * 24 * 60 * 60 * 1000)
+        batch = {
+            "events": [
+                {
+                    "eventId": "ev_upg_0001",
+                    "eventType": "app_session_started",
+                    "installId": "inst_upgrade_1",
+                    "sessionId": "sess_upg_0001",
+                    "versionCode": 64,
+                    "versionName": "1.0.64",
+                    "timestampMs": now_ms - (2 * 86_400_000),
+                },
+                {
+                    "eventId": "ev_upg_0002",
+                    "eventType": "application_version_seen",
+                    "installId": "inst_upgrade_1",
+                    "sessionId": "sess_upg_0002",
+                    "versionCode": 198,
+                    "versionName": "1.0.65",
+                    "timestampMs": now_ms - 10_000,
+                },
+                {
+                    "eventId": "ev_same_0001",
+                    "eventType": "app_session_started",
+                    "installId": "inst_same_001",
+                    "sessionId": "sess_same_001",
+                    "versionCode": 198,
+                    "versionName": "1.0.65",
+                    "timestampMs": now_ms - 5_000,
+                },
+                {
+                    "eventId": "ev_same_0002",
+                    "eventType": "app_session_started",
+                    "installId": "inst_older_01",
+                    "sessionId": "sess_older_01",
+                    "versionCode": 64,
+                    "versionName": "1.0.64",
+                    "timestampMs": now_ms - 86_400_000,
+                },
+                {
+                    "eventId": "ev_exp_0001",
+                    "eventType": "app_session_started",
+                    "installId": "inst_expired1",
+                    "sessionId": "sess_expired1",
+                    "versionCode": 50,
+                    "versionName": "1.0.50",
+                    "timestampMs": expired_ts,
+                },
+            ]
+        }
+        ingest_res = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json=batch)
+        assert ingest_res.status_code == 200
+        # Expired event (>45d) is dropped; 4 current events accepted
+        assert ingest_res.json()["acceptedCount"] == 4
+
+        ov_4d = client.get("/config/v1/admin/analytics/overview?range=4d").json()
+        assert ov_4d["range"] == "4d"
+        assert len(ov_4d["trend"]) == 4
+        # 3 distinct installs active (inst_upgrade_1 counted ONCE under 1.0.65, inst_same_001 on 1.0.65, inst_older_01 on 1.0.64)
+        assert ov_4d["kpis"]["activeInstalls"] == 3
+        by_ver = {v["versionName"]: v for v in ov_4d["versionDistribution"]}
+        assert by_ver["1.0.65"]["versionCode"] == 198
+        assert by_ver["1.0.65"]["count"] == 2
+        assert by_ver["1.0.65"]["sharePercent"] == 66.7
+        assert by_ver["1.0.64"]["count"] == 1
+        assert by_ver["1.0.64"]["sharePercent"] == 33.3
+        assert "1.0.50" not in by_ver
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+

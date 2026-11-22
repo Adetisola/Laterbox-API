@@ -115,4 +115,4 @@ class AnalyticsIngestRequest(BaseModel):
     events: List[AnalyticsEventInput] = Field(min_length=1, max_length=50)
 
 
-AnalyticsRange = Literal["24h", "7d", "30d"]
+AnalyticsRange = Literal["24h", "4d", "7d", "30d"]

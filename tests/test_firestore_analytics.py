@@ -306,3 +306,73 @@ def test_firestore_repo_session_concurrency_ordering_reactivation_and_expiry(mon
     ov = repo.get_overview("7d", now_ms=now_ms)
     assert ov["kpis"]["activeInstalls"] == 2
     assert sum(v["count"] for v in ov["versionDistribution"]) == 2
+
+
+def test_firestore_repo_4d_missing_version_expired_read_and_midnight_24h(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    # Set current clock to 00:30 UTC so 24h range crosses UTC midnight into yesterday
+    now_dt = datetime(2026, 11, 22, 0, 30, 0, tzinfo=timezone.utc)
+    now_ms = int(now_dt.timestamp() * 1000)
+
+    yesterday_ev = _make_event(
+        "ev_fs_yest_1",
+        "app_session_started",
+        install_id="inst_mid_01",
+        session_id="sess_mid_01",
+        version_code=198,
+        version_name="1.0.65",
+        ts_ms=now_ms - 3 * 3600 * 1000,  # 21:30 UTC yesterday
+    )
+    upgrade_old = _make_event(
+        "ev_fs_upg_1",
+        "app_session_started",
+        install_id="inst_mid_02",
+        session_id="sess_mid_02",
+        version_code=195,
+        version_name="1.0.64",
+        ts_ms=now_ms - 2 * 86400 * 1000,
+    )
+    upgrade_new = _make_event(
+        "ev_fs_upg_2",
+        "application_version_seen",
+        install_id="inst_mid_02",
+        session_id="sess_mid_03",
+        version_code=198,
+        version_name="1.0.65",
+        ts_ms=now_ms - 10 * 60 * 1000,
+    )
+    repo.ingest_events([yesterday_ev, upgrade_old, upgrade_new], now_ms=now_ms)
+
+    # Simulate one legacy install doc without version metadata and one expired install doc not yet deleted by TTL
+    db.store["testlb_analytics_installs"]["inst_no_ver"] = {
+        "installId": "inst_no_ver",
+        "lastSeenAtMs": now_ms - 60_000,
+        "expireAt": datetime(2026, 12, 30, 0, 0, 0, tzinfo=timezone.utc),
+    }
+    db.store["testlb_analytics_installs"]["inst_expired_unread"] = {
+        "installId": "inst_expired_unread",
+        "lastSeenAtMs": now_ms - 60_000,
+        "versionName": "1.0.10",
+        "versionCode": 10,
+        "versionLabel": "1.0.10 (10)",
+        "expireAt": datetime(2026, 11, 21, 0, 0, 0, tzinfo=timezone.utc),
+    }
+
+    ov_24h = repo.get_overview("24h", now_ms=now_ms)
+    assert len(ov_24h["trend"]) == 24
+    # Yesterday's 21:00 UTC bucket MUST be populated across midnight UTC
+    assert sum(p["sessionsStarted"] for p in ov_24h["trend"]) == 1
+
+    ov_4d = repo.get_overview("4d", now_ms=now_ms)
+    assert ov_4d["range"] == "4d"
+    assert len(ov_4d["trend"]) == 4
+    assert ov_4d["kpis"]["activeInstalls"] == 3  # inst_mid_01, inst_mid_02, inst_no_ver (expired excluded!)
+    assert ov_4d["missingVersionInstallCount"] == 1
+    assert len(ov_4d["versionDistribution"]) == 1
+    assert ov_4d["versionDistribution"][0]["versionName"] == "1.0.65"
+    assert ov_4d["versionDistribution"][0]["count"] == 2
+    assert ov_4d["versionDistribution"][0]["sharePercent"] == 66.7
+

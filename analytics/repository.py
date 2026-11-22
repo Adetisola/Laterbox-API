@@ -54,9 +54,60 @@ def _version_key(version_name: str, version_code: int) -> str:
     return f"{version_name} ({version_code})"
 
 
+def _range_days_count(range_key: AnalyticsRange) -> int:
+    if range_key == "24h":
+        return 1
+    if range_key == "4d":
+        return 4
+    if range_key == "7d":
+        return 7
+    return 30
+
+
+def _range_cutoff_ms(range_key: AnalyticsRange, current_ms: int) -> int:
+    return current_ms - (_range_days_count(range_key) * 24 * 60 * 60 * 1000)
+
+
+def _is_doc_expired(doc: Dict[str, Any], now_dt: datetime) -> bool:
+    exp = doc.get("expireAt")
+    if exp is None:
+        return False
+    if isinstance(exp, datetime):
+        exp_dt = exp if exp.tzinfo is not None else exp.replace(tzinfo=timezone.utc)
+        return exp_dt <= now_dt
+    if isinstance(exp, str):
+        raw = exp.strip()
+        if not raw:
+            return False
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed <= now_dt
+        except ValueError:
+            return False
+    return False
+
+
+def _extract_version_entry(doc: Dict[str, Any]) -> Optional[tuple[str, str, Optional[int]]]:
+    v_name = str(doc.get("versionName") or "").strip()
+    raw_code = doc.get("versionCode")
+    v_code: Optional[int] = int(raw_code) if isinstance(raw_code, (int, float)) and not isinstance(raw_code, bool) and int(raw_code) > 0 else None
+    v_label = str(doc.get("versionLabel") or "").strip()
+    if v_name and v_code is not None:
+        return (_version_key(v_name, v_code), v_name, v_code)
+    if v_label:
+        if v_label.endswith(")") and " (" in v_label:
+            name_part, code_part = v_label[:-1].rsplit(" (", 1)
+            if code_part.isdigit() and name_part.strip():
+                return (v_label, name_part.strip(), int(code_part))
+        return (v_label, v_label, v_code)
+    return None
+
+
 class AnalyticsRepositoryProtocol(Protocol):
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
-    def get_overview(self, range_key: AnalyticsRange = "7d", *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
 
 
 class InMemoryAnalyticsRepository:
@@ -69,6 +120,7 @@ class InMemoryAnalyticsRepository:
         self._seen_set: set[str] = set()
         self._daily: Dict[str, Dict[str, Any]] = {}
         self._hourly: Dict[str, Dict[str, Any]] = {}
+        self._installs: Dict[str, Dict[str, Any]] = {}
         self._live_sessions: Dict[str, Dict[str, Any]] = {}
 
     def _remember_event_id(self, event_id: str) -> bool:
@@ -88,6 +140,9 @@ class InMemoryAnalyticsRepository:
         cutoff_hour = (datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc) - timedelta(hours=72)).strftime("%Y-%m-%dT%H")
         for hr in [k for k in self._hourly if k < cutoff_hour]:
             del self._hourly[hr]
+        retention_cutoff_ms = now_ms - RETENTION_WINDOW_MS
+        for iid in [k for k, v in self._installs.items() if int(v.get("lastSeenAtMs", 0)) < retention_cutoff_ms]:
+            del self._installs[iid]
         stale_session_cutoff = now_ms - (LIVE_SESSION_WINDOW_MS * 6)
         for sid in [k for k, v in self._live_sessions.items() if v.get("lastHeartbeatAtMs", 0) < stale_session_cutoff]:
             del self._live_sessions[sid]
@@ -110,6 +165,7 @@ class InMemoryAnalyticsRepository:
                 accepted += 1
 
                 day = _day_key(effective_ts)
+                expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
                 d_bucket = self._daily.setdefault(
                     day,
                     {
@@ -135,6 +191,19 @@ class InMemoryAnalyticsRepository:
 
                 v_key = _version_key(ev.versionName, ev.versionCode)
                 d_bucket["versionInstalls"].setdefault(v_key, set()).add(ev.installId)
+
+                existing_inst = self._installs.get(ev.installId) or {}
+                prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
+                if not existing_inst or prev_last_seen <= effective_ts:
+                    self._installs[ev.installId] = {
+                        "installId": ev.installId,
+                        "lastSeenAtMs": effective_ts,
+                        "lastDay": day,
+                        "versionLabel": v_key,
+                        "versionName": ev.versionName,
+                        "versionCode": ev.versionCode,
+                        "expireAt": expire_dt,
+                    }
 
                 if ev.eventType == "app_session_started":
                     d_bucket["sessionsStarted"] += 1
@@ -172,6 +241,7 @@ class InMemoryAnalyticsRepository:
                             ),
                             "ended": False,
                             "endedAtMs": prev_ended_at,
+                            "expireAt": expire_dt,
                         }
                     elif ev.eventType == "app_session_ended":
                         prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0)) if existing_sess else 0
@@ -186,6 +256,7 @@ class InMemoryAnalyticsRepository:
                             "lastHeartbeatAtMs": new_hb,
                             "ended": new_ended >= prev_hb,
                             "endedAtMs": new_ended,
+                            "expireAt": expire_dt,
                         }
 
         return {
@@ -194,7 +265,7 @@ class InMemoryAnalyticsRepository:
             "liveUpdated": live_updated,
         }
 
-    def get_overview(self, range_key: AnalyticsRange = "7d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
 
@@ -203,30 +274,57 @@ class InMemoryAnalyticsRepository:
             active_live_list = [
                 s
                 for s in self._live_sessions.values()
-                if not s.get("ended") and int(s.get("lastHeartbeatAtMs", 0)) >= live_cutoff
+                if not s.get("ended")
+                and not _is_doc_expired(s, now_dt)
+                and int(s.get("lastHeartbeatAtMs", 0)) >= live_cutoff
             ]
             live_sessions = len(active_live_list)
             live_installs = len({str(s.get("installId") or "") for s in active_live_list if s.get("installId")})
 
-            days_30 = [
-                (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
-                for offset in reversed(range(30))
-            ]
-            dau_set: set[str] = set()
-            wau_set: set[str] = set()
-            mau_set: set[str] = set()
-            for idx, day in enumerate(days_30):
-                b = self._daily.get(day)
-                if not b:
-                    continue
-                inst = b["installs"]
-                mau_set.update(inst)
-                if idx >= 23:
-                    wau_set.update(inst)
-                if idx == 29:
-                    dau_set.update(inst)
+            cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
+            cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
+            cutoff_24h = current_ms - (24 * 60 * 60 * 1000)
+            range_cutoff = _range_cutoff_ms(range_key, current_ms)
+            retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
-            days_count = 1 if range_key == "24h" else (7 if range_key == "7d" else 30)
+            dau_count = 0
+            wau_count = 0
+            mau_count = 0
+            range_installs_count = 0
+            version_entries: Dict[str, Dict[str, Any]] = {}
+            missing_version_install_count = 0
+
+            for doc in self._installs.values():
+                if _is_doc_expired(doc, now_dt):
+                    continue
+                last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
+                if last_seen < retention_cutoff:
+                    continue
+                if last_seen >= cutoff_30d:
+                    mau_count += 1
+                if last_seen >= cutoff_7d:
+                    wau_count += 1
+                if last_seen >= cutoff_24h:
+                    dau_count += 1
+                if last_seen >= range_cutoff:
+                    range_installs_count += 1
+                    ver = _extract_version_entry(doc)
+                    if ver is None:
+                        missing_version_install_count += 1
+                    else:
+                        label, v_name, v_code = ver
+                        entry = version_entries.setdefault(
+                            label,
+                            {
+                                "label": label,
+                                "versionName": v_name,
+                                "versionCode": v_code,
+                                "count": 0,
+                            },
+                        )
+                        entry["count"] += 1
+
+            days_count = _range_days_count(range_key)
             target_days = [
                 (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
                 for offset in reversed(range(days_count))
@@ -238,8 +336,6 @@ class InMemoryAnalyticsRepository:
             total_features = 0
             screen_totals: Dict[str, int] = {}
             feature_totals: Dict[str, int] = {}
-            version_install_sets: Dict[str, set[str]] = {}
-            installs_union: set[str] = set()
 
             for day in target_days:
                 b = self._daily.get(day)
@@ -249,15 +345,10 @@ class InMemoryAnalyticsRepository:
                 total_sessions += b["sessionsStarted"]
                 total_screens += b["screenViews"]
                 total_features += b["featureUses"]
-                installs_union.update(b["installs"])
                 for k, v in b["screens"].items():
                     screen_totals[k] = screen_totals.get(k, 0) + v
                 for k, v in b["features"].items():
                     feature_totals[k] = feature_totals.get(k, 0) + v
-                for k, inst_set in b["versionInstalls"].items():
-                    version_install_sets.setdefault(k, set()).update(inst_set)
-
-            version_totals = {k: len(v) for k, v in version_install_sets.items() if v}
 
             trend: List[Dict[str, Any]] = []
             if range_key == "24h":
@@ -294,17 +385,18 @@ class InMemoryAnalyticsRepository:
             now_dt=now_dt,
             live_active_sessions=live_sessions,
             live_active_installs=live_installs,
-            active_installs=len(installs_union),
-            dau=len(dau_set),
-            wau=len(wau_set),
-            mau=len(mau_set),
+            active_installs=range_installs_count,
+            dau=dau_count,
+            wau=wau_count,
+            mau=mau_count,
             total_sessions=total_sessions,
             total_events=total_events,
             total_screen_views=total_screens,
             total_feature_uses=total_features,
             screen_totals=screen_totals,
             feature_totals=feature_totals,
-            version_totals=version_totals,
+            version_entries=version_entries,
+            missing_version_install_count=missing_version_install_count,
             trend=trend,
         )
 
@@ -325,7 +417,8 @@ def _format_overview_response(
     total_feature_uses: int,
     screen_totals: Dict[str, int],
     feature_totals: Dict[str, int],
-    version_totals: Dict[str, int],
+    version_entries: Dict[str, Dict[str, Any]],
+    missing_version_install_count: int,
     trend: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     top_screens = [
@@ -336,20 +429,33 @@ def _format_overview_response(
         {"id": fid, "label": ALLOWED_FEATURE_IDS.get(fid, fid), "count": cnt}
         for fid, cnt in sorted(feature_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     ]
-    total_ver_installs = sum(version_totals.values()) or 1
+    known_ver_installs = sum(int(entry.get("count", 0)) for entry in version_entries.values())
+    total_period_installs = (known_ver_installs + missing_version_install_count) or 1
     version_distribution = [
         {
-            "label": label,
-            "count": cnt,
-            "sharePercent": round((cnt / total_ver_installs) * 100.0, 1),
+            "label": entry["label"],
+            "versionName": entry["versionName"],
+            "versionCode": entry["versionCode"],
+            "count": int(entry["count"]),
+            "sharePercent": round((int(entry["count"]) / total_period_installs) * 100.0, 1),
         }
-        for label, cnt in sorted(version_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        for entry in sorted(
+            version_entries.values(),
+            key=lambda e: (-int(e["count"]), str(e["label"])),
+        )[:8]
     ]
     return {
         "range": range_key,
         "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60000,
         "retentionDays": RETENTION_DAYS,
+        "ttlPolicyConfirmed": False,
+        "ttlPolicyNote": (
+            f"Analytics records carry {RETENTION_DAYS}-day expiration timestamps and records older than "
+            f"{RETENTION_DAYS} days are excluded on read and ingestion, but automatic Firestore server-side "
+            "deletion is not confirmed unless Blaze billing and Firestore TTL policies are enabled."
+        ),
+        "missingVersionInstallCount": missing_version_install_count,
         "kpis": {
             "liveActiveSessions": live_active_sessions,
             "liveActiveInstalls": live_active_installs,
@@ -571,7 +677,7 @@ class FirestoreAnalyticsRepository:
             "liveUpdated": live_updated,
         }
 
-    def get_overview(self, range_key: AnalyticsRange = "7d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
         db = self._db()
@@ -584,6 +690,8 @@ class FirestoreAnalyticsRepository:
         live_installs_set: set[str] = set()
         for snap in live_col.where("lastHeartbeatAtMs", ">=", live_cutoff).stream():
             doc = snap.to_dict() or {}
+            if _is_doc_expired(doc, now_dt):
+                continue
             if not doc.get("ended"):
                 live_sessions += 1
                 if doc.get("installId"):
@@ -592,17 +700,23 @@ class FirestoreAnalyticsRepository:
         cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
         cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
         cutoff_24h = current_ms - (24 * 60 * 60 * 1000)
-        range_cutoff = cutoff_24h if range_key == "24h" else (cutoff_7d if range_key == "7d" else cutoff_30d)
+        range_cutoff = _range_cutoff_ms(range_key, current_ms)
+        retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
         dau_count = 0
         wau_count = 0
         mau_count = 0
         range_installs_count = 0
-        version_totals: Dict[str, int] = {}
+        version_entries: Dict[str, Dict[str, Any]] = {}
+        missing_version_install_count = 0
 
         for snap in installs_col.where("lastSeenAtMs", ">=", cutoff_30d).stream():
             doc = snap.to_dict() or {}
+            if _is_doc_expired(doc, now_dt):
+                continue
             last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
+            if last_seen < retention_cutoff:
+                continue
             mau_count += 1
             if last_seen >= cutoff_7d:
                 wau_count += 1
@@ -610,17 +724,35 @@ class FirestoreAnalyticsRepository:
                 dau_count += 1
             if last_seen >= range_cutoff:
                 range_installs_count += 1
-                v_label = str(doc.get("versionLabel") or "").strip()
-                if v_label:
-                    version_totals[v_label] = version_totals.get(v_label, 0) + 1
+                ver = _extract_version_entry(doc)
+                if ver is None:
+                    missing_version_install_count += 1
+                else:
+                    label, v_name, v_code = ver
+                    entry = version_entries.setdefault(
+                        label,
+                        {
+                            "label": label,
+                            "versionName": v_name,
+                            "versionCode": v_code,
+                            "count": 0,
+                        },
+                    )
+                    entry["count"] += 1
 
-        days_count = 1 if range_key == "24h" else (7 if range_key == "7d" else 30)
+        days_count = _range_days_count(range_key)
         target_days = [
             (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in reversed(range(days_count))
         ]
+        days_to_fetch = list(target_days)
+        if range_key == "24h":
+            earliest_24h_day = (now_dt - timedelta(hours=23)).strftime("%Y-%m-%d")
+            if earliest_24h_day not in days_to_fetch:
+                days_to_fetch.insert(0, earliest_24h_day)
+
         docs_by_day: Dict[str, Dict[str, Any]] = {}
-        refs = [daily_col.document(d) for d in target_days]
+        refs = [daily_col.document(d) for d in days_to_fetch]
         for snap in db.get_all(refs):
             if snap.exists:
                 docs_by_day[snap.id] = snap.to_dict() or {}
@@ -691,7 +823,8 @@ class FirestoreAnalyticsRepository:
             total_feature_uses=total_features,
             screen_totals=screen_totals,
             feature_totals=feature_totals,
-            version_totals=version_totals,
+            version_entries=version_entries,
+            missing_version_install_count=missing_version_install_count,
             trend=trend,
         )
 

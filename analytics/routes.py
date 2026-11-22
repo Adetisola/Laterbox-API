@@ -22,7 +22,7 @@ def post_analytics_ingest(body: AnalyticsIngestRequest):
 
 @admin_router.get("/overview")
 def get_admin_analytics_overview(
-    range: AnalyticsRange = Query(default="7d"),
+    range: AnalyticsRange = Query(default="4d"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     repo = get_analytics_repository()
