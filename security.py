@@ -38,6 +38,11 @@ def get_admin_token() -> Optional[str]:
     return val or get_api_key()
 
 
+def get_website_metadata_key() -> Optional[str]:
+    val = os.environ.get("LATERBOX_SHARE_METADATA_KEY", "").strip()
+    return val or None
+
+
 def get_firebase_project_number() -> Optional[str]:
     val = os.environ.get("FIREBASE_PROJECT_NUMBER", "").strip()
     return val or None
@@ -244,6 +249,22 @@ def require_diagnostics_auth(request: Request) -> None:
         )
     presented = _extract_presented_token(request)
     if not presented or not secrets.compare_digest(presented, admin_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def require_website_metadata_auth(request: Request) -> None:
+    """Authenticates server-to-server public share metadata fetches from Laterbox Website."""
+    expected_key = get_website_metadata_key()
+    if not expected_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Website share metadata key is not configured.",
+        )
+    presented = (
+        request.headers.get("x-laterbox-share-key", "").strip()
+        or _extract_presented_token(request)
+    )
+    if not presented or not secrets.compare_digest(presented, expected_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 

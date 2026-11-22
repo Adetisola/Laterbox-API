@@ -2147,6 +2147,28 @@ def get_detail(subject_id: str):
     return details
 
 
+@app.get("/share/v1/title/{subject_id}", dependencies=[Depends(security.require_website_metadata_auth)])
+def get_share_title_metadata(subject_id: str):
+    """Returns strictly non-streamable social metadata for Laterbox Website OG/Twitter rendering."""
+    clean_id = security.validate_subject_id(subject_id)
+    details = _get_engine().get_details(clean_id)
+    if not isinstance(details, dict):
+        raise HTTPException(status_code=404, detail="Title not found")
+    subject = details.get("subject") if isinstance(details.get("subject"), dict) else details
+    return {
+        "subject_id": clean_id,
+        "subject_type": subject.get("subject_type"),
+        "title": subject.get("title"),
+        "description": subject.get("description"),
+        "cover": subject.get("cover"),
+        "cover_width": subject.get("cover_width"),
+        "cover_height": subject.get("cover_height"),
+        "release_date": subject.get("release_date"),
+        "imdb_rating": subject.get("imdb_rating"),
+        "genre": subject.get("genre"),
+    }
+
+
 @app.post("/movies/metadata/runtimes", dependencies=[Depends(security.require_api_auth)])
 def post_movie_runtimes(body: MovieRuntimeBatchRequest):
     import metadata_enrichment
