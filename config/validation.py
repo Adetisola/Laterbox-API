@@ -19,6 +19,7 @@ from config.models import (
 )
 
 _HTML_OR_SCRIPT_RE = re.compile(r"<\s*/?\s*(script|iframe|object|embed|svg|html|style)\b", re.IGNORECASE)
+_HERO_ASSET_PATH_RE = re.compile(r"^/config/v1/assets/hero_[a-f0-9]{16,32}$")
 
 
 def _is_valid_action_destination(dest: str) -> bool:
@@ -26,6 +27,16 @@ def _is_valid_action_destination(dest: str) -> bool:
     if not clean:
         return True
     if clean in ALLOWLISTED_DESTINATIONS:
+        return True
+    parsed = urlsplit(clean)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _is_valid_hero_image_url(url: str) -> bool:
+    clean = (url or "").strip()
+    if not clean:
+        return True
+    if _HERO_ASSET_PATH_RE.match(clean):
         return True
     parsed = urlsplit(clean)
     return parsed.scheme.lower() == "https" and bool(parsed.netloc)
@@ -124,8 +135,6 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                 "message": "maintenance.mode must be 'none' when maintenance.enabled is false.",
             }
         )
-    if maint.enabled and not maint.title.strip():
-        errors.append({"field": "maintenance.title", "message": "Maintenance title is required when enabled."})
     if _contains_unsafe_markup(maint.title) or _contains_unsafe_markup(maint.message):
         errors.append({"field": "maintenance", "message": "HTML/script markup is not permitted."})
 
@@ -144,12 +153,18 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
             merged_features[k] = bool(v)
     parsed.features = merged_features
 
-    # Validate announcements
+    # Validate announcements and normalize single/multi surface targeting
     seen_ann_ids: Set[str] = set()
     for idx, ann in enumerate(parsed.announcements):
         if ann.id in seen_ann_ids:
             errors.append({"field": f"announcements[{idx}].id", "message": f"Duplicate announcement id '{ann.id}'."})
         seen_ann_ids.add(ann.id)
+        dedup_surfaces = []
+        for s in (ann.surfaces or [ann.surface]):
+            if s not in dedup_surfaces:
+                dedup_surfaces.append(s)
+        ann.surfaces = dedup_surfaces or [ann.surface]
+        ann.surface = ann.surfaces[0]
         if ann.maxVersionCode > 0 and ann.minVersionCode > ann.maxVersionCode:
             errors.append(
                 {
@@ -164,11 +179,16 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                     "message": "Destination must be an allowlisted screen name or https:// URL.",
                 }
             )
-        if _contains_unsafe_markup(ann.title) or _contains_unsafe_markup(ann.message):
+        if (
+            _contains_unsafe_markup(ann.title)
+            or _contains_unsafe_markup(ann.message)
+            or _contains_unsafe_markup(ann.actionLabel)
+        ):
             errors.append({"field": f"announcements[{idx}]", "message": "HTML/script markup is not permitted."})
 
     # Validate UI components
     seen_ui_ids: Set[str] = set()
+    active_featured_count = 0
     for idx, comp in enumerate(parsed.ui.components):
         if comp.id in seen_ui_ids:
             errors.append({"field": f"ui.components[{idx}].id", "message": f"Duplicate UI component id '{comp.id}'."})
@@ -188,14 +208,67 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                         "message": "content_rail component requires a valid allowlisted railId.",
                     }
                 )
-        if comp.type == "announcement_banner" and not comp.title.strip():
+        if comp.type == "announcement_banner" and not comp.title.strip() and not comp.subtitle.strip():
             errors.append(
                 {
                     "field": f"ui.components[{idx}].title",
-                    "message": "announcement_banner component requires a non-empty title.",
+                    "message": "announcement_banner component requires text.",
                 }
             )
+        if comp.type == "hero_carousel":
+            seen_slide_ids: Set[str] = set()
+            for s_idx, slide in enumerate(comp.slides):
+                if slide.id in seen_slide_ids:
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}].slides[{s_idx}].id",
+                            "message": f"Duplicate hero slide id '{slide.id}'.",
+                        }
+                    )
+                seen_slide_ids.add(slide.id)
+                if not _is_valid_hero_image_url(slide.imageUrl):
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}].slides[{s_idx}].imageUrl",
+                            "message": "Slide image must be an uploaded Laterbox asset path or https:// URL.",
+                        }
+                    )
+                if not _is_valid_action_destination(slide.actionDestination):
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}].slides[{s_idx}].actionDestination",
+                            "message": "Slide destination must be an allowlisted screen name or https:// URL.",
+                        }
+                    )
+                if (
+                    _contains_unsafe_markup(slide.heading)
+                    or _contains_unsafe_markup(slide.subtitle)
+                    or _contains_unsafe_markup(slide.actionLabel)
+                ):
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}].slides[{s_idx}]",
+                            "message": "HTML/script markup is not permitted.",
+                        }
+                    )
+                if slide.enabled and not slide.imageUrl.strip() and not slide.heading.strip():
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}].slides[{s_idx}].heading",
+                            "message": "Each enabled hero slide needs an image or heading.",
+                        }
+                    )
+            comp.slides = sorted(comp.slides, key=lambda s: s.order)
         if comp.type == "featured_callout_card":
+            if comp.visible:
+                active_featured_count += 1
+                if active_featured_count > 1:
+                    errors.append(
+                        {
+                            "field": f"ui.components[{idx}]",
+                            "message": "Only one active Featured Card is allowed in Home Layout.",
+                        }
+                    )
             if not comp.title.strip():
                 errors.append(
                     {
@@ -276,14 +349,13 @@ def filter_config_for_client(
     client_capabilities: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Filters published configuration so clients only receive features and native UI
-    components compatible with their declared versionCode and capabilities.
+    Filters published configuration so clients only receive features, multi-surface
+    notices, and native UI components compatible with their versionCode and capabilities.
     """
     data = config.model_dump(mode="json")
     vcode = client_version_code if client_version_code and client_version_code > 0 else None
 
     if client_capabilities is not None:
-        # Only emit feature keys the client explicitly declares support for (or allowlisted defaults if empty set omitted)
         data["features"] = {
             k: v
             for k, v in data["features"].items()
@@ -296,25 +368,55 @@ def filter_config_for_client(
             and (vcode is None or vcode >= ALLOWLISTED_FEATURE_SPECS[k].min_supported_version_code)
         }
 
-    if vcode is not None:
-        data["announcements"] = [
-            ann
-            for ann in data["announcements"]
-            if ann.get("enabled", True)
-            and (ann.get("minVersionCode", 0) <= 0 or vcode >= ann["minVersionCode"])
-            and (ann.get("maxVersionCode", 0) <= 0 or vcode <= ann["maxVersionCode"])
-        ]
-        filtered_components = []
-        for comp in data["ui"]["components"]:
+    supports_multi_surface = (
+        client_capabilities is None
+        or "multi_surface" in client_capabilities
+        or "surface:collections" in client_capabilities
+        or "ui:floating_notice" in client_capabilities
+    )
+    legacy_surfaces = {"inbox", "movies"}
+
+    filtered_announcements: List[Dict[str, Any]] = []
+    for ann in data["announcements"]:
+        if vcode is not None:
+            if not ann.get("enabled", True):
+                continue
+            if ann.get("minVersionCode", 0) > 0 and vcode < ann["minVersionCode"]:
+                continue
+            if ann.get("maxVersionCode", 0) > 0 and vcode > ann["maxVersionCode"]:
+                continue
+        raw_surfaces = ann.get("surfaces") or [ann.get("surface", "inbox")]
+        dedup_surfaces = []
+        for s in raw_surfaces:
+            if s not in dedup_surfaces:
+                dedup_surfaces.append(s)
+        if not supports_multi_surface:
+            compat_surfaces = [s for s in dedup_surfaces if s in legacy_surfaces]
+            if not compat_surfaces:
+                continue
+            ann["surfaces"] = compat_surfaces
+            ann["surface"] = compat_surfaces[0]
+        else:
+            ann["surfaces"] = dedup_surfaces
+            ann["surface"] = dedup_surfaces[0]
+        filtered_announcements.append(ann)
+    data["announcements"] = filtered_announcements
+
+    filtered_components = []
+    for comp in data["ui"]["components"]:
+        if vcode is not None:
             if comp.get("minVersionCode", 0) > 0 and vcode < comp["minVersionCode"]:
                 continue
             if comp.get("maxVersionCode", 0) > 0 and vcode > comp["maxVersionCode"]:
                 continue
             if client_capabilities and f"ui:{comp['type']}" not in client_capabilities and comp["type"] not in client_capabilities:
                 continue
-            filtered_components.append(comp)
-        data["ui"]["components"] = sorted(filtered_components, key=lambda c: c.get("order", 0))
-    else:
-        data["ui"]["components"] = sorted(data["ui"]["components"], key=lambda c: c.get("order", 0))
+        if comp.get("type") == "hero_carousel":
+            comp["slides"] = sorted(
+                [slide for slide in comp.get("slides", []) if slide.get("enabled", True)],
+                key=lambda s: s.get("order", 0),
+            )
+        filtered_components.append(comp)
+    data["ui"]["components"] = sorted(filtered_components, key=lambda c: c.get("order", 0))
 
     return data

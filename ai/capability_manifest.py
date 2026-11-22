@@ -224,6 +224,20 @@ def evaluate_capabilities(
     """Resolve effective live capability states from static manifest + remote config + Android runtime snapshot."""
     manifest = get_default_manifest()
     features = dict(remote_config.features) if remote_config and remote_config.features else {}
+    maint = remote_config.maintenance if remote_config else None
+    online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
+    maint_reason = (
+        (maint.message or "").strip()
+        or "Temporarily unavailable while Laterbox online services are in maintenance."
+    ) if online_maintenance and maint else ""
+    online_blocked_ids = {
+        "movies.discovery_and_library",
+        "movies.streaming_and_trailers",
+        "movies.recommendations",
+        "assistant.chat_and_actions",
+        "downloads.youtube_transcripts",
+        "downloads.media_and_web_articles",
+    }
 
     manifest_synced = True
     if runtime and runtime.manifestHash:
@@ -239,6 +253,9 @@ def evaluate_capabilities(
         if client_ver is not None and client_ver < item.minVersionCode:
             status = CapabilityAvailability.UNAVAILABLE
             reason = f"Requires a newer app version (build {item.minVersionCode}+)."
+        elif online_maintenance and item.id in online_blocked_ids:
+            status = CapabilityAvailability.DISABLED
+            reason = maint_reason
         elif item.remoteFeatureKey and features.get(item.remoteFeatureKey) is False:
             status = CapabilityAvailability.DISABLED
             reason = "Currently turned off in Remote Configuration."

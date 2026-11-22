@@ -21,6 +21,8 @@ from config.models import (
     AuditEventRecord,
     CONFIG_SCHEMA_VERSION,
     DraftConfigRecord,
+    HeroAssetMetadata,
+    MaintenanceConfig,
     PublishedConfigRecord,
     RevisionRecord,
 )
@@ -284,13 +286,36 @@ def get_admin_overview() -> Dict[str, Any]:
     }
 
 
+def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
+    """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
+    with _state_lock:
+        repo_configured = (
+            _repo_override is not None
+            or _published_cache is not None
+            or _default_firestore_repo is not None
+            or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
+            or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
+        )
+    if not repo_configured:
+        return None
+    try:
+        record, _ = get_published_cached()
+    except Exception:
+        return None
+    maint = record.config.maintenance
+    if maint.enabled and maint.mode in ("partial", "full"):
+        return maint
+    return None
+
+
 def get_capabilities_catalog() -> Dict[str, Any]:
     return {
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "features": [spec.model_dump(mode="json") for spec in ALLOWLISTED_FEATURE_SPECS.values()],
-        "uiComponentTypes": list(ALLOWLISTED_UI_COMPONENT_TYPES),
+        "uiComponentTypes": ["hero_carousel", "featured_callout_card"],
+        "surfaces": ["inbox", "collections", "movies", "downloads", "archive", "assistant"],
         "railIds": list(ALLOWLISTED_RAIL_IDS),
-        "destinations": list(ALLOWLISTED_DESTINATIONS),
+        "destinations": ["movies", "downloads", "collections", "inbox", "archive", "assistant", "settings"],
     }
 
 
@@ -307,3 +332,30 @@ def get_revision(revision: int) -> RevisionRecord:
 
 def list_audit_events(limit: int = 50) -> List[AuditEventRecord]:
     return get_config_repository().list_audit_events(limit=limit)
+
+
+def upload_hero_asset(
+    data: bytes,
+    *,
+    filename: str = "",
+    declared_content_type: Optional[str] = None,
+    actor: AdminPrincipal,
+) -> HeroAssetMetadata:
+    from config.assets import HeroAssetValidationError, validate_hero_image_bytes
+
+    try:
+        validated = validate_hero_image_bytes(
+            data,
+            filename=filename,
+            declared_content_type=declared_content_type,
+        )
+    except HeroAssetValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return get_config_repository().save_hero_asset(validated, actor)
+
+
+def get_hero_asset_payload(asset_id: str) -> Dict[str, Any]:
+    asset = get_config_repository().get_hero_asset(asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Hero asset not found.")
+    return asset

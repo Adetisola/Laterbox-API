@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import HTTPException
 
+from config.assets import ValidatedHeroAsset
 from config.auth import get_firebase_app
 from config.models import (
     AdminPrincipal,
@@ -18,6 +20,7 @@ from config.models import (
     CONFIG_SCHEMA_VERSION,
     ConfigPayload,
     DraftConfigRecord,
+    HeroAssetMetadata,
     PublishedConfigRecord,
     RevisionRecord,
     default_config_payload,
@@ -60,6 +63,8 @@ class ConfigRepositoryProtocol(Protocol):
         actor: AdminPrincipal,
     ) -> PublishedConfigRecord: ...
     def list_audit_events(self, limit: int = 50) -> List[AuditEventRecord]: ...
+    def save_hero_asset(self, asset: ValidatedHeroAsset, actor: AdminPrincipal) -> HeroAssetMetadata: ...
+    def get_hero_asset(self, asset_id: str) -> Optional[Dict[str, Any]]: ...
 
 
 class InMemoryConfigRepository:
@@ -90,6 +95,7 @@ class InMemoryConfigRepository:
         )
         self._revisions: Dict[int, RevisionRecord] = {}
         self._audit: List[AuditEventRecord] = []
+        self._hero_assets: Dict[str, Dict[str, Any]] = {}
 
     def get_published(self) -> PublishedConfigRecord:
         with self._lock:
@@ -281,6 +287,42 @@ class InMemoryConfigRepository:
     def list_audit_events(self, limit: int = 50) -> List[AuditEventRecord]:
         with self._lock:
             return [a.model_copy(deep=True) for a in self._audit[:limit]]
+
+    def save_hero_asset(self, asset: ValidatedHeroAsset, actor: AdminPrincipal) -> HeroAssetMetadata:
+        now = utc_now_iso()
+        url = f"/config/v1/assets/{asset.asset_id}"
+        with self._lock:
+            self._hero_assets[asset.asset_id] = {
+                "assetId": asset.asset_id,
+                "url": url,
+                "contentType": asset.content_type,
+                "width": asset.width,
+                "height": asset.height,
+                "sizeBytes": asset.size_bytes,
+                "sha256": asset.sha256,
+                "filename": asset.filename,
+                "uploadedAt": now,
+                "uploadedByUid": actor.uid,
+                "uploadedByEmail": actor.email,
+                "data": asset.data,
+            }
+        return HeroAssetMetadata(
+            assetId=asset.asset_id,
+            url=url,
+            contentType=asset.content_type,
+            width=asset.width,
+            height=asset.height,
+            sizeBytes=asset.size_bytes,
+            sha256=asset.sha256,
+            filename=asset.filename,
+            uploadedAt=now,
+            uploadedByEmail=actor.email,
+        )
+
+    def get_hero_asset(self, asset_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            record = self._hero_assets.get(asset_id)
+            return dict(record) if record else None
 
 
 class FirestoreConfigRepository:
@@ -648,3 +690,62 @@ class FirestoreConfigRepository:
                 )
             )
         return out
+
+    def _hero_assets_collection(self, db: Any):
+        return db.collection(f"{self._prefix}_hero_assets")
+
+    def save_hero_asset(self, asset: ValidatedHeroAsset, actor: AdminPrincipal) -> HeroAssetMetadata:
+        db = self._db()
+        now = utc_now_iso()
+        url = f"/config/v1/assets/{asset.asset_id}"
+        doc = {
+            "assetId": asset.asset_id,
+            "url": url,
+            "contentType": asset.content_type,
+            "width": asset.width,
+            "height": asset.height,
+            "sizeBytes": asset.size_bytes,
+            "sha256": asset.sha256,
+            "filename": asset.filename,
+            "uploadedAt": now,
+            "uploadedByUid": actor.uid,
+            "uploadedByEmail": actor.email,
+            "dataB64": base64.b64encode(asset.data).decode("ascii"),
+        }
+        self._hero_assets_collection(db).document(asset.asset_id).set(doc)
+        return HeroAssetMetadata(
+            assetId=asset.asset_id,
+            url=url,
+            contentType=asset.content_type,
+            width=asset.width,
+            height=asset.height,
+            sizeBytes=asset.size_bytes,
+            sha256=asset.sha256,
+            filename=asset.filename,
+            uploadedAt=now,
+            uploadedByEmail=actor.email,
+        )
+
+    def get_hero_asset(self, asset_id: str) -> Optional[Dict[str, Any]]:
+        db = self._db()
+        snap = self._hero_assets_collection(db).document(asset_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        b64 = data.get("dataB64") or ""
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            return None
+        return {
+            "assetId": str(data.get("assetId") or asset_id),
+            "url": str(data.get("url") or f"/config/v1/assets/{asset_id}"),
+            "contentType": str(data.get("contentType") or "application/octet-stream"),
+            "width": int(data.get("width") or 0),
+            "height": int(data.get("height") or 0),
+            "sizeBytes": int(data.get("sizeBytes") or len(raw)),
+            "sha256": str(data.get("sha256") or ""),
+            "filename": str(data.get("filename") or ""),
+            "uploadedAt": str(data.get("uploadedAt") or ""),
+            "data": raw,
+        }

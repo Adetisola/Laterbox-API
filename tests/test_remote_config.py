@@ -402,3 +402,220 @@ def test_admin_direct_atomic_publish_and_concurrent_conflict_protection(monkeypa
     assert live["features"]["ai_assistant_enabled"] is False
     assert live["maintenance"]["enabled"] is False
 
+
+def _make_minimal_png_bytes(width: int = 640, height: int = 360) -> bytes:
+    import struct
+    import zlib
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def test_checkpoint3_schema_multi_surface_hero_carousel_and_featured_limit():
+    cfg = default_config_payload()
+    assert [c.type for c in cfg.ui.components] == ["hero_carousel"]
+
+    raw = cfg.model_dump(mode="json")
+    raw["maintenance"] = {
+        "enabled": True,
+        "mode": "partial",
+        "title": "",
+        "message": "Online services paused.",
+        "allowLocalOfflineAccess": True,
+        "showBannerInNormalMode": False,
+    }
+    raw["announcements"] = [
+        {
+            "id": "notice_col",
+            "title": "",
+            "message": "Collections sync tip",
+            "severity": "info",
+            "surface": "collections",
+            "surfaces": ["collections", "downloads"],
+            "enabled": True,
+        },
+        {
+            "id": "notice_inbox_movies",
+            "title": "",
+            "message": "Watchlist updated",
+            "severity": "warning",
+            "surface": "inbox",
+            "surfaces": ["inbox", "assistant"],
+            "enabled": True,
+        },
+    ]
+    raw["ui"]["components"] = [
+        {
+            "id": "movies_hero_default",
+            "type": "hero_carousel",
+            "surface": "movies",
+            "visible": True,
+            "order": 10,
+            "autoAdvanceMs": 7000,
+            "slides": [
+                {
+                    "id": "slide_1",
+                    "imageUrl": "/config/v1/assets/hero_1234567890abcdef",
+                    "heading": "Weekend Spotlight",
+                    "subtitle": "Hand-picked dramas",
+                    "actionLabel": "Browse",
+                    "actionDestination": "movies",
+                    "enabled": True,
+                    "order": 1,
+                }
+            ],
+        },
+        {
+            "id": "feat_1",
+            "type": "featured_callout_card",
+            "surface": "movies",
+            "visible": True,
+            "order": 20,
+            "title": "Curated Picks",
+            "subtitle": "Watch now",
+            "actionLabel": "Open",
+            "actionDestination": "collections",
+        },
+    ]
+    validated, errs = validate_config_payload(raw)
+    assert validated is not None, errs
+
+    # Rejects > 1 active featured_callout_card
+    too_many = copy.deepcopy(raw)
+    too_many["ui"]["components"].append(
+        {
+            "id": "feat_2",
+            "type": "featured_callout_card",
+            "surface": "movies",
+            "visible": True,
+            "order": 30,
+            "title": "Second Card",
+            "actionLabel": "Open",
+            "actionDestination": "movies",
+        }
+    )
+    bad_model, bad_errs = validate_config_payload(too_many)
+    assert bad_model is None and any("Featured Card" in e["message"] for e in bad_errs)
+
+    from config.validation import filter_config_for_client
+
+    # Legacy client (v1.0.65) only receives legacy surfaces and omits collections-only notice
+    legacy = filter_config_for_client(
+        validated,
+        client_version_code=198,
+        client_capabilities={"feature:movies_tv_enabled", "ui:hero_carousel", "ui:featured_callout_card"},
+    )
+    assert [a["id"] for a in legacy["announcements"]] == ["notice_inbox_movies"]
+    assert legacy["announcements"][0]["surfaces"] == ["inbox"]
+
+    # Modern client receives all targeted surfaces
+    modern = filter_config_for_client(
+        validated,
+        client_version_code=199,
+        client_capabilities={"multi_surface", "ui:hero_carousel", "ui:featured_callout_card"},
+    )
+    assert [a["id"] for a in modern["announcements"]] == ["notice_col", "notice_inbox_movies"]
+    assert modern["announcements"][0]["surfaces"] == ["collections", "downloads"]
+
+
+def test_hero_asset_upload_validation_and_serving(monkeypatch):
+    _reset_env()
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+    )
+    client = TestClient(api.app)
+    headers = {"X-Firebase-Session": "admin-cookie"}
+
+    # Unauthenticated upload blocked
+    assert client.post("/config/v1/admin/hero-assets", content=b"123").status_code == 401
+
+    # Invalid file bytes rejected with 422
+    bad_magic = client.post(
+        "/config/v1/admin/hero-assets",
+        content=b"<svg><script>alert(1)</script></svg>",
+        headers={**headers, "Content-Type": "image/png", "X-Asset-Filename": "evil.png"},
+    )
+    assert bad_magic.status_code == 422
+
+    # Undersized dimensions rejected
+    tiny_png = _make_minimal_png_bytes(width=120, height=80)
+    bad_dims = client.post(
+        "/config/v1/admin/hero-assets",
+        content=tiny_png,
+        headers={**headers, "Content-Type": "image/png", "X-Asset-Filename": "tiny.png"},
+    )
+    assert bad_dims.status_code == 422
+
+    # Valid PNG accepted and served with nosniff
+    valid_png = _make_minimal_png_bytes(width=1280, height=720)
+    ok_resp = client.post(
+        "/config/v1/admin/hero-assets",
+        content=valid_png,
+        headers={**headers, "Content-Type": "image/png", "X-Asset-Filename": "banner.png"},
+    )
+    assert ok_resp.status_code == 200
+    meta = ok_resp.json()
+    assert meta["width"] == 1280 and meta["height"] == 720
+    assert meta["url"].startswith("/config/v1/assets/hero_")
+
+    served = client.get(meta["url"])
+    assert served.status_code == 200
+    assert served.headers["content-type"] == "image/png"
+    assert served.headers["x-content-type-options"] == "nosniff"
+    assert served.content == valid_png
+
+
+def test_maintenance_mode_gates_online_endpoints_while_preserving_config_and_health(monkeypatch):
+    _reset_env()
+    try:
+        appcheck = _setup_appcheck(monkeypatch)
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["maintenance"] = {
+            "enabled": True,
+            "mode": "partial",
+            "title": "",
+            "message": "Online services paused while upgrading catalogues.",
+            "allowLocalOfflineAccess": True,
+            "showBannerInNormalMode": False,
+        }
+        pub = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 0, "summary": "Enable maintenance", "confirm": True, "config": cfg},
+            headers={"X-Firebase-Session": "admin-cookie"},
+        )
+        assert pub.status_code == 200
+
+        # Online routes return 503 with structured maintenance response
+        search_resp = client.get("/search?q=inception", headers={"X-Firebase-AppCheck": appcheck})
+        assert search_resp.status_code == 503
+        assert search_resp.json()["maintenanceMode"] == "partial"
+
+        title_resp = client.post(
+            "/ai/v1/titles/generate",
+            json={"firstUserMessage": "Hello"},
+            headers={"X-Firebase-AppCheck": appcheck},
+        )
+        assert title_resp.status_code == 503
+
+        # Exempt routes stay live
+        assert client.get("/health").status_code == 200
+        assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+

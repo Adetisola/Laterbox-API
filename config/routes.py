@@ -244,3 +244,69 @@ def list_admin_audit(
     return {
         "events": [e.model_dump(mode="json") for e in config_service.list_audit_events(limit=limit)]
     }
+
+
+@router.post("/admin/hero-assets")
+async def upload_hero_asset(
+    request: Request,
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    import base64
+    import binascii
+    import json
+    from urllib.parse import unquote
+
+    from config.assets import MAX_HERO_ASSET_BYTES
+
+    raw_body = await request.body()
+    content_type_header = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type_header == "application/json":
+        if len(raw_body) > 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Uploaded payload exceeds size limit.")
+        try:
+            body_json = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON asset payload.") from exc
+        b64_raw = str(body_json.get("dataBase64") or "").strip()
+        if b64_raw.startswith("data:") and "," in b64_raw:
+            b64_raw = b64_raw.split(",", 1)[1]
+        try:
+            data = base64.b64decode(b64_raw, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid base64 image payload.") from exc
+        filename = str(body_json.get("filename") or "")
+        declared_mime = str(body_json.get("contentType") or "") or None
+    else:
+        if len(raw_body) > MAX_HERO_ASSET_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Image file size exceeds the {MAX_HERO_ASSET_BYTES // 1024} KB limit.",
+            )
+        data = raw_body
+        filename = unquote(request.headers.get("x-asset-filename") or "")
+        declared_mime = content_type_header or None
+
+    metadata = config_service.upload_hero_asset(
+        data,
+        filename=filename,
+        declared_content_type=declared_mime,
+        actor=principal,
+    )
+    return metadata.model_dump(mode="json")
+
+
+@router.get("/assets/{asset_id}")
+def get_hero_asset(asset_id: str):
+    import re
+
+    if not re.match(r"^hero_[a-f0-9]{16,32}$", asset_id or ""):
+        raise HTTPException(status_code=404, detail="Hero asset not found.")
+    asset = config_service.get_hero_asset_payload(asset_id)
+    return Response(
+        content=asset["data"],
+        media_type=asset["contentType"],
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

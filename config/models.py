@@ -17,13 +17,21 @@ UiComponentType = Literal[
     "content_rail",
     "featured_callout_card",
 ]
-UiSurface = Literal["inbox", "movies"]
+UiSurface = Literal[
+    "inbox",
+    "collections",
+    "movies",
+    "downloads",
+    "archive",
+    "assistant",
+]
 AllowedDestination = Literal[
     "movies",
     "downloads",
     "collections",
     "inbox",
     "archive",
+    "assistant",
     "settings",
 ]
 AllowedRailId = Literal[
@@ -150,6 +158,7 @@ ALLOWLISTED_DESTINATIONS = (
     "collections",
     "inbox",
     "archive",
+    "assistant",
     "settings",
 )
 
@@ -179,22 +188,50 @@ class MaintenanceConfig(BaseModel):
     title: str = Field(default="", max_length=120)
     message: str = Field(default="", max_length=600)
     allowLocalOfflineAccess: bool = True
+    showBannerInNormalMode: bool = False
 
 
 class AnnouncementItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
-    title: str = Field(min_length=1, max_length=120)
+    title: str = Field(default="", max_length=120)
     message: str = Field(min_length=1, max_length=500)
     severity: AnnouncementSeverity = "info"
     surface: UiSurface = "inbox"
+    surfaces: List[UiSurface] = Field(default_factory=list, max_length=6)
     dismissible: bool = True
     actionLabel: str = Field(default="", max_length=40)
     actionDestination: str = Field(default="", max_length=256)
     minVersionCode: int = Field(default=0, ge=0, le=1000000)
     maxVersionCode: int = Field(default=0, ge=0, le=1000000)
     enabled: bool = True
+
+
+class HeroSlideItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    imageUrl: str = Field(default="", max_length=512)
+    heading: str = Field(default="", max_length=120)
+    subtitle: str = Field(default="", max_length=240)
+    actionLabel: str = Field(default="", max_length=40)
+    actionDestination: str = Field(default="", max_length=256)
+    enabled: bool = True
+    order: int = Field(default=0, ge=0, le=500)
+
+
+class HeroAssetMetadata(BaseModel):
+    assetId: str
+    url: str
+    contentType: str
+    width: int
+    height: int
+    sizeBytes: int
+    sha256: str
+    filename: str
+    uploadedAt: str
+    uploadedByEmail: str = ""
 
 
 class UiComponentConfig(BaseModel):
@@ -217,6 +254,7 @@ class UiComponentConfig(BaseModel):
     autoAdvanceMs: int = Field(default=6000, ge=2000, le=30000)
     actionLabel: str = Field(default="", max_length=40)
     actionDestination: str = Field(default="", max_length=256)
+    slides: List[HeroSlideItem] = Field(default_factory=list, max_length=12)
 
 
 class UiConfiguration(BaseModel):
@@ -304,96 +342,7 @@ def default_ui_configuration() -> UiConfiguration:
                 order=10,
                 maxItems=8,
                 autoAdvanceMs=6000,
-            ),
-            UiComponentConfig(
-                id="rail_continue_watching",
-                type="content_rail",
-                surface="movies",
-                railId="continue_watching",
-                title="Continue Watching",
-                visible=True,
-                order=20,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_watchlist",
-                type="content_rail",
-                surface="movies",
-                railId="watchlist",
-                title="Your Watchlist",
-                visible=True,
-                order=30,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_recently_viewed",
-                type="content_rail",
-                surface="movies",
-                railId="recently_viewed",
-                title="Recently Viewed",
-                visible=True,
-                order=40,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_because_you_watched",
-                type="content_rail",
-                surface="movies",
-                railId="because_you_watched",
-                title="Because You Watched",
-                visible=True,
-                order=50,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_quick_picks",
-                type="content_rail",
-                surface="movies",
-                railId="quick_picks",
-                title="Quick Picks (<90m)",
-                visible=True,
-                order=60,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_recently_added",
-                type="content_rail",
-                surface="movies",
-                railId="recently_added",
-                title="Recently Added",
-                visible=True,
-                order=70,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_top_rated",
-                type="content_rail",
-                surface="movies",
-                railId="top_rated",
-                title="Top Rated",
-                visible=True,
-                order=80,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_newest",
-                type="content_rail",
-                surface="movies",
-                railId="newest",
-                title="Newest",
-                visible=True,
-                order=90,
-                maxItems=15,
-            ),
-            UiComponentConfig(
-                id="rail_discovery_sections",
-                type="content_rail",
-                surface="movies",
-                railId="discovery_sections",
-                title="Curated Discovery",
-                visible=True,
-                order=100,
-                maxItems=20,
+                slides=[],
             ),
         ]
     )

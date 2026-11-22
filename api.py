@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 import proxy_config
@@ -25,6 +25,7 @@ import updates
 from ai import routes as ai_routes
 from analytics import routes as analytics_routes
 from config import routes as config_routes
+from config import service as config_service
 
 logger = logging.getLogger("moviebox_api")
 
@@ -61,6 +62,43 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Firebase-AppCheck"],
 )
+
+_MAINTENANCE_EXEMPT_EXACT = {
+    "/health",
+    "/diagnostics/egress",
+    "/ai/v1/health",
+    "/ai/v1/capabilities/manifest",
+    "/ai/v1/capabilities/evaluate",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+}
+_MAINTENANCE_EXEMPT_PREFIXES = (
+    "/config/v1",
+    "/analytics/v1",
+    "/updates",
+)
+
+
+@app.middleware("http")
+async def enforce_maintenance_mode(request: Request, call_next) -> Response:
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    path = request.url.path
+    if path in _MAINTENANCE_EXEMPT_EXACT or any(path.startswith(prefix) for prefix in _MAINTENANCE_EXEMPT_PREFIXES):
+        return await call_next(request)
+    maint = config_service.get_active_maintenance_if_configured()
+    if maint is not None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": (maint.message or "").strip()
+                or "Laterbox online services are temporarily unavailable for maintenance.",
+                "maintenanceEnabled": True,
+                "maintenanceMode": maint.mode,
+            },
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")
