@@ -90,7 +90,7 @@ def get_published_config(
     )
 
     response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, max-age=60"
+    response.headers["Cache-Control"] = "private, no-cache"
     response.headers["X-Laterbox-Config-Cache"] = cache_status
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
@@ -98,7 +98,7 @@ def get_published_config(
             status_code=304,
             headers={
                 "ETag": etag,
-                "Cache-Control": "private, max-age=60",
+                "Cache-Control": "private, no-cache",
                 "X-Laterbox-Config-Cache": cache_status,
             },
         )

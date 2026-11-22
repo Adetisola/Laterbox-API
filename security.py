@@ -333,6 +333,7 @@ def require_api_auth(request: Request, response: Response) -> None:
     legacy_token = _extract_presented_token(request)
     app_check_error: Optional[str] = None
 
+    app_check_verified = False
     if app_check_token:
         if not project_number:
             app_check_error = "Firebase App Check verifier is not configured on the server"
@@ -345,10 +346,13 @@ def require_api_auth(request: Request, response: Response) -> None:
                 )
                 request.state.auth_method = "appcheck"
                 request.state.legacy_auth_deprecated = False
-                enforce_minimum_app_version(request)
-                return
+                app_check_verified = True
             except Exception as exc:
                 app_check_error = str(exc)
+
+    if app_check_verified:
+        enforce_minimum_app_version(request)
+        return
 
     can_accept_legacy = (
         allow_legacy

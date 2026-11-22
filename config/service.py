@@ -84,10 +84,12 @@ _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
 
 
 def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
-    global _repo_override, _published_cache
+    global _repo_override, _published_cache, _default_firestore_repo
     with _state_lock:
         _repo_override = repo
         _published_cache = None
+        if repo is None:
+            _default_firestore_repo = None
 
 
 def reset_config_cache() -> None:
@@ -120,8 +122,9 @@ def get_published_cached(
     *,
     force_refresh: bool = False,
     ttl_override_sec: Optional[float] = None,
+    allow_stale_fallback: bool = True,
 ) -> Tuple[PublishedConfigRecord, str]:
-    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 5.0, 3600.0)
+    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 5.0, 1.0, 3600.0)
     cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, min(default_ttl, ttl_override_sec))
     stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
     now = time.monotonic()
@@ -143,12 +146,12 @@ def get_published_cached(
         try:
             record = repo.get_published()
         except HTTPException:
-            if inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
+            if allow_stale_fallback and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
                 logger.warning("Serving stale cached remote config after repository HTTP error")
                 return inner_cached["record"], "stale"
             raise
         except Exception as exc:
-            if inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
+            if allow_stale_fallback and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
                 logger.warning("Serving stale cached remote config after upstream failure: %s", type(exc).__name__)
                 return inner_cached["record"], "stale"
             logger.error("Failed loading published configuration from Firestore: %s", type(exc).__name__)
@@ -164,7 +167,8 @@ def get_published_cached(
             }
         return record, "miss"
 
-    return _single_flight.do("published_config", _load)
+    flight_key = "published_config" if allow_stale_fallback else "published_config_strict"
+    return _single_flight.do(flight_key, _load)
 
 
 def _is_repo_configured_fast() -> bool:
@@ -172,9 +176,9 @@ def _is_repo_configured_fast() -> bool:
         return (
             _repo_override is not None
             or _published_cache is not None
-            or _default_firestore_repo is not None
             or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
             or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
+            or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
         )
 
 
@@ -334,6 +338,18 @@ def get_analytics_control_if_configured() -> AnalyticsControlConfig:
         record = get_published_policy_cached()
     except Exception:
         return AnalyticsControlConfig(collectionEnabled=True)
+    return record.config.analytics
+
+
+def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
+    """Return authoritative AnalyticsControlConfig for ingestion, failing safely (503) if configured store fails."""
+    if not _is_repo_configured_fast():
+        return AnalyticsControlConfig(collectionEnabled=True)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 5.0, 0.0, 60.0)
+    record, _ = get_published_cached(
+        ttl_override_sec=policy_ttl,
+        allow_stale_fallback=False,
+    )
     return record.config.analytics
 
 

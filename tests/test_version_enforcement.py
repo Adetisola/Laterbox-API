@@ -276,3 +276,95 @@ def test_release_catalogue_reads_release_manifest_version_code_first(monkeypatch
         assert cat["releases"][0]["isLatest"] is True
     finally:
         updates.reset_update_caches()
+
+
+def test_appcheck_valid_token_with_unsupported_version_returns_426_not_401(monkeypatch):
+    import security
+    from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+
+    security.reset_jwks_cache()
+    priv, jwk = _generate_rsa_jwk("kid-426")
+    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv(
+        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
+        "1:936855916350:android:faef1568ffc100c3a4a66f",
+    )
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "0")
+
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    analytics_repo = InMemoryAnalyticsRepository()
+    set_analytics_repository_for_testing(analytics_repo)
+    updates.reset_update_caches()
+
+    try:
+        _publish_version_policy(
+            min_code=200,
+            min_tag="v1.0.67",
+            rec_code=200,
+            rec_tag="v1.0.67",
+            mode="enforce",
+            update_message="Upgrade required.",
+        )
+
+        valid_token = _mint_appcheck_token(priv, kid="kid-426")
+        expired_token = _mint_appcheck_token(priv, kid="kid-426", exp_offset=-120)
+        client = TestClient(api.app)
+
+        # Valid App Check token from unsupported version -> MUST return 426 (not 401!)
+        blk = client.get(
+            "/search?q=inception",
+            headers={
+                "X-Firebase-AppCheck": valid_token,
+                "X-Laterbox-Client": "android",
+                "X-Laterbox-Version-Code": "199",
+            },
+        )
+        assert blk.status_code == 426
+        assert blk.headers.get("X-Laterbox-Min-Version-Code") == "200"
+        assert blk.json()["detail"]["code"] == "UNSUPPORTED_APP_VERSION"
+        assert blk.json()["detail"]["minimumSupportedVersionCode"] == 200
+
+        # Invalid/expired App Check token even with unsupported version -> MUST return 401
+        unauth = client.get(
+            "/search?q=inception",
+            headers={
+                "X-Firebase-AppCheck": expired_token,
+                "X-Laterbox-Client": "android",
+                "X-Laterbox-Version-Code": "199",
+            },
+        )
+        assert unauth.status_code == 401
+
+        # Allowlisted bootstrap/analytics/health paths remain 200 with valid App Check + old version
+        assert client.get(
+            "/config/v1/published?versionCode=199",
+            headers={"X-Firebase-AppCheck": valid_token, "X-Laterbox-Version-Code": "199"},
+        ).status_code == 200
+        assert client.post(
+            "/analytics/v1/ingest",
+            headers={"X-Firebase-AppCheck": valid_token, "X-Laterbox-Version-Code": "199"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_allow_426",
+                        "eventType": "app_session_started",
+                        "installId": "inst_426_01",
+                        "sessionId": "sess_426_01",
+                        "versionCode": 199,
+                        "versionName": "1.0.66",
+                        "timestampMs": 1700000000000,
+                    }
+                ]
+            },
+        ).status_code == 200
+        assert client.get("/health").status_code == 200
+    finally:
+        set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+        updates.reset_update_caches()
+        security.reset_jwks_cache()
+

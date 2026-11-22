@@ -17,7 +17,7 @@ admin_router = APIRouter(prefix="/config/v1/admin/analytics", tags=["analytics-a
 
 @ingest_router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
 def post_analytics_ingest(body: AnalyticsIngestRequest):
-    ctl = config_service.get_analytics_control_if_configured()
+    ctl = config_service.get_authoritative_analytics_control_for_ingest()
     if not ctl.collectionEnabled:
         return {
             "acceptedCount": 0,

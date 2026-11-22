@@ -310,29 +310,32 @@ def test_admin_draft_validate_publish_rollback_and_cache_invalidation(monkeypatc
 
 def test_firestore_outage_serves_stale_cache_when_warm_and_503_when_cold(monkeypatch):
     _reset_env()
-    appcheck = _setup_appcheck(monkeypatch)
-    client = TestClient(api.app)
+    try:
+        appcheck = _setup_appcheck(monkeypatch)
+        client = TestClient(api.app)
 
-    # Warm cache
-    assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
+        # Warm cache
+        assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
 
-    class _FailingRepo(InMemoryConfigRepository):
-        def get_published(self):
-            raise RuntimeError("Firestore unavailable")
+        class _FailingRepo(InMemoryConfigRepository):
+            def get_published(self):
+                raise RuntimeError("Firestore unavailable")
 
-    # Swap repo without clearing cache via internal override + force TTL expiry
-    with config_service._state_lock:
-        config_service._repo_override = _FailingRepo()
-        config_service._published_cache["fetched_at"] -= 3600.0
+        # Swap repo without clearing cache via internal override + force TTL expiry
+        with config_service._state_lock:
+            config_service._repo_override = _FailingRepo()
+            config_service._published_cache["fetched_at"] -= 3600.0
 
-    stale_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
-    assert stale_resp.status_code == 200
-    assert stale_resp.headers.get("X-Laterbox-Config-Cache") == "stale"
+        stale_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+        assert stale_resp.status_code == 200
+        assert stale_resp.headers.get("X-Laterbox-Config-Cache") == "stale"
 
-    # Cold failure returns 503
-    config_service.reset_config_cache()
-    cold_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
-    assert cold_resp.status_code == 503
+        # Cold failure returns 503
+        config_service.reset_config_cache()
+        cold_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+        assert cold_resp.status_code == 503
+    finally:
+        config_service.set_config_repository_for_testing(None)
 
 
 def test_admin_direct_atomic_publish_and_concurrent_conflict_protection(monkeypatch):
@@ -617,5 +620,43 @@ def test_maintenance_mode_gates_online_endpoints_while_preserving_config_and_hea
         assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
     finally:
         config_service.set_config_repository_for_testing(None)
+
+
+def test_published_config_headers_default_interval_and_five_second_ttl(monkeypatch):
+    _reset_env()
+    try:
+        monkeypatch.delenv("LATERBOX_CONFIG_CACHE_TTL_SEC", raising=False)
+        appcheck = _setup_appcheck(monkeypatch)
+        client = TestClient(api.app)
+
+        # Default payload advertises 60s minRefreshIntervalSeconds for responsive propagation
+        resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
+        assert resp.status_code == 200
+        assert resp.headers.get("Cache-Control") == "private, no-cache"
+        assert resp.json()["general"]["minRefreshIntervalSeconds"] == 60
+        etag = resp.headers["ETag"]
+
+        # 304 Not Modified also uses private, no-cache
+        not_mod = client.get(
+            "/config/v1/published",
+            headers={"X-Firebase-AppCheck": appcheck, "If-None-Match": etag},
+        )
+        assert not_mod.status_code == 304
+        assert not_mod.headers.get("Cache-Control") == "private, no-cache"
+        assert not_mod.headers.get("ETag") == etag
+
+        # Default TTL is 5s: stays hit within <5s, becomes miss once >=5s elapsed
+        with config_service._state_lock:
+            config_service._published_cache["fetched_at"] -= 3.0
+        _, status_within_5s = config_service.get_published_cached()
+        assert status_within_5s == "hit"
+
+        with config_service._state_lock:
+            config_service._published_cache["fetched_at"] -= 3.0
+        _, status_after_5s = config_service.get_published_cached()
+        assert status_after_5s == "miss"
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
 
 

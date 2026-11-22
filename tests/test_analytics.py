@@ -511,3 +511,59 @@ def test_analytics_heartbeat_isolation_45d_known_installs_24h_parity_and_pause_r
         config_service.set_config_repository_for_testing(None)
 
 
+def test_analytics_ingest_fails_safe_503_when_configured_config_store_fails(monkeypatch):
+    from config import service as config_service
+    from config.repository import InMemoryConfigRepository
+
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "5")
+
+    now_ms = int(time.time() * 1000)
+    analytics_repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(analytics_repo)
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    client = TestClient(api.app)
+
+    event_payload = {
+        "events": [
+            {
+                "eventId": "ev_fail_safe_1",
+                "eventType": "app_session_started",
+                "installId": "inst_fail_safe_1",
+                "sessionId": "sess_fail_safe_1",
+                "versionCode": 67,
+                "versionName": "1.0.67",
+                "timestampMs": now_ms - 1000,
+            }
+        ]
+    }
+
+    try:
+        # Warm published config cache
+        assert client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json=event_payload).status_code == 200
+
+        # Swap to a failing config repo while cache has expired (>5s): ingest MUST return 503 (never stale or fail-open)
+        class _FailingCfgRepo(InMemoryConfigRepository):
+            def get_published(self):
+                raise RuntimeError("Firestore unreachable")
+
+        with config_service._state_lock:
+            config_service._repo_override = _FailingCfgRepo()
+            if config_service._published_cache:
+                config_service._published_cache["fetched_at"] -= 120.0
+
+        outage_resp = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json=event_payload)
+        assert outage_resp.status_code == 503
+
+        # Cold outage (empty cache + configured repo) also returns 503
+        config_service.reset_config_cache()
+        cold_outage = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json=event_payload)
+        assert cold_outage.status_code == 503
+    finally:
+        set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+
+
+
