@@ -525,6 +525,24 @@ def test_checkpoint3_schema_multi_surface_hero_carousel_and_featured_limit():
     )
     assert [a["id"] for a in modern["announcements"]] == ["notice_col", "notice_inbox_movies"]
     assert modern["announcements"][0]["surfaces"] == ["collections", "downloads"]
+    hero_modern = next(c for c in modern["ui"]["components"] if c["type"] == "hero_carousel")
+    assert hero_modern["visible"] is True
+    assert hero_modern["autoAdvanceMs"] == 7000
+    assert [s["id"] for s in hero_modern["slides"]] == ["slide_1"]
+
+    # Empty custom slides preserves hero_carousel component so Android default trending carousel renders
+    empty_slides_raw = copy.deepcopy(raw)
+    empty_slides_raw["ui"]["components"][0]["slides"] = []
+    empty_validated, empty_errs = validate_config_payload(empty_slides_raw)
+    assert empty_validated is not None, empty_errs
+    empty_modern = filter_config_for_client(
+        empty_validated,
+        client_version_code=199,
+        client_capabilities={"multi_surface", "ui:hero_carousel"},
+    )
+    hero_empty = next(c for c in empty_modern["ui"]["components"] if c["type"] == "hero_carousel")
+    assert hero_empty["visible"] is True
+    assert hero_empty["slides"] == []
 
 
 def test_hero_asset_upload_validation_and_serving(monkeypatch):
