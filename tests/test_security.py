@@ -98,6 +98,10 @@ def test_api_key_protection_and_fail_closed(monkeypatch):
     assert bad_ep.status_code == 400
     assert bad_ep.headers.get("deprecation") == "true"
 
+    website_header_ep = client.get("/episodes/bad;id", headers={"X-Laterbox-Api-Key": "my-api-key"})
+    assert website_header_ep.status_code == 400
+    assert website_header_ep.headers.get("deprecation") == "true"
+
 
 def test_appcheck_verification_claims_and_jwks_caching(monkeypatch):
     security.reset_jwks_cache()

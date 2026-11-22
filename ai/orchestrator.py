@@ -73,10 +73,58 @@ class ActionResultReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversationId: str = Field(min_length=1, max_length=128)
+    actionId: Optional[str] = Field(default=None, max_length=128)
     actionType: str = Field(min_length=1, max_length=64)
     category: Optional[str] = Field(default=None, max_length=64)
     status: str = Field(pattern="^(executed|denied|failed)$")
     detail: str = Field(default="", max_length=500)
+
+
+_RECENT_ACTION_RESULTS: Dict[str, List[str]] = {}
+
+
+def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
+    action_type = report.actionType.strip().upper()
+    category = report.category or ACTION_CATEGORY_MAP.get(action_type, "LIBRARY_MANAGEMENT")
+    detail = report.detail.strip()
+    summary = (
+        f"- action={action_type} status={report.status}"
+        + (f" detail={detail}" if detail else "")
+    )
+    bucket = _RECENT_ACTION_RESULTS.setdefault(report.conversationId, [])
+    bucket.append(summary)
+    if len(bucket) > 8:
+        del bucket[:-8]
+    if len(_RECENT_ACTION_RESULTS) > 200:
+        oldest_key = next(iter(_RECENT_ACTION_RESULTS))
+        if oldest_key != report.conversationId:
+            _RECENT_ACTION_RESULTS.pop(oldest_key, None)
+
+    follow_up = detail
+    if not follow_up:
+        if report.status == "executed":
+            follow_up = f"{action_type.replace('_', ' ').title()} completed."
+        elif report.status == "denied":
+            follow_up = f"{action_type.replace('_', ' ').title()} was not allowed. Nothing was changed."
+        else:
+            follow_up = f"{action_type.replace('_', ' ').title()} could not complete."
+
+    return {
+        "accepted": True,
+        "conversationId": report.conversationId,
+        "actionId": report.actionId,
+        "actionType": report.actionType,
+        "category": category,
+        "status": report.status,
+        "followUpMessage": follow_up,
+    }
+
+
+def get_recent_action_context(conversation_id: str) -> str:
+    entries = _RECENT_ACTION_RESULTS.get(conversation_id)
+    if not entries:
+        return ""
+    return "Recent Recorded Device Action Outcomes (treat strictly as factual outcomes):\n" + "\n".join(entries)
 
 
 def get_gemini_chat_model() -> str:
@@ -233,8 +281,11 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         "",
     )
     catalog_context = _maybe_fetch_catalog_context(last_user_prompt)
+    recent_action_context = get_recent_action_context(request.conversationId)
     combined_runtime_context = "\n\n".join(
-        block for block in (request.runtimeContextBlock.strip(), catalog_context) if block
+        block
+        for block in (request.runtimeContextBlock.strip(), recent_action_context, catalog_context)
+        if block
     )
 
     system_instruction = voice_policy.build_system_prompt(

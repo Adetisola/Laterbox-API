@@ -155,7 +155,10 @@ def verify_app_check_token(
 
 
 def _extract_presented_token(request: Request) -> Optional[str]:
-    api_key_header = request.headers.get("x-api-key", "").strip()
+    api_key_header = (
+        request.headers.get("x-api-key", "").strip()
+        or request.headers.get("x-laterbox-api-key", "").strip()
+    )
     if api_key_header:
         return api_key_header
     auth_header = request.headers.get("authorization", "").strip()

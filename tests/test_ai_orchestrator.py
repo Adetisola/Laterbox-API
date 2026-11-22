@@ -140,6 +140,7 @@ def test_chat_action_result_handshake(monkeypatch):
         headers={"X-API-Key": "test-key"},
         json={
             "conversationId": "conv_1",
+            "actionId": "act_0_toggle",
             "actionType": "TOGGLE_MOVIE_WATCHLIST",
             "category": "LIBRARY_MANAGEMENT",
             "status": "executed",
@@ -147,4 +148,25 @@ def test_chat_action_result_handshake(monkeypatch):
         },
     )
     assert resp.status_code == 200
-    assert resp.json()["accepted"] is True
+    body = resp.json()
+    assert body["accepted"] is True
+    assert body["actionId"] == "act_0_toggle"
+    assert body["followUpMessage"] == "Added Inception to watchlist"
+
+    # Denied or failed outcomes remain honest and inject into subsequent turn context
+    deny_resp = client.post(
+        "/ai/v1/chat/action-result",
+        headers={"X-API-Key": "test-key"},
+        json={
+            "conversationId": "conv_1",
+            "actionType": "DELETE_DOWNLOAD",
+            "category": "LIBRARY_MANAGEMENT",
+            "status": "denied",
+            "detail": "",
+        },
+    )
+    assert deny_resp.status_code == 200
+    assert "not allowed" in deny_resp.json()["followUpMessage"].lower()
+    ctx = orchestrator.get_recent_action_context("conv_1")
+    assert "TOGGLE_MOVIE_WATCHLIST status=executed" in ctx
+    assert "DELETE_DOWNLOAD status=denied" in ctx

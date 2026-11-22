@@ -113,6 +113,11 @@ def test_analytics_ingest_live_window_offline_replay_and_dedupe(monkeypatch):
         assert ov_resp.status_code == 200
         ov = ov_resp.json()
         assert ov["kpis"]["liveActiveSessions"] == 1
+        assert ov["kpis"]["liveActiveInstalls"] == 1
+        assert ov["kpis"]["activeInstalls"] == 2
+        assert ov["kpis"]["dau"] == 2
+        assert ov["kpis"]["wau"] == 2
+        assert ov["kpis"]["mau"] == 2
         assert ov["kpis"]["totalSessions"] == 2
         assert ov["kpis"]["totalEvents"] == 4
         assert ov["kpis"]["totalScreenViews"] == 1
@@ -120,9 +125,56 @@ def test_analytics_ingest_live_window_offline_replay_and_dedupe(monkeypatch):
         assert ov["topScreens"][0]["id"] == "movies"
         assert ov["topFeatures"][0]["id"] == "assistant_chat"
         assert len(ov["versionDistribution"]) == 2
+        # Distinct installs per version (not session/version_seen hits)
+        assert sum(v["count"] for v in ov["versionDistribution"]) == 2
         assert len(ov["trend"]) == 7
 
-        # 5. Stale >5-minute session drops out of liveActiveSessions
+        # 5. Ended session cannot be resurrected by out-of-order earlier heartbeat,
+        #    and future-skewed timestamps are clamped cleanly to server time
+        ooo_resp = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_000005",
+                        "eventType": "app_session_ended",
+                        "installId": "inst_11111111",
+                        "sessionId": "sess_11111111",
+                        "versionCode": 62,
+                        "versionName": "1.0.62",
+                        "timestampMs": now_ms,
+                    },
+                    {
+                        "eventId": "ev_000006",
+                        "eventType": "app_session_heartbeat",
+                        "installId": "inst_11111111",
+                        "sessionId": "sess_11111111",
+                        "versionCode": 62,
+                        "versionName": "1.0.62",
+                        "timestampMs": now_ms - 1_000,
+                    },
+                    {
+                        "eventId": "ev_000007",
+                        "eventType": "application_version_seen",
+                        "installId": "inst_11111111",
+                        "sessionId": "sess_11111111",
+                        "versionCode": 62,
+                        "versionName": "1.0.62",
+                        "timestampMs": now_ms + 365 * 24 * 60 * 60 * 1000,
+                    },
+                ]
+            },
+        )
+        assert ooo_resp.status_code == 200
+        assert ooo_resp.json()["acceptedCount"] == 3
+        after_end = repo.get_overview(range_key="7d", now_ms=now_ms + 1_000)
+        assert after_end["kpis"]["liveActiveSessions"] == 0
+        # Version distribution still counts 1 distinct install for 1.0.62 (not inflated by application_version_seen)
+        v62 = next(v for v in after_end["versionDistribution"] if "1.0.62" in v["label"])
+        assert v62["count"] == 1
+
+        # 6. Stale >5-minute session drops out of liveActiveSessions
         later_ov = repo.get_overview(range_key="24h", now_ms=now_ms + 6 * 60 * 1000)
         assert later_ov["kpis"]["liveActiveSessions"] == 0
         assert len(later_ov["trend"]) == 24

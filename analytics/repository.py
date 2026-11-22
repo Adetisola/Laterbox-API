@@ -29,6 +29,19 @@ def _utc_now_ms() -> int:
     return int(time.time() * 1000)
 
 
+MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+RETENTION_WINDOW_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
+
+
+def _normalize_event_ts(ts_ms: int, current_ms: int) -> Optional[int]:
+    """Clamp minor future clock skew to server time and drop events older than retention window."""
+    if ts_ms < (current_ms - RETENTION_WINDOW_MS):
+        return None
+    if ts_ms > (current_ms + MAX_FUTURE_SKEW_MS):
+        return current_ms
+    return ts_ms
+
+
 def _day_key(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
@@ -52,7 +65,7 @@ class InMemoryAnalyticsRepository:
     def __init__(self, clock_ms: Callable[[], int] = _utc_now_ms) -> None:
         self._lock = threading.Lock()
         self._clock_ms = clock_ms
-        self._seen_event_ids: deque[str] = deque(maxlen=5000)
+        self._seen_event_ids: deque[str] = deque(maxlen=50000)
         self._seen_set: set[str] = set()
         self._daily: Dict[str, Dict[str, Any]] = {}
         self._hourly: Dict[str, Dict[str, Any]] = {}
@@ -91,9 +104,12 @@ class InMemoryAnalyticsRepository:
                 if not self._remember_event_id(ev.eventId):
                     duplicates += 1
                     continue
+                effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
+                if effective_ts is None:
+                    continue
                 accepted += 1
 
-                day = _day_key(ev.timestampMs)
+                day = _day_key(effective_ts)
                 d_bucket = self._daily.setdefault(
                     day,
                     {
@@ -103,14 +119,14 @@ class InMemoryAnalyticsRepository:
                         "featureUses": 0,
                         "screens": {},
                         "features": {},
-                        "versions": {},
+                        "versionInstalls": {},
                         "installs": set(),
                     },
                 )
                 d_bucket["eventsCount"] += 1
                 d_bucket["installs"].add(ev.installId)
 
-                hour = _hour_key(ev.timestampMs)
+                hour = _hour_key(effective_ts)
                 h_bucket = self._hourly.setdefault(
                     hour,
                     {"eventsCount": 0, "sessionsStarted": 0, "screenViews": 0, "featureUses": 0},
@@ -118,8 +134,8 @@ class InMemoryAnalyticsRepository:
                 h_bucket["eventsCount"] += 1
 
                 v_key = _version_key(ev.versionName, ev.versionCode)
-                if ev.eventType in ("app_session_started", "application_version_seen"):
-                    d_bucket["versions"][v_key] = d_bucket["versions"].get(v_key, 0) + 1
+                d_bucket["versionInstalls"].setdefault(v_key, set()).add(ev.installId)
+
                 if ev.eventType == "app_session_started":
                     d_bucket["sessionsStarted"] += 1
                     h_bucket["sessionsStarted"] += 1
@@ -132,14 +148,18 @@ class InMemoryAnalyticsRepository:
                     h_bucket["featureUses"] += 1
                     d_bucket["features"][ev.featureId] = d_bucket["features"].get(ev.featureId, 0) + 1
 
-                # Live active session updates ONLY for real-time events inside recent active window
-                if not ev.isOfflineReplay and (current_ms - ev.timestampMs) <= LIVE_SESSION_WINDOW_MS:
+                # Live active session updates ONLY for real-time non-replay events inside active window
+                if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
+                    existing_sess = self._live_sessions.get(ev.sessionId)
                     if ev.eventType in (
                         "app_session_started",
                         "app_session_heartbeat",
                         "screen_viewed",
                         "feature_used",
                     ):
+                        prev_ended_at = int(existing_sess.get("endedAtMs", 0)) if existing_sess else 0
+                        if existing_sess and existing_sess.get("ended") and effective_ts <= prev_ended_at:
+                            continue
                         live_updated += 1
                         self._live_sessions[ev.sessionId] = {
                             "sessionId": ev.sessionId,
@@ -147,14 +167,24 @@ class InMemoryAnalyticsRepository:
                             "versionName": ev.versionName,
                             "versionCode": ev.versionCode,
                             "lastHeartbeatAtMs": max(
-                                ev.timestampMs,
-                                int(self._live_sessions.get(ev.sessionId, {}).get("lastHeartbeatAtMs", 0)),
+                                effective_ts,
+                                int(existing_sess.get("lastHeartbeatAtMs", 0)) if existing_sess else 0,
                             ),
                             "ended": False,
+                            "endedAtMs": prev_ended_at,
                         }
                     elif ev.eventType == "app_session_ended":
-                        if ev.sessionId in self._live_sessions:
-                            self._live_sessions[ev.sessionId]["ended"] = True
+                        prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0)) if existing_sess else 0
+                        prev_ended = int(existing_sess.get("endedAtMs", 0)) if existing_sess else 0
+                        self._live_sessions[ev.sessionId] = {
+                            "sessionId": ev.sessionId,
+                            "installId": ev.installId,
+                            "versionName": ev.versionName,
+                            "versionCode": ev.versionCode,
+                            "lastHeartbeatAtMs": max(effective_ts, prev_hb),
+                            "ended": True,
+                            "endedAtMs": max(effective_ts, prev_ended),
+                        }
 
         return {
             "acceptedCount": accepted,
@@ -168,11 +198,31 @@ class InMemoryAnalyticsRepository:
 
         with self._lock:
             live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
-            live_sessions = sum(
-                1
+            active_live_list = [
+                s
                 for s in self._live_sessions.values()
                 if not s.get("ended") and int(s.get("lastHeartbeatAtMs", 0)) >= live_cutoff
-            )
+            ]
+            live_sessions = len(active_live_list)
+            live_installs = len({str(s.get("installId") or "") for s in active_live_list if s.get("installId")})
+
+            days_30 = [
+                (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+                for offset in reversed(range(30))
+            ]
+            dau_set: set[str] = set()
+            wau_set: set[str] = set()
+            mau_set: set[str] = set()
+            for idx, day in enumerate(days_30):
+                b = self._daily.get(day)
+                if not b:
+                    continue
+                inst = b["installs"]
+                mau_set.update(inst)
+                if idx >= 23:
+                    wau_set.update(inst)
+                if idx == 29:
+                    dau_set.update(inst)
 
             days_count = 1 if range_key == "24h" else (7 if range_key == "7d" else 30)
             target_days = [
@@ -186,7 +236,7 @@ class InMemoryAnalyticsRepository:
             total_features = 0
             screen_totals: Dict[str, int] = {}
             feature_totals: Dict[str, int] = {}
-            version_totals: Dict[str, int] = {}
+            version_install_sets: Dict[str, set[str]] = {}
             installs_union: set[str] = set()
 
             for day in target_days:
@@ -202,8 +252,10 @@ class InMemoryAnalyticsRepository:
                     screen_totals[k] = screen_totals.get(k, 0) + v
                 for k, v in b["features"].items():
                     feature_totals[k] = feature_totals.get(k, 0) + v
-                for k, v in b["versions"].items():
-                    version_totals[k] = version_totals.get(k, 0) + v
+                for k, inst_set in b["versionInstalls"].items():
+                    version_install_sets.setdefault(k, set()).update(inst_set)
+
+            version_totals = {k: len(v) for k, v in version_install_sets.items() if v}
 
             trend: List[Dict[str, Any]] = []
             if range_key == "24h":
@@ -239,7 +291,11 @@ class InMemoryAnalyticsRepository:
             range_key=range_key,
             now_dt=now_dt,
             live_active_sessions=live_sessions,
+            live_active_installs=live_installs,
             active_installs=len(installs_union),
+            dau=len(dau_set),
+            wau=len(wau_set),
+            mau=len(mau_set),
             total_sessions=total_sessions,
             total_events=total_events,
             total_screen_views=total_screens,
@@ -256,7 +312,11 @@ def _format_overview_response(
     range_key: AnalyticsRange,
     now_dt: datetime,
     live_active_sessions: int,
+    live_active_installs: int,
     active_installs: int,
+    dau: int,
+    wau: int,
+    mau: int,
     total_sessions: int,
     total_events: int,
     total_screen_views: int,
@@ -274,12 +334,12 @@ def _format_overview_response(
         {"id": fid, "label": ALLOWED_FEATURE_IDS.get(fid, fid), "count": cnt}
         for fid, cnt in sorted(feature_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     ]
-    total_ver_hits = sum(version_totals.values()) or 1
+    total_ver_installs = sum(version_totals.values()) or 1
     version_distribution = [
         {
             "label": label,
             "count": cnt,
-            "sharePercent": round((cnt / total_ver_hits) * 100.0, 1),
+            "sharePercent": round((cnt / total_ver_installs) * 100.0, 1),
         }
         for label, cnt in sorted(version_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
     ]
@@ -287,9 +347,14 @@ def _format_overview_response(
         "range": range_key,
         "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60000,
+        "retentionDays": RETENTION_DAYS,
         "kpis": {
             "liveActiveSessions": live_active_sessions,
+            "liveActiveInstalls": live_active_installs,
             "activeInstalls": active_installs,
+            "dau": dau,
+            "wau": wau,
+            "mau": mau,
             "totalSessions": total_sessions,
             "totalEvents": total_events,
             "totalScreenViews": total_screen_views,
@@ -308,7 +373,7 @@ class FirestoreAnalyticsRepository:
     def __init__(self, prefix: Optional[str] = None) -> None:
         self._prefix = (prefix or os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox")).strip() or "laterbox"
         self._dedupe_lock = threading.Lock()
-        self._seen_event_ids: deque[str] = deque(maxlen=5000)
+        self._seen_event_ids: deque[str] = deque(maxlen=10000)
         self._seen_set: set[str] = set()
 
     def _db(self) -> Any:
@@ -318,7 +383,7 @@ class FirestoreAnalyticsRepository:
             return fb_firestore.client(app=app, database_id=database_id)
         return fb_firestore.client(app=app)
 
-    def _remember_event_id(self, event_id: str) -> bool:
+    def _remember_event_id_local(self, event_id: str) -> bool:
         with self._dedupe_lock:
             if event_id in self._seen_set:
                 return False
@@ -329,23 +394,49 @@ class FirestoreAnalyticsRepository:
             self._seen_set.add(event_id)
             return True
 
+    def _claim_event_id_durable(self, events_col: Any, event_id: str, effective_ts: int) -> bool:
+        if not self._remember_event_id_local(event_id):
+            return False
+        try:
+            doc_ref = events_col.document(event_id)
+            expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
+            if hasattr(doc_ref, "create"):
+                doc_ref.create({"createdAtMs": effective_ts, "expireAt": expire_dt})
+            else:
+                snap = doc_ref.get()
+                if getattr(snap, "exists", False):
+                    return False
+                doc_ref.set({"createdAtMs": effective_ts, "expireAt": expire_dt})
+            return True
+        except Exception as exc:
+            if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+                return False
+            # Fall back cleanly if a transient/emulator quirk occurs without failing ingest
+            return True
+
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         db = self._db()
+        events_col = db.collection(f"{self._prefix}_analytics_events")
         daily_col = db.collection(f"{self._prefix}_analytics_daily")
+        installs_col = db.collection(f"{self._prefix}_analytics_installs")
         live_col = db.collection(f"{self._prefix}_analytics_live_sessions")
 
         accepted = 0
         duplicates = 0
         live_updated = 0
         daily_updates: Dict[str, Dict[str, Any]] = {}
+        install_updates: Dict[str, Dict[str, Any]] = {}
 
         for ev in events:
-            if not self._remember_event_id(ev.eventId):
+            effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
+            if effective_ts is None:
+                continue
+            if not self._claim_event_id_durable(events_col, ev.eventId, effective_ts):
                 duplicates += 1
                 continue
             accepted += 1
-            day = _day_key(ev.timestampMs)
+            day = _day_key(effective_ts)
             du = daily_updates.setdefault(
                 day,
                 {
@@ -355,20 +446,27 @@ class FirestoreAnalyticsRepository:
                     "featureUses": 0,
                     "screens": {},
                     "features": {},
-                    "versions": {},
-                    "installs": set(),
                     "hourly": {},
                 },
             )
             du["eventsCount"] += 1
-            du["installs"].add(ev.installId)
-            hr = datetime.fromtimestamp(ev.timestampMs / 1000.0, tz=timezone.utc).strftime("%H")
+            hr = datetime.fromtimestamp(effective_ts / 1000.0, tz=timezone.utc).strftime("%H")
             hr_bucket = du["hourly"].setdefault(hr, {"eventsCount": 0, "sessionsStarted": 0, "screenViews": 0, "featureUses": 0})
             hr_bucket["eventsCount"] += 1
 
-            v_key = _version_key(ev.versionName, ev.versionCode).replace(".", "_")
-            if ev.eventType in ("app_session_started", "application_version_seen"):
-                du["versions"][v_key] = du["versions"].get(v_key, 0) + 1
+            v_label = _version_key(ev.versionName, ev.versionCode)
+            prev_inst = install_updates.get(ev.installId)
+            if prev_inst is None or effective_ts >= prev_inst["lastSeenAtMs"]:
+                install_updates[ev.installId] = {
+                    "installId": ev.installId,
+                    "lastSeenAtMs": effective_ts,
+                    "lastDay": day,
+                    "versionLabel": v_label,
+                    "versionName": ev.versionName,
+                    "versionCode": ev.versionCode,
+                    "expireAt": datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc),
+                }
+
             if ev.eventType == "app_session_started":
                 du["sessionsStarted"] += 1
                 hr_bucket["sessionsStarted"] += 1
@@ -381,22 +479,50 @@ class FirestoreAnalyticsRepository:
                 hr_bucket["featureUses"] += 1
                 du["features"][ev.featureId] = du["features"].get(ev.featureId, 0) + 1
 
-            if not ev.isOfflineReplay and (current_ms - ev.timestampMs) <= LIVE_SESSION_WINDOW_MS:
+            if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
+                sess_ref = live_col.document(ev.sessionId)
                 if ev.eventType in ("app_session_started", "app_session_heartbeat", "screen_viewed", "feature_used"):
+                    existing = sess_ref.get()
+                    existing_dict = existing.to_dict() if getattr(existing, "exists", False) else {}
+                    prev_ended_at = int(existing_dict.get("endedAtMs", 0) or 0)
+                    if existing_dict.get("ended") and effective_ts <= prev_ended_at:
+                        continue
                     live_updated += 1
-                    live_col.document(ev.sessionId).set(
+                    sess_ref.set(
                         {
                             "sessionId": ev.sessionId,
                             "installId": ev.installId,
                             "versionName": ev.versionName,
                             "versionCode": ev.versionCode,
-                            "lastHeartbeatAtMs": ev.timestampMs,
+                            "lastHeartbeatAtMs": max(effective_ts, int(existing_dict.get("lastHeartbeatAtMs", 0) or 0)),
                             "ended": False,
+                            "endedAtMs": prev_ended_at,
                         },
                         merge=True,
                     )
                 elif ev.eventType == "app_session_ended":
-                    live_col.document(ev.sessionId).set({"ended": True}, merge=True)
+                    existing = sess_ref.get()
+                    existing_dict = existing.to_dict() if getattr(existing, "exists", False) else {}
+                    prev_hb = int(existing_dict.get("lastHeartbeatAtMs", 0) or 0)
+                    prev_ended = int(existing_dict.get("endedAtMs", 0) or 0)
+                    sess_ref.set(
+                        {
+                            "sessionId": ev.sessionId,
+                            "installId": ev.installId,
+                            "lastHeartbeatAtMs": max(effective_ts, prev_hb),
+                            "ended": True,
+                            "endedAtMs": max(effective_ts, prev_ended),
+                        },
+                        merge=True,
+                    )
+
+        for install_id, inst_doc in install_updates.items():
+            inst_ref = installs_col.document(install_id)
+            existing_inst = inst_ref.get()
+            existing_data = existing_inst.to_dict() if getattr(existing_inst, "exists", False) else {}
+            if existing_data and int(existing_data.get("lastSeenAtMs", 0) or 0) > inst_doc["lastSeenAtMs"]:
+                continue
+            inst_ref.set(inst_doc, merge=True)
 
         for day, du in daily_updates.items():
             update_payload: Dict[str, Any] = {
@@ -405,14 +531,11 @@ class FirestoreAnalyticsRepository:
                 "sessionsStarted": fb_firestore.Increment(du["sessionsStarted"]),
                 "screenViews": fb_firestore.Increment(du["screenViews"]),
                 "featureUses": fb_firestore.Increment(du["featureUses"]),
-                "installCountApprox": fb_firestore.Increment(len(du["installs"])),
             }
             for k, v in du["screens"].items():
                 update_payload[f"screens.{k}"] = fb_firestore.Increment(v)
             for k, v in du["features"].items():
                 update_payload[f"features.{k}"] = fb_firestore.Increment(v)
-            for k, v in du["versions"].items():
-                update_payload[f"versions.{k}"] = fb_firestore.Increment(v)
             for hr, hb in du["hourly"].items():
                 for fld, cnt in hb.items():
                     if cnt:
@@ -430,21 +553,49 @@ class FirestoreAnalyticsRepository:
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
         db = self._db()
         daily_col = db.collection(f"{self._prefix}_analytics_daily")
+        installs_col = db.collection(f"{self._prefix}_analytics_installs")
         live_col = db.collection(f"{self._prefix}_analytics_live_sessions")
 
         live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
         live_sessions = 0
+        live_installs_set: set[str] = set()
         for snap in live_col.where("lastHeartbeatAtMs", ">=", live_cutoff).stream():
             doc = snap.to_dict() or {}
             if not doc.get("ended"):
                 live_sessions += 1
+                if doc.get("installId"):
+                    live_installs_set.add(str(doc["installId"]))
+
+        cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
+        cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
+        cutoff_24h = current_ms - (24 * 60 * 60 * 1000)
+        range_cutoff = cutoff_24h if range_key == "24h" else (cutoff_7d if range_key == "7d" else cutoff_30d)
+
+        dau_count = 0
+        wau_count = 0
+        mau_count = 0
+        range_installs_count = 0
+        version_totals: Dict[str, int] = {}
+
+        for snap in installs_col.where("lastSeenAtMs", ">=", cutoff_30d).stream():
+            doc = snap.to_dict() or {}
+            last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
+            mau_count += 1
+            if last_seen >= cutoff_7d:
+                wau_count += 1
+            if last_seen >= cutoff_24h:
+                dau_count += 1
+            if last_seen >= range_cutoff:
+                range_installs_count += 1
+                v_label = str(doc.get("versionLabel") or "").strip()
+                if v_label:
+                    version_totals[v_label] = version_totals.get(v_label, 0) + 1
 
         days_count = 1 if range_key == "24h" else (7 if range_key == "7d" else 30)
         target_days = [
             (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in reversed(range(days_count))
         ]
-        # Fetch daily docs efficiently
         docs_by_day: Dict[str, Dict[str, Any]] = {}
         refs = [daily_col.document(d) for d in target_days]
         for snap in db.get_all(refs):
@@ -455,10 +606,8 @@ class FirestoreAnalyticsRepository:
         total_sessions = 0
         total_screens = 0
         total_features = 0
-        total_installs_approx = 0
         screen_totals: Dict[str, int] = {}
         feature_totals: Dict[str, int] = {}
-        version_totals: Dict[str, int] = {}
 
         for day in target_days:
             b = docs_by_day.get(day)
@@ -468,14 +617,10 @@ class FirestoreAnalyticsRepository:
             total_sessions += int(b.get("sessionsStarted", 0))
             total_screens += int(b.get("screenViews", 0))
             total_features += int(b.get("featureUses", 0))
-            total_installs_approx += int(b.get("installCountApprox", 0))
             for k, v in (b.get("screens") or {}).items():
                 screen_totals[k] = screen_totals.get(k, 0) + int(v)
             for k, v in (b.get("features") or {}).items():
                 feature_totals[k] = feature_totals.get(k, 0) + int(v)
-            for k, v in (b.get("versions") or {}).items():
-                label = k.replace("_", ".")
-                version_totals[label] = version_totals.get(label, 0) + int(v)
 
         trend: List[Dict[str, Any]] = []
         if range_key == "24h":
@@ -512,7 +657,11 @@ class FirestoreAnalyticsRepository:
             range_key=range_key,
             now_dt=now_dt,
             live_active_sessions=live_sessions,
-            active_installs=total_installs_approx,
+            live_active_installs=len(live_installs_set),
+            active_installs=range_installs_count,
+            dau=dau_count,
+            wau=wau_count,
+            mau=mau_count,
             total_sessions=total_sessions,
             total_events=total_events,
             total_screen_views=total_screens,

@@ -92,11 +92,5 @@ async def post_chat_stream(body: orchestrator.ChatStreamRequest):
 
 @router.post("/chat/action-result", dependencies=[Depends(security.require_api_auth)])
 def post_chat_action_result(body: orchestrator.ActionResultReport):
-    return {
-        "accepted": True,
-        "conversationId": body.conversationId,
-        "actionType": body.actionType,
-        "category": body.category,
-        "status": body.status,
-    }
+    return orchestrator.record_action_result(body)
 
