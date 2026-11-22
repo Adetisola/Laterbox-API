@@ -241,9 +241,17 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
             f"enforce={previous.versionPolicy.enforcementEnabled}->{candidate.versionPolicy.enforcementEnabled}"
         )
     if previous.maintenance != candidate.maintenance:
-        changes.append(
-            f"maintenance: {previous.maintenance.mode}({previous.maintenance.enabled})->{candidate.maintenance.mode}({candidate.maintenance.enabled})"
-        )
+        if (
+            previous.maintenance.mode == candidate.maintenance.mode
+            and previous.maintenance.enabled == candidate.maintenance.enabled
+        ):
+            changes.append(
+                f"maintenance: {candidate.maintenance.mode}({candidate.maintenance.enabled}) (banner copy/options updated)"
+            )
+        else:
+            changes.append(
+                f"maintenance: {previous.maintenance.mode}({previous.maintenance.enabled})->{candidate.maintenance.mode}({candidate.maintenance.enabled})"
+            )
     for key in sorted(ALLOWLISTED_FEATURE_SPECS.keys()):
         old_val = previous.features.get(key)
         new_val = candidate.features.get(key)
