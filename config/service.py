@@ -221,11 +221,21 @@ def publish_draft(
     expected_base_revision: int,
     summary: str,
     actor: AdminPrincipal,
+    raw_config: Optional[Dict[str, Any]] = None,
 ) -> PublishedConfigRecord:
+    validated: Optional[ConfigPayload] = None
+    if raw_config is not None:
+        validated, errors = validate_config_payload(raw_config)
+        if errors or validated is None:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_configuration", "errors": errors},
+            )
     published = get_config_repository().publish_draft(
         expected_base_revision=expected_base_revision,
         summary=summary,
         actor=actor,
+        config=validated,
     )
     reset_config_cache()
     return published

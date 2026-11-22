@@ -34,6 +34,7 @@ class PublishRequest(BaseModel):
     expectedBaseRevision: int = Field(ge=0)
     summary: str = Field(default="", max_length=240)
     confirm: bool = True
+    config: Optional[Dict[str, Any]] = None
 
 
 class RollbackRequest(BaseModel):
@@ -198,6 +199,7 @@ def publish_admin_draft(
         expected_base_revision=body.expectedBaseRevision,
         summary=body.summary,
         actor=principal,
+        raw_config=body.config,
     )
     return published.model_dump(mode="json")
 

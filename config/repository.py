@@ -47,6 +47,7 @@ class ConfigRepositoryProtocol(Protocol):
         expected_base_revision: int,
         summary: str,
         actor: AdminPrincipal,
+        config: Optional[ConfigPayload] = None,
     ) -> PublishedConfigRecord: ...
     def list_revisions(self, limit: int = 30) -> List[RevisionRecord]: ...
     def get_revision(self, revision: int) -> Optional[RevisionRecord]: ...
@@ -132,19 +133,25 @@ class InMemoryConfigRepository:
         expected_base_revision: int,
         summary: str,
         actor: AdminPrincipal,
+        config: Optional[ConfigPayload] = None,
     ) -> PublishedConfigRecord:
         now = utc_now_iso()
         with self._lock:
             if self._published.revision != expected_base_revision:
                 raise HTTPException(
                     status_code=409,
-                    detail=(
-                        f"Revision conflict: expected base revision {expected_base_revision}, "
-                        f"but current published revision is {self._published.revision}."
-                    ),
+                    detail={
+                        "code": "revision_conflict",
+                        "message": "Another administrator published newer live settings while you were editing. Reload or reconcile your changes before publishing.",
+                        "currentRevision": self._published.revision,
+                    },
                 )
             next_rev = self._published.revision + 1
-            candidate = self._draft.config.model_copy(deep=True)
+            candidate = (
+                config.model_copy(deep=True)
+                if config is not None
+                else self._draft.config.model_copy(deep=True)
+            )
             diff = compute_config_diff(self._published.config, candidate)
             self._published = PublishedConfigRecord(
                 schemaVersion=CONFIG_SCHEMA_VERSION,
@@ -153,7 +160,7 @@ class InMemoryConfigRepository:
                 publishedAt=now,
                 publishedByUid=actor.uid,
                 publishedByEmail=actor.email,
-                summary=summary.strip() or f"Published revision {next_rev}",
+                summary=summary.strip() or f"Published update #{next_rev}",
                 rollbackFromRevision=None,
                 config=candidate.model_copy(deep=True),
             )
@@ -167,8 +174,15 @@ class InMemoryConfigRepository:
                 rollbackFromRevision=None,
                 config=candidate.model_copy(deep=True),
             )
-            self._draft.baseRevision = next_rev
-            self._draft.updatedAt = now
+            self._draft = DraftConfigRecord(
+                schemaVersion=CONFIG_SCHEMA_VERSION,
+                baseRevision=next_rev,
+                updatedAt=now,
+                updatedByUid=actor.uid,
+                updatedByEmail=actor.email,
+                validationStatus="valid",
+                config=candidate.model_copy(deep=True),
+            )
             self._audit.insert(
                 0,
                 AuditEventRecord(
@@ -401,6 +415,7 @@ class FirestoreConfigRepository:
         expected_base_revision: int,
         summary: str,
         actor: AdminPrincipal,
+        config: Optional[ConfigPayload] = None,
     ) -> PublishedConfigRecord:
         db = self._db()
         pub_ref = self._config_collection(db).document("published")
@@ -413,22 +428,27 @@ class FirestoreConfigRepository:
             if current_pub.revision != expected_base_revision:
                 raise HTTPException(
                     status_code=409,
-                    detail=(
-                        f"Revision conflict: expected base revision {expected_base_revision}, "
-                        f"but current published revision is {current_pub.revision}."
-                    ),
+                    detail={
+                        "code": "revision_conflict",
+                        "message": "Another administrator published newer live settings while you were editing. Reload or reconcile your changes before publishing.",
+                        "currentRevision": current_pub.revision,
+                    },
                 )
-            draft_snap = draft_ref.get(transaction=transaction)
-            if draft_snap.exists:
-                draft_data = draft_snap.to_dict() or {}
-                candidate, errors = validate_config_payload(draft_data.get("config") or {})
-                if candidate is None:
-                    raise HTTPException(status_code=400, detail={"errors": errors})
+            if config is not None:
+                candidate = config.model_copy(deep=True)
             else:
-                candidate = current_pub.config
+                draft_snap = draft_ref.get(transaction=transaction)
+                if draft_snap.exists:
+                    draft_data = draft_snap.to_dict() or {}
+                    parsed_cfg, errors = validate_config_payload(draft_data.get("config") or {})
+                    if parsed_cfg is None:
+                        raise HTTPException(status_code=400, detail={"errors": errors})
+                    candidate = parsed_cfg
+                else:
+                    candidate = current_pub.config
 
             next_rev = current_pub.revision + 1
-            eff_summary = summary.strip() or f"Published revision {next_rev}"
+            eff_summary = summary.strip() or f"Published update #{next_rev}"
             diff = compute_config_diff(current_pub.config, candidate)
             new_pub = PublishedConfigRecord(
                 schemaVersion=CONFIG_SCHEMA_VERSION,

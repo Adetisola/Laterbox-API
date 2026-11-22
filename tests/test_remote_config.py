@@ -333,3 +333,72 @@ def test_firestore_outage_serves_stale_cache_when_warm_and_503_when_cold(monkeyp
     config_service.reset_config_cache()
     cold_resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
     assert cold_resp.status_code == 503
+
+
+def test_admin_direct_atomic_publish_and_concurrent_conflict_protection(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    current_admin = {"uid": "admin-a", "email": "alice@laterbox.app"}
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(
+            uid=current_admin["uid"],
+            email=current_admin["email"],
+            claims={"admin": True},
+        ),
+    )
+    headers = {"X-Firebase-Session": "admin-cookie"}
+    client = TestClient(api.app)
+
+    # Admin A and Admin B both start from published revision 0
+    pub_initial = client.get("/config/v1/admin/published", headers=headers).json()
+    assert pub_initial["revision"] == 0
+
+    cfg_a = default_config_payload().model_dump(mode="json")
+    cfg_a["features"]["ai_assistant_enabled"] = False
+
+    cfg_b = default_config_payload().model_dump(mode="json")
+    cfg_b["maintenance"]["enabled"] = True
+    cfg_b["maintenance"]["mode"] = "partial"
+    cfg_b["maintenance"]["title"] = "Maintenance"
+    cfg_b["maintenance"]["message"] = "Online search paused."
+
+    # Admin A publishes directly without calling PUT /draft
+    resp_a = client.post(
+        "/config/v1/admin/publish",
+        json={
+            "expectedBaseRevision": 0,
+            "summary": "Pause Assistant temporarily",
+            "confirm": True,
+            "config": cfg_a,
+        },
+        headers=headers,
+    )
+    assert resp_a.status_code == 200
+    assert resp_a.json()["revision"] == 1
+    assert resp_a.json()["config"]["features"]["ai_assistant_enabled"] is False
+
+    # Admin B attempts to publish stale base revision 0 -> must fail atomically with 409 Conflict
+    current_admin["uid"] = "admin-b"
+    current_admin["email"] = "bob@laterbox.app"
+    resp_b_stale = client.post(
+        "/config/v1/admin/publish",
+        json={
+            "expectedBaseRevision": 0,
+            "summary": "Enable partial maintenance",
+            "confirm": True,
+            "config": cfg_b,
+        },
+        headers=headers,
+    )
+    assert resp_b_stale.status_code == 409
+    assert resp_b_stale.json()["detail"]["code"] == "revision_conflict"
+    assert resp_b_stale.json()["detail"]["currentRevision"] == 1
+
+    # Admin A's published config remains intact
+    live = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).json()
+    assert live["revision"] == 1
+    assert live["features"]["ai_assistant_enabled"] is False
+    assert live["maintenance"]["enabled"] is False
+
