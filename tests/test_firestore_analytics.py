@@ -99,20 +99,22 @@ class _FakeTransaction:
 
 
 def _apply_merge_update(target: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    """
+    Accurately mirrors real Firestore `document.set(payload, merge=True)`:
+    - Nested dicts are merged recursively into nested maps.
+    - Dotted string keys are stored as literal top-level field names (NOT split on '.').
+    """
     for key, val in payload.items():
-        inc_val = getattr(val, "value", None)
-        is_increment = isinstance(val, fb_firestore.Increment)
-        parts = key.split(".")
-        cursor = target
-        for part in parts[:-1]:
-            if part not in cursor or not isinstance(cursor[part], dict):
-                cursor[part] = {}
-            cursor = cursor[part]
-        leaf = parts[-1]
-        if is_increment:
-            cursor[leaf] = int(cursor.get(leaf, 0) or 0) + int(inc_val)
+        if isinstance(val, fb_firestore.Increment):
+            target[key] = int(target.get(key, 0) or 0) + int(val.value)
+        elif isinstance(val, dict):
+            existing = target.get(key)
+            if not isinstance(existing, dict):
+                existing = {}
+                target[key] = existing
+            _apply_merge_update(existing, val)
         else:
-            cursor[leaf] = val
+            target[key] = copy.deepcopy(val)
 
 
 class _FakeFirestoreDb:
@@ -375,4 +377,106 @@ def test_firestore_repo_4d_missing_version_expired_read_and_midnight_24h(monkeyp
     assert ov_4d["versionDistribution"][0]["versionName"] == "1.0.65"
     assert ov_4d["versionDistribution"][0]["count"] == 2
     assert ov_4d["versionDistribution"][0]["sharePercent"] == 66.7
+
+
+def test_firestore_repo_writes_nested_maps_reads_legacy_dotted_and_24h_cross_midnight(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    # 2026-11-23T01:25:00Z -> current partial hour 01, 24h window spans 2026-11-22 02:00..23:00 + 2026-11-23 00:00..01:00
+    now_dt = datetime(2026, 11, 23, 1, 25, 0, tzinfo=timezone.utc)
+    now_ms = int(now_dt.timestamp() * 1000)
+
+    # Seed legacy dotted-key document for yesterday 22:00 UTC (inside 24h) and 00:30 UTC (outside 24h: ~25h ago)
+    db.store.setdefault("testlb_analytics_daily", {})["2026-11-22"] = {
+        "day": "2026-11-22",
+        "eventsCount": 3,
+        "rawSignalsCount": 3,
+        "sessionsStarted": 1,
+        "screenViews": 1,
+        "featureUses": 1,
+        "features.assistant_chat": 1,
+        "screens.inbox": 1,
+        # Inside 24h (22:xx UTC yesterday):
+        "hourly.22.eventsCount": 2,
+        "hourly.22.rawSignalsCount": 2,
+        "hourly.22.screenViews": 1,
+        "hourly.22.featureUses": 1,
+        "hourly.22.screens.inbox": 1,
+        "hourly.22.features.assistant_chat": 1,
+        # Outside 24h (00:xx UTC yesterday):
+        "hourly.00.eventsCount": 1,
+        "hourly.00.rawSignalsCount": 1,
+        "hourly.00.sessionsStarted": 1,
+    }
+
+    # Ingest new nested-map events for current partial hour (01:10 UTC today) & yesterday 23:40 UTC
+    yest_2340_ms = int(datetime(2026, 11, 22, 23, 40, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    today_0110_ms = int(datetime(2026, 11, 23, 1, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    events = [
+        _make_event("ev_nested_y1", "app_session_started", ts_ms=yest_2340_ms),
+        _make_event("ev_nested_t1", "screen_viewed", ts_ms=today_0110_ms, screen_id="movies"),
+        _make_event("ev_nested_t2", "feature_used", ts_ms=today_0110_ms + 1_000, feature_id="youtube_transcripts"),
+        AnalyticsEventInput(
+            eventId="ev_nested_t3",
+            eventType="app_error_observed",
+            installId="inst_aaaaaaaa",
+            sessionId="sess_aaaaaaaa",
+            versionCode=68,
+            versionName="1.0.68",
+            errorCategory="api_http_error",
+            httpStatus=502,
+            timestampMs=today_0110_ms + 2_000,
+        ),
+        AnalyticsEventInput(
+            eventId="ev_nested_t4",
+            eventType="performance_metric",
+            installId="inst_aaaaaaaa",
+            sessionId="sess_aaaaaaaa",
+            versionCode=68,
+            versionName="1.0.68",
+            metricName="app_startup_ms",
+            durationMs=320,
+            timestampMs=today_0110_ms + 3_000,
+        ),
+    ]
+    res = repo.ingest_events(events, now_ms=now_ms)
+    assert res["acceptedCount"] == 5
+
+    # Verify stored Firestore document uses GENUINELY nested maps (NOT literal dotted keys!)
+    today_doc = db.store["testlb_analytics_daily"]["2026-11-23"]
+    assert all("." not in k for k in today_doc.keys())
+    assert today_doc["screens"]["movies"] == 1
+    assert today_doc["features"]["youtube_transcripts"] == 1
+    assert today_doc["errors"]["api_http_error"] == 1
+    assert today_doc["perf"]["app_startup_ms"]["sumMs"] == 320
+    assert today_doc["perf"]["app_startup_ms"]["count"] == 1
+    assert today_doc["perf"]["app_startup_ms"]["buckets"]["le_350"] == 1
+    assert today_doc["hourly"]["01"]["screenViews"] == 1
+    assert today_doc["hourly"]["01"]["screens"]["movies"] == 1
+    assert today_doc["hourly"]["01"]["features"]["youtube_transcripts"] == 1
+    assert today_doc["hourly"]["01"]["errors"]["api_http_error"] == 1
+    assert today_doc["hourly"]["01"]["perf"]["app_startup_ms"]["buckets"]["le_350"] == 1
+
+    # 24h overview merges yesterday 22:00 (legacy dotted) + yesterday 23:00 (nested) + today 01:00 (nested), excluding 00:00 yesterday
+    ov24 = repo.get_overview("24h", now_ms=now_ms)
+    assert ov24["kpis"]["totalSessions"] == 1  # yesterday 00:00 excluded
+    assert ov24["kpis"]["totalScreenViews"] == 2  # inbox (legacy) + movies (nested)
+    assert ov24["kpis"]["totalFeatureUses"] == 2  # assistant_chat (legacy) + youtube_transcripts (nested)
+    assert ov24["kpis"]["totalErrorEvents"] == 1
+    assert {s["id"]: s["count"] for s in ov24["topScreens"]} == {"inbox": 1, "movies": 1}
+    assert {f["id"]: f["count"] for f in ov24["topFeatures"]} == {"assistant_chat": 1, "youtube_transcripts": 1}
+    assert ov24["errorBreakdown"] == [{"id": "api_http_error", "label": "Backend Request Error", "count": 1}]
+    assert ov24["performanceSummary"][0]["avgMs"] == 320
+    assert ov24["performanceSummary"][0]["p95Ms"] == 350
+
+    # 4d overview reads both legacy dotted & nested daily totals without double-counting
+    ov4d = repo.get_overview("4d", now_ms=now_ms)
+    assert ov4d["kpis"]["totalSessions"] == 2  # 1 legacy yesterday + 1 nested yesterday (0 sessions today)
+    assert ov4d["kpis"]["totalScreenViews"] == 2
+    assert ov4d["kpis"]["totalFeatureUses"] == 2
+    assert ov4d["kpis"]["totalErrorEvents"] == 1
+    assert {f["id"]: f["count"] for f in ov4d["topFeatures"]} == {"assistant_chat": 1, "youtube_transcripts": 1}
+
 

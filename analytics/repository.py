@@ -20,6 +20,8 @@ from analytics.models import (
     RETENTION_DAYS,
     AnalyticsEventInput,
     AnalyticsRange,
+    estimate_histogram_p95_ms,
+    perf_histogram_bucket_key,
 )
 from config.auth import get_firebase_app
 
@@ -130,13 +132,18 @@ def _merge_nested_counts(dest: Dict[str, int], src: Dict[str, Any]) -> None:
         dest[str(k)] = dest.get(str(k), 0) + int(v or 0)
 
 
-def _merge_perf_counts(dest: Dict[str, Dict[str, int]], src: Dict[str, Any]) -> None:
+def _merge_perf_counts(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any]) -> None:
     for m_name, m_val in (src or {}).items():
         if not isinstance(m_val, dict):
             continue
-        entry = dest.setdefault(str(m_name), {"sumMs": 0, "count": 0})
+        entry = dest.setdefault(str(m_name), {"sumMs": 0, "count": 0, "buckets": {}})
         entry["sumMs"] += int(m_val.get("sumMs", 0) or 0)
         entry["count"] += int(m_val.get("count", 0) or 0)
+        raw_buckets = m_val.get("buckets")
+        if isinstance(raw_buckets, dict):
+            dest_buckets = entry.setdefault("buckets", {})
+            for b_key, b_cnt in raw_buckets.items():
+                dest_buckets[str(b_key)] = int(dest_buckets.get(str(b_key), 0) or 0) + int(b_cnt or 0)
 
 
 class AnalyticsRepositoryProtocol(Protocol):
@@ -264,10 +271,17 @@ class InMemoryAnalyticsRepository:
                     d_bucket["errors"][ev.errorCategory] = d_bucket["errors"].get(ev.errorCategory, 0) + 1
                     h_bucket["errors"][ev.errorCategory] = h_bucket["errors"].get(ev.errorCategory, 0) + 1
                 elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
+                    dur = int(ev.durationMs)
+                    bkt_key = perf_histogram_bucket_key(dur)
                     for bkt in (d_bucket, h_bucket):
-                        p_entry = bkt["perf"].setdefault(ev.metricName, {"sumMs": 0, "count": 0})
-                        p_entry["sumMs"] += int(ev.durationMs)
+                        p_entry = bkt["perf"].setdefault(
+                            ev.metricName,
+                            {"sumMs": 0, "count": 0, "buckets": {}},
+                        )
+                        p_entry["sumMs"] += dur
                         p_entry["count"] += 1
+                        p_buckets = p_entry.setdefault("buckets", {})
+                        p_buckets[bkt_key] = int(p_buckets.get(bkt_key, 0) or 0) + 1
 
                 # Live active session updates ONLY for real-time non-replay events inside active window
                 if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
@@ -498,11 +512,12 @@ def _format_overview_response(
     screen_totals: Dict[str, int],
     feature_totals: Dict[str, int],
     error_totals: Dict[str, int],
-    perf_totals: Dict[str, Dict[str, int]],
+    perf_totals: Dict[str, Dict[str, Any]],
     enforcement_totals: Dict[str, int],
     version_entries: Dict[str, Dict[str, Any]],
     missing_version_install_count: int,
     trend: List[Dict[str, Any]],
+    enforcement_mode: str = "disabled",
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -512,21 +527,24 @@ def _format_overview_response(
         {"id": fid, "label": ALLOWED_FEATURE_IDS.get(fid, fid), "count": cnt}
         for fid, cnt in sorted(feature_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     ]
-    errors_by_category = [
+    error_breakdown = [
         {"id": cid, "label": ALLOWED_ERROR_CATEGORIES.get(cid, cid), "count": cnt}
         for cid, cnt in sorted(error_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     ]
-    performance_metrics = []
+    performance_summary = []
     for mid, mdata in sorted(perf_totals.items()):
         sample_count = int(mdata.get("count", 0))
         if sample_count <= 0:
             continue
-        performance_metrics.append(
+        p95_ms = estimate_histogram_p95_ms(mdata.get("buckets") or {})
+        performance_summary.append(
             {
                 "id": mid,
                 "label": ALLOWED_PERFORMANCE_METRICS.get(mid, mid),
-                "avgDurationMs": round(int(mdata.get("sumMs", 0)) / sample_count),
-                "sampleCount": sample_count,
+                "count": sample_count,
+                "avgMs": round(int(mdata.get("sumMs", 0)) / sample_count),
+                "p95Ms": p95_ms,
+                "p95IsApproximate": True,
             }
         )
     known_ver_installs = sum(int(entry.get("count", 0)) for entry in version_entries.values())
@@ -571,14 +589,15 @@ def _format_overview_response(
             "totalRawSignals": total_raw_signals,
             "totalScreenViews": total_screen_views,
             "totalFeatureUses": total_feature_uses,
-            "totalErrors": total_errors,
+            "totalErrorEvents": total_errors,
         },
         "trend": trend,
         "topScreens": top_screens,
         "topFeatures": top_features,
-        "errorsByCategory": errors_by_category,
-        "performanceMetrics": performance_metrics,
-        "enforcementMonitoring": {
+        "errorBreakdown": error_breakdown,
+        "performanceSummary": performance_summary,
+        "versionEnforcementSummary": {
+            "mode": enforcement_mode,
             "supported": int(enforcement_totals.get("supported", 0)),
             "belowMinimum": int(enforcement_totals.get("below_minimum", 0)),
             "missingVersion": int(enforcement_totals.get("missing_version", 0)),
@@ -587,6 +606,86 @@ def _format_overview_response(
         },
         "versionDistribution": version_distribution,
     }
+
+
+def _apply_legacy_dotted_subkey(bucket: Dict[str, Any], subkey: str, raw_val: Any) -> None:
+    """
+    Merges a legacy literal dotted Firestore key (e.g. 'features.assistant_chat' or
+    'perf.app_startup_ms.sumMs') into a normalized rollup bucket without double-counting.
+    """
+    if subkey in ("eventsCount", "rawSignalsCount", "sessionsStarted", "screenViews", "featureUses", "errorsCount"):
+        bucket[subkey] = int(bucket.get(subkey, 0) or 0) + int(raw_val or 0)
+        if subkey == "rawSignalsCount":
+            bucket["_hasRawSignals"] = True
+        return
+    parts = subkey.split(".")
+    if len(parts) == 2 and parts[0] in ("screens", "features", "errors", "enforcementChecks"):
+        target = bucket.setdefault(parts[0], {})
+        target[parts[1]] = int(target.get(parts[1], 0) or 0) + int(raw_val or 0)
+        return
+    if parts[0] == "perf" and len(parts) == 3 and parts[2] in ("sumMs", "count"):
+        perf_entry = bucket.setdefault("perf", {}).setdefault(parts[1], {"sumMs": 0, "count": 0, "buckets": {}})
+        perf_entry[parts[2]] = int(perf_entry.get(parts[2], 0) or 0) + int(raw_val or 0)
+        return
+    if parts[0] == "perf" and len(parts) == 4 and parts[2] == "buckets":
+        perf_entry = bucket.setdefault("perf", {}).setdefault(parts[1], {"sumMs": 0, "count": 0, "buckets": {}})
+        b_map = perf_entry.setdefault("buckets", {})
+        b_map[parts[3]] = int(b_map.get(parts[3], 0) or 0) + int(raw_val or 0)
+
+
+def _extract_firestore_daily_bucket(doc: Dict[str, Any]) -> Dict[str, Any]:
+    bucket = _new_rollup_bucket()
+    bucket["eventsCount"] = int(doc.get("eventsCount", 0) or 0)
+    has_raw = "rawSignalsCount" in doc
+    bucket["rawSignalsCount"] = int(doc.get("rawSignalsCount", 0) or 0) if has_raw else 0
+    bucket["sessionsStarted"] = int(doc.get("sessionsStarted", 0) or 0)
+    bucket["screenViews"] = int(doc.get("screenViews", 0) or 0)
+    bucket["featureUses"] = int(doc.get("featureUses", 0) or 0)
+    bucket["errorsCount"] = int(doc.get("errorsCount", 0) or 0)
+    _merge_nested_counts(bucket["screens"], doc.get("screens") or {})
+    _merge_nested_counts(bucket["features"], doc.get("features") or {})
+    _merge_nested_counts(bucket["errors"], doc.get("errors") or {})
+    _merge_perf_counts(bucket["perf"], doc.get("perf") or {})
+    _merge_nested_counts(bucket["enforcementChecks"], doc.get("enforcementChecks") or {})
+
+    for key, val in doc.items():
+        if "." in key and not key.startswith("hourly."):
+            _apply_legacy_dotted_subkey(bucket, key, val)
+
+    if not has_raw and not bucket.pop("_hasRawSignals", False):
+        bucket["rawSignalsCount"] = bucket["eventsCount"]
+    else:
+        bucket.pop("_hasRawSignals", None)
+    return bucket
+
+
+def _extract_firestore_hourly_bucket(doc: Dict[str, Any], hour_str: str) -> Dict[str, Any]:
+    bucket = _new_rollup_bucket()
+    nested_hb = ((doc.get("hourly") or {}).get(hour_str) or {})
+    has_raw = "rawSignalsCount" in nested_hb
+    if isinstance(nested_hb, dict):
+        bucket["eventsCount"] = int(nested_hb.get("eventsCount", 0) or 0)
+        bucket["rawSignalsCount"] = int(nested_hb.get("rawSignalsCount", 0) or 0) if has_raw else 0
+        bucket["sessionsStarted"] = int(nested_hb.get("sessionsStarted", 0) or 0)
+        bucket["screenViews"] = int(nested_hb.get("screenViews", 0) or 0)
+        bucket["featureUses"] = int(nested_hb.get("featureUses", 0) or 0)
+        bucket["errorsCount"] = int(nested_hb.get("errorsCount", 0) or 0)
+        _merge_nested_counts(bucket["screens"], nested_hb.get("screens") or {})
+        _merge_nested_counts(bucket["features"], nested_hb.get("features") or {})
+        _merge_nested_counts(bucket["errors"], nested_hb.get("errors") or {})
+        _merge_perf_counts(bucket["perf"], nested_hb.get("perf") or {})
+        _merge_nested_counts(bucket["enforcementChecks"], nested_hb.get("enforcementChecks") or {})
+
+    prefix = f"hourly.{hour_str}."
+    for key, val in doc.items():
+        if key.startswith(prefix):
+            _apply_legacy_dotted_subkey(bucket, key[len(prefix) :], val)
+
+    if not has_raw and not bucket.pop("_hasRawSignals", False):
+        bucket["rawSignalsCount"] = bucket["eventsCount"]
+    else:
+        bucket.pop("_hasRawSignals", None)
+    return bucket
 
 
 class FirestoreAnalyticsRepository:
@@ -645,8 +744,8 @@ class FirestoreAnalyticsRepository:
             daily_col.document(day).set(
                 {
                     "day": day,
-                    f"enforcementChecks.{clean}": inc(1),
-                    f"hourly.{hr}.enforcementChecks.{clean}": inc(1),
+                    "enforcementChecks": {clean: inc(1)},
+                    "hourly": {hr: {"enforcementChecks": {clean: inc(1)}}},
                 },
                 merge=True,
             )
@@ -658,38 +757,52 @@ class FirestoreAnalyticsRepository:
         hr = datetime.fromtimestamp(effective_ts / 1000.0, tz=timezone.utc).strftime("%H")
         inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
         is_heartbeat = ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES
+        hourly_entry: Dict[str, Any] = {
+            "rawSignalsCount": inc(1),
+        }
         payload: Dict[str, Any] = {
             "day": day,
             "rawSignalsCount": inc(1),
-            f"hourly.{hr}.rawSignalsCount": inc(1),
         }
         if not is_heartbeat:
             payload["eventsCount"] = inc(1)
-            payload[f"hourly.{hr}.eventsCount"] = inc(1)
+            hourly_entry["eventsCount"] = inc(1)
         if ev.eventType == "app_session_started":
             payload["sessionsStarted"] = inc(1)
-            payload[f"hourly.{hr}.sessionsStarted"] = inc(1)
+            hourly_entry["sessionsStarted"] = inc(1)
         elif ev.eventType == "screen_viewed" and ev.screenId:
             payload["screenViews"] = inc(1)
-            payload[f"hourly.{hr}.screenViews"] = inc(1)
-            payload[f"screens.{ev.screenId}"] = inc(1)
-            payload[f"hourly.{hr}.screens.{ev.screenId}"] = inc(1)
+            payload["screens"] = {ev.screenId: inc(1)}
+            hourly_entry["screenViews"] = inc(1)
+            hourly_entry["screens"] = {ev.screenId: inc(1)}
         elif ev.eventType == "feature_used" and ev.featureId:
             payload["featureUses"] = inc(1)
-            payload[f"hourly.{hr}.featureUses"] = inc(1)
-            payload[f"features.{ev.featureId}"] = inc(1)
-            payload[f"hourly.{hr}.features.{ev.featureId}"] = inc(1)
+            payload["features"] = {ev.featureId: inc(1)}
+            hourly_entry["featureUses"] = inc(1)
+            hourly_entry["features"] = {ev.featureId: inc(1)}
         elif ev.eventType == "app_error_observed" and ev.errorCategory:
             payload["errorsCount"] = inc(1)
-            payload[f"hourly.{hr}.errorsCount"] = inc(1)
-            payload[f"errors.{ev.errorCategory}"] = inc(1)
-            payload[f"hourly.{hr}.errors.{ev.errorCategory}"] = inc(1)
+            payload["errors"] = {ev.errorCategory: inc(1)}
+            hourly_entry["errorsCount"] = inc(1)
+            hourly_entry["errors"] = {ev.errorCategory: inc(1)}
         elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
-            payload[f"perf.{ev.metricName}.sumMs"] = inc(dur)
-            payload[f"perf.{ev.metricName}.count"] = inc(1)
-            payload[f"hourly.{hr}.perf.{ev.metricName}.sumMs"] = inc(dur)
-            payload[f"hourly.{hr}.perf.{ev.metricName}.count"] = inc(1)
+            bkt_key = perf_histogram_bucket_key(dur)
+            payload["perf"] = {
+                ev.metricName: {
+                    "sumMs": inc(dur),
+                    "count": inc(1),
+                    "buckets": {bkt_key: inc(1)},
+                }
+            }
+            hourly_entry["perf"] = {
+                ev.metricName: {
+                    "sumMs": inc(dur),
+                    "count": inc(1),
+                    "buckets": {bkt_key: inc(1)},
+                }
+            }
+        payload["hourly"] = {hr: hourly_entry}
         return payload
 
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -933,7 +1046,7 @@ class FirestoreAnalyticsRepository:
         screen_totals: Dict[str, int] = {}
         feature_totals: Dict[str, int] = {}
         error_totals: Dict[str, int] = {}
-        perf_totals: Dict[str, Dict[str, int]] = {}
+        perf_totals: Dict[str, Dict[str, Any]] = {}
         enforcement_totals: Dict[str, int] = {}
 
         trend: List[Dict[str, Any]] = []
@@ -942,7 +1055,8 @@ class FirestoreAnalyticsRepository:
                 dt = now_dt - timedelta(hours=offset)
                 d_str = dt.strftime("%Y-%m-%d")
                 h_str = dt.strftime("%H")
-                hb = ((docs_by_day.get(d_str) or {}).get("hourly") or {}).get(h_str) or {}
+                raw_doc = docs_by_day.get(d_str) or {}
+                hb = _extract_firestore_hourly_bucket(raw_doc, h_str) if raw_doc else {}
                 total_events += int(hb.get("eventsCount", 0))
                 total_raw_signals += int(hb.get("rawSignalsCount", hb.get("eventsCount", 0)))
                 total_sessions += int(hb.get("sessionsStarted", 0))
@@ -966,7 +1080,8 @@ class FirestoreAnalyticsRepository:
                 )
         else:
             for day in target_days:
-                db_doc = docs_by_day.get(day) or {}
+                raw_doc = docs_by_day.get(day) or {}
+                db_doc = _extract_firestore_daily_bucket(raw_doc) if raw_doc else {}
                 total_events += int(db_doc.get("eventsCount", 0))
                 total_raw_signals += int(db_doc.get("rawSignalsCount", db_doc.get("eventsCount", 0)))
                 total_sessions += int(db_doc.get("sessionsStarted", 0))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from fastapi.testclient import TestClient
 
@@ -434,11 +435,14 @@ def test_analytics_heartbeat_isolation_45d_known_installs_24h_parity_and_pause_r
         assert ov24["kpis"]["totalScreenViews"] == 1
         assert ov24["kpis"]["totalEvents"] == 4
         assert ov24["kpis"]["totalRawSignals"] == 5  # includes heartbeat today, excludes 36d event
-        assert ov24["kpis"]["totalErrors"] == 1
+        assert ov24["kpis"]["totalErrorEvents"] == 1
         assert ov24["topScreens"][0]["id"] == "player"
-        assert ov24["errorsByCategory"][0]["id"] == "network_timeout"
-        assert ov24["performanceMetrics"][0]["id"] == "player_first_frame_ms"
-        assert ov24["performanceMetrics"][0]["avgDurationMs"] == 420
+        assert ov24["errorBreakdown"][0]["id"] == "network_timeout"
+        assert ov24["performanceSummary"][0]["id"] == "player_first_frame_ms"
+        assert ov24["performanceSummary"][0]["avgMs"] == 420
+        assert ov24["performanceSummary"][0]["count"] == 1
+        assert ov24["performanceSummary"][0]["p95Ms"] == 500
+        assert ov24["performanceSummary"][0]["p95IsApproximate"] is True
 
         # 2. Pause collection globally via config publish -> ingest stops writing without failing callers
         cfg = default_config_payload().model_dump(mode="json")
@@ -564,6 +568,195 @@ def test_analytics_ingest_fails_safe_503_when_configured_config_store_fails(monk
     finally:
         set_analytics_repository_for_testing(None)
         config_service.set_config_repository_for_testing(None)
+
+
+def test_analytics_canonical_errors_http_status_all_metrics_and_histogram_p95(monkeypatch):
+    from analytics.models import ALLOWED_ERROR_CATEGORIES, ALLOWED_PERFORMANCE_METRICS
+
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+
+    now_ms = int(time.time() * 1000)
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+
+        # Every canonical error category + optional httpStatus (100..599) is accepted
+        err_events = [
+            {
+                "eventId": f"ev_err_{idx:04d}",
+                "eventType": "app_error_observed",
+                "installId": "inst_canon_1",
+                "sessionId": "sess_canon_1",
+                "versionCode": 68,
+                "versionName": "1.0.68",
+                "errorCategory": cat,
+                "httpStatus": 502 if cat == "api_http_error" else None,
+                "timestampMs": now_ms - (idx * 1_000),
+            }
+            for idx, cat in enumerate(sorted(ALLOWED_ERROR_CATEGORIES.keys()))
+        ]
+        # Clean None httpStatus on items where not set
+        for ev in err_events:
+            if ev["httpStatus"] is None:
+                del ev["httpStatus"]
+
+        r_err = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json={"events": err_events})
+        assert r_err.status_code == 200
+        assert r_err.json()["acceptedCount"] == len(ALLOWED_ERROR_CATEGORIES)
+
+        # httpStatus is rejected on non-error events; extra unknown fields remain forbidden
+        bad_http_on_screen = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_bad_http_screen",
+                        "eventType": "screen_viewed",
+                        "installId": "inst_canon_1",
+                        "sessionId": "sess_canon_1",
+                        "versionCode": 68,
+                        "versionName": "1.0.68",
+                        "screenId": "inbox",
+                        "httpStatus": 500,
+                        "timestampMs": now_ms,
+                    }
+                ]
+            },
+        )
+        assert bad_http_on_screen.status_code == 422
+
+        # Every canonical performance metric + durations up to 600,000 ms accepted
+        perf_events = [
+            {
+                "eventId": f"ev_perf_{idx:04d}",
+                "eventType": "performance_metric",
+                "installId": "inst_canon_1",
+                "sessionId": "sess_canon_1",
+                "versionCode": 68,
+                "versionName": "1.0.68",
+                "metricName": metric,
+                "durationMs": 550_000 if idx == 0 else 150 * (idx + 1),
+                "timestampMs": now_ms - (idx * 1_000),
+            }
+            for idx, metric in enumerate(sorted(ALLOWED_PERFORMANCE_METRICS.keys()))
+        ]
+        # Add 19 fast samples + 2 slow outliers (4500ms) to app_startup_ms to verify histogram p95 separation
+        for k in range(19):
+            perf_events.append(
+                {
+                    "eventId": f"ev_startup_fast_{k:02d}",
+                    "eventType": "performance_metric",
+                    "installId": "inst_canon_1",
+                    "sessionId": "sess_canon_1",
+                    "versionCode": 68,
+                    "versionName": "1.0.68",
+                    "metricName": "app_startup_ms",
+                    "durationMs": 180,
+                    "timestampMs": now_ms - 500,
+                }
+            )
+        for s in range(2):
+            perf_events.append(
+                {
+                    "eventId": f"ev_startup_slow_{s:02d}",
+                    "eventType": "performance_metric",
+                    "installId": "inst_canon_1",
+                    "sessionId": "sess_canon_1",
+                    "versionCode": 68,
+                    "versionName": "1.0.68",
+                    "metricName": "app_startup_ms",
+                    "durationMs": 4_500,
+                    "timestampMs": now_ms - 400 + s,
+                }
+            )
+        r_perf = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json={"events": perf_events})
+        assert r_perf.status_code == 200
+        assert r_perf.json()["acceptedCount"] == len(perf_events)
+
+        ov = client.get("/config/v1/admin/analytics/overview?range=24h").json()
+        assert ov["kpis"]["totalErrorEvents"] == len(ALLOWED_ERROR_CATEGORIES)
+        assert len(ov["errorBreakdown"]) == 10  # top 10 cap
+        perf_by_id = {p["id"]: p for p in ov["performanceSummary"]}
+        assert set(perf_by_id.keys()) == set(ALLOWED_PERFORMANCE_METRICS.keys())
+        assert perf_by_id["app_startup_ms"]["count"] == 22
+        assert perf_by_id["app_startup_ms"]["p95Ms"] >= 4_500
+        assert perf_by_id["app_startup_ms"]["p95Ms"] > perf_by_id["app_startup_ms"]["avgMs"]
+        assert perf_by_id["app_startup_ms"]["p95IsApproximate"] is True
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+
+
+def test_analytics_ingest_requires_auth_and_allows_guest_emulator_compatibility(monkeypatch):
+    import security
+    from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+
+    monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "1")
+    security.reset_jwks_cache()
+    security.reset_guest_rate_limits()
+    priv, jwk = _generate_rsa_jwk("kid-an")
+    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
+
+    now_ms = int(time.time() * 1000)
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    payload = {
+        "events": [
+            {
+                "eventId": "ev_auth_chk_1",
+                "eventType": "app_session_started",
+                "installId": "inst_auth_chk1",
+                "sessionId": "sess_auth_chk1",
+                "versionCode": 68,
+                "versionName": "1.0.68",
+                "timestampMs": now_ms - 1_000,
+            }
+        ]
+    }
+    try:
+        # Unauthenticated rejected with 401
+        assert client.post("/analytics/v1/ingest", json=payload).status_code == 401
+
+        # Verified App Check accepted
+        appcheck = _mint_appcheck_token(priv, kid="kid-an")
+        r_ac = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-Firebase-AppCheck": appcheck},
+            json=payload,
+        )
+        assert r_ac.status_code == 200
+        assert r_ac.json()["acceptedCount"] == 1
+
+        # Anonymous Firebase guest compatibility path accepted on /analytics/v1/ingest
+        monkeypatch.setattr(
+            security,
+            "verify_firebase_guest_id_token",
+            lambda tok: {"uid": "anon-emu-1", "firebase": {"sign_in_provider": "anonymous"}},
+        )
+        payload2 = copy.deepcopy(payload)
+        payload2["events"][0]["eventId"] = "ev_auth_chk_2"
+        r_guest = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-Firebase-Auth": "valid-guest-token"},
+            json=payload2,
+        )
+        assert r_guest.status_code == 200
+        assert r_guest.json()["acceptedCount"] == 1
+    finally:
+        set_analytics_repository_for_testing(None)
+
 
 
 

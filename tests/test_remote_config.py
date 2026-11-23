@@ -677,4 +677,110 @@ def test_published_config_headers_default_interval_and_five_second_ttl(monkeypat
         config_service.set_config_repository_for_testing(None)
 
 
+def test_notice_inclusive_version_boundaries_67_to_68_all_six_surfaces_and_maintenance(monkeypatch):
+    _reset_env()
+    try:
+        appcheck = _setup_appcheck(monkeypatch)
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+        admin_headers = {"X-Firebase-Session": "admin-cookie"}
+        all_surfaces = ["inbox", "collections", "movies", "downloads", "archive", "assistant"]
+        caps = ",".join(["multi_surface", "ui:floating_notice"] + [f"surface:{s}" for s in all_surfaces])
+
+        # 1. Publish notice with maxVersionCode = 67 on all 6 surfaces
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["announcements"] = [
+            {
+                "id": "notice-1",
+                "title": "Update Tip",
+                "message": "Please check the latest build.",
+                "severity": "info",
+                "surface": "inbox",
+                "surfaces": all_surfaces,
+                "dismissible": True,
+                "actionLabel": "Release Notes",
+                "actionDestination": "https://laterbox.app/changelog",
+                "minVersionCode": 0,
+                "maxVersionCode": 67,
+                "enabled": True,
+            }
+        ]
+        pub1 = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 0, "summary": "Max 67", "confirm": True, "config": cfg},
+            headers=admin_headers,
+        )
+        assert pub1.status_code == 200
+        assert pub1.json()["config"]["announcements"][0]["maxVersionCode"] == 67
+
+        r67 = client.get(f"/config/v1/published?versionCode=67&capabilities={caps}", headers={"X-Firebase-AppCheck": appcheck})
+        r68_before = client.get(f"/config/v1/published?versionCode=68&capabilities={caps}", headers={"X-Firebase-AppCheck": appcheck})
+        r69 = client.get(f"/config/v1/published?versionCode=69&capabilities={caps}", headers={"X-Firebase-AppCheck": appcheck})
+        assert [a["id"] for a in r67.json()["announcements"]] == ["notice-1"]
+        assert r67.json()["announcements"][0]["surfaces"] == all_surfaces
+        assert r68_before.json()["announcements"] == []
+        assert r69.json()["announcements"] == []
+        etag_68_before = r68_before.headers["ETag"]
+
+        # 2. Update maxVersionCode from 67 -> 68 and publish: build 68 MUST immediately receive it and ETag MUST change
+        cfg["announcements"][0]["maxVersionCode"] = 68
+        pub2 = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 1, "summary": "Raise max to 68", "confirm": True, "config": cfg},
+            headers=admin_headers,
+        )
+        assert pub2.status_code == 200
+        assert pub2.json()["config"]["announcements"][0]["maxVersionCode"] == 68
+
+        r68_after = client.get(
+            f"/config/v1/published?versionCode=68&capabilities={caps}",
+            headers={"X-Firebase-AppCheck": appcheck, "If-None-Match": etag_68_before},
+        )
+        assert r68_after.status_code == 200
+        assert r68_after.headers["ETag"] != etag_68_before
+        assert [a["id"] for a in r68_after.json()["announcements"]] == ["notice-1"]
+        assert r68_after.json()["announcements"][0]["maxVersionCode"] == 68
+        assert r68_after.json()["announcements"][0]["surfaces"] == all_surfaces
+
+        r69_after = client.get(f"/config/v1/published?versionCode=69&capabilities={caps}", headers={"X-Firebase-AppCheck": appcheck})
+        assert r69_after.json()["announcements"] == []
+
+        # 3. Lower maxVersionCode back to 67: build 68 is excluded again
+        cfg["announcements"][0]["maxVersionCode"] = 67
+        pub3 = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 2, "summary": "Lower max to 67", "confirm": True, "config": cfg},
+            headers=admin_headers,
+        )
+        assert pub3.status_code == 200
+        r68_lowered = client.get(
+            f"/config/v1/published?versionCode=68&capabilities={caps}",
+            headers={"X-Firebase-AppCheck": appcheck, "If-None-Match": r68_after.headers["ETag"]},
+        )
+        assert r68_lowered.status_code == 200
+        assert r68_lowered.json()["announcements"] == []
+
+        # 4. Paused notice is excluded; duplicate notice IDs are rejected
+        cfg["announcements"][0]["enabled"] = False
+        pub4 = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 3, "summary": "Pause notice", "confirm": True, "config": cfg},
+            headers=admin_headers,
+        )
+        assert pub4.status_code == 200
+        assert client.get(f"/config/v1/published?versionCode=67&capabilities={caps}", headers={"X-Firebase-AppCheck": appcheck}).json()["announcements"] == []
+
+        dup_cfg = copy.deepcopy(cfg)
+        dup_cfg["announcements"].append(copy.deepcopy(dup_cfg["announcements"][0]))
+        _, dup_errs = validate_config_payload(dup_cfg)
+        assert any("Duplicate announcement id" in e["message"] for e in dup_errs)
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+
 

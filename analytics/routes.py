@@ -36,8 +36,16 @@ def get_admin_analytics_overview(
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     ctl = config_service.get_analytics_control_if_configured()
+    vp = config_service.get_enforcement_version_policy_if_configured()
+    enforcement_mode = (
+        ("enforce" if vp.enforcementEnabled else vp.enforcementMode)
+        if vp is not None
+        else "disabled"
+    )
     repo = get_analytics_repository()
     overview = repo.get_overview(range_key=range)
     overview["collectionEnabled"] = bool(ctl.collectionEnabled)
     overview["pausedReason"] = ctl.pausedReason
+    if isinstance(overview.get("versionEnforcementSummary"), dict):
+        overview["versionEnforcementSummary"]["mode"] = enforcement_mode
     return overview

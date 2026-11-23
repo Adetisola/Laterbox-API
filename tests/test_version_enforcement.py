@@ -99,11 +99,12 @@ def test_version_enforcement_monitor_and_enforce_modes_across_routes(monkeypatch
             uid="admin_1", email="admin@laterbox.app", auth_time=0
         )
         ov_mon = client.get("/config/v1/admin/analytics/overview").json()
-        assert ov_mon["enforcementMonitoring"]["belowMinimum"] == 1
-        assert ov_mon["enforcementMonitoring"]["missingVersion"] == 1
-        assert ov_mon["enforcementMonitoring"]["malformedVersion"] == 1
-        assert ov_mon["enforcementMonitoring"]["supported"] == 1
-        assert ov_mon["enforcementMonitoring"]["blocked"] == 0
+        assert ov_mon["versionEnforcementSummary"]["mode"] == "monitor"
+        assert ov_mon["versionEnforcementSummary"]["belowMinimum"] == 1
+        assert ov_mon["versionEnforcementSummary"]["missingVersion"] == 1
+        assert ov_mon["versionEnforcementSummary"]["malformedVersion"] == 1
+        assert ov_mon["versionEnforcementSummary"]["supported"] == 1
+        assert ov_mon["versionEnforcementSummary"]["blocked"] == 0
 
         # 2. Enforce mode returns HTTP 426 Upgrade Required on below_minimum, missing, and malformed
         pub_enf = _publish_version_policy(

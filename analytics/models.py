@@ -57,18 +57,89 @@ ALLOWED_ERROR_CATEGORIES = {
     "network_timeout": "Network Timeout",
     "api_http_error": "Backend Request Error",
     "playback_error": "Video/Audio Playback Error",
+    "stream_resolution_failed": "Stream Resolution Failure",
     "metadata_fetch_error": "Metadata Load Error",
     "download_error": "Download Failure",
+    "transcript_extraction_failed": "Transcript Extraction Failure",
+    "ai_request_failed": "Assistant Request Failure",
     "database_error": "Local Storage Error",
+    "backup_failed": "Backup / Restore Failure",
     "unsupported_version_blocked": "Version Blocked (426)",
+    "unexpected_error": "Unexpected Error",
 }
 
 ALLOWED_PERFORMANCE_METRICS = {
     "app_startup_ms": "App Startup Time",
     "config_refresh_ms": "Remote Config Refresh",
-    "player_first_frame_ms": "Player Load Latency",
     "catalogue_load_ms": "Movies Catalogue Load",
+    "stream_resolve_ms": "Stream Resolution",
+    "player_first_frame_ms": "Player First Frame",
+    "media_inspection_ms": "Media Link Inspection",
+    "transcript_extract_ms": "Transcript Extraction",
+    "ai_first_token_ms": "Assistant First Response",
 }
+
+MAX_PERFORMANCE_DURATION_MS = 600_000
+
+# Fixed privacy-safe latency histogram upper bounds (ms) for bounded Firestore storage
+# and approximate p95 percentile estimation without storing raw per-event durations.
+PERF_HISTOGRAM_BOUNDS_MS = (
+    25,
+    50,
+    100,
+    200,
+    350,
+    500,
+    750,
+    1000,
+    1500,
+    2000,
+    3000,
+    5000,
+    10000,
+    20000,
+    30000,
+    60000,
+    120000,
+    300000,
+    600000,
+)
+
+
+def perf_histogram_bucket_key(duration_ms: int) -> str:
+    clamped = max(0, min(MAX_PERFORMANCE_DURATION_MS, int(duration_ms)))
+    for bound in PERF_HISTOGRAM_BOUNDS_MS:
+        if clamped <= bound:
+            return f"le_{bound}"
+    return f"le_{MAX_PERFORMANCE_DURATION_MS}"
+
+
+def estimate_histogram_p95_ms(buckets: Dict[str, int]) -> Optional[int]:
+    """
+    Estimates the 95th-percentile latency (ms) from fixed histogram bucket counts.
+    Returns the upper bound of the bucket containing the 95th-percentile rank, or None
+    when no valid bucket samples exist (never fabricates a percentile).
+    """
+    if not buckets:
+        return None
+    counts_by_bound: List[tuple[int, int]] = []
+    total = 0
+    for bound in PERF_HISTOGRAM_BOUNDS_MS:
+        cnt = int(buckets.get(f"le_{bound}", 0) or 0)
+        if cnt > 0:
+            counts_by_bound.append((bound, cnt))
+            total += cnt
+    if total <= 0:
+        return None
+    # 1-indexed rank for ceil(0.95 * total)
+    target_rank = max(1, (95 * total + 99) // 100)
+    cumulative = 0
+    for bound, cnt in counts_by_bound:
+        cumulative += cnt
+        if cumulative >= target_rank:
+            return bound
+    return counts_by_bound[-1][0]
+
 
 _UUID_OR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
@@ -90,8 +161,9 @@ class AnalyticsEventInput(BaseModel):
     screenId: Optional[str] = Field(default=None, max_length=48)
     featureId: Optional[str] = Field(default=None, max_length=48)
     errorCategory: Optional[str] = Field(default=None, max_length=48)
+    httpStatus: Optional[int] = Field(default=None, ge=100, le=599)
     metricName: Optional[str] = Field(default=None, max_length=48)
-    durationMs: Optional[int] = Field(default=None, ge=0, le=300000)
+    durationMs: Optional[int] = Field(default=None, ge=0, le=MAX_PERFORMANCE_DURATION_MS)
     timestampMs: int = Field(ge=1_600_000_000_000, le=4_102_444_800_000)
     isOfflineReplay: bool = False
 
@@ -167,6 +239,8 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError("featureId is required when eventType is feature_used.")
         if self.eventType == "app_error_observed" and not self.errorCategory:
             raise ValueError("errorCategory is required when eventType is app_error_observed.")
+        if self.httpStatus is not None and self.eventType != "app_error_observed":
+            raise ValueError("httpStatus is only supported when eventType is app_error_observed.")
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
         return self
