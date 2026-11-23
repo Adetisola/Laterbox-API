@@ -958,5 +958,56 @@ def test_admin_release_catalogue_resolves_real_version_codes_without_guessing(mo
     assert calls["list"] == 1
 
 
+def test_updates_latest_supports_specific_tag_query(monkeypatch):
+    updates.reset_update_caches()
+    monkeypatch.setenv("LATERBOX_GITHUB_REPO", "Adetisola/Laterbox")
+    monkeypatch.setenv("LATERBOX_ALLOW_UNAUTHENTICATED_GITHUB", "1")
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "0")
 
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("/repos/Adetisola/Laterbox/releases/tags/v1.0.65"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": 6501,
+                    "tag_name": "v1.0.65",
+                    "name": "Laterbox v1.0.65",
+                    "body": "Release 65 notes",
+                    "html_url": "https://github.com/Adetisola/Laterbox/releases/tag/v1.0.65",
+                    "assets": [{"id": 65001, "name": "Laterbox-v1.0.65-universal.apk", "size": 25000000}],
+                },
+                request=req,
+            )
+        if url.endswith("/repos/Adetisola/Laterbox/releases/tags/v9.9.9"):
+            return httpx.Response(404, json={"message": "Not Found"}, request=req)
+        raise AssertionError(f"Unexpected URL: {url}")
 
+    class _FakeGitHubClient:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def request(self, method, url, headers=None):
+            return handler(httpx.Request(method, url, headers=headers))
+        def get(self, url, headers=None):
+            return self.request("GET", url, headers=headers)
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient())
+    client = TestClient(api.app)
+
+    bad = client.get("/updates/laterbox/latest?tag=v1.0.65/../../etc", headers={"X-API-Key": "test-key"})
+    assert bad.status_code == 400
+
+    res = client.get("/updates/laterbox/latest?tag=v1.0.65", headers={"X-API-Key": "test-key"})
+    assert res.status_code == 200
+    assert res.json()["tag_name"] == "v1.0.65"
+    assert res.json()["assets"][0]["id"] == 65001
+
+    cached_res = client.get("/updates/laterbox/latest?tag=v1.0.65", headers={"X-API-Key": "test-key"})
+    assert cached_res.status_code == 200
+    assert cached_res.json()["cache"]["status"] == "hit"
+
+    missing = client.get("/updates/laterbox/latest?tag=v9.9.9", headers={"X-API-Key": "test-key"})
+    assert missing.status_code == 404

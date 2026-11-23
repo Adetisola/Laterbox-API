@@ -101,14 +101,46 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     raw_vp = raw_payload.get("versionPolicy") if isinstance(raw_payload.get("versionPolicy"), dict) else {}
     if "enforcementMode" not in raw_vp:
         vp.enforcementMode = "enforce" if vp.enforcementEnabled else "disabled"
-    else:
-        if vp.enforcementMode == "enforce":
-            vp.enforcementEnabled = True
-        else:
-            vp.enforcementEnabled = False
+
+    if vp.enforcementMode == "disabled":
+        vp.enforcementEnabled = False
+        vp.minimumSupportedVersionCode = 0
+        vp.minimumSupportedTag = ""
+        vp.recommendedVersionCode = 0
+        vp.recommendedTag = ""
+    elif vp.enforcementMode == "monitor":
+        vp.enforcementEnabled = False
+        if vp.recommendedVersionCode <= 0:
+            vp.recommendedVersionCode = 0
+            vp.recommendedTag = ""
+        if vp.minimumSupportedVersionCode <= 0:
+            errors.append(
+                {
+                    "field": "versionPolicy.minimumSupportedVersionCode",
+                    "message": "minimumSupportedVersionCode must be > 0 when Monitor only mode is active.",
+                }
+            )
+    else:  # enforce
+        vp.enforcementMode = "enforce"
+        vp.enforcementEnabled = True
+        if vp.minimumSupportedVersionCode <= 0:
+            errors.append(
+                {
+                    "field": "versionPolicy.minimumSupportedVersionCode",
+                    "message": "minimumSupportedVersionCode must be > 0 when blocking enforcement is enabled.",
+                }
+            )
+        if vp.recommendedVersionCode <= 0:
+            errors.append(
+                {
+                    "field": "versionPolicy.recommendedVersionCode",
+                    "message": "recommendedVersionCode must be > 0 when blocking enforcement is enabled.",
+                }
+            )
 
     if (
-        vp.minimumSupportedVersionCode > 0
+        vp.enforcementMode != "disabled"
+        and vp.minimumSupportedVersionCode > 0
         and vp.recommendedVersionCode > 0
         and vp.minimumSupportedVersionCode > vp.recommendedVersionCode
     ):
@@ -116,13 +148,6 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
             {
                 "field": "versionPolicy.minimumSupportedVersionCode",
                 "message": "minimumSupportedVersionCode cannot exceed recommendedVersionCode.",
-            }
-        )
-    if (vp.enforcementEnabled or vp.enforcementMode in ("monitor", "enforce")) and vp.minimumSupportedVersionCode <= 0:
-        errors.append(
-            {
-                "field": "versionPolicy.minimumSupportedVersionCode",
-                "message": "minimumSupportedVersionCode must be > 0 when version enforcement or monitoring is enabled.",
             }
         )
     if (

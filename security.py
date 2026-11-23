@@ -267,18 +267,22 @@ def enforce_minimum_app_version(request: Request) -> None:
     min_tag = (policy.minimumSupportedTag or "").strip()
     min_version = min_tag.lstrip("vV") if min_tag else ""
     rec_tag = (policy.recommendedTag or "").strip()
-    latest_tag = str(hint.get("latestStableTag") or rec_tag or "").strip()
+    target_tag = str(rec_tag or hint.get("latestStableTag") or "").strip()
     latest_version = str(
-        hint.get("latestStableVersion") or (latest_tag.lstrip("vV") if latest_tag else "")
+        (rec_tag.lstrip("vV") if rec_tag else "") or hint.get("latestStableVersion") or (target_tag.lstrip("vV") if target_tag else "")
     ).strip()
     update_url = (
-        str(hint["updateUrl"])
-        if hint.get("latestStableTag") and hint.get("updateUrl")
-        else (f"https://laterbox-website.vercel.app/releases/{latest_tag}" if latest_tag else "https://laterbox-website.vercel.app")
+        f"https://laterbox-website.vercel.app/releases/{rec_tag}"
+        if rec_tag
+        else (
+            str(hint["updateUrl"])
+            if hint.get("latestStableTag") and hint.get("updateUrl")
+            else (f"https://laterbox-website.vercel.app/releases/{target_tag}" if target_tag else "https://laterbox-website.vercel.app")
+        )
     )
     custom_msg = (policy.updateMessage or "").strip()
     min_label = min_tag or f"build {policy.minimumSupportedVersionCode}"
-    target_label = latest_tag or min_label
+    target_label = target_tag or min_label
     default_msg = (
         f"This version of Laterbox is no longer supported (minimum required: {min_label}). "
         f"Please update to {target_label} or newer to continue using online services."
@@ -294,7 +298,9 @@ def enforce_minimum_app_version(request: Request) -> None:
             "minimumSupportedVersionCode": policy.minimumSupportedVersionCode,
             "minimumSupportedTag": min_tag,
             "minimumSupportedVersion": min_version,
-            "latestStableTag": latest_tag,
+            "recommendedVersionCode": policy.recommendedVersionCode,
+            "recommendedTag": rec_tag,
+            "latestStableTag": target_tag,
             "latestStableVersion": latest_version,
             "updateUrl": update_url,
             "enforcementMode": "enforce",

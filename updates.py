@@ -783,7 +783,15 @@ def _normalize_release_payload(
     return payload
 
 
-def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[Dict[str, Any], str]:
+_RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+def _get_latest_release_cached(
+    repo: str,
+    force_refresh: bool = False,
+    *,
+    tag: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str]:
     cache_ttl = _float_env("LATERBOX_RELEASE_CACHE_TTL_SEC", _DEFAULT_CACHE_TTL_SEC, 5.0, 3600.0)
     manual_cooldown = _float_env(
         "LATERBOX_RELEASE_MANUAL_REFRESH_COOLDOWN_SEC",
@@ -797,10 +805,12 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
         60.0,
         604800.0,
     )
+    clean_tag = (tag or "").strip() or None
+    cache_key = f"{repo}::tag::{clean_tag}" if clean_tag else repo
 
     now = time.monotonic()
     with _state_lock:
-        cached = _release_cache.get(repo)
+        cached = _release_cache.get(cache_key)
         cooldown_entry = _rate_limit_until_by_repo.get(repo)
 
     if cached:
@@ -823,7 +833,7 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
     def _fetch() -> Tuple[Dict[str, Any], str]:
         inner_now = time.monotonic()
         with _state_lock:
-            inner_cached = _release_cache.get(repo)
+            inner_cached = _release_cache.get(cache_key)
             if inner_cached:
                 inner_age = inner_now - inner_cached["fetched_at"]
                 inner_since_check = inner_now - inner_cached["last_upstream_check_at"]
@@ -837,7 +847,11 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
         if cached_etag:
             extra_headers["If-None-Match"] = cached_etag
 
-        url = f"{_GITHUB_API_BASE}/repos/{repo}/releases/latest"
+        url = (
+            f"{_GITHUB_API_BASE}/repos/{repo}/releases/tags/{clean_tag}"
+            if clean_tag
+            else f"{_GITHUB_API_BASE}/repos/{repo}/releases/latest"
+        )
         try:
             resp = _github_request("GET", url, repo=repo, extra_headers=extra_headers)
         except _UpdateUpstreamError as exc:
@@ -845,7 +859,7 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
             if exc.code != "github_auth_failed" and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max_age:
                 logger.warning(
                     "Serving stale release cache for %s after upstream error (%s)",
-                    repo,
+                    cache_key,
                     exc.code,
                 )
                 return inner_cached["payload"], "stale"
@@ -877,22 +891,28 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
                     refreshed_payload.pop("delta_manifest_error", None)
 
             with _state_lock:
-                if repo in _release_cache:
-                    _release_cache[repo]["payload"] = refreshed_payload
-                    _release_cache[repo]["fetched_at"] = check_ts
-                    _release_cache[repo]["last_upstream_check_at"] = check_ts
+                if cache_key in _release_cache:
+                    _release_cache[cache_key]["payload"] = refreshed_payload
+                    _release_cache[cache_key]["fetched_at"] = check_ts
+                    _release_cache[cache_key]["last_upstream_check_at"] = check_ts
                     if resp.headers.get("ETag"):
-                        _release_cache[repo]["etag"] = resp.headers["ETag"]
+                        _release_cache[cache_key]["etag"] = resp.headers["ETag"]
             return refreshed_payload, "revalidated"
 
         if resp.status_code == 404:
+            if clean_tag:
+                raise _UpdateUpstreamError(
+                    404,
+                    "release_not_found",
+                    f"Release tag '{clean_tag}' was not found.",
+                )
             _verify_repo_access_on_404(repo)
 
         if resp.status_code != 200:
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",
-                f"GitHub latest release endpoint returned HTTP {resp.status_code}.",
+                f"GitHub release endpoint returned HTTP {resp.status_code}.",
             )
 
         try:
@@ -901,7 +921,7 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
             raise _UpdateUpstreamError(
                 502,
                 "invalid_release_metadata",
-                "GitHub latest release response contained invalid JSON.",
+                "GitHub release response contained invalid JSON.",
             ) from exc
 
         normalized = _normalize_release_payload(
@@ -911,7 +931,7 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
         )
         etag = resp.headers.get("ETag", "").strip() or None
         with _state_lock:
-            _release_cache[repo] = {
+            _release_cache[cache_key] = {
                 "etag": etag,
                 "payload": normalized,
                 "fetched_at": check_ts,
@@ -920,7 +940,7 @@ def _get_latest_release_cached(repo: str, force_refresh: bool = False) -> Tuple[
             }
         return normalized, "miss"
 
-    return _single_flight.do(f"latest_release:{repo}:{'refresh' if force_refresh else 'std'}", _fetch)
+    return _single_flight.do(f"latest_release:{cache_key}:{'refresh' if force_refresh else 'std'}", _fetch)
 
 
 def _require_invalidation_auth(request: Request, body_bytes: bytes) -> None:
@@ -947,15 +967,24 @@ def _require_invalidation_auth(request: Request, body_bytes: bytes) -> None:
 def get_latest_release(
     response: Response,
     refresh: bool = Query(False),
+    tag: Optional[str] = Query(None),
 ):
+    clean_tag = (tag or "").strip() or None
+    if clean_tag is not None and not _RELEASE_TAG_RE.fullmatch(clean_tag):
+        raise HTTPException(status_code=400, detail="Invalid release tag parameter.")
     repo = _get_repo_slug()
+    cache_key = f"{repo}::tag::{clean_tag}" if clean_tag else repo
     try:
-        payload, cache_status = _get_latest_release_cached(repo, force_refresh=refresh)
+        payload, cache_status = _get_latest_release_cached(
+            repo,
+            force_refresh=refresh,
+            tag=clean_tag,
+        )
     except _UpdateUpstreamError as exc:
         raise exc.to_http_exception() from exc
 
     with _state_lock:
-        entry = _release_cache.get(repo, {})
+        entry = _release_cache.get(cache_key, {})
         cached_epoch = entry.get("cached_epoch") or int(time.time())
 
     response.headers["Cache-Control"] = "private, no-store"

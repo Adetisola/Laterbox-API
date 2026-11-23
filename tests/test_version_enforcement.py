@@ -197,6 +197,7 @@ def test_version_policy_validation_rejects_min_above_recommended_and_missing_cod
     cfg_repo = InMemoryConfigRepository()
     config_service.set_config_repository_for_testing(cfg_repo)
     try:
+        # 1. Enforce rejects missing minimumSupportedVersionCode or recommendedVersionCode
         bad = default_config_payload().model_dump(mode="json")
         bad["versionPolicy"] = {
             "minimumSupportedVersionCode": 0,
@@ -211,10 +212,64 @@ def test_version_policy_validation_rejects_min_above_recommended_and_missing_cod
         assert v_res["valid"] is False
         assert any(e["field"] == "versionPolicy.minimumSupportedVersionCode" for e in v_res["errors"])
 
+        bad_no_rec = default_config_payload().model_dump(mode="json")
+        bad_no_rec["versionPolicy"] = {
+            "minimumSupportedVersionCode": 198,
+            "recommendedVersionCode": 0,
+            "enforcementEnabled": True,
+            "enforcementMode": "enforce",
+            "minimumSupportedTag": "v1.0.65",
+            "recommendedTag": "",
+            "updateMessage": "",
+        }
+        v_no_rec = config_service.validate_draft_payload(bad_no_rec)
+        assert v_no_rec["valid"] is False
+        assert any(e["field"] == "versionPolicy.recommendedVersionCode" for e in v_no_rec["errors"])
+
+        # 2. Min > Rec is rejected in enforce & monitor modes
         bad["versionPolicy"]["minimumSupportedVersionCode"] = 200
         v_res2 = config_service.validate_draft_payload(bad)
         assert v_res2["valid"] is False
         assert any("exceed recommendedVersionCode" in e["message"] for e in v_res2["errors"])
+
+        # 3. Monitor allows optional recommendation disabled (recommendedVersionCode == 0)
+        mon_only = default_config_payload().model_dump(mode="json")
+        mon_only["versionPolicy"] = {
+            "minimumSupportedVersionCode": 198,
+            "recommendedVersionCode": 0,
+            "enforcementEnabled": True,
+            "enforcementMode": "monitor",
+            "minimumSupportedTag": "v1.0.65",
+            "recommendedTag": "v1.0.67",
+            "updateMessage": "",
+        }
+        from config.validation import validate_config_payload
+
+        mon_model, mon_errs = validate_config_payload(mon_only)
+        assert mon_errs == []
+        assert mon_model is not None
+        assert mon_model.versionPolicy.enforcementEnabled is False
+        assert mon_model.versionPolicy.recommendedVersionCode == 0
+        assert mon_model.versionPolicy.recommendedTag == ""
+
+        # 4. Disabled clears stale min/rec values cleanly
+        disabled_stale = default_config_payload().model_dump(mode="json")
+        disabled_stale["versionPolicy"] = {
+            "minimumSupportedVersionCode": 195,
+            "recommendedVersionCode": 200,
+            "enforcementEnabled": False,
+            "enforcementMode": "disabled",
+            "minimumSupportedTag": "v1.0.64",
+            "recommendedTag": "v1.0.67",
+            "updateMessage": "",
+        }
+        dis_model, dis_errs = validate_config_payload(disabled_stale)
+        assert dis_errs == []
+        assert dis_model is not None
+        assert dis_model.versionPolicy.minimumSupportedVersionCode == 0
+        assert dis_model.versionPolicy.minimumSupportedTag == ""
+        assert dis_model.versionPolicy.recommendedVersionCode == 0
+        assert dis_model.versionPolicy.recommendedTag == ""
     finally:
         config_service.set_config_repository_for_testing(None)
 
