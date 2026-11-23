@@ -130,3 +130,19 @@ def test_title_generation_uses_gemini_when_configured(monkeypatch):
         )
     assert source == "gemini"
     assert title == "90s Sci-Fi Thriller Picks"
+
+
+def test_extract_actions_ignores_deprecated_run_health_check():
+    from ai import orchestrator
+
+    assert "RUN_HEALTH_CHECK" not in orchestrator.ACTION_CATEGORY_MAP
+    raw = (
+        "Here are your links.\n"
+        "[ACTIONS]\n"
+        '[{"type":"RUN_HEALTH_CHECK"},{"type":"SEARCH_LINKS","query":"movies"}]\n'
+        "[/ACTIONS]"
+    )
+    display, actions = orchestrator.extract_actions_and_display_text(raw)
+    assert display == "Here are your links."
+    assert actions == [{"type": "SEARCH_LINKS", "query": "movies"}]
+

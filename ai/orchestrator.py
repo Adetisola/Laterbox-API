@@ -28,7 +28,6 @@ ACTION_CATEGORY_MAP: Dict[str, str] = {
     "OPEN_YOUTUBE_TRANSCRIPTS": "NAVIGATION_DISCOVERY",
     "OPEN_COLLECTIONS": "NAVIGATION_DISCOVERY",
     "OPEN_SETTINGS": "NAVIGATION_DISCOVERY",
-    "RUN_HEALTH_CHECK": "NAVIGATION_DISCOVERY",
     "OPEN_MOVIES_HOME": "NAVIGATION_DISCOVERY",
     "SEARCH_MOVIES": "NAVIGATION_DISCOVERY",
     "OPEN_MOVIE_DETAIL": "NAVIGATION_DISCOVERY",
@@ -234,6 +233,9 @@ def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str
         if isinstance(parsed, list):
             for entry in parsed:
                 if isinstance(entry, dict) and isinstance(entry.get("type"), str):
+                    action_type = entry.get("type", "").strip().upper()
+                    if action_type == "RUN_HEALTH_CHECK":
+                        continue
                     actions.append(entry)
     except Exception:
         actions = []
