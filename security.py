@@ -4,7 +4,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 import jwt
@@ -19,6 +19,46 @@ _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
 _jwks_lock = threading.Lock()
 _jwks_cache: Optional[Dict[str, Any]] = None
 _jwks_fetched_at: float = 0.0
+
+_guest_rate_lock = threading.Lock()
+_guest_rate_buckets: Dict[str, List[float]] = {}
+_guest_failure_buckets: Dict[str, List[float]] = {}
+_MAX_RATE_BUCKET_KEYS = 5000
+
+# Explicit allowlist of (HTTP_METHOD, FastAPI_route_template) accessible via lower-trust
+# Firebase Anonymous guest authentication. Any unlisted route (admin, diagnostics, AI/Gemini,
+# share metadata, root info, cache invalidation) fails closed with HTTP 403.
+GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
+    ("GET", "/config/v1/published"): "config",
+    ("GET", "/config/v1/capabilities"): "config",
+    ("GET", "/updates/laterbox/latest"): "updates",
+    ("GET", "/updates/laterbox/assets/{asset_id}/download-url"): "updates",
+    ("GET", "/home"): "catalogue",
+    ("GET", "/movies"): "catalogue",
+    ("GET", "/tv-series"): "catalogue",
+    ("GET", "/search"): "catalogue",
+    ("GET", "/search/suggest"): "catalogue",
+    ("GET", "/detail/{subject_id}"): "catalogue",
+    ("POST", "/movies/metadata/runtimes"): "catalogue",
+    ("GET", "/episodes/{subject_id}"): "catalogue",
+    ("GET", "/episodes/{subject_id}/sizes"): "catalogue",
+    ("GET", "/episodes/{subject_id}/metadata"): "catalogue",
+    ("GET", "/staff/{staff_id}/titles"): "catalogue",
+    ("GET", "/api/stream/{subject_id}"): "stream",
+    ("GET", "/api/stream/{subject_id}/captions"): "stream",
+    ("POST", "/analytics/v1/ingest"): "analytics",
+}
+
+# (max_requests_per_uid, max_requests_per_ip, window_seconds)
+_GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
+    "config": (30, 60, 60.0),
+    "updates": (15, 30, 60.0),
+    "catalogue": (60, 120, 60.0),
+    "stream": (20, 40, 60.0),
+    "analytics": (15, 30, 60.0),
+}
+_GUEST_FAILURE_MAX_ATTEMPTS = 20
+_GUEST_FAILURE_WINDOW_SECONDS = 300.0
 
 
 def is_truthy_env(name: str, default: bool = False) -> bool:
@@ -309,13 +349,217 @@ def enforce_minimum_app_version(request: Request) -> None:
     )
 
 
+def is_guest_auth_enabled() -> bool:
+    return is_truthy_env("MOVIEBOX_ALLOW_GUEST_AUTH", default=True)
+
+
+def reset_guest_rate_limits() -> None:
+    with _guest_rate_lock:
+        _guest_rate_buckets.clear()
+        _guest_failure_buckets.clear()
+
+
+def _guest_client_ip(request: Request) -> str:
+    vercel_fwd = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
+    if vercel_fwd:
+        return vercel_fwd
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def _resolve_request_route_template(request: Request) -> str:
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if isinstance(route_path, str) and route_path.strip():
+        return route_path.strip()
+    raw_path = request.url.path or "/"
+    if len(raw_path) > 1:
+        raw_path = raw_path.rstrip("/")
+    return raw_path
+
+
+def _prune_bucket_map(buckets: Dict[str, List[float]], cutoff: float) -> None:
+    if len(buckets) < _MAX_RATE_BUCKET_KEYS:
+        return
+    stale_keys = [k for k, vals in buckets.items() if not vals or vals[-1] <= cutoff]
+    for k in stale_keys:
+        buckets.pop(k, None)
+    while len(buckets) >= _MAX_RATE_BUCKET_KEYS:
+        oldest_key = next(iter(buckets))
+        buckets.pop(oldest_key, None)
+
+
+def _check_auth_failure_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
+    with _guest_rate_lock:
+        _prune_bucket_map(_guest_failure_buckets, cutoff)
+        entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
+        _guest_failure_buckets[ip] = entries
+        if len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
+            retry_after = max(1, int(round(_GUEST_FAILURE_WINDOW_SECONDS - (now - entries[0]))))
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "auth_rate_limited",
+                    "message": "Too many failed authentication attempts. Please try again later.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def _record_auth_failure(ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
+    with _guest_rate_lock:
+        _prune_bucket_map(_guest_failure_buckets, cutoff)
+        entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
+        entries.append(now)
+        _guest_failure_buckets[ip] = entries
+
+
+def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
+    max_uid, max_ip, window = _GUEST_CATEGORY_LIMITS.get(category, (60, 120, 60.0))
+    now = time.monotonic()
+    cutoff = now - window
+    uid_key = f"uid:{category}:{uid}"
+    ip_key = f"ip:{category}:{ip}"
+    with _guest_rate_lock:
+        _prune_bucket_map(_guest_rate_buckets, cutoff)
+        uid_entries = [ts for ts in _guest_rate_buckets.get(uid_key, []) if ts > cutoff]
+        ip_entries = [ts for ts in _guest_rate_buckets.get(ip_key, []) if ts > cutoff]
+        if len(uid_entries) >= max_uid:
+            retry_after = max(1, int(round(window - (now - uid_entries[0]))))
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "guest_rate_limited",
+                    "message": "Session rate limit reached. Please wait a moment and try again.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        if len(ip_entries) >= max_ip:
+            retry_after = max(1, int(round(window - (now - ip_entries[0]))))
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "guest_rate_limited",
+                    "message": "Network rate limit reached. Please wait a moment and try again.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        uid_entries.append(now)
+        ip_entries.append(now)
+        _guest_rate_buckets[uid_key] = uid_entries
+        _guest_rate_buckets[ip_key] = ip_entries
+
+
+def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
+    from config import auth as config_auth
+
+    if config_auth.firebase_admin is None or config_auth.fb_auth is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "auth_service_unavailable",
+                "message": "Guest authentication verifier is temporarily unavailable.",
+            },
+        )
+    try:
+        app = config_auth.get_firebase_app()
+        claims = config_auth.fb_auth.verify_id_token(token, app=app, check_revoked=True)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "auth_service_unavailable",
+                    "message": "Guest authentication service is temporarily unavailable.",
+                },
+            ) from exc
+        raise
+    except Exception as exc:
+        fb_auth = config_auth.fb_auth
+        if hasattr(fb_auth, "ExpiredIdTokenError") and isinstance(exc, fb_auth.ExpiredIdTokenError):
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "guest_token_expired", "message": "Guest authentication token expired."},
+            ) from exc
+        if (
+            (hasattr(fb_auth, "RevokedIdTokenError") and isinstance(exc, fb_auth.RevokedIdTokenError))
+            or (hasattr(fb_auth, "UserDisabledError") and isinstance(exc, fb_auth.UserDisabledError))
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "guest_session_revoked", "message": "Guest session has been revoked or disabled."},
+            ) from exc
+        if hasattr(fb_auth, "CertificateFetchError") and isinstance(exc, fb_auth.CertificateFetchError):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "auth_service_unavailable",
+                    "message": "Guest authentication certificates temporarily unavailable.",
+                },
+            ) from exc
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "guest_token_invalid", "message": "Invalid guest authentication token."},
+        ) from exc
+
+    if not isinstance(claims, dict):
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "guest_token_invalid", "message": "Malformed guest authentication token claims."},
+        )
+    uid = str(claims.get("uid") or claims.get("sub") or "").strip()
+    if not uid:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "guest_token_invalid", "message": "Guest authentication token missing subject."},
+        )
+    fb_meta = claims.get("firebase")
+    sign_in_provider = str(fb_meta.get("sign_in_provider") or "").strip().lower() if isinstance(fb_meta, dict) else ""
+    if sign_in_provider != "anonymous":
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "guest_provider_invalid",
+                "message": "Alternative authentication requires an anonymous session.",
+            },
+        )
+    return claims
+
+
+def verify_firebase_guest_id_token(token: str) -> Dict[str, Any]:
+    clean = (token or "").strip()
+    if not clean:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "guest_token_invalid", "message": "Missing guest authentication token."},
+        )
+    return _verify_firebase_guest_id_token_with_admin(clean)
+
+
 def require_api_auth(request: Request, response: Response) -> None:
-    """Enforces Firebase App Check and/or legacy MOVIEBOX_API_KEY dual-accept, then checks app version policy."""
+    """
+    Enforces Firebase App Check (primary verified Android path), alternative Firebase anonymous
+    guest authentication (for restricted emulator/compatibility routes), and optional legacy API key,
+    then checks app version policy (HTTP 426).
+    """
     configured_key = get_api_key()
     project_number = get_firebase_project_number()
     require_auth = is_truthy_env("MOVIEBOX_REQUIRE_AUTH", default=False)
     require_appcheck = is_truthy_env("MOVIEBOX_REQUIRE_APPCHECK", default=False)
     allow_legacy = is_truthy_env("MOVIEBOX_ALLOW_LEGACY_API_KEY", default=True)
+    allow_guest = is_guest_auth_enabled()
     allowed_app_ids = get_allowed_appcheck_app_ids()
 
     if require_appcheck and not project_number and (not allow_legacy or not configured_key):
@@ -330,36 +574,81 @@ def require_api_auth(request: Request, response: Response) -> None:
             detail="API authentication is required but no verifier or MOVIEBOX_API_KEY is configured.",
         )
 
+    app_check_token = request.headers.get("x-firebase-appcheck", "").strip()
+    guest_auth_token = request.headers.get("x-firebase-auth", "").strip()
+    legacy_token = _extract_presented_token(request)
+
     # Open dev mode only when neither auth nor key/project verifier is configured/required
-    if not require_auth and not require_appcheck and not configured_key and not project_number:
+    if (
+        not require_auth
+        and not require_appcheck
+        and not configured_key
+        and not project_number
+        and not app_check_token
+        and not guest_auth_token
+    ):
         enforce_minimum_app_version(request)
         return
 
-    app_check_token = request.headers.get("x-firebase-appcheck", "").strip()
-    legacy_token = _extract_presented_token(request)
-    app_check_error: Optional[str] = None
-
-    app_check_verified = False
+    # 1. Primary Play Integrity / App Check path (strict: never silently downgrade on failure)
     if app_check_token:
         if not project_number:
-            app_check_error = "Firebase App Check verifier is not configured on the server"
-        else:
-            try:
-                verify_app_check_token(
-                    app_check_token,
-                    project_number=project_number,
-                    allowed_app_ids=allowed_app_ids or None,
-                )
-                request.state.auth_method = "appcheck"
-                request.state.legacy_auth_deprecated = False
-                app_check_verified = True
-            except Exception as exc:
-                app_check_error = str(exc)
-
-    if app_check_verified:
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: Firebase App Check verifier is not configured on the server",
+            )
+        try:
+            verify_app_check_token(
+                app_check_token,
+                project_number=project_number,
+                allowed_app_ids=allowed_app_ids or None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail=f"Unauthorized: {exc}") from exc
+        request.state.auth_method = "appcheck"
+        request.state.legacy_auth_deprecated = False
+        response.headers["X-Laterbox-Auth-Path"] = "appcheck"
         enforce_minimum_app_version(request)
         return
 
+    # 2. Alternative Firebase Anonymous Guest Auth path (explicit endpoint allowlist + quotas)
+    if guest_auth_token:
+        if not allow_guest:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "guest_auth_disabled", "message": "Alternative guest authentication is disabled."},
+            )
+        client_ip = _guest_client_ip(request)
+        _check_auth_failure_rate_limit(client_ip)
+        try:
+            claims = verify_firebase_guest_id_token(guest_auth_token)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(client_ip)
+            raise
+
+        uid = str(claims.get("uid") or claims.get("sub") or "").strip()
+        method = request.method.upper()
+        route_path = _resolve_request_route_template(request)
+        category = GUEST_ALLOWED_ROUTES.get((method, route_path))
+        if category is None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "guest_endpoint_restricted",
+                    "message": "This feature requires a verified Android device.",
+                },
+            )
+
+        _check_guest_rate_limits(uid, client_ip, category)
+        request.state.auth_method = "firebase_guest"
+        request.state.guest_uid = uid
+        request.state.legacy_auth_deprecated = False
+        response.headers["X-Laterbox-Auth-Path"] = "firebase_guest"
+        enforce_minimum_app_version(request)
+        return
+
+    # 3. Legacy static API key fallback (only when permitted)
     can_accept_legacy = (
         allow_legacy
         and not require_appcheck
@@ -371,11 +660,10 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.auth_method = "legacy_api_key"
         request.state.legacy_auth_deprecated = True
         response.headers["Deprecation"] = "true"
+        response.headers["X-Laterbox-Auth-Path"] = "legacy_api_key"
         enforce_minimum_app_version(request)
         return
 
-    if app_check_error:
-        raise HTTPException(status_code=401, detail=f"Unauthorized: {app_check_error}")
     raise HTTPException(status_code=401, detail="Unauthorized")
 
 

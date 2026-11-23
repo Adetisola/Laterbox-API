@@ -40,7 +40,10 @@ def reset_auth_state() -> None:
 
 
 def _load_service_account_dict() -> Optional[Dict[str, Any]]:
-    raw_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    raw_json = (
+        os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+        or os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip()
+    )
     if raw_json:
         if (raw_json.startswith('"') and raw_json.endswith('"')) or (
             raw_json.startswith("'") and raw_json.endswith("'")

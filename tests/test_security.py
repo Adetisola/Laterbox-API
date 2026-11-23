@@ -212,5 +212,227 @@ def test_dual_accept_legacy_deprecation_and_strict_appcheck_cutover(monkeypatch)
     valid_token = _mint_appcheck_token(priv1, kid="kid-cutover")
     strict_ok = client.get("/search?q=avatar", headers={"X-Firebase-AppCheck": valid_token})
     assert strict_ok.status_code == 200
+    assert strict_ok.headers.get("x-laterbox-auth-path") == "appcheck"
     assert "deprecation" not in strict_ok.headers
+
+
+def test_firebase_guest_auth_allowlist_separation_and_error_classification(monkeypatch):
+    security.reset_jwks_cache()
+    security.reset_guest_rate_limits()
+    priv1, jwk1 = _generate_rsa_jwk("kid-guest-sep")
+    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk1]})
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "1")
+
+    from config import auth as config_auth
+
+    class _FakeExpiredError(Exception):
+        pass
+
+    class _FakeRevokedError(Exception):
+        pass
+
+    class _FakeInvalidError(Exception):
+        pass
+
+    class _FakeAuth:
+        ExpiredIdTokenError = _FakeExpiredError
+        RevokedIdTokenError = _FakeRevokedError
+        UserDisabledError = _FakeRevokedError
+        InvalidIdTokenError = _FakeInvalidError
+        CertificateFetchError = RuntimeError
+
+        @staticmethod
+        def verify_id_token(token: str, app=None, check_revoked: bool = True):
+            assert check_revoked is True
+            if token == "guest-ok":
+                return {"uid": "anon-uid-1", "sub": "anon-uid-1", "firebase": {"sign_in_provider": "anonymous"}}
+            if token == "guest-expired":
+                raise _FakeExpiredError("expired")
+            if token == "guest-revoked":
+                raise _FakeRevokedError("revoked")
+            if token == "non-anon":
+                return {"uid": "admin-or-user", "firebase": {"sign_in_provider": "password"}, "admin": True}
+            raise _FakeInvalidError("bad token")
+
+    monkeypatch.setattr(config_auth, "firebase_admin", object())
+    monkeypatch.setattr(config_auth, "fb_auth", _FakeAuth)
+    monkeypatch.setattr(config_auth, "get_firebase_app", lambda: object())
+
+    from config import service as config_service
+    from config.repository import InMemoryConfigRepository
+
+    config_service.set_config_repository_for_testing(InMemoryConfigRepository())
+    try:
+        eng = api.MovieBoxEngine.get_instance()
+        monkeypatch.setattr(eng, "search", lambda query, page=1, per_page=20: {"query": query, "page": page, "results": []})
+        monkeypatch.setattr(eng, "get_details", lambda sid: {"id": sid, "title": "Sample"})
+        monkeypatch.setattr(eng, "get_streams", lambda sid, season=0, episode=0, detail_path=None: [])
+        monkeypatch.setattr(eng, "get_playback_markers", lambda sid, season=0, episode=0: {})
+
+        client = TestClient(api.app)
+
+        # Allowed endpoints succeed with firebase_guest header
+        ok_search = client.get("/search?q=batman", headers={"X-Firebase-Auth": "guest-ok"})
+        assert ok_search.status_code == 200
+        assert ok_search.headers.get("x-laterbox-auth-path") == "firebase_guest"
+
+        ok_cfg = client.get("/config/v1/published", headers={"X-Firebase-Auth": "guest-ok"})
+        assert ok_cfg.status_code == 200
+        assert ok_cfg.headers.get("x-laterbox-auth-path") == "firebase_guest"
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+    ok_stream = client.get("/api/stream/12345", headers={"X-Firebase-Auth": "guest-ok"})
+    assert ok_stream.status_code == 200
+
+    # Restricted endpoints fail closed with 403 for guest tokens
+    restricted_root = client.get("/", headers={"X-Firebase-Auth": "guest-ok"})
+    assert restricted_root.status_code == 403
+    assert restricted_root.json()["detail"]["code"] == "guest_endpoint_restricted"
+
+    restricted_ai_manifest = client.get("/ai/v1/capabilities/manifest", headers={"X-Firebase-Auth": "guest-ok"})
+    assert restricted_ai_manifest.status_code == 403
+    assert restricted_ai_manifest.json()["detail"]["code"] == "guest_endpoint_restricted"
+
+    restricted_ai_chat = client.post(
+        "/ai/v1/titles/generate",
+        json={"firstUserMessage": "hi"},
+        headers={"X-Firebase-Auth": "guest-ok"},
+    )
+    assert restricted_ai_chat.status_code == 403
+
+    restricted_admin = client.get("/config/v1/admin/overview", headers={"X-Firebase-Auth": "guest-ok"})
+    assert restricted_admin.status_code == 401  # admin requires admin session cookie/bearer
+
+    # Verified App Check can still access AI manifest cleanly
+    valid_appcheck = _mint_appcheck_token(priv1, kid="kid-guest-sep")
+    appcheck_ai = client.get("/ai/v1/capabilities/manifest", headers={"X-Firebase-AppCheck": valid_appcheck})
+    assert appcheck_ai.status_code == 200
+    assert appcheck_ai.headers.get("x-laterbox-auth-path") == "appcheck"
+
+    # Never silently downgrade when an invalid App Check token is supplied alongside a guest token
+    no_downgrade = client.get(
+        "/search?q=batman",
+        headers={"X-Firebase-AppCheck": "bad-appcheck-jwt", "X-Firebase-Auth": "guest-ok"},
+    )
+    assert no_downgrade.status_code == 401
+
+    # Distinct error classifications: expired, revoked, non-anonymous provider, invalid, missing, disabled, 503 server error
+    exp_resp = client.get("/search?q=batman", headers={"X-Firebase-Auth": "guest-expired"})
+    assert exp_resp.status_code == 401
+    assert exp_resp.json()["detail"]["code"] == "guest_token_expired"
+
+    rev_resp = client.get("/search?q=batman", headers={"X-Firebase-Auth": "guest-revoked"})
+    assert rev_resp.status_code == 401
+    assert rev_resp.json()["detail"]["code"] == "guest_session_revoked"
+
+    non_anon_resp = client.get("/search?q=batman", headers={"X-Firebase-Auth": "non-anon"})
+    assert non_anon_resp.status_code == 401
+    assert non_anon_resp.json()["detail"]["code"] == "guest_provider_invalid"
+
+    inv_resp = client.get("/search?q=batman", headers={"X-Firebase-Auth": "garbage"})
+    assert inv_resp.status_code == 401
+    assert inv_resp.json()["detail"]["code"] == "guest_token_invalid"
+
+    assert client.get("/search?q=batman").status_code == 401
+
+    # Unconfigured Firebase Admin on server returns 503 (never 401)
+    from fastapi import HTTPException
+
+    def _raise_503():
+        raise HTTPException(status_code=503, detail="not configured")
+
+    monkeypatch.setattr(config_auth, "get_firebase_app", _raise_503)
+    unconfigured = client.get("/search?q=batman", headers={"X-Firebase-Auth": "guest-ok"})
+    assert unconfigured.status_code == 503
+    assert unconfigured.json()["detail"]["code"] == "auth_service_unavailable"
+
+
+def test_firebase_guest_rate_limits_abuse_controls_updates_and_version_426(monkeypatch):
+    security.reset_guest_rate_limits()
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "1")
+    monkeypatch.setitem(security._GUEST_CATEGORY_LIMITS, "updates", (2, 4, 60.0))
+
+    import updates
+    from config import service as config_service
+    from config.models import ConfigPayload, VersionPolicy
+
+    monkeypatch.setattr(
+        security,
+        "verify_firebase_guest_id_token",
+        lambda tok: (
+            {"uid": tok.split(":", 1)[1], "firebase": {"sign_in_provider": "anonymous"}}
+            if tok.startswith("uid:")
+            else (_ for _ in ()).throw(
+                __import__("fastapi").HTTPException(status_code=401, detail={"code": "guest_token_invalid"})
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        updates,
+        "_get_latest_release_cached",
+        lambda repo, force_refresh=False, tag=None: (
+            {
+                "repository": repo,
+                "tag_name": "v1.0.69",
+                "version_name": "1.0.69",
+                "target_version_code": 202,
+                "name": "Laterbox v1.0.69",
+                "body": "Notes",
+                "assets": [{"id": 99, "name": "Laterbox.apk", "size": 100, "download_path": "/updates/laterbox/assets/99/download-url"}],
+            },
+            "hit",
+        ),
+    )
+    monkeypatch.setattr(updates, "_resolve_asset_redirect_url", lambda repo, asset_id: "https://objects.githubusercontent.com/test.apk")
+
+    client = TestClient(api.app)
+
+    # Updater metadata and asset download-url succeed with guest auth and respect per-UID and per-IP limits
+    assert client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest1", "X-Real-IP": "1.2.3.4"}).status_code == 200
+    assert client.get("/updates/laterbox/assets/99/download-url", headers={"X-Firebase-Auth": "uid:guest1", "X-Real-IP": "1.2.3.4"}).status_code == 200
+    uid_limited = client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest1", "X-Real-IP": "1.2.3.4"})
+    assert uid_limited.status_code == 429
+    assert uid_limited.headers.get("retry-after") is not None
+
+    # Rotating UID from same IP hits IP cap (4 requests total -> 5th blocked)
+    assert client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest2", "X-Real-IP": "1.2.3.4"}).status_code == 200
+    assert client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest3", "X-Real-IP": "1.2.3.4"}).status_code == 200
+    ip_limited = client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest4", "X-Real-IP": "1.2.3.4"})
+    assert ip_limited.status_code == 429
+
+    # Version enforcement (HTTP 426) still enforced on guest auth!
+    cfg = ConfigPayload(
+        versionPolicy=VersionPolicy(
+            minimumSupportedVersionCode=200,
+            recommendedVersionCode=202,
+            enforcementEnabled=True,
+            enforcementMode="enforce",
+            minimumSupportedTag="v1.0.67",
+            recommendedTag="v1.0.69",
+        )
+    )
+    monkeypatch.setattr(config_service, "get_enforcement_version_policy_if_configured", lambda: cfg.versionPolicy)
+    eng = api.MovieBoxEngine.get_instance()
+    monkeypatch.setattr(eng, "search", lambda query, page=1, per_page=20: {"query": query, "results": []})
+
+    blocked_426 = client.get(
+        "/search?q=dune",
+        headers={"X-Firebase-Auth": "uid:fresh", "X-Laterbox-Version-Code": "66", "X-Real-IP": "9.9.9.9"},
+    )
+    assert blocked_426.status_code == 426
+    assert blocked_426.json()["detail"]["code"] == "UNSUPPORTED_APP_VERSION"
+
+    # Brute-force bad token attempts trigger auth failure rate limit (429)
+    for _ in range(security._GUEST_FAILURE_MAX_ATTEMPTS):
+        assert client.get("/search?q=dune", headers={"X-Firebase-Auth": "bad", "X-Real-IP": "8.8.8.8"}).status_code == 401
+    brute_limited = client.get("/search?q=dune", headers={"X-Firebase-Auth": "bad", "X-Real-IP": "8.8.8.8"})
+    assert brute_limited.status_code == 429
+    assert brute_limited.json()["detail"]["code"] == "auth_rate_limited"
 
