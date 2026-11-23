@@ -696,13 +696,27 @@ class FirestoreAnalyticsRepository:
         self._dedupe_lock = threading.Lock()
         self._seen_event_ids: deque[str] = deque(maxlen=10000)
         self._seen_set: set[str] = set()
+        self._db_lock = threading.Lock()
+        self._cached_db: Any = None
+        self._cached_db_id: Optional[str] = None
+        self._enforcement_lock = threading.Lock()
+        self._pending_enforcement: Dict[tuple[str, str, str], int] = {}
+        self._enforcement_flush_inflight = False
 
     def _db(self) -> Any:
-        app = get_firebase_app()
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
-        if database_id:
-            return fb_firestore.client(app=app, database_id=database_id)
-        return fb_firestore.client(app=app)
+        with self._db_lock:
+            if self._cached_db is not None and self._cached_db_id == database_id:
+                return self._cached_db
+            app = get_firebase_app()
+            client = (
+                fb_firestore.client(app=app, database_id=database_id)
+                if database_id
+                else fb_firestore.client(app=app)
+            )
+            self._cached_db = client
+            self._cached_db_id = database_id
+            return client
 
     def _is_event_id_seen_local(self, event_id: str) -> bool:
         with self._dedupe_lock:
@@ -730,6 +744,39 @@ class FirestoreAnalyticsRepository:
             return txn.run(fn)
         return fn(txn)
 
+    def flush_version_enforcement_checks(self) -> None:
+        inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
+        while True:
+            with self._enforcement_lock:
+                if not self._pending_enforcement:
+                    self._enforcement_flush_inflight = False
+                    return
+                batch = dict(self._pending_enforcement)
+                self._pending_enforcement.clear()
+
+            try:
+                db = self._db()
+                daily_col = db.collection(f"{self._prefix}_analytics_daily")
+                by_day: Dict[str, Dict[str, Any]] = {}
+                for (day, hr, clean), delta in batch.items():
+                    doc_payload = by_day.setdefault(
+                        day,
+                        {"day": day, "enforcementChecks": {}, "hourly": {}},
+                    )
+                    doc_payload["enforcementChecks"][clean] = inc(delta)
+                    hr_map = doc_payload["hourly"].setdefault(hr, {"enforcementChecks": {}})
+                    hr_map["enforcementChecks"][clean] = inc(delta)
+
+                for day, payload in by_day.items():
+                    doc_ref = daily_col.document(day)
+                    try:
+                        doc_ref.set(payload, merge=True, timeout=3.0)
+                    except TypeError:
+                        doc_ref.set(payload, merge=True)
+            except Exception:
+                # Best-effort telemetry counter; never fail or block live API traffic.
+                pass
+
     def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None:
         clean = str(outcome or "").strip()
         if clean not in ("supported", "below_minimum", "missing_version", "malformed_version", "blocked"):
@@ -737,20 +784,20 @@ class FirestoreAnalyticsRepository:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         day = _day_key(current_ms)
         hr = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc).strftime("%H")
-        inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
-        try:
-            db = self._db()
-            daily_col = db.collection(f"{self._prefix}_analytics_daily")
-            daily_col.document(day).set(
-                {
-                    "day": day,
-                    "enforcementChecks": {clean: inc(1)},
-                    "hourly": {hr: {"enforcementChecks": {clean: inc(1)}}},
-                },
-                merge=True,
+        should_spawn = False
+        with self._enforcement_lock:
+            key = (day, hr, clean)
+            self._pending_enforcement[key] = self._pending_enforcement.get(key, 0) + 1
+            if not self._enforcement_flush_inflight:
+                self._enforcement_flush_inflight = True
+                should_spawn = True
+        if should_spawn:
+            worker = threading.Thread(
+                target=self.flush_version_enforcement_checks,
+                name="laterbox-enforcement-flush",
+                daemon=True,
             )
-        except Exception:
-            pass
+            worker.start()
 
     def _build_daily_increment_payload(self, ev: AnalyticsEventInput, effective_ts: int) -> Dict[str, Any]:
         day = _day_key(effective_ts)

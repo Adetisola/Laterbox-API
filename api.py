@@ -138,11 +138,11 @@ H5_BOOTSTRAP_HOST = "https://h5-api.aoneroom.com"
 H5_BOOTSTRAP_URL = f"{API_BASE}/home?host=moviebox.ph"
 
 WEB_DOMAINS = [
+    "https://h5-api.aoneroom.com",
     "https://123moviesfree.club",
     "https://movie-box.co",
     "https://movieboxonline.net",
     "https://sflix.film",
-    "https://h5-api.aoneroom.com",
     "https://netnaija.film",
     "https://movieboxhd.net",
 ]
@@ -320,23 +320,71 @@ class MovieBoxEngine:
         self._fallback_expires_at: float = 0.0
         self._last_bootstrap_outcome: Optional[str] = None
         self._last_bootstrap_classification: Optional[str] = None
+        self._prefer_httpx: bool = os.environ.get("MOVIEBOX_HTTP_BACKEND", "").strip().lower() != "curl_cffi"
         self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
         self._marker_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Optional[int]]]] = {}
         self._stream_cache_lock = threading.Lock()
         self._thread_local = threading.local()
-        self.http_backend = "curl_cffi" if cr else "httpx"
+        self.http_backend = "httpx" if (self._prefer_httpx or cr is None) else "curl_cffi"
+
+    def _create_httpx_session(self, timeout: Optional[float] = None) -> httpx.Client:
+        eff_timeout = float(timeout if timeout is not None else _upstream_timeout())
+        self.http_backend = "httpx"
+        return httpx.Client(
+            timeout=httpx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
+            follow_redirects=True,
+            **proxy_config.httpx_kwargs(self.proxy_url),
+        )
 
     def _create_session(self):
         timeout = _upstream_timeout()
-        if cr:
+        if cr and not self._prefer_httpx:
             try:
                 client = cr.Session(impersonate="chrome120", **proxy_config.curl_cffi_kwargs(self.proxy_url))
                 self.http_backend = "curl_cffi"
                 return client
             except Exception as exc:
                 logger.warning("curl_cffi session init failed (%s); falling back to httpx", type(exc).__name__)
-        self.http_backend = "httpx"
-        return httpx.Client(timeout=timeout, follow_redirects=True, **proxy_config.httpx_kwargs(self.proxy_url))
+        return self._create_httpx_session(timeout=timeout)
+
+    def _is_curl_cffi_session(self, sess: Any) -> bool:
+        return self.http_backend == "curl_cffi" and type(sess).__module__.startswith("curl_cffi")
+
+    def _http_get(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None):
+        sess = self.session
+        try:
+            return sess.get(url, headers=headers, timeout=timeout)
+        except Exception as exc:
+            if not self._is_curl_cffi_session(sess):
+                raise
+            logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
+            self._prefer_httpx = True
+            self.reset_session()
+            return self.session.get(url, headers=headers, timeout=timeout)
+
+    def _http_post(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        data: Any = None,
+        json: Any = None,
+        timeout: Optional[float] = None,
+    ):
+        sess = self.session
+        try:
+            if json is not None:
+                return sess.post(url, headers=headers, json=json, timeout=timeout)
+            return sess.post(url, headers=headers, data=data, timeout=timeout)
+        except Exception as exc:
+            if not self._is_curl_cffi_session(sess):
+                raise
+            logger.warning("curl_cffi POST failed (%s); failing over to httpx", type(exc).__name__)
+            self._prefer_httpx = True
+            self.reset_session()
+            if json is not None:
+                return self.session.post(url, headers=headers, json=json, timeout=timeout)
+            return self.session.post(url, headers=headers, data=data, timeout=timeout)
 
     @property
     def session(self):
@@ -488,7 +536,7 @@ class MovieBoxEngine:
         for attempt in range(1, 3):
             t0 = time.monotonic()
             try:
-                resp = self.session.get(url, headers=headers, timeout=timeout)
+                resp = self._http_get(url, headers=headers, timeout=timeout)
             except Exception as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 last_classification = f"transport_{type(exc).__name__}"
@@ -645,9 +693,9 @@ class MovieBoxEngine:
         for attempt in range(1, max_attempts + 1):
             try:
                 if method_upper == "POST":
-                    resp = self.session.post(full_url, headers=headers, data=data_bytes, timeout=timeout)
+                    resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=timeout)
                 else:
-                    resp = self.session.get(full_url, headers=headers, timeout=timeout)
+                    resp = self._http_get(full_url, headers=headers, timeout=timeout)
             except Exception as exc:
                 last_exc = exc
                 logger.warning("api_request transport error (%s %s attempt=%d): %s", method_upper, path_or_url, attempt, type(exc).__name__)
@@ -687,12 +735,10 @@ class MovieBoxEngine:
 
         raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(last_exc).__name__ if last_exc else 'unknown'})")
 
-    def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
-        payload = {"keyword": query, "page": page, "perPage": per_page}
-        url = "/wefeed-mobile-bff/subject-api/search"
-        data = self.api_request("POST", url, body_dict=payload).get("data", {})
-        raw_items = data.get("items", []) or data.get("list", [])
-        results = []
+    def _normalize_search_items(self, raw_items: Any) -> List[Dict[str, Any]]:
+        if not isinstance(raw_items, list):
+            return []
+        results: List[Dict[str, Any]] = []
         seen_ids = set()
         for item in raw_items:
             if not isinstance(item, dict):
@@ -724,6 +770,56 @@ class MovieBoxEngine:
                 "language": sub.get("language")
             })
         return results
+
+    def _search_h5(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
+        token = self.bearer_token or self.bootstrap_token()
+        url = f"{API_BASE}/subject/search"
+        payload = {"keyword": query, "page": page, "perPage": per_page}
+        headers = {
+            "User-Agent": WEB_USER_AGENT,
+            "Referer": "https://moviebox.ph/",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        }
+        timeout = _upstream_timeout()
+        resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code in (401, 441) or (resp.status_code == 400 and "token" in (getattr(resp, "text", "") or "").lower()):
+            token = self.bootstrap_token(force=True, stale_token=token)
+            headers["Authorization"] = f"Bearer {token}"
+            resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 429:
+            retry_after = self._parse_retry_after_sec(getattr(resp, "headers", None))
+            resp_headers = {"Retry-After": str(int(round(retry_after)))} if retry_after else None
+            raise HTTPException(
+                status_code=503,
+                detail="Upstream service is rate-limiting requests. Please try again shortly.",
+                headers=resp_headers,
+            )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Upstream H5 search returned HTTP {resp.status_code}")
+        data = resp.json().get("data", {})
+        raw_items = data.get("items", []) or data.get("list", [])
+        return self._normalize_search_items(raw_items)
+
+    def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
+        payload = {"keyword": query, "page": page, "perPage": per_page}
+        url = "/wefeed-mobile-bff/subject-api/search"
+        try:
+            data = self.api_request("POST", url, body_dict=payload).get("data", {})
+            raw_items = data.get("items", []) or data.get("list", [])
+            return self._normalize_search_items(raw_items)
+        except HTTPException as native_exc:
+            logger.info(
+                "native search unavailable (status=%s detail=%s); falling back to H5 search",
+                native_exc.status_code,
+                native_exc.detail,
+            )
+            try:
+                return self._search_h5(query, page=page, per_page=per_page)
+            except HTTPException:
+                raise native_exc
+            except Exception:
+                raise native_exc
 
     @staticmethod
     def _normalize_image_meta(raw: Any) -> Optional[Dict[str, Any]]:
@@ -825,7 +921,7 @@ class MovieBoxEngine:
         url = f"{API_BASE}/detail?subjectId={subject_id}"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
         try:
-            resp = self.session.get(url, headers=headers, timeout=min(10, _upstream_timeout()))
+            resp = self._http_get(url, headers=headers, timeout=min(10, _upstream_timeout()))
             if resp.status_code == 200:
                 payload = resp.json()
                 data = payload.get("data") if isinstance(payload, dict) else None
@@ -839,7 +935,7 @@ class MovieBoxEngine:
         url = f"{API_BASE}/subject/detail-rec?subjectId={subject_id}"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
         try:
-            resp = self.session.get(url, headers=headers, timeout=min(8, _upstream_timeout()))
+            resp = self._http_get(url, headers=headers, timeout=min(8, _upstream_timeout()))
             if resp.status_code == 200:
                 payload = resp.json()
                 data = payload.get("data") if isinstance(payload, dict) else None
@@ -1061,7 +1157,7 @@ class MovieBoxEngine:
         url = f"{API_BASE}/staff/subject-list?staffId={staff_id}&page={page}&perPage={per_page}"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
         try:
-            resp = self.session.get(url, headers=headers, timeout=_upstream_timeout())
+            resp = self._http_get(url, headers=headers, timeout=_upstream_timeout())
             if resp.status_code != 200:
                 raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
             data = resp.json().get("data", {})
@@ -1262,7 +1358,7 @@ class MovieBoxEngine:
                 "Authorization": f"Bearer {token}",
             }
             try:
-                resp = self.session.get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                resp = self._http_get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
                 if resp.status_code in (401, 441) and not refreshed_web_token:
                     refreshed_web_token = True
                     token = self.bootstrap_token(force=True, stale_token=token)
@@ -1270,7 +1366,7 @@ class MovieBoxEngine:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.5:
                         break
-                    resp = self.session.get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                    resp = self._http_get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
@@ -2102,7 +2198,7 @@ def diagnostics_egress(probe: bool = False):
     }
     if probe:
         try:
-            info["egress_ip"] = current_engine.session.get("https://api.ipify.org?format=json", timeout=10).json().get("ip")
+            info["egress_ip"] = current_engine._http_get("https://api.ipify.org?format=json", timeout=10).json().get("ip")
         except Exception as exc:
             info["probe_error"] = type(exc).__name__
     return info
@@ -2123,7 +2219,7 @@ def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
     headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
     current_engine = _get_engine()
     try:
-        resp = current_engine.session.post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
+        resp = current_engine._http_post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
         raw = resp.json().get("data", {}).get("items", [])
     except Exception as exc:
         logger.warning("search_suggest upstream failed: %s", type(exc).__name__)
@@ -2602,7 +2698,7 @@ def _fetch_filter_catalogue(
 
     current_engine = _get_engine()
     try:
-        resp = current_engine.session.post(
+        resp = current_engine._http_post(
             url,
             headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
             json=payload,
@@ -2719,7 +2815,7 @@ def get_home(kind: Optional[str] = Query(None, max_length=16)):
     url = f"{API_BASE}/home?host=moviebox.ph"
     current_engine = _get_engine()
     try:
-        resp = current_engine.session.get(
+        resp = current_engine._http_get(
             url,
             headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
             timeout=_upstream_timeout(),

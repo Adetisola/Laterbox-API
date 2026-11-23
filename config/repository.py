@@ -334,17 +334,28 @@ class FirestoreConfigRepository:
     def __init__(self, db_client: Optional[Any] = None, prefix: Optional[str] = None) -> None:
         self._db_override = db_client
         self._prefix = (prefix or os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox")).strip() or "laterbox"
+        self._db_lock = threading.Lock()
+        self._cached_db: Any = None
+        self._cached_db_id: Optional[str] = None
 
     def _db(self) -> Any:
         if self._db_override is not None:
             return self._db_override
         if fb_firestore is None:
             raise HTTPException(status_code=503, detail="Firestore SDK is unavailable.")
-        app = get_firebase_app()
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
-        if database_id:
-            return fb_firestore.client(app=app, database_id=database_id)
-        return fb_firestore.client(app=app)
+        with self._db_lock:
+            if self._cached_db is not None and self._cached_db_id == database_id:
+                return self._cached_db
+            app = get_firebase_app()
+            client = (
+                fb_firestore.client(app=app, database_id=database_id)
+                if database_id
+                else fb_firestore.client(app=app)
+            )
+            self._cached_db = client
+            self._cached_db_id = database_id
+            return client
 
     def _config_collection(self, db: Any):
         return db.collection(f"{self._prefix}_config")

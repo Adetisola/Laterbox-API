@@ -480,3 +480,46 @@ def test_firestore_repo_writes_nested_maps_reads_legacy_dotted_and_24h_cross_mid
     assert {f["id"]: f["count"] for f in ov4d["topFeatures"]} == {"assistant_chat": 1, "youtube_transcripts": 1}
 
 
+def test_version_enforcement_check_does_not_block_when_firestore_write_stalls(monkeypatch):
+    stored: Dict[str, Dict[str, Any]] = {}
+    write_started = time.monotonic()
+
+    class _SlowDocRef:
+        def __init__(self, col_name: str, doc_id: str) -> None:
+            self.col_name = col_name
+            self.doc_id = doc_id
+
+        def set(self, payload: Dict[str, Any], merge: bool = False, timeout: float = 3.0) -> None:
+            time.sleep(0.35)
+            stored.setdefault(self.col_name, {})[self.doc_id] = copy.deepcopy(payload)
+
+    class _SlowColRef:
+        def __init__(self, col_name: str) -> None:
+            self.col_name = col_name
+
+        def document(self, doc_id: str) -> _SlowDocRef:
+            return _SlowDocRef(self.col_name, doc_id)
+
+    class _SlowDb:
+        def collection(self, name: str) -> _SlowColRef:
+            return _SlowColRef(name)
+
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: _SlowDb())
+
+    now_ms = int(datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t0 = time.monotonic()
+    repo.record_version_enforcement_check("supported", now_ms=now_ms)
+    repo.record_version_enforcement_check("supported", now_ms=now_ms)
+    elapsed = time.monotonic() - t0
+    # Must return virtually immediately without blocking the HTTP request thread
+    assert elapsed < 0.1
+
+    # Wait briefly for daemon flush to complete and verify coalesced/written nested enforcementChecks
+    deadline = time.monotonic() + 2.0
+    while "testlb_analytics_daily" not in stored and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert "2026-11-23" in stored.get("testlb_analytics_daily", {})
+    doc = stored["testlb_analytics_daily"]["2026-11-23"]
+    assert "enforcementChecks" in doc
+    assert "12" in doc.get("hourly", {})

@@ -350,3 +350,110 @@ def test_appcheck_auth_failures_stay_401_distinct_from_upstream_502(monkeypatch)
         assert "Failed to bootstrap MovieBox token" in resp.json()["detail"]
     finally:
         api.MovieBoxEngine.reset_instance()
+
+
+def test_search_falls_back_to_h5_when_native_api_returns_403_and_refreshes_token(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        eng.bearer_token = "stale-h5-token"
+        calls = []
+
+        class _SearchSess:
+            def get(self, url, headers=None, timeout=None):
+                calls.append(("GET", url))
+                if url == api.BOOTSTRAP_URL:
+                    return _FakeResp(status_code=403, url=url)
+                return _FakeResp(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "application/json", "x-user": json.dumps({"token": "fresh-h5-token"})},
+                )
+
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                calls.append(("POST", url, (headers or {}).get("Authorization")))
+                if api.NATIVE_API_BASE in url:
+                    return _FakeResp(
+                        status_code=403,
+                        url=url,
+                        json_data={"code": 403, "reason": "FORBIDDEN", "message": "Service not available in current region"},
+                    )
+                if (headers or {}).get("Authorization") == "Bearer stale-h5-token":
+                    return _FakeResp(
+                        status_code=400,
+                        url=url,
+                        json_data={"code": 400, "reason": "PARAMS_ERROR", "message": "invalid token"},
+                    )
+                return _FakeResp(
+                    status_code=200,
+                    url=url,
+                    json_data={
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {
+                                    "subjectId": "6391474290696802080",
+                                    "subjectType": 1,
+                                    "title": "Inception",
+                                    "releaseDate": "2010-07-16",
+                                    "duration": 8880,
+                                    "imdbRatingValue": "8.8",
+                                    "genre": "Action,Sci-Fi",
+                                    "countryName": "United States",
+                                    "detailPath": "inception-2010",
+                                    "cover": {"url": "https://cdn.example/inception.jpg"},
+                                }
+                            ]
+                        },
+                    },
+                )
+
+        # Ensure _FakeResp supports .text for invalid token detection
+        _FakeResp.text = "invalid token"
+        eng.session = _SearchSess()
+        items = eng.search("Inception", page=1, per_page=5)
+        assert len(items) == 1
+        assert items[0]["subject_id"] == "6391474290696802080"
+        assert items[0]["title"] == "Inception"
+        assert items[0]["type"] == "Movie"
+        assert any(c[0] == "POST" and f"{api.API_BASE}/subject/search" in c[1] for c in calls)
+        assert calls[-1][2] == "Bearer fresh-h5-token"
+    finally:
+        if hasattr(_FakeResp, "text"):
+            delattr(_FakeResp, "text")
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_curl_cffi_transport_failure_fails_over_to_httpx(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        class _FakeCurlSession:
+            __module__ = "curl_cffi.requests.session"
+
+            def get(self, url, headers=None, timeout=None):
+                raise RuntimeError("curl: (6) Timeout while contacting DNS servers")
+
+            def close(self):
+                pass
+
+        class _FakeHttpxSession:
+            def get(self, url, headers=None, timeout=None):
+                return _FakeResp(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "application/json", "x-user": json.dumps({"token": "httpx-tok"})},
+                )
+
+        eng.http_backend = "curl_cffi"
+        eng.session = _FakeCurlSession()
+        monkeypatch.setattr(eng, "_create_httpx_session", lambda timeout=None: _FakeHttpxSession())
+
+        resp = eng._http_get(api.H5_BOOTSTRAP_URL, timeout=10)
+        assert resp.status_code == 200
+        assert eng._prefer_httpx is True
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_web_domains_prioritizes_h5_api_first():
+    assert api.WEB_DOMAINS[0] == "https://h5-api.aoneroom.com"
+
