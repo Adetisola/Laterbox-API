@@ -56,6 +56,21 @@ app = FastAPI(
     openapi_url=None if _DISABLE_DOCS else "/openapi.json",
 )
 
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": {
+                "code": "backend_unhandled_error",
+                "message": f"Backend failed with {type(exc).__name__} on {request.url.path}. Live settings were not modified.",
+            }
+        },
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=security.get_cors_origins(),

@@ -39,6 +39,17 @@ try:
 except Exception:  # pragma: no cover
     api_core_exceptions = None
 
+try:
+    import requests as _requests_lib
+    from google.cloud import firestore_v1 as _firestore_v1
+    from google.cloud.firestore_v1.services.firestore import client as _firestore_gapic_client
+    from google.cloud.firestore_v1.services.firestore.transports import rest as _firestore_rest
+except Exception:  # pragma: no cover
+    _requests_lib = None
+    _firestore_v1 = None
+    _firestore_gapic_client = None
+    _firestore_rest = None
+
 logger = logging.getLogger("laterbox_config_repository")
 _FIRESTORE_RPC_TIMEOUT_SEC = 10.0
 
@@ -347,6 +358,49 @@ class FirestoreConfigRepository:
         self._cached_db: Any = None
         self._cached_db_id: Optional[str] = None
 
+    @staticmethod
+    def _configure_rest_transport(client: Any) -> Any:
+        mode = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
+        if mode == "grpc":
+            return client
+        if (
+            _firestore_v1 is None
+            or _firestore_gapic_client is None
+            or _firestore_rest is None
+            or not isinstance(client, _firestore_v1.Client)
+        ):
+            return client
+        try:
+            credentials = getattr(client, "_credentials", None)
+            target = getattr(client, "_target", None)
+            if credentials is None or not target:
+                return client
+            transport = _firestore_rest.FirestoreRestTransport(
+                host=target,
+                credentials=credentials,
+            )
+            orig_request = transport._session.request
+
+            def _bounded_request(method: str, url: str, **kwargs: Any) -> Any:
+                req_timeout = kwargs.get("timeout")
+                try:
+                    numeric_timeout = float(req_timeout) if req_timeout is not None else None
+                except (TypeError, ValueError):
+                    numeric_timeout = None
+                if numeric_timeout is None or numeric_timeout > _FIRESTORE_RPC_TIMEOUT_SEC:
+                    kwargs["timeout"] = _FIRESTORE_RPC_TIMEOUT_SEC
+                return orig_request(method, url, **kwargs)
+
+            transport._session.request = _bounded_request
+            client._transport = transport
+            client._firestore_api_internal = _firestore_gapic_client.FirestoreClient(
+                transport=transport,
+                client_options=getattr(client, "_client_options", None),
+            )
+        except Exception as exc:
+            logger.warning("Falling back to default Firestore transport: %s", type(exc).__name__)
+        return client
+
     def _db(self) -> Any:
         if self._db_override is not None:
             return self._db_override
@@ -362,6 +416,7 @@ class FirestoreConfigRepository:
                 if database_id
                 else fb_firestore.client(app=app)
             )
+            client = self._configure_rest_transport(client)
             self._cached_db = client
             self._cached_db_id = database_id
             return client
@@ -375,6 +430,8 @@ class FirestoreConfigRepository:
         if isinstance(exc, HTTPException):
             return exc
         timeout_types = [TimeoutError]
+        if _requests_lib is not None:
+            timeout_types.append(_requests_lib.exceptions.Timeout)
         aborted_types = []
         if api_core_exceptions is not None:
             for attr in ("DeadlineExceeded", "GatewayTimeout"):
@@ -385,7 +442,11 @@ class FirestoreConfigRepository:
             if isinstance(aborted_cls, type):
                 aborted_types.append(aborted_cls)
 
-        if isinstance(exc, tuple(timeout_types)):
+        if isinstance(exc, tuple(timeout_types)) or (
+            api_core_exceptions is not None
+            and isinstance(exc, getattr(api_core_exceptions, "RetryError", ()))
+            and any(t for t in timeout_types if isinstance(getattr(exc, "__cause__", None), t))
+        ):
             self._reset_db_client()
             logger.warning("Firestore operation %s timed out: %s", operation, type(exc).__name__)
             return HTTPException(
@@ -577,7 +638,10 @@ class FirestoreConfigRepository:
     def _run_transaction(self, db: Any, fn, *, operation: str = "transaction"):
         try:
             if fb_firestore is not None and hasattr(db, "transaction"):
-                tx = db.transaction()
+                try:
+                    tx = db.transaction(max_attempts=2)
+                except TypeError:
+                    tx = db.transaction()
                 return fb_firestore.transactional(fn)(tx)
             return fn(db.transaction())
         except Exception as exc:

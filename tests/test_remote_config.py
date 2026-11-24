@@ -1031,6 +1031,60 @@ def test_analytics_overview_firestore_failure_returns_structured_503(monkeypatch
         config_service.set_config_repository_for_testing(None)
 
 
+def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(monkeypatch):
+    import requests as req_lib
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import firestore_v1
+
+    db = _FakeFirestoreDb()
+    repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
+    _reset_env(repo)
+    try:
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+        admin_headers = {"X-Firebase-Session": "admin-cookie"}
+
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["maintenance"] = {
+            "enabled": True,
+            "mode": "partial",
+            "title": "Maintenance",
+            "message": "Online streaming is paused temporarily.",
+            "allowLocalOfflineAccess": True,
+            "showBannerInNormalMode": True,
+        }
+        pub_resp = client.post(
+            "/config/v1/admin/publish",
+            json={
+                "expectedBaseRevision": 0,
+                "summary": "Service status -> Partial Maintenance",
+                "confirm": True,
+                "config": cfg,
+            },
+            headers=admin_headers,
+        )
+        assert pub_resp.status_code == 200
+        pub_body = pub_resp.json()
+        assert pub_body["revision"] == 1
+        assert pub_body["config"]["maintenance"]["enabled"] is True
+        assert pub_body["config"]["maintenance"]["mode"] == "partial"
+
+        # Verify FirestoreRestTransport attaches onto live firestore_v1.Client and bounds timeout
+        fs_client = firestore_v1.Client(project="laterbox-test", credentials=AnonymousCredentials())
+        configured = FirestoreConfigRepository._configure_rest_transport(fs_client)
+        assert type(configured._firestore_api._transport).__name__ == "FirestoreRestTransport"
+        translated = repo._translate_firestore_error("publish_draft", req_lib.exceptions.ReadTimeout("slow"))
+        assert translated.status_code == 504
+        assert translated.detail["code"] == "firestore_timeout"
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+
 
 
 

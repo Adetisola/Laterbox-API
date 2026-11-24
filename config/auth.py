@@ -97,8 +97,17 @@ def get_firebase_app():
                 status_code=503,
                 detail="Firebase Admin credentials are not configured on the server.",
             )
-        cred = fb_credentials.Certificate(sa_info)
-        return firebase_admin.initialize_app(cred, name=_APP_NAME)
+        try:
+            cred = fb_credentials.Certificate(sa_info)
+            return firebase_admin.initialize_app(cred, name=_APP_NAME)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed initializing Firebase Admin app: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="Firebase Admin credentials could not be initialized on the server.",
+            ) from exc
 
 
 def check_rate_limit(bucket_key: str, *, max_requests: int, window_seconds: float) -> None:
