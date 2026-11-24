@@ -1908,7 +1908,16 @@ class MovieBoxEngine:
                             ),
                         })
                     break
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "stream web probe req_id=%s host=%s subject_id=%s se=%d ep=%d err=%s",
+                    _current_request_id(),
+                    _sanitized_host(domain),
+                    subject_id,
+                    season,
+                    episode,
+                    type(exc).__name__,
+                )
                 continue
 
         # Probe H5 progressive download endpoint only when progressive MP4s are missing and upstream isn't 429-throttled.
@@ -1964,8 +1973,22 @@ class MovieBoxEngine:
                         cd = self._record_host_rate_limit(dl_domain, ra)
                         saw_429 = True
                         max_retry_after = max(max_retry_after or 0.0, ra or cd)
-                except Exception:
-                    pass
+                    else:
+                        logger.warning(
+                            "stream download probe req_id=%s host=%s status=%d subject_id=%s",
+                            _current_request_id(),
+                            _sanitized_host(dl_domain),
+                            dl_resp.status_code,
+                            subject_id,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "stream download probe req_id=%s host=%s subject_id=%s err=%s",
+                        _current_request_id(),
+                        _sanitized_host(dl_domain),
+                        subject_id,
+                        type(exc).__name__,
+                    )
 
         if not self._is_native_region_blocked():
             try:
@@ -2067,6 +2090,7 @@ class MovieBoxEngine:
                 if isinstance(ep, int) and 1 <= ep <= 2000 and ep not in seen_eps:
                     seen_eps.add(ep)
                     target_episodes.append(ep)
+            target_episodes = sorted(target_episodes)[:20]
         if not target_episodes:
             try:
                 seasons = self.get_episodes(subject_id)
@@ -2077,9 +2101,15 @@ class MovieBoxEngine:
                         target_episodes = [int(e) for e in all_ep if isinstance(e, int) and e > 0]
                     elif (season_obj.get("episode_count") or 0) > 0:
                         target_episodes = list(range(1, int(season_obj["episode_count"]) + 1))
-            except Exception:
-                pass
-        target_episodes = sorted(target_episodes)[:30]
+            except Exception as exc:
+                logger.warning(
+                    "episode sizes season lookup failed req_id=%s subject_id=%s se=%d err=%s",
+                    _current_request_id(),
+                    subject_id,
+                    season,
+                    type(exc).__name__,
+                )
+            target_episodes = sorted(target_episodes)[:12]
 
         cache_key = (str(subject_id), int(season), tuple(target_episodes))
         now = time.monotonic()
@@ -2138,13 +2168,29 @@ class MovieBoxEngine:
                         use_cache=True,
                     )
                 except HTTPException as exc:
+                    logger.warning(
+                        "episode sizes stream HTTP error req_id=%s subject_id=%s se=%d ep=%d status=%d",
+                        _current_request_id(),
+                        subject_id,
+                        season,
+                        ep_num,
+                        exc.status_code,
+                    )
                     if exc.status_code == 429:
                         rate_limit_abort.set()
                         with rate_limit_lock:
                             if rate_limit_exc is None:
                                 rate_limit_exc = exc
                     ep_streams = []
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "episode sizes stream error req_id=%s subject_id=%s se=%d ep=%d err=%s",
+                        _current_request_id(),
+                        subject_id,
+                        season,
+                        ep_num,
+                        type(exc).__name__,
+                    )
                     ep_streams = []
 
             by_quality: Dict[int, Dict[str, Any]] = {}
@@ -2894,15 +2940,20 @@ def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
             resp = current_engine._http_post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
             status = getattr(resp, "status_code", 200)
             if status == 429:
-                ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None))
+                ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None), max_wait=30.0)
                 cd = current_engine._record_host_rate_limit(url, ra)
                 retry_sec = int(max(1, round(ra or cd)))
+                logger.warning("search_suggest req_id=%s status=429 retry_after=%s", _current_request_id(), retry_sec)
                 raise HTTPException(
                     status_code=429,
                     detail="Upstream service is rate-limiting suggestion requests. Please try again shortly.",
                     headers={"Retry-After": str(retry_sec)},
                 )
-            raw = resp.json().get("data", {}).get("items", [])
+            if status != 200:
+                logger.warning("search_suggest req_id=%s host=%s non-200 status=%s", _current_request_id(), _sanitized_host(url), status)
+                raw = []
+            else:
+                raw = resp.json().get("data", {}).get("items", [])
         except HTTPException:
             raise
         except Exception as exc:

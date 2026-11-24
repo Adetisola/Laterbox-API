@@ -349,3 +349,71 @@ def test_search_suggest_caches_and_preserves_multiple_keyword_items(monkeypatch)
         assert post_calls == 1
     finally:
         api.MovieBoxEngine.reset_instance()
+
+
+def test_get_season_episode_sizes_caps_omitted_episodes_at_12_and_coalesces(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        monkeypatch.setenv("MOVIEBOX_EPISODE_SIZES_CONCURRENCY", "2")
+        monkeypatch.setattr(eng, "get_episodes", lambda sid: [{"season": 1, "episode_count": 30, "all_ep": list(range(1, 31))}])
+        stream_calls = []
+        lock = threading.Lock()
+
+        def fake_get_streams(subject_id, season=0, episode=0, detail_path=None, use_cache=True):
+            time.sleep(0.02)
+            with lock:
+                stream_calls.append(episode)
+            return [{"format": "MP4", "quality_value": 720, "size_mb": 200.0, "size_bytes": 200 * 1024 * 1024}]
+
+        monkeypatch.setattr(eng, "get_streams", fake_get_streams)
+        barrier = threading.Barrier(2)
+
+        def _worker():
+            barrier.wait(timeout=2.0)
+            return eng.get_season_episode_sizes("5599", season=1, episodes=None, detail_path="big-season")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1, r2 = list(pool.map(lambda _: _worker(), range(2)))
+
+        assert len(r1["episodes"]) == 12
+        assert r1 == r2
+        assert sorted(stream_calls) == list(range(1, 13))
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_search_suggest_propagates_429_and_survives_non_200(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        next_status = 429
+
+        class _ErrSess:
+            def post(self, url, headers=None, json=None, data=None, timeout=None):
+                return _MockResp(
+                    next_status,
+                    json_data={"data": {"items": []}},
+                    headers={"Retry-After": "14", "Content-Type": "application/json"},
+                )
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _ErrSess())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        next_status = 502
+        r502 = client.get("/search/suggest?q=err_test")
+        assert r502.status_code == 200
+        assert r502.json() == {"suggestions": []}
+
+        next_status = 429
+        r429 = client.get("/search/suggest?q=rate_test")
+        assert r429.status_code == 429
+        assert r429.headers.get("Retry-After") == "14"
+
+        # Host cooldown skips redundant upstream post immediately while active
+        r_cool = client.get("/search/suggest?q=cooldown_test")
+        assert r_cool.status_code == 429
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
