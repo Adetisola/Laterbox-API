@@ -511,4 +511,196 @@ def test_stream_passes_through_optional_intro_recap_markers_and_returns_none_whe
         api.MovieBoxEngine.reset_instance()
 
 
+def test_detail_preserves_h5_trailer_when_native_trailer_empty_or_mismatched_and_emits_duration_sec(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            # Native endpoint returns formatted string duration and an invalid/mismatched truthy trailer dict
+            if "subjectId=501" in path_or_url:
+                return {
+                    "data": {
+                        "subjectId": 501,
+                        "title": "Avatar Test",
+                        "duration": "2h 42m",
+                        "trailer": {
+                            "subjectId": 999999,
+                            "videoAddress": {"url": "https://cdn.example/wrong_subject.mp4"},
+                        },
+                    }
+                }
+            return {
+                "data": {
+                    "subjectId": 502,
+                    "title": "Empty Native Trailer",
+                    "duration": "1h 35m",
+                    "trailer": {"videoAddress": {"url": ""}},
+                }
+            }
+
+        class _H5Session:
+            def get(self, url, headers=None, timeout=None):
+                if "/detail?" in url and "501" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "subject": {
+                                    "subjectId": "501",
+                                    "title": "Avatar Test",
+                                    "duration": 9720,
+                                    "trailer": {
+                                        "cover": {"url": "https://cdn.example/avatar_t.jpg"},
+                                        "videoAddress": {
+                                            "url": "https://macdn.aoneroom.com/media/avatar-sd.mp4",
+                                            "duration": 148,
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    )
+                if "/detail?" in url and "502" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "subject": {"subjectId": "502", "title": "Empty Native Trailer", "duration": 5700},
+                                "trailer": {
+                                    "videoAddress": {"url": "https://macdn.aoneroom.com/media/h5data-sd.mp4", "duration": 92}
+                                },
+                            }
+                        },
+                    )
+                if "/subject/detail-rec" in url:
+                    # First domain fails with 502, failover domain succeeds
+                    if "h5-api.aoneroom.com" in url:
+                        return _MockResp(502)
+                    return _MockResp(200, {"data": {"items": [{"subjectId": 777, "title": "Related Hit", "subjectType": 1}]}})
+                return _MockResp(404)
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        res1 = client.get("/detail/501")
+        assert res1.status_code == 200
+        b1 = res1.json()
+        assert b1["trailer_url"] == "https://macdn.aoneroom.com/media/avatar-sd.mp4"
+        assert b1["trailer"]["url"] == "https://macdn.aoneroom.com/media/avatar-sd.mp4"
+        assert b1["trailer"]["duration_sec"] == 148
+        assert b1["duration"] == "2h 42m"
+        assert b1["duration_sec"] == 9720
+        assert len(b1["related"]) == 1 and b1["related"][0]["subject_id"] == "777"
+
+        res2 = client.get("/detail/502")
+        assert res2.status_code == 200
+        b2 = res2.json()
+        assert b2["trailer_url"] == "https://macdn.aoneroom.com/media/h5data-sd.mp4"
+        assert b2["duration_sec"] == 5700
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_get_streams_filters_stub_clips_adds_hls_and_safe_hakunaymatata_headers(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+        eng.bearer_token = "warm-tok"
+
+        class _PlaySession:
+            def get(self, url, headers=None, timeout=None):
+                if "/subject/play" in url:
+                    if url.startswith("https://h5-api.aoneroom.com"):
+                        return _MockResp(503)
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "streams": [
+                                    {
+                                        "url": "https://valiw.hakunaymatata.com/real/movie_720.mp4",
+                                        "format": "MP4",
+                                        "resolution": 720,
+                                        "size": 450_000_000,
+                                        "duration": 5400,
+                                        "signHeaderKey": "X-MB-Token",
+                                        "signCookie": "Edge-Cache-Cookie=abc123",
+                                    }
+                                ],
+                                "hls": [
+                                    {
+                                        "url": "https://cdn.example/master.m3u8",
+                                        "resolution": 1080,
+                                        "codecName": "h264",
+                                        "signHeaderKey": "X-MB-Token",
+                                        "signCookie": "Edge-Cache-Cookie=hls456",
+                                    }
+                                ],
+                            }
+                        },
+                    )
+                return _MockResp(404)
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            return {
+                "data": {
+                    "streams": [
+                        {
+                            "url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
+                            "format": "MP4",
+                            "resolution": 1080,
+                            "size": 820_000,
+                            "duration": 23,
+                        },
+                        {
+                            "url": "https://macdn.aoneroom.com/other/2026/11/01/short_promo_stub.mp4",
+                            "format": "MP4",
+                            "resolution": 720,
+                            "size": 1_500_000,
+                            "duration": 20,
+                        },
+                        {
+                            "url": "https://macdn.aoneroom.com/other/2026/11/01/full_movie_real.mp4",
+                            "format": "MP4",
+                            "resolution": 480,
+                            "size": 320_000_000,
+                            "duration": 5400,
+                        },
+                    ]
+                }
+            }
+
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        monkeypatch.setattr(eng, "_create_session", lambda: _PlaySession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/api/stream/9901?detail_path=avatar-sample")
+        assert resp.status_code == 200
+        streams = resp.json()["streams"]
+        urls = [s["url"] for s in streams]
+        assert not any("80da52722ee7de7a4303290af6783424" in u for u in urls)
+        assert not any("short_promo_stub.mp4" in u for u in urls)
+        assert "https://macdn.aoneroom.com/other/2026/11/01/full_movie_real.mp4" in urls
+        mp4_stream = next(s for s in streams if s["url"].endswith("movie_720.mp4"))
+        assert mp4_stream["headers"]["Referer"] == "https://moviebox.ph/"
+        assert mp4_stream["headers"]["Origin"] == "https://moviebox.ph"
+        assert mp4_stream["headers"]["X-MB-Token"] == "Edge-Cache-Cookie=abc123"
+        assert mp4_stream["headers"]["Cookie"] == "Edge-Cache-Cookie=abc123"
+
+        hls_stream = next(s for s in streams if s["format"] == "HLS")
+        assert hls_stream["url"] == "https://cdn.example/master.m3u8"
+        assert hls_stream["headers"]["X-MB-Token"] == "Edge-Cache-Cookie=hls456"
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
 

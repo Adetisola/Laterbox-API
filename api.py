@@ -323,7 +323,10 @@ class MovieBoxEngine:
         self._prefer_httpx: bool = os.environ.get("MOVIEBOX_HTTP_BACKEND", "").strip().lower() != "curl_cffi"
         self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
         self._marker_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Optional[int]]]] = {}
+        self._home_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._catalogue_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
         self._stream_cache_lock = threading.Lock()
+        self._catalogue_cache_lock = threading.Lock()
         self._thread_local = threading.local()
         self.http_backend = "httpx" if (self._prefer_httpx or cr is None) else "curl_cffi"
 
@@ -399,6 +402,9 @@ class MovieBoxEngine:
         self._thread_local.session = value
 
     def reset_session(self) -> None:
+        with self._catalogue_cache_lock:
+            self._home_cache = None
+            self._catalogue_cache.clear()
         client = getattr(self._thread_local, "session", None)
         self._thread_local.session = None
         if client is not None and hasattr(client, "close"):
@@ -406,6 +412,52 @@ class MovieBoxEngine:
                 client.close()
             except Exception:
                 pass
+
+    @staticmethod
+    def _h5_bff_candidate_urls(path_and_query: str, max_domains: int = 3) -> List[str]:
+        suffix = path_and_query if path_and_query.startswith("/") else f"/{path_and_query}"
+        urls = [f"{API_BASE.rstrip('/')}{suffix}"]
+        for dom in WEB_DOMAINS:
+            candidate = f"{dom.rstrip('/')}/wefeed-h5api-bff{suffix}"
+            if candidate not in urls:
+                urls.append(candidate)
+            if len(urls) >= max_domains:
+                break
+        return urls
+
+    @staticmethod
+    def _is_known_stub_stream(raw_url: str, size_bytes: int = 0, duration_sec: Any = None) -> bool:
+        lower = (raw_url or "").strip().lower()
+        if not lower:
+            return True
+        if "b164fbfb4347792950bdfbfb563d39d9" in lower or "80da52722ee7de7a4303290af6783424" in lower:
+            return True
+        if "/other/" in lower:
+            dur_val = _coerce_int(duration_sec)
+            if (0 < size_bytes <= 2_500_000) or (dur_val is not None and 0 < dur_val <= 35):
+                return True
+        return False
+
+    @staticmethod
+    def _build_stream_headers(domain: str, stream_url: str, sign_header_key: Any = None, sign_cookie: Any = None) -> Dict[str, str]:
+        lower_url = (stream_url or "").lower()
+        # hakunaymatata.com edge ACL returns 426 Forbidden when Referer is a mirror domain like 123moviesfree.club
+        if "hakunaymatata.com" in lower_url and domain != "https://h5-api.aoneroom.com":
+            ref_origin = "https://moviebox.ph"
+        else:
+            ref_origin = domain.rstrip("/")
+        headers: Dict[str, str] = {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": f"{ref_origin}/",
+            "Origin": ref_origin,
+        }
+        header_key = str(sign_header_key or "").strip()
+        cookie_val = str(sign_cookie or "").strip()
+        if cookie_val:
+            if header_key and re.match(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$", header_key):
+                headers[header_key] = cookie_val
+            headers["Cookie"] = cookie_val
+        return headers
 
     @classmethod
     def reset_instance(cls) -> None:
@@ -918,32 +970,32 @@ class MovieBoxEngine:
         return parsed
 
     def _fetch_h5_detail(self, subject_id: str) -> Dict[str, Any]:
-        url = f"{API_BASE}/detail?subjectId={subject_id}"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
-        try:
-            resp = self._http_get(url, headers=headers, timeout=min(10, _upstream_timeout()))
-            if resp.status_code == 200:
-                payload = resp.json()
-                data = payload.get("data") if isinstance(payload, dict) else None
-                if isinstance(data, dict):
-                    return data
-        except Exception as exc:
-            logger.debug("h5 detail fetch failed (%s): %s", subject_id, type(exc).__name__)
+        for url in self._h5_bff_candidate_urls(f"/detail?subjectId={subject_id}"):
+            try:
+                resp = self._http_get(url, headers=headers, timeout=min(10, _upstream_timeout()))
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(data, dict):
+                        return data
+            except Exception as exc:
+                logger.debug("h5 detail fetch failed (%s, %s): %s", subject_id, url.split("/")[2], type(exc).__name__)
         return {}
 
     def _fetch_h5_related(self, subject_id: str) -> List[Dict[str, Any]]:
-        url = f"{API_BASE}/subject/detail-rec?subjectId={subject_id}"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
-        try:
-            resp = self._http_get(url, headers=headers, timeout=min(8, _upstream_timeout()))
-            if resp.status_code == 200:
-                payload = resp.json()
-                data = payload.get("data") if isinstance(payload, dict) else None
-                raw_items = data.get("items") if isinstance(data, dict) else None
-                if isinstance(raw_items, list):
-                    return [item for item in raw_items if isinstance(item, dict)]
-        except Exception as exc:
-            logger.debug("h5 related fetch failed (%s): %s", subject_id, type(exc).__name__)
+        for url in self._h5_bff_candidate_urls(f"/subject/detail-rec?subjectId={subject_id}"):
+            try:
+                resp = self._http_get(url, headers=headers, timeout=min(8, _upstream_timeout()))
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    raw_items = data.get("items") if isinstance(data, dict) else None
+                    if isinstance(raw_items, list):
+                        return [item for item in raw_items if isinstance(item, dict)]
+            except Exception as exc:
+                logger.debug("h5 related fetch failed (%s, %s): %s", subject_id, url.split("/")[2], type(exc).__name__)
         return []
 
     def get_details(self, subject_id: str) -> Dict[str, Any]:
@@ -974,8 +1026,6 @@ class MovieBoxEngine:
             data["stills"] = h5_subject.get("stills")
         if not native_data.get("dubs") and h5_subject.get("dubs"):
             data["dubs"] = h5_subject.get("dubs")
-        if not native_data.get("trailer") and h5_subject.get("trailer"):
-            data["trailer"] = h5_subject.get("trailer")
 
         detail_url_str = data.get("detailUrl") or data.get("detailPath") or ""
         detail_path = detail_url_str.split("/")[-1] if "/" in detail_url_str else detail_url_str
@@ -1053,11 +1103,29 @@ class MovieBoxEngine:
             })
 
         resolved_subject_id = str(data.get("subjectId") or subject_id)
-        trailer_meta = self._normalize_trailer_meta(
-            data.get("trailer") or h5_data.get("trailer"),
-            expected_subject_id=resolved_subject_id,
-            fallback_url=data.get("trailerUrl") or data.get("trailer_url"),
-        )
+        trailer_candidates: List[Any] = [
+            native_data.get("trailer"),
+            h5_subject.get("trailer"),
+            h5_data.get("trailer"),
+        ]
+        trailer_meta: Optional[Dict[str, Any]] = None
+        for candidate in trailer_candidates:
+            if not candidate:
+                continue
+            trailer_meta = self._normalize_trailer_meta(
+                candidate,
+                expected_subject_id=resolved_subject_id,
+            )
+            if trailer_meta is not None:
+                break
+        if trailer_meta is None:
+            trailer_meta = self._normalize_trailer_meta(
+                None,
+                expected_subject_id=resolved_subject_id,
+                fallback_url=data.get("trailerUrl") or data.get("trailer_url") or h5_subject.get("trailerUrl"),
+            )
+
+        duration_sec = _coerce_int(h5_subject.get("duration")) or _coerce_int(native_data.get("duration"))
         subject_type = _coerce_int(data.get("subjectType")) or 1
         detail_markers = self._extract_playback_markers(data)
         return {
@@ -1068,6 +1136,7 @@ class MovieBoxEngine:
             "description": data.get("description"),
             "release_date": data.get("releaseDate"),
             "duration": data.get("duration"),
+            "duration_sec": duration_sec,
             "imdb_rating": data.get("imdbRatingValue"),
             "imdb_id": data.get("imdbId") or data.get("imdb_id"),
             "genre": data.get("genre"),
@@ -1376,15 +1445,17 @@ class MovieBoxEngine:
                         markers[mk] = mv
                 raw_streams = data.get("streams", [])
                 dash_items = data.get("dash", [])
+                hls_items = data.get("hls", [])
 
-                if raw_streams or dash_items:
+                if raw_streams or dash_items or hls_items:
                     for st in raw_streams:
                         url = st.get("url")
-                        if not url or url in seen_urls:
+                        size_bytes = _coerce_int(st.get("size")) or 0
+                        dur_sec = st.get("duration")
+                        if not url or url in seen_urls or self._is_known_stub_stream(url, size_bytes, dur_sec):
                             continue
                         seen_urls.add(url)
                         quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
-                        size_bytes = _coerce_int(st.get("size")) or 0
                         size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
                         streams.append({
                             "source": f"Web CDN ({domain})",
@@ -1396,12 +1467,13 @@ class MovieBoxEngine:
                             "size_mb": round(size_mb, 1),
                             "size_bytes": size_bytes,
                             "codec": st.get("codecName"),
-                            "duration_sec": st.get("duration"),
-                            "headers": {
-                                "User-Agent": "Mozilla/5.0",
-                                "Referer": f"{domain}/",
-                                "Origin": domain,
-                            }
+                            "duration_sec": dur_sec,
+                            "headers": self._build_stream_headers(
+                                domain,
+                                url,
+                                st.get("signHeaderKey"),
+                                st.get("signCookie"),
+                            ),
                         })
 
                     for d in dash_items:
@@ -1409,7 +1481,7 @@ class MovieBoxEngine:
                         cookie = d.get("signCookie")
                         extracted_mpd = extract_policy_resource(cookie) if cookie else None
                         final_url = extracted_mpd or url
-                        if final_url and final_url not in seen_urls:
+                        if final_url and final_url not in seen_urls and not self._is_known_stub_stream(final_url):
                             seen_urls.add(final_url)
                             res_tag = str(d.get("resolutions", "adaptive"))
                             streams.append({
@@ -1424,12 +1496,39 @@ class MovieBoxEngine:
                                 "codec": "hevc/h264",
                                 "duration_sec": None,
                                 "cookie": cookie,
-                                "headers": {
-                                    "User-Agent": "Mozilla/5.0",
-                                    "Referer": f"{domain}/",
-                                    "Origin": domain,
-                                }
+                                "headers": self._build_stream_headers(
+                                    domain,
+                                    final_url,
+                                    d.get("signHeaderKey"),
+                                    cookie,
+                                ),
                             })
+
+                    for h in hls_items:
+                        url = h.get("url")
+                        if not url or url in seen_urls or self._is_known_stub_stream(url):
+                            continue
+                        seen_urls.add(url)
+                        quality_val, res_str = self._extract_stream_quality(h, default_tag="adaptive")
+                        streams.append({
+                            "source": f"Web HLS ({domain})",
+                            "format": "HLS",
+                            "quality": f"{quality_val}p (Adaptive)" if quality_val else (res_str or "Adaptive"),
+                            "quality_value": quality_val or 999,
+                            "resolution_tag": res_str,
+                            "url": url,
+                            "size_mb": 0,
+                            "size_bytes": 0,
+                            "codec": h.get("codecName"),
+                            "duration_sec": h.get("duration"),
+                            "cookie": h.get("signCookie"),
+                            "headers": self._build_stream_headers(
+                                domain,
+                                url,
+                                h.get("signHeaderKey"),
+                                h.get("signCookie"),
+                            ),
+                        })
                     break
             except Exception:
                 continue
@@ -1443,16 +1542,17 @@ class MovieBoxEngine:
                     markers[mk] = mv
             for st in native_data.get("streams", []):
                 raw_url = st.get("url")
-                if not raw_url or "b164fbfb4347792950bdfbfb563d39d9" in raw_url:
+                size_bytes = _coerce_int(st.get("size")) or 0
+                dur_sec = st.get("duration")
+                if self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
                     continue
                 cookie = st.get("signCookie")
                 policy_url = extract_policy_resource(cookie) if cookie else None
                 final_url = policy_url or raw_url
-                if final_url in seen_urls:
+                if final_url in seen_urls or self._is_known_stub_stream(final_url, size_bytes, dur_sec):
                     continue
                 seen_urls.add(final_url)
                 quality_val, res_str = self._extract_stream_quality(st, default_tag="")
-                size_bytes = _coerce_int(st.get("size")) or 0
                 size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
                 streams.append({
                     "source": "Mobile Native CDN",
@@ -1464,7 +1564,7 @@ class MovieBoxEngine:
                     "size_mb": round(size_mb, 1),
                     "size_bytes": size_bytes,
                     "codec": st.get("codecName"),
-                    "duration_sec": st.get("duration"),
+                    "duration_sec": dur_sec,
                     "headers": {
                         "User-Agent": MODERN_USER_AGENT,
                         "Referer": "https://api3.aoneroom.com/",
@@ -2697,23 +2797,62 @@ def _fetch_filter_catalogue(
         payload["classify"] = validated_classify
 
     current_engine = _get_engine()
-    try:
-        resp = current_engine._http_post(
-            url,
-            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-            json=payload,
-            timeout=_upstream_timeout(),
-        )
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Upstream filter returned HTTP {resp.status_code}")
-        data = resp.json().get("data", {})
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("catalogue upstream error (channel=%s): %s", channel_id, type(exc).__name__)
+    cache_key = (
+        int(channel_id),
+        int(page),
+        int(per_page),
+        validated_sort,
+        upstream_genre or "",
+        validated_country or "",
+        validated_year or "",
+        validated_classify or "",
+    )
+    now_mono = time.monotonic()
+    with current_engine._catalogue_cache_lock:
+        cached_cat = current_engine._catalogue_cache.get(cache_key)
+        if cached_cat is not None and cached_cat[0] > now_mono:
+            return dict(cached_cat[1])
+
+    def _post_filter(req_payload: Dict[str, Any]) -> Dict[str, Any]:
+        last_status: Optional[int] = None
+        last_exc: Optional[Exception] = None
+        for url in current_engine._h5_bff_candidate_urls("/subject/filter"):
+            try:
+                resp = current_engine._http_post(
+                    url,
+                    headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+                    json=req_payload,
+                    timeout=_upstream_timeout(),
+                )
+                if resp.status_code == 200:
+                    return resp.json().get("data", {}) or {}
+                last_status = resp.status_code
+            except HTTPException:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "catalogue upstream error (channel=%s, host=%s): %s",
+                    channel_id,
+                    url.split("/")[2],
+                    type(exc).__name__,
+                )
+        if last_status is not None:
+            raise HTTPException(status_code=502, detail=f"Upstream filter returned HTTP {last_status}")
         raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
 
+    data = _post_filter(payload)
     raw = data.get("items") or data.get("subjects") or []
+    if not raw and channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
+        fallback_payload = dict(payload)
+        fallback_payload["genre"] = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
+        try:
+            fallback_data = _post_filter(fallback_payload)
+            if fallback_data.get("items") or fallback_data.get("subjects"):
+                data = fallback_data
+                raw = data.get("items") or data.get("subjects") or []
+        except Exception:
+            pass
     deduped_items = []
     seen_ids = set()
     for s in raw:
@@ -2743,7 +2882,7 @@ def _fetch_filter_catalogue(
                 "country": s.get("countryName"),
             }
         )
-    return {
+    response_body = {
         "page": page,
         "per_page": per_page,
         "total": data.get("pager", {}).get("totalCount") or len(deduped_items),
@@ -2757,6 +2896,12 @@ def _fetch_filter_catalogue(
         },
         "items": deduped_items,
     }
+    if deduped_items:
+        with current_engine._catalogue_cache_lock:
+            if len(current_engine._catalogue_cache) >= 200:
+                current_engine._catalogue_cache.clear()
+            current_engine._catalogue_cache[cache_key] = (time.monotonic() + 60.0, dict(response_body))
+    return response_body
 
 
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
@@ -2812,22 +2957,34 @@ def get_home(kind: Optional[str] = Query(None, max_length=16)):
             raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
         normalized_kind = clean_kind
 
-    url = f"{API_BASE}/home?host=moviebox.ph"
     current_engine = _get_engine()
-    try:
-        resp = current_engine._http_get(
-            url,
-            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-            timeout=_upstream_timeout(),
-        )
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {resp.status_code}")
-        return _filter_home_payload(resp.json(), kind=normalized_kind)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("home upstream error: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
+    now_mono = time.monotonic()
+    with current_engine._catalogue_cache_lock:
+        cached_home = current_engine._home_cache
+        if cached_home is not None and cached_home[0] > now_mono:
+            return _filter_home_payload(cached_home[1], kind=normalized_kind)
+
+    last_status: Optional[int] = None
+    for url in current_engine._h5_bff_candidate_urls("/home?host=moviebox.ph"):
+        try:
+            resp = current_engine._http_get(
+                url,
+                headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+                timeout=_upstream_timeout(),
+            )
+            if resp.status_code == 200:
+                raw_json = resp.json()
+                with current_engine._catalogue_cache_lock:
+                    current_engine._home_cache = (time.monotonic() + 90.0, raw_json)
+                return _filter_home_payload(raw_json, kind=normalized_kind)
+            last_status = resp.status_code
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("home upstream error (%s): %s", url.split("/")[2], type(exc).__name__)
+    if last_status is not None:
+        raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {last_status}")
+    raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
 
 if __name__ == "__main__":
     import uvicorn

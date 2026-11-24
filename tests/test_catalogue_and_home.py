@@ -291,3 +291,91 @@ def test_search_suggest_returns_null_for_keyword_items_and_search_deduplicates(m
         assert results[1]["type"] == "Series"
     finally:
         api.MovieBoxEngine.reset_instance()
+
+
+def test_home_and_tv_series_failover_caching_and_compound_genre_fallback(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        home_gets = []
+        filter_posts = []
+
+        class _FailoverSession:
+            def get(self, url, headers=None, timeout=None):
+                home_gets.append(url)
+                if url.startswith("https://h5-api.aoneroom.com"):
+                    return _RecordingResponse(status_code=503, json_data={})
+                return _RecordingResponse(
+                    status_code=200,
+                    json_data={
+                        "data": {
+                            "operatingList": [
+                                {
+                                    "type": "SUBJECTS_MOVIE",
+                                    "title": "Trending Now",
+                                    "subjects": [
+                                        {"subjectId": 10, "title": "Dune", "subjectType": 1},
+                                        {"subjectId": 20, "title": "Severance", "subjectType": 2},
+                                    ],
+                                }
+                            ]
+                        }
+                    },
+                )
+
+            def post(self, url, headers=None, json=None, timeout=None):
+                filter_posts.append((url, dict(json or {})))
+                if url.startswith("https://h5-api.aoneroom.com"):
+                    return _RecordingResponse(status_code=502, json_data={})
+                genre = (json or {}).get("genre")
+                # Primary compound TV genre returns empty, mapped fallback ("Action") returns a series item
+                if genre == "Action & Adventure":
+                    return _RecordingResponse(status_code=200, json_data={"data": {"items": []}})
+                return _RecordingResponse(
+                    status_code=200,
+                    json_data={
+                        "data": {
+                            "items": [
+                                {"subjectId": 99, "title": "One Piece", "subjectType": 2, "genre": "Action"}
+                            ],
+                            "pager": {"page": 1, "perPage": 24, "totalCount": 1},
+                        }
+                    },
+                )
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _FailoverSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        # /home fails over to mirror, caches payload, and serves filtered view without re-hitting upstream
+        h1 = client.get("/home")
+        assert h1.status_code == 200
+        assert len(home_gets) == 2
+        h2 = client.get("/home?kind=tv")
+        assert h2.status_code == 200
+        assert len(home_gets) == 2
+        tv_subjects = h2.json()["data"]["operatingList"][0]["subjects"]
+        assert [s["subjectId"] for s in tv_subjects] == [20]
+
+        # /tv-series with compound genre fails over mirror and falls back to mapped genre when empty
+        tv1 = client.get("/tv-series?genre=Action+%26+Adventure")
+        assert tv1.status_code == 200
+        assert [x["subject_id"] for x in tv1.json()["items"]] == ["99"]
+        assert any(p[1].get("genre") == "Action" for p in filter_posts)
+
+        # Cached catalogue response avoids upstream hits until reset_session() clears caches
+        posts_before_cached = len(filter_posts)
+        tv2 = client.get("/tv-series?genre=Action+%26+Adventure")
+        assert tv2.status_code == 200
+        assert len(filter_posts) == posts_before_cached
+
+        eng.reset_session()
+        h3 = client.get("/home")
+        assert h3.status_code == 200
+        assert len(home_gets) > 2
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
