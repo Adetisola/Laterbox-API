@@ -278,27 +278,34 @@ def enforce_minimum_app_version(request: Request) -> None:
     else:
         outcome = "supported"
 
-    if mode == "monitor":
-        try:
-            from analytics.repository import get_analytics_repository
+    try:
+        analytics_enabled = bool(config_service.get_analytics_control_if_configured().collectionEnabled)
+    except Exception:
+        analytics_enabled = True
 
-            get_analytics_repository().record_version_enforcement_check(outcome)
-        except Exception:
-            pass
+    if mode == "monitor":
+        if analytics_enabled:
+            try:
+                from analytics.repository import get_analytics_repository
+
+                get_analytics_repository().record_version_enforcement_check(outcome)
+            except Exception:
+                pass
         return
 
     # mode == "enforce"
     if outcome == "supported":
         return
 
-    try:
-        from analytics.repository import get_analytics_repository
+    if analytics_enabled:
+        try:
+            from analytics.repository import get_analytics_repository
 
-        repo = get_analytics_repository()
-        repo.record_version_enforcement_check(outcome)
-        repo.record_version_enforcement_check("blocked")
-    except Exception:
-        pass
+            repo = get_analytics_repository()
+            repo.record_version_enforcement_check(outcome)
+            repo.record_version_enforcement_check("blocked")
+        except Exception:
+            pass
 
     try:
         import updates

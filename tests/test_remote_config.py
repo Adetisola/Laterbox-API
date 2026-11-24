@@ -1080,6 +1080,20 @@ def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(mo
         translated = repo._translate_firestore_error("publish_draft", req_lib.exceptions.ReadTimeout("slow"))
         assert translated.status_code == 504
         assert translated.detail["code"] == "firestore_timeout"
+
+        from google.api_core import exceptions as api_core_exceptions
+        quota_err = repo._translate_firestore_error(
+            "publish_draft", api_core_exceptions.TooManyRequests("429 Quota exceeded.")
+        )
+        assert quota_err.status_code == 503
+        assert quota_err.detail["code"] == "firestore_quota_exceeded"
+        assert "daily write quota" in quota_err.detail["message"].lower()
+
+        rate_err = repo._translate_firestore_error(
+            "publish_draft", api_core_exceptions.TooManyRequests("Too much contention on these documents.")
+        )
+        assert rate_err.status_code == 503
+        assert rate_err.detail["code"] == "firestore_rate_limited"
     finally:
         config_service.set_config_repository_for_testing(None)
 

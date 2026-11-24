@@ -477,6 +477,44 @@ class FirestoreConfigRepository:
                 },
             )
 
+        rate_limit_types = []
+        if api_core_exceptions is not None:
+            for attr in ("TooManyRequests", "ResourceExhausted"):
+                cls = getattr(api_core_exceptions, attr, None)
+                if isinstance(cls, type):
+                    rate_limit_types.append(cls)
+
+        if rate_limit_types and isinstance(exc, tuple(rate_limit_types)):
+            self._reset_db_client()
+            raw_msg = str(exc or "").strip()
+            is_quota = "quota" in raw_msg.lower()
+            logger.warning("Firestore operation %s hit 429/quota: %s", operation, raw_msg[:180])
+            if is_quota:
+                return HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "firestore_quota_exceeded",
+                        "message": (
+                            "Firebase Firestore daily write quota is exhausted (Quota exceeded). "
+                            "Wait for the daily quota reset at midnight PT or upgrade the Firebase plan to Blaze; live configuration was not modified."
+                        ),
+                        "operation": operation,
+                        "errorType": type(exc).__name__,
+                    },
+                )
+            return HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_rate_limited",
+                    "message": (
+                        f"Firestore {operation} was rate-limited ({type(exc).__name__}: {raw_msg[:140] or 'TooManyRequests'}). "
+                        "Wait a few seconds and try publishing again; live configuration was not modified."
+                    ),
+                    "operation": operation,
+                    "errorType": type(exc).__name__,
+                },
+            )
+
         self._reset_db_client()
         logger.warning("Firestore operation %s failed: %s", operation, type(exc).__name__)
         return HTTPException(
