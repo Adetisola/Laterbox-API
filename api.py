@@ -1998,25 +1998,69 @@ class MovieBoxEngine:
                 for mk, mv in extracted_native_markers.items():
                     if mv is not None and markers[mk] is None:
                         markers[mk] = mv
-                for st in native_data.get("streams", []):
+                native_streams = native_data.get("streams") or native_data.get("streamList") or []
+                for st in native_streams:
+                    if not isinstance(st, dict):
+                        continue
                     if first_stream_id is None and st.get("id"):
                         first_stream_id = str(st["id"])
-                    raw_url = st.get("url")
+                    raw_url = str(st.get("url") or "").strip()
                     size_bytes = _coerce_int(st.get("size")) or 0
                     dur_sec = st.get("duration")
-                    if self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
+                    cookie_raw = st.get("signCookie")
+                    clean_cookie = str(cookie_raw).strip() if cookie_raw else ""
+                    policy_url = extract_policy_resource(clean_cookie) if clean_cookie else None
+                    final_url = (policy_url or raw_url or "").strip()
+                    if not final_url:
                         continue
-                    cookie = st.get("signCookie")
-                    policy_url = extract_policy_resource(cookie) if cookie else None
-                    final_url = policy_url or raw_url
-                    if final_url in seen_urls or self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                    if policy_url is None and self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
+                        continue
+                    if self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                        continue
+
+                    lower_url = final_url.lower()
+                    raw_format = str(st.get("format") or "").strip().upper()
+                    if ".m3u8" in lower_url or (raw_format == "HLS" and bool(policy_url)):
+                        stream_format = "HLS"
+                    elif ".mpd" in lower_url or bool(policy_url) or raw_format == "DASH":
+                        stream_format = "DASH"
+                    else:
+                        stream_format = raw_format or "MP4"
+                    is_adaptive = stream_format in ("DASH", "HLS")
+
+                    native_headers: Dict[str, str] = {
+                        "User-Agent": MODERN_USER_AGENT,
+                        "Accept": "*/*",
+                    }
+                    if clean_cookie or is_adaptive:
+                        native_headers["Referer"] = f"{NATIVE_API_BASE}/"
+                        native_headers["Origin"] = NATIVE_API_BASE
+                    if clean_cookie:
+                        native_headers["Cookie"] = clean_cookie
+                        sign_key = str(st.get("signHeaderKey") or "").strip()
+                        if sign_key and sign_key.lower() not in {"cookie", "user-agent", "referer", "origin", "accept"}:
+                            native_headers[sign_key] = clean_cookie
+
+                    if final_url in seen_urls:
+                        if clean_cookie:
+                            for existing in streams:
+                                if existing.get("url") == final_url and not existing.get("cookie"):
+                                    existing_headers = dict(existing.get("headers") or {})
+                                    existing_headers.setdefault("Cookie", clean_cookie)
+                                    sign_key = str(st.get("signHeaderKey") or "").strip()
+                                    if sign_key and sign_key.lower() not in {"cookie", "user-agent", "referer", "origin", "accept"}:
+                                        existing_headers.setdefault(sign_key, clean_cookie)
+                                    existing["headers"] = existing_headers
+                                    existing["cookie"] = clean_cookie
+                                    break
                         continue
                     seen_urls.add(final_url)
                     quality_val, res_str = self._extract_stream_quality(st, default_tag="")
                     size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
-                    streams.append({
+                    entry: Dict[str, Any] = {
+                        "id": str(st["id"]) if st.get("id") is not None else None,
                         "source": "Mobile Native CDN",
-                        "format": "DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
+                        "format": stream_format,
                         "quality": f"{quality_val}p" if quality_val else (res_str or "Default"),
                         "quality_value": quality_val,
                         "resolution_tag": res_str,
@@ -2025,18 +2069,18 @@ class MovieBoxEngine:
                         "size_bytes": size_bytes,
                         "codec": st.get("codecName"),
                         "duration_sec": dur_sec,
-                        "headers": {
-                            "User-Agent": MODERN_USER_AGENT,
-                            "Referer": "https://api3.aoneroom.com/",
-                        }
-                    })
+                        "headers": native_headers,
+                    }
+                    if clean_cookie:
+                        entry["cookie"] = clean_cookie
+                    streams.append(entry)
             except HTTPException as exc:
                 if exc.status_code == 429:
                     saw_429 = True
                     ra = self._parse_retry_after_sec(getattr(exc, "headers", None), max_wait=30.0)
                     max_retry_after = max(max_retry_after or 0.0, ra or 15.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("native play-info extraction error (%s): %s", subject_id, type(exc).__name__)
 
         duration_ms = int((time.monotonic() - t_start) * 1000)
         logger.info(

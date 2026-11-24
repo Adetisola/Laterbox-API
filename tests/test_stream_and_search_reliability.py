@@ -417,3 +417,113 @@ def test_search_suggest_propagates_429_and_survives_non_200(monkeypatch):
     finally:
         api.MovieBoxEngine.reset_instance()
 
+
+def test_native_play_info_preserves_sign_cookie_and_recovers_policy_from_stub_raw_url(monkeypatch):
+    import base64
+
+    eng = _fresh_engine()
+    try:
+        prefix = "https://sbcdnw.hakunaymatata.com/dash/native_test_42/"
+        b64_prefix = base64.urlsafe_b64encode(prefix.encode("utf-8")).decode("ascii").rstrip("=")
+        sign_cookie = f"Edge-Cache-Cookie=urlprefix={b64_prefix}:Expires=1799999999:Signature=sig123"
+
+        class _EmptyH5Sess:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(200, {"data": {"streams": []}})
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            if "play-info" in path_or_url:
+                return {
+                    "data": {
+                        "streams": [
+                            {
+                                "id": "nat-dash-1",
+                                "url": "https://macdn.aoneroom.com/other/notice.mp4",
+                                "format": "MP4",
+                                "resolution": 1080,
+                                "size": 0,
+                                "duration": 21,
+                                "signCookie": sign_cookie,
+                                "signHeaderKey": "X-MB-Token",
+                            },
+                            {
+                                "id": "nat-mp4-1",
+                                "url": "https://bcdnxw.hakunaymatata.com/resource/native_720.mp4?sign=ok",
+                                "format": "MP4",
+                                "resolution": 720,
+                                "size": 250_000_000,
+                                "duration": 3600,
+                            },
+                        ]
+                    }
+                }
+            return {"data": {}}
+
+        eng.session = _EmptyH5Sess()
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        streams = eng.get_streams("6101", season=1, episode=2, detail_path="native-test", use_cache=False)
+
+        dash_stream = next(s for s in streams if s["format"] == "DASH")
+        assert dash_stream["url"] == f"{prefix}index.mpd"
+        assert dash_stream["cookie"] == sign_cookie
+        assert dash_stream["headers"]["Cookie"] == sign_cookie
+        assert dash_stream["headers"]["X-MB-Token"] == sign_cookie
+        assert dash_stream["headers"]["User-Agent"] == api.MODERN_USER_AGENT
+        assert dash_stream["headers"]["Referer"] == f"{api.NATIVE_API_BASE}/"
+
+        mp4_stream = next(s for s in streams if s["format"] == "MP4")
+        assert mp4_stream["headers"] == {"User-Agent": api.MODERN_USER_AGENT, "Accept": "*/*"}
+        assert "Referer" not in mp4_stream["headers"]
+        assert "Origin" not in mp4_stream["headers"]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_native_play_info_enriches_seen_url_when_h5_lacked_cookie(monkeypatch):
+    import base64
+
+    eng = _fresh_engine()
+    try:
+        prefix = "https://sbcdnw.hakunaymatata.com/dash/shared_99/"
+        manifest_url = f"{prefix}index.mpd"
+        b64_prefix = base64.urlsafe_b64encode(prefix.encode("utf-8")).decode("ascii").rstrip("=")
+        sign_cookie = f"Edge-Cache-Cookie=urlprefix={b64_prefix}:Expires=1799999999:Signature=sig999"
+
+        class _H5Sess:
+            def get(self, url, headers=None, timeout=None):
+                if "/subject/play" in url:
+                    return _MockResp(
+                        200,
+                        {"data": {"streams": [{"id": "h5-1", "url": manifest_url, "format": "DASH", "resolution": 1080}]}},
+                    )
+                return _MockResp(404)
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            if "play-info" in path_or_url:
+                return {
+                    "data": {
+                        "streams": [
+                            {
+                                "id": "nat-1",
+                                "url": manifest_url,
+                                "format": "DASH",
+                                "resolution": 1080,
+                                "signCookie": sign_cookie,
+                            }
+                        ]
+                    }
+                }
+            return {"data": {}}
+
+        eng.session = _H5Sess()
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        streams = eng.get_streams("6102", season=0, episode=0, detail_path="shared-test", use_cache=False)
+
+        matched = [s for s in streams if s["url"] == manifest_url]
+        assert len(matched) == 1
+        assert matched[0]["cookie"] == sign_cookie
+        assert matched[0]["headers"]["Cookie"] == sign_cookie
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
