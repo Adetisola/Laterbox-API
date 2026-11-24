@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import logging
+import contextvars
 import os
 import re
 import secrets
@@ -10,8 +11,8 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -28,6 +29,22 @@ from config import routes as config_routes
 from config import service as config_service
 
 logger = logging.getLogger("moviebox_api")
+_REQUEST_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("moviebox_request_id", default=None)
+
+
+def _current_request_id() -> str:
+    rid = _REQUEST_ID_CTX.get()
+    if rid:
+        return rid
+    return secrets.token_hex(4)
+
+
+def _sanitized_host(url: str) -> str:
+    try:
+        return urlsplit(url).netloc or "unknown"
+    except Exception:
+        return "unknown"
+
 
 try:
     from curl_cffi import requests as cr
@@ -128,7 +145,13 @@ async def enforce_maintenance_mode(request: Request, call_next) -> Response:
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next) -> Response:
-    response = await call_next(request)
+    req_id = (request.headers.get("X-Request-Id") or "").strip()[:32] or secrets.token_hex(4)
+    ctx_token = _REQUEST_ID_CTX.set(req_id)
+    try:
+        response = await call_next(request)
+    finally:
+        _REQUEST_ID_CTX.reset(ctx_token)
+    response.headers.setdefault("X-Request-Id", req_id)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     if getattr(request.state, "legacy_auth_deprecated", False):
         response.headers.setdefault("Deprecation", "true")
@@ -318,12 +341,67 @@ def _bootstrap_fallback_ttl_sec() -> int:
     return _int_env("MOVIEBOX_BOOTSTRAP_FALLBACK_TTL_SEC", default=900, minimum=30, maximum=7200)
 
 
+def _episode_sizes_concurrency() -> int:
+    return _int_env("MOVIEBOX_EPISODE_SIZES_CONCURRENCY", default=2, minimum=1, maximum=4)
+
+
+class _SingleFlightGroup:
+    """Coalesces concurrent identical in-process lookups into one upstream execution."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._inflight: Dict[Any, Dict[str, Any]] = {}
+
+    def run(self, key: Any, fn: Callable[[], Any]) -> Tuple[Any, bool]:
+        with self._lock:
+            entry = self._inflight.get(key)
+            if entry is None:
+                entry = {
+                    "done": False,
+                    "cond": threading.Condition(self._lock),
+                    "result": None,
+                    "error": None,
+                }
+                self._inflight[key] = entry
+                is_leader = True
+            else:
+                is_leader = False
+                while not entry["done"]:
+                    entry["cond"].wait()
+                if entry["error"] is not None:
+                    raise entry["error"]
+                return entry["result"], True
+
+        if is_leader:
+            try:
+                res = fn()
+                with self._lock:
+                    entry["result"] = res
+                    entry["done"] = True
+                    self._inflight.pop(key, None)
+                    entry["cond"].notify_all()
+                return res, False
+            except BaseException as exc:
+                with self._lock:
+                    entry["error"] = exc
+                    entry["done"] = True
+                    self._inflight.pop(key, None)
+                    entry["cond"].notify_all()
+                raise
+
+
 class MovieBoxEngine:
     _instance: Optional["MovieBoxEngine"] = None
     _instance_lock = threading.Lock()
 
     _STREAM_CACHE_TTL_SEC = 900.0
     _STREAM_CACHE_MAX_ENTRIES = 512
+    _DETAIL_CACHE_TTL_SEC = 180.0
+    _EPISODES_CACHE_TTL_SEC = 180.0
+    _SUGGEST_CACHE_TTL_SEC = 60.0
+    _SUBTITLE_CACHE_TTL_SEC = 300.0
+    _SIZES_CACHE_TTL_SEC = 300.0
+    _NATIVE_REGION_BLOCK_TTL_SEC = 900.0
 
     def __init__(self):
         self.device_id = generate_device_id()
@@ -337,11 +415,28 @@ class MovieBoxEngine:
         self._last_bootstrap_classification: Optional[str] = None
         self._prefer_httpx: bool = os.environ.get("MOVIEBOX_HTTP_BACKEND", "").strip().lower() != "curl_cffi"
         self._stream_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._stream_id_cache: Dict[Tuple[str, int, int], Tuple[float, str]] = {}
         self._marker_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Optional[int]]]] = {}
+        self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._episodes_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._suggest_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._subtitle_cache: Dict[Tuple[str, int, int, str], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._sizes_cache: Dict[Tuple[str, int, Tuple[int, ...]], Tuple[float, Dict[str, Any]]] = {}
         self._home_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._catalogue_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
         self._stream_cache_lock = threading.Lock()
         self._catalogue_cache_lock = threading.Lock()
+        self._meta_cache_lock = threading.Lock()
+        self._cooldown_lock = threading.Lock()
+        self._host_rate_limited_until: Dict[str, float] = {}
+        self._native_region_blocked_until: float = 0.0
+        self._stream_sf = _SingleFlightGroup()
+        self._detail_sf = _SingleFlightGroup()
+        self._episodes_sf = _SingleFlightGroup()
+        self._suggest_sf = _SingleFlightGroup()
+        self._sizes_sf = _SingleFlightGroup()
+        self._home_sf = _SingleFlightGroup()
+        self._catalogue_sf = _SingleFlightGroup()
         self._thread_local = threading.local()
         self.http_backend = "httpx" if (self._prefer_httpx or cr is None) else "curl_cffi"
 
@@ -420,6 +515,12 @@ class MovieBoxEngine:
         with self._catalogue_cache_lock:
             self._home_cache = None
             self._catalogue_cache.clear()
+        with self._meta_cache_lock:
+            self._detail_cache.clear()
+            self._episodes_cache.clear()
+            self._suggest_cache.clear()
+            self._subtitle_cache.clear()
+            self._sizes_cache.clear()
         client = getattr(self._thread_local, "session", None)
         self._thread_local.session = None
         if client is not None and hasattr(client, "close"):
@@ -427,6 +528,109 @@ class MovieBoxEngine:
                 client.close()
             except Exception:
                 pass
+
+    def _host_cooldown_remaining(self, host_or_url: str) -> float:
+        host = _sanitized_host(host_or_url) if "://" in host_or_url else host_or_url.lower()
+        now = time.monotonic()
+        with self._cooldown_lock:
+            until = self._host_rate_limited_until.get(host, 0.0)
+            if until <= now:
+                self._host_rate_limited_until.pop(host, None)
+                return 0.0
+            return until - now
+
+    def _record_host_rate_limit(self, host_or_url: str, retry_after_sec: Optional[float] = None) -> float:
+        host = _sanitized_host(host_or_url) if "://" in host_or_url else host_or_url.lower()
+        cooldown = max(5.0, min(60.0, float(retry_after_sec) if retry_after_sec else 15.0))
+        until = time.monotonic() + cooldown
+        with self._cooldown_lock:
+            existing = self._host_rate_limited_until.get(host, 0.0)
+            if until > existing:
+                self._host_rate_limited_until[host] = until
+        return cooldown
+
+    def _is_native_region_blocked(self) -> bool:
+        with self._cooldown_lock:
+            return self._native_region_blocked_until > time.monotonic()
+
+    def _mark_native_region_blocked(self) -> None:
+        until = time.monotonic() + self._NATIVE_REGION_BLOCK_TTL_SEC
+        with self._cooldown_lock:
+            self._native_region_blocked_until = max(self._native_region_blocked_until, until)
+
+    @staticmethod
+    def _clear_token_cookie_on_session(sess: Any) -> None:
+        cookies = getattr(sess, "cookies", None)
+        if cookies is None:
+            return
+        try:
+            if hasattr(cookies, "delete"):
+                cookies.delete("token")
+            elif hasattr(cookies, "jar"):
+                for c in list(cookies.jar):
+                    if getattr(c, "name", "") == "token":
+                        cookies.jar.clear(domain=c.domain, path=c.path, name=c.name)
+        except Exception:
+            pass
+
+    @classmethod
+    def _extract_token_from_response_cookie(cls, resp: Any) -> Optional[str]:
+        raw_set_cookie = cls._header_ci(getattr(resp, "headers", None), "set-cookie")
+        if raw_set_cookie:
+            m = re.search(r"(?:^|[,\s])token=([^;\s,]+)", raw_set_cookie)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        resp_cookies = getattr(resp, "cookies", None)
+        if resp_cookies is not None and hasattr(resp_cookies, "get"):
+            try:
+                tok = resp_cookies.get("token")
+                if isinstance(tok, str) and tok.strip():
+                    return tok.strip()
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _extract_stream_expiry_ttl(streams: List[Dict[str, Any]], default_ttl: float) -> float:
+        now_wall = time.time()
+        earliest_exp: Optional[float] = None
+
+        def _consider(ts_val: Optional[int]) -> None:
+            nonlocal earliest_exp
+            if ts_val is None:
+                return
+            # Only treat epoch timestamps strictly in the future as expiry deadlines.
+            if ts_val > now_wall + 15:
+                exp_f = float(ts_val)
+                if earliest_exp is None or exp_f < earliest_exp:
+                    earliest_exp = exp_f
+
+        for st in streams:
+            url = str(st.get("url") or "")
+            if url:
+                try:
+                    qs = parse_qs(urlsplit(url).query)
+                    for key in ("exp", "expires", "Expires", "t"):
+                        vals = qs.get(key)
+                        if vals:
+                            _consider(_coerce_int(vals[0]))
+                except Exception:
+                    pass
+            cookie = str(st.get("cookie") or "")
+            if not cookie and isinstance(st.get("headers"), dict):
+                cookie = str(st["headers"].get("Cookie") or "")
+            if cookie:
+                m_exp = re.search(r"(?:^|[:;\s])exp=(\d{10,13})", cookie)
+                if m_exp:
+                    val = _coerce_int(m_exp.group(1))
+                    if val and val > 10_000_000_000:
+                        val //= 1000
+                    _consider(val)
+
+        if earliest_exp is None:
+            return default_ttl
+        ttl = earliest_exp - now_wall - 30.0
+        return max(30.0, min(default_ttl, ttl))
 
     @staticmethod
     def _h5_bff_candidate_urls(path_and_query: str, max_domains: int = 3) -> List[str]:
@@ -456,18 +660,27 @@ class MovieBoxEngine:
     @staticmethod
     def _build_stream_headers(domain: str, stream_url: str, sign_header_key: Any = None, sign_cookie: Any = None) -> Dict[str, str]:
         lower_url = (stream_url or "").lower()
+        header_key = str(sign_header_key or "").strip()
+        cookie_val = str(sign_cookie or "").strip()
+
+        # Direct query-signed MP4s (?sign=...&t=...) without signCookie play cleanly with browser UA and Accept: */*,
+        # without injecting synthetic Origin/Referer headers that are unnecessary and often rejected/throttled by edges.
+        if not cookie_val and ("?sign=" in lower_url or "&sign=" in lower_url or "hakunaymatata.com" in lower_url):
+            return {
+                "User-Agent": WEB_USER_AGENT,
+                "Accept": "*/*",
+            }
+
         # hakunaymatata.com edge ACL returns 426 Forbidden when Referer is a mirror domain like 123moviesfree.club
-        if "hakunaymatata.com" in lower_url and domain != "https://h5-api.aoneroom.com":
+        if "hakunaymatata.com" in lower_url:
             ref_origin = "https://moviebox.ph"
         else:
             ref_origin = domain.rstrip("/")
         headers: Dict[str, str] = {
-            "User-Agent": "Mozilla/5.0",
+            "User-Agent": WEB_USER_AGENT,
             "Referer": f"{ref_origin}/",
             "Origin": ref_origin,
         }
-        header_key = str(sign_header_key or "").strip()
-        cookie_val = str(sign_cookie or "").strip()
         if cookie_val:
             if header_key and re.match(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$", header_key):
                 headers[header_key] = cookie_val
@@ -562,6 +775,11 @@ class MovieBoxEngine:
             classification = f"http_{status}"
         else:
             token, token_err = cls._extract_x_user_token(headers)
+            if token_err == "missing_x_user":
+                cookie_token = cls._extract_token_from_response_cookie(resp)
+                if cookie_token:
+                    token = cookie_token
+                    token_err = None
             if token_err is not None:
                 if "text/html" in content_type.lower() or redirected:
                     classification = "challenge_or_unexpected_html"
@@ -603,6 +821,8 @@ class MovieBoxEngine:
         for attempt in range(1, 3):
             t0 = time.monotonic()
             try:
+                if strategy == "h5_fallback":
+                    self._clear_token_cookie_on_session(self.session)
                 resp = self._http_get(url, headers=headers, timeout=timeout)
             except Exception as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -783,16 +1003,33 @@ class MovieBoxEngine:
 
             if resp.status_code == 429:
                 retry_after = self._parse_retry_after_sec(getattr(resp, "headers", None))
-                resp_headers = {"Retry-After": str(int(round(retry_after)))} if retry_after else None
-                logger.warning("api_request non-200 (%s %s): status=429", method_upper, path_or_url)
+                cooldown = self._record_host_rate_limit(full_url, retry_after)
+                retry_sec = int(max(1, round(retry_after or cooldown)))
+                logger.warning(
+                    "api_request req_id=%s op=%s host=%s status=429 retry_after=%s",
+                    _current_request_id(),
+                    method_upper,
+                    _sanitized_host(full_url),
+                    retry_sec,
+                )
                 raise HTTPException(
-                    status_code=503,
+                    status_code=429,
                     detail="Upstream service is rate-limiting requests. Please try again shortly.",
-                    headers=resp_headers,
+                    headers={"Retry-After": str(retry_sec)},
                 )
 
             if resp.status_code != 200:
-                logger.warning("api_request non-200 (%s %s): status=%d", method_upper, path_or_url, resp.status_code)
+                if resp.status_code == 403 and NATIVE_API_BASE in full_url:
+                    body_lower = (getattr(resp, "text", "") or "").lower()
+                    if "region" in body_lower or "forbidden" in body_lower or not body_lower:
+                        self._mark_native_region_blocked()
+                logger.warning(
+                    "api_request req_id=%s non-200 (%s host=%s): status=%d",
+                    _current_request_id(),
+                    method_upper,
+                    _sanitized_host(full_url),
+                    resp.status_code,
+                )
                 raise HTTPException(status_code=502, detail=f"Upstream API returned HTTP {resp.status_code}")
 
             try:
@@ -856,11 +1093,12 @@ class MovieBoxEngine:
             resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 429:
             retry_after = self._parse_retry_after_sec(getattr(resp, "headers", None))
-            resp_headers = {"Retry-After": str(int(round(retry_after)))} if retry_after else None
+            cooldown = self._record_host_rate_limit(url, retry_after)
+            retry_sec = int(max(1, round(retry_after or cooldown)))
             raise HTTPException(
-                status_code=503,
+                status_code=429,
                 detail="Upstream service is rate-limiting requests. Please try again shortly.",
-                headers=resp_headers,
+                headers={"Retry-After": str(retry_sec)},
             )
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream H5 search returned HTTP {resp.status_code}")
@@ -1014,17 +1252,35 @@ class MovieBoxEngine:
         return []
 
     def get_details(self, subject_id: str) -> Dict[str, Any]:
+        sid = str(subject_id)
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._detail_cache.get(sid)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
+
+        res, _ = self._detail_sf.run(sid, lambda: self._get_details_uncached(sid))
+        return dict(res)
+
+    def _get_details_uncached(self, subject_id: str) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._detail_cache.get(subject_id)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
+
         native_data: Dict[str, Any] = {}
         native_error: Optional[HTTPException] = None
-        try:
-            url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
-            raw_native = self.api_request("GET", url).get("data", {})
-            if isinstance(raw_native, dict):
-                native_data = raw_native
-        except HTTPException as exc:
-            native_error = exc
-        except Exception as exc:
-            native_error = HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
+        if not self._is_native_region_blocked():
+            try:
+                url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
+                raw_native = self.api_request("GET", url).get("data", {})
+                if isinstance(raw_native, dict):
+                    native_data = raw_native
+            except HTTPException as exc:
+                native_error = exc
+            except Exception as exc:
+                native_error = HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
 
         h5_data = self._fetch_h5_detail(subject_id)
         h5_subject = h5_data.get("subject") if isinstance(h5_data.get("subject"), dict) else {}
@@ -1032,6 +1288,8 @@ class MovieBoxEngine:
         if not native_data and not h5_subject:
             if native_error is not None:
                 raise native_error
+            if self._is_native_region_blocked():
+                raise HTTPException(status_code=502, detail="Failed to fetch subject details (native region blocked)")
             raise HTTPException(status_code=502, detail="Failed to fetch subject details")
 
         data = {**h5_subject, **native_data}
@@ -1143,7 +1401,7 @@ class MovieBoxEngine:
         duration_sec = _coerce_int(h5_subject.get("duration")) or _coerce_int(native_data.get("duration"))
         subject_type = _coerce_int(data.get("subjectType")) or 1
         detail_markers = self._extract_playback_markers(data)
-        return {
+        result = {
             "subject_id": resolved_subject_id,
             "title": data.get("title"),
             "subject_type": subject_type,
@@ -1182,20 +1440,49 @@ class MovieBoxEngine:
             "seasons": seasons,
             "related": related,
         }
+        cache_now = time.monotonic()
+        with self._meta_cache_lock:
+            if len(self._detail_cache) >= 256:
+                expired = [k for k, v in self._detail_cache.items() if v[0] <= cache_now]
+                for k in expired:
+                    self._detail_cache.pop(k, None)
+                if len(self._detail_cache) >= 256:
+                    oldest = min(self._detail_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._detail_cache.pop(oldest, None)
+            self._detail_cache[str(subject_id)] = (cache_now + self._DETAIL_CACHE_TTL_SEC, dict(result))
+        return result
 
     def get_episodes(self, subject_id: str) -> List[Dict[str, Any]]:
+        sid = str(subject_id)
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._episodes_cache.get(sid)
+            if cached is not None and cached[0] > now:
+                return [dict(item) for item in cached[1]]
+
+        res, _ = self._episodes_sf.run(sid, lambda: self._get_episodes_uncached(sid))
+        return [dict(item) for item in res]
+
+    def _get_episodes_uncached(self, subject_id: str) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._episodes_cache.get(subject_id)
+            if cached is not None and cached[0] > now:
+                return [dict(item) for item in cached[1]]
+
         native_seasons: List[Dict[str, Any]] = []
         native_error: Optional[HTTPException] = None
-        try:
-            url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
-            res = self.api_request("GET", url)
-            raw_seasons = res.get("data", {}).get("seasons", [])
-            if isinstance(raw_seasons, list):
-                native_seasons = [s for s in raw_seasons if isinstance(s, dict)]
-        except HTTPException as exc:
-            native_error = exc
-        except Exception as exc:
-            native_error = HTTPException(status_code=502, detail=f"Native episodes failed ({type(exc).__name__})")
+        if not self._is_native_region_blocked():
+            try:
+                url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
+                res = self.api_request("GET", url)
+                raw_seasons = res.get("data", {}).get("seasons", [])
+                if isinstance(raw_seasons, list):
+                    native_seasons = [s for s in raw_seasons if isinstance(s, dict)]
+            except HTTPException as exc:
+                native_error = exc
+            except Exception as exc:
+                native_error = HTTPException(status_code=502, detail=f"Native episodes failed ({type(exc).__name__})")
 
         needs_h5 = not native_seasons or any("allEp" not in s for s in native_seasons)
         h5_seasons: List[Dict[str, Any]] = []
@@ -1235,6 +1522,16 @@ class MovieBoxEngine:
                 "all_ep": all_ep,
                 "resolutions": resolutions,
             })
+        cache_now = time.monotonic()
+        with self._meta_cache_lock:
+            if len(self._episodes_cache) >= 256:
+                expired = [k for k, v in self._episodes_cache.items() if v[0] <= cache_now]
+                for k in expired:
+                    self._episodes_cache.pop(k, None)
+                if len(self._episodes_cache) >= 256:
+                    oldest = min(self._episodes_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._episodes_cache.pop(oldest, None)
+            self._episodes_cache[str(subject_id)] = (cache_now + self._EPISODES_CACHE_TTL_SEC, [dict(item) for item in season_list])
         return season_list
 
     def get_staff_titles(self, staff_id: str, page: int = 1, per_page: int = 24) -> Dict[str, Any]:
@@ -1399,17 +1696,67 @@ class MovieBoxEngine:
             with self._stream_cache_lock:
                 cached = self._stream_cache.get(cache_key)
                 if cached is not None and cached[0] > now:
+                    logger.info(
+                        "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
+                        _current_request_id(),
+                        subject_id,
+                        season,
+                        episode,
+                        len(cached[1]),
+                    )
+                    return [dict(item) for item in cached[1]]
+            res, _ = self._stream_sf.run(
+                cache_key,
+                lambda: self._get_streams_uncached(
+                    subject_id=str(subject_id),
+                    season=int(season),
+                    episode=int(episode),
+                    detail_path=detail_path,
+                    use_cache=True,
+                ),
+            )
+            return [dict(item) for item in res]
+
+        return self._get_streams_uncached(
+            subject_id=str(subject_id),
+            season=int(season),
+            episode=int(episode),
+            detail_path=detail_path,
+            use_cache=False,
+        )
+
+    def _get_streams_uncached(
+        self,
+        subject_id: str,
+        season: int = 0,
+        episode: int = 0,
+        detail_path: Optional[str] = None,
+        use_cache: bool = True,
+    ) -> List[Dict[str, Any]]:
+        t_start = time.monotonic()
+        cache_key = (str(subject_id), int(season), int(episode))
+        now = time.monotonic()
+        if use_cache:
+            with self._stream_cache_lock:
+                cached = self._stream_cache.get(cache_key)
+                if cached is not None and cached[0] > now:
                     return [dict(item) for item in cached[1]]
 
         if not detail_path:
             try:
                 details = self.get_details(subject_id)
                 detail_path = details.get("detail_path", "")
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    raise
+                detail_path = ""
             except Exception:
                 detail_path = ""
+
         token = self.bootstrap_token()
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
+        first_stream_id: Optional[str] = None
         markers: Dict[str, Optional[int]] = {
             "intro_start_ms": None,
             "intro_end_ms": None,
@@ -1419,11 +1766,17 @@ class MovieBoxEngine:
         domain_timeout = _web_domain_timeout()
         deadline = time.monotonic() + _web_stream_budget()
         refreshed_web_token = False
+        saw_429 = False
+        max_retry_after: Optional[float] = None
+        working_domain: Optional[str] = None
 
         for domain in WEB_DOMAINS:
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
                 break
+            if self._host_cooldown_remaining(domain) > 0:
+                saw_429 = True
+                continue
             play_url = (
                 f"{domain}/wefeed-h5api-bff/subject/play?"
                 f"subjectId={subject_id}&se={season}&ep={episode}&detailPath={detail_path}&"
@@ -1451,6 +1804,13 @@ class MovieBoxEngine:
                     if remaining <= 0.5:
                         break
                     resp = self._http_get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                if resp.status_code == 429:
+                    saw_429 = True
+                    ra = self._parse_retry_after_sec(getattr(resp, "headers", None), max_wait=30.0)
+                    cd = self._record_host_rate_limit(domain, ra)
+                    hint = ra or cd
+                    max_retry_after = max(max_retry_after or 0.0, hint)
+                    continue
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
@@ -1463,7 +1823,10 @@ class MovieBoxEngine:
                 hls_items = data.get("hls", [])
 
                 if raw_streams or dash_items or hls_items:
+                    working_domain = domain
                     for st in raw_streams:
+                        if first_stream_id is None and st.get("id"):
+                            first_stream_id = str(st["id"])
                         url = st.get("url")
                         size_bytes = _coerce_int(st.get("size")) or 0
                         dur_sec = st.get("duration")
@@ -1548,58 +1911,146 @@ class MovieBoxEngine:
             except Exception:
                 continue
 
-        try:
-            native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
-            native_data = self.api_request("GET", native_url).get("data", {})
-            extracted_native_markers = self._extract_playback_markers(native_data)
-            for mk, mv in extracted_native_markers.items():
-                if mv is not None and markers[mk] is None:
-                    markers[mk] = mv
-            for st in native_data.get("streams", []):
-                raw_url = st.get("url")
-                size_bytes = _coerce_int(st.get("size")) or 0
-                dur_sec = st.get("duration")
-                if self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
-                    continue
-                cookie = st.get("signCookie")
-                policy_url = extract_policy_resource(cookie) if cookie else None
-                final_url = policy_url or raw_url
-                if final_url in seen_urls or self._is_known_stub_stream(final_url, size_bytes, dur_sec):
-                    continue
-                seen_urls.add(final_url)
-                quality_val, res_str = self._extract_stream_quality(st, default_tag="")
-                size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
-                streams.append({
-                    "source": "Mobile Native CDN",
-                    "format": "DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
-                    "quality": f"{quality_val}p" if quality_val else (res_str or "Default"),
-                    "quality_value": quality_val,
-                    "resolution_tag": res_str,
-                    "url": final_url,
-                    "size_mb": round(size_mb, 1),
-                    "size_bytes": size_bytes,
-                    "codec": st.get("codecName"),
-                    "duration_sec": dur_sec,
-                    "headers": {
-                        "User-Agent": MODERN_USER_AGENT,
-                        "Referer": "https://api3.aoneroom.com/",
-                    }
-                })
-        except Exception:
-            pass
+        # Probe H5 progressive download endpoint only when progressive MP4s are missing and upstream isn't 429-throttled.
+        has_progressive_mp4 = any(
+            str(s.get("format") or "MP4").upper() not in ("DASH", "HLS") for s in streams
+        )
+        remaining_dl = deadline - time.monotonic()
+        if not has_progressive_mp4 and not saw_429 and remaining_dl > 1.5:
+            dl_domain = working_domain or WEB_DOMAINS[0]
+            if self._host_cooldown_remaining(dl_domain) <= 0:
+                dl_url = f"{dl_domain}/wefeed-h5api-bff/subject/download?subjectId={subject_id}&se={season}&ep={episode}&detailPath={detail_path}"
+                dl_headers = {
+                    "User-Agent": WEB_USER_AGENT,
+                    "Referer": f"{dl_domain}/movies/{detail_path}?id={subject_id}&type=/movie/detail&lang=en",
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                }
+                try:
+                    dl_resp = self._http_get(dl_url, headers=dl_headers, timeout=min(domain_timeout, remaining_dl))
+                    if dl_resp.status_code == 200:
+                        dl_data = dl_resp.json().get("data", {})
+                        dl_items = dl_data.get("downloads", []) if isinstance(dl_data, dict) else []
+                        for st in dl_items:
+                            if not isinstance(st, dict):
+                                continue
+                            url = st.get("url")
+                            size_bytes = _coerce_int(st.get("size")) or 0
+                            if not url or url in seen_urls or self._is_known_stub_stream(url, size_bytes, None):
+                                continue
+                            seen_urls.add(url)
+                            quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
+                            size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
+                            streams.append({
+                                "source": f"Web Download CDN ({dl_domain})",
+                                "format": "MP4",
+                                "quality": f"{quality_val}p" if quality_val else res_str,
+                                "quality_value": quality_val,
+                                "resolution_tag": res_str,
+                                "url": url,
+                                "size_mb": round(size_mb, 1),
+                                "size_bytes": size_bytes,
+                                "codec": st.get("codecName"),
+                                "duration_sec": None,
+                                "headers": self._build_stream_headers(
+                                    dl_domain,
+                                    url,
+                                    st.get("signHeaderKey"),
+                                    st.get("signCookie"),
+                                ),
+                            })
+                    elif dl_resp.status_code == 429:
+                        ra = self._parse_retry_after_sec(getattr(dl_resp, "headers", None), max_wait=30.0)
+                        cd = self._record_host_rate_limit(dl_domain, ra)
+                        saw_429 = True
+                        max_retry_after = max(max_retry_after or 0.0, ra or cd)
+                except Exception:
+                    pass
+
+        if not self._is_native_region_blocked():
+            try:
+                native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
+                native_data = self.api_request("GET", native_url).get("data", {})
+                extracted_native_markers = self._extract_playback_markers(native_data)
+                for mk, mv in extracted_native_markers.items():
+                    if mv is not None and markers[mk] is None:
+                        markers[mk] = mv
+                for st in native_data.get("streams", []):
+                    if first_stream_id is None and st.get("id"):
+                        first_stream_id = str(st["id"])
+                    raw_url = st.get("url")
+                    size_bytes = _coerce_int(st.get("size")) or 0
+                    dur_sec = st.get("duration")
+                    if self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
+                        continue
+                    cookie = st.get("signCookie")
+                    policy_url = extract_policy_resource(cookie) if cookie else None
+                    final_url = policy_url or raw_url
+                    if final_url in seen_urls or self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                        continue
+                    seen_urls.add(final_url)
+                    quality_val, res_str = self._extract_stream_quality(st, default_tag="")
+                    size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
+                    streams.append({
+                        "source": "Mobile Native CDN",
+                        "format": "DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
+                        "quality": f"{quality_val}p" if quality_val else (res_str or "Default"),
+                        "quality_value": quality_val,
+                        "resolution_tag": res_str,
+                        "url": final_url,
+                        "size_mb": round(size_mb, 1),
+                        "size_bytes": size_bytes,
+                        "codec": st.get("codecName"),
+                        "duration_sec": dur_sec,
+                        "headers": {
+                            "User-Agent": MODERN_USER_AGENT,
+                            "Referer": "https://api3.aoneroom.com/",
+                        }
+                    })
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    saw_429 = True
+                    ra = self._parse_retry_after_sec(getattr(exc, "headers", None), max_wait=30.0)
+                    max_retry_after = max(max_retry_after or 0.0, ra or 15.0)
+            except Exception:
+                pass
+
+        duration_ms = int((time.monotonic() - t_start) * 1000)
+        logger.info(
+            "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=False count=%d saw_429=%s duration_ms=%d",
+            _current_request_id(),
+            subject_id,
+            season,
+            episode,
+            len(streams),
+            saw_429,
+            duration_ms,
+        )
+
+        if not streams and saw_429:
+            retry_sec = int(max(1, round(max_retry_after or 15.0)))
+            raise HTTPException(
+                status_code=429,
+                detail="Upstream service is rate-limiting stream requests. Please try again shortly.",
+                headers={"Retry-After": str(retry_sec)},
+            )
 
         streams.sort(key=lambda s: s["quality_value"], reverse=True)
+        cache_now = time.monotonic()
+        cache_ttl = self._extract_stream_expiry_ttl(streams, self._STREAM_CACHE_TTL_SEC)
         with self._stream_cache_lock:
-            self._marker_cache[cache_key] = (now + self._STREAM_CACHE_TTL_SEC, dict(markers))
+            self._marker_cache[cache_key] = (cache_now + cache_ttl, dict(markers))
+            if first_stream_id:
+                self._stream_id_cache[cache_key] = (cache_now + cache_ttl, first_stream_id)
             if streams:
                 if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
-                    expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= now]
+                    expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= cache_now]
                     for k in expired_keys:
                         self._stream_cache.pop(k, None)
                     if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
                         oldest_key = min(self._stream_cache.items(), key=lambda kv: kv[1][0])[0]
                         self._stream_cache.pop(oldest_key, None)
-                self._stream_cache[cache_key] = (now + self._STREAM_CACHE_TTL_SEC, [dict(item) for item in streams])
+                self._stream_cache[cache_key] = (cache_now + cache_ttl, [dict(item) for item in streams])
         return streams
 
     def get_season_episode_sizes(
@@ -1630,6 +2081,38 @@ class MovieBoxEngine:
                 pass
         target_episodes = sorted(target_episodes)[:30]
 
+        cache_key = (str(subject_id), int(season), tuple(target_episodes))
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._sizes_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
+
+        res, _ = self._sizes_sf.run(
+            cache_key,
+            lambda: self._get_season_episode_sizes_uncached(
+                subject_id=str(subject_id),
+                season=int(season),
+                target_episodes=target_episodes,
+                detail_path=detail_path,
+            ),
+        )
+        return dict(res)
+
+    def _get_season_episode_sizes_uncached(
+        self,
+        subject_id: str,
+        season: int,
+        target_episodes: List[int],
+        detail_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cache_key = (str(subject_id), int(season), tuple(target_episodes))
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._sizes_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
+
         resolved_dp = detail_path
         if resolved_dp is None:
             try:
@@ -1637,17 +2120,32 @@ class MovieBoxEngine:
             except Exception:
                 resolved_dp = ""
 
+        rate_limit_abort = threading.Event()
+        rate_limit_exc: Optional[HTTPException] = None
+        rate_limit_lock = threading.Lock()
+
         def _fetch_episode_meta(ep_num: int) -> Dict[str, Any]:
-            try:
-                ep_streams = self.get_streams(
-                    subject_id=subject_id,
-                    season=season,
-                    episode=ep_num,
-                    detail_path=resolved_dp,
-                    use_cache=True,
-                )
-            except Exception:
+            nonlocal rate_limit_exc
+            if rate_limit_abort.is_set():
                 ep_streams = []
+            else:
+                try:
+                    ep_streams = self.get_streams(
+                        subject_id=subject_id,
+                        season=season,
+                        episode=ep_num,
+                        detail_path=resolved_dp,
+                        use_cache=True,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code == 429:
+                        rate_limit_abort.set()
+                        with rate_limit_lock:
+                            if rate_limit_exc is None:
+                                rate_limit_exc = exc
+                    ep_streams = []
+                except Exception:
+                    ep_streams = []
 
             by_quality: Dict[int, Dict[str, Any]] = {}
             for st in ep_streams:
@@ -1685,9 +2183,12 @@ class MovieBoxEngine:
 
         episode_entries: List[Dict[str, Any]] = []
         if target_episodes:
-            max_workers = min(4, len(target_episodes))
+            max_workers = min(_episode_sizes_concurrency(), len(target_episodes))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
+
+        if rate_limit_exc is not None and not any(e.get("qualities") for e in episode_entries):
+            raise rate_limit_exc
 
         all_qualities = sorted(
             {
@@ -1698,18 +2199,42 @@ class MovieBoxEngine:
             },
             reverse=True,
         )
-        return {
+        result = {
             "subject_id": str(subject_id),
             "season": season,
             "available_qualities": all_qualities,
             "episodes": episode_entries,
         }
+        cache_now = time.monotonic()
+        with self._meta_cache_lock:
+            if len(self._sizes_cache) >= 256:
+                expired = [k for k, v in self._sizes_cache.items() if v[0] <= cache_now]
+                for k in expired:
+                    self._sizes_cache.pop(k, None)
+                if len(self._sizes_cache) >= 256:
+                    oldest = min(self._sizes_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._sizes_cache.pop(oldest, None)
+            self._sizes_cache[cache_key] = (cache_now + self._SIZES_CACHE_TTL_SEC, dict(result))
+        return result
 
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
+        cache_key = (str(subject_id), int(season), int(episode), str(stream_id or ""))
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._subtitle_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return [dict(item) for item in cached[1]]
+
         subs: List[Dict[str, Any]] = []
         seen_urls = set()
 
         if not stream_id:
+            with self._stream_cache_lock:
+                cached_sid = self._stream_id_cache.get((str(subject_id), int(season), int(episode)))
+                if cached_sid is not None and cached_sid[0] > now:
+                    stream_id = cached_sid[1]
+
+        if not stream_id and not self._is_native_region_blocked():
             try:
                 native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
                 raw_streams = self.api_request("GET", native_url).get("data", {}).get("streams", [])
@@ -1730,28 +2255,39 @@ class MovieBoxEngine:
                     "size": item.get("size")
                 })
 
-        if stream_id:
+        if not self._is_native_region_blocked():
+            if stream_id:
+                try:
+                    url = f"/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId={subject_id}&streamId={stream_id}"
+                    data = self.api_request("GET", url).get("data", {})
+                    captions = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                    for s in captions:
+                        if isinstance(s, dict):
+                            _add_sub(s)
+                except Exception:
+                    pass
+
             try:
-                url = f"/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId={subject_id}&streamId={stream_id}"
+                res_id = stream_id or "0"
+                url = f"/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={subject_id}&resourceId={res_id}&episode={episode}"
                 data = self.api_request("GET", url).get("data", {})
-                captions = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
-                for s in captions:
+                ext = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                for s in ext:
                     if isinstance(s, dict):
                         _add_sub(s)
             except Exception:
                 pass
 
-        try:
-            res_id = stream_id or "0"
-            url = f"/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={subject_id}&resourceId={res_id}&episode={episode}"
-            data = self.api_request("GET", url).get("data", {})
-            ext = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
-            for s in ext:
-                if isinstance(s, dict):
-                    _add_sub(s)
-        except Exception:
-            pass
-
+        cache_now = time.monotonic()
+        with self._meta_cache_lock:
+            if len(self._subtitle_cache) >= 256:
+                expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
+                for k in expired:
+                    self._subtitle_cache.pop(k, None)
+                if len(self._subtitle_cache) >= 256:
+                    oldest = min(self._subtitle_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._subtitle_cache.pop(oldest, None)
+            self._subtitle_cache[cache_key] = (cache_now + self._SUBTITLE_CACHE_TTL_SEC, [dict(item) for item in subs])
         return subs
 
 _DEFAULT_ENGINE = MovieBoxEngine.get_instance()
@@ -2330,37 +2866,87 @@ def search(
 
 @app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
 def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
-    url = f"{API_BASE}/subject/search-suggest"
-    headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
     current_engine = _get_engine()
-    try:
-        resp = current_engine._http_post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
-        raw = resp.json().get("data", {}).get("items", [])
-    except Exception as exc:
-        logger.warning("search_suggest upstream failed: %s", type(exc).__name__)
-        raw = []
-    suggestions = []
-    seen_entries = set()
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        sub = item.get("subject") if isinstance(item.get("subject"), dict) else {}
-        title = str(sub.get("title") or item.get("word") or item.get("title") or "").strip()
-        if not title:
-            continue
-        raw_sid = sub.get("subjectId") if sub.get("subjectId") is not None else item.get("subjectId")
-        sid_str = str(raw_sid).strip() if raw_sid is not None else ""
-        subject_id = sid_str if sid_str and sid_str != "0" and sid_str.lower() != "none" else None
-        dedupe_key = (subject_id or "", title.lower())
-        if dedupe_key in seen_entries:
-            continue
-        seen_entries.add(dedupe_key)
-        suggestions.append({
-            "title": title,
-            "slug": sub.get("detailPath") or item.get("detailPath"),
-            "subject_id": subject_id,
-        })
-    return {"suggestions": suggestions}
+    norm_q = re.sub(r"\s+", " ", q).strip().lower()
+    now_mono = time.monotonic()
+    with current_engine._meta_cache_lock:
+        cached = current_engine._suggest_cache.get(norm_q)
+        if cached is not None and cached[0] > now_mono:
+            return {"suggestions": [dict(item) for item in cached[1]]}
+
+    def _fetch_suggestions() -> List[Dict[str, Any]]:
+        inner_now = time.monotonic()
+        with current_engine._meta_cache_lock:
+            inner_cached = current_engine._suggest_cache.get(norm_q)
+            if inner_cached is not None and inner_cached[0] > inner_now:
+                return [dict(item) for item in inner_cached[1]]
+
+        url = f"{API_BASE}/subject/search-suggest"
+        headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+        if current_engine._host_cooldown_remaining(url) > 0:
+            retry_sec = int(max(1, round(current_engine._host_cooldown_remaining(url))))
+            raise HTTPException(
+                status_code=429,
+                detail="Upstream service is rate-limiting suggestion requests. Please try again shortly.",
+                headers={"Retry-After": str(retry_sec)},
+            )
+        try:
+            resp = current_engine._http_post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
+            status = getattr(resp, "status_code", 200)
+            if status == 429:
+                ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None))
+                cd = current_engine._record_host_rate_limit(url, ra)
+                retry_sec = int(max(1, round(ra or cd)))
+                raise HTTPException(
+                    status_code=429,
+                    detail="Upstream service is rate-limiting suggestion requests. Please try again shortly.",
+                    headers={"Retry-After": str(retry_sec)},
+                )
+            raw = resp.json().get("data", {}).get("items", [])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("search_suggest req_id=%s upstream failed: %s", _current_request_id(), type(exc).__name__)
+            raw = []
+
+        suggestions = []
+        seen_entries = set()
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                sub = item.get("subject") if isinstance(item.get("subject"), dict) else {}
+                title = str(sub.get("title") or item.get("word") or item.get("title") or "").strip()
+                if not title:
+                    continue
+                raw_sid = sub.get("subjectId") if sub.get("subjectId") is not None else item.get("subjectId")
+                sid_str = str(raw_sid).strip() if raw_sid is not None else ""
+                subject_id = sid_str if sid_str and sid_str != "0" and sid_str.lower() != "none" else None
+                dedupe_key = (subject_id or "", title.lower())
+                if dedupe_key in seen_entries:
+                    continue
+                seen_entries.add(dedupe_key)
+                suggestions.append({
+                    "title": title,
+                    "slug": sub.get("detailPath") or item.get("detailPath"),
+                    "subject_id": subject_id,
+                })
+
+        if suggestions:
+            cache_now = time.monotonic()
+            with current_engine._meta_cache_lock:
+                if len(current_engine._suggest_cache) >= 256:
+                    expired = [k for k, v in current_engine._suggest_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        current_engine._suggest_cache.pop(k, None)
+                    if len(current_engine._suggest_cache) >= 256:
+                        oldest = min(current_engine._suggest_cache.items(), key=lambda kv: kv[1][0])[0]
+                        current_engine._suggest_cache.pop(oldest, None)
+                current_engine._suggest_cache[norm_q] = (cache_now + current_engine._SUGGEST_CACHE_TTL_SEC, [dict(s) for s in suggestions])
+        return suggestions
+
+    suggestions, _ = current_engine._suggest_sf.run(norm_q, _fetch_suggestions)
+    return {"suggestions": [dict(s) for s in suggestions]}
 
 
 class MovieRuntimeLookupItem(BaseModel):
@@ -2979,27 +3565,54 @@ def get_home(kind: Optional[str] = Query(None, max_length=16)):
         if cached_home is not None and cached_home[0] > now_mono:
             return _filter_home_payload(cached_home[1], kind=normalized_kind)
 
-    last_status: Optional[int] = None
-    for url in current_engine._h5_bff_candidate_urls("/home?host=moviebox.ph"):
-        try:
-            resp = current_engine._http_get(
-                url,
-                headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-                timeout=_upstream_timeout(),
+    def _fetch_home_raw() -> Dict[str, Any]:
+        inner_now = time.monotonic()
+        with current_engine._catalogue_cache_lock:
+            cached_inner = current_engine._home_cache
+            if cached_inner is not None and cached_inner[0] > inner_now:
+                return cached_inner[1]
+
+        last_status: Optional[int] = None
+        saw_429 = False
+        max_retry_after: Optional[float] = None
+        for url in current_engine._h5_bff_candidate_urls("/home?host=moviebox.ph"):
+            if current_engine._host_cooldown_remaining(url) > 0:
+                saw_429 = True
+                continue
+            try:
+                resp = current_engine._http_get(
+                    url,
+                    headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+                    timeout=_upstream_timeout(),
+                )
+                if resp.status_code == 200:
+                    raw_json = resp.json()
+                    with current_engine._catalogue_cache_lock:
+                        current_engine._home_cache = (time.monotonic() + 90.0, raw_json)
+                    return raw_json
+                if resp.status_code == 429:
+                    saw_429 = True
+                    ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None))
+                    cd = current_engine._record_host_rate_limit(url, ra)
+                    max_retry_after = max(max_retry_after or 0.0, ra or cd)
+                last_status = resp.status_code
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("home upstream error (%s): %s", url.split("/")[2], type(exc).__name__)
+        if saw_429:
+            retry_sec = int(max(1, round(max_retry_after or 15.0)))
+            raise HTTPException(
+                status_code=429,
+                detail="Upstream home feed is rate-limiting requests. Please try again shortly.",
+                headers={"Retry-After": str(retry_sec)},
             )
-            if resp.status_code == 200:
-                raw_json = resp.json()
-                with current_engine._catalogue_cache_lock:
-                    current_engine._home_cache = (time.monotonic() + 90.0, raw_json)
-                return _filter_home_payload(raw_json, kind=normalized_kind)
-            last_status = resp.status_code
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.warning("home upstream error (%s): %s", url.split("/")[2], type(exc).__name__)
-    if last_status is not None:
-        raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {last_status}")
-    raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
+        if last_status is not None:
+            raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {last_status}")
+        raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
+
+    raw_home, _ = current_engine._home_sf.run("home", _fetch_home_raw)
+    return _filter_home_payload(raw_home, kind=normalized_kind)
 
 if __name__ == "__main__":
     import uvicorn
