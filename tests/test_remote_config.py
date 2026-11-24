@@ -113,11 +113,18 @@ class _FakeFirestoreDb:
 
 
 class _TransactionalFirestoreRepo(FirestoreConfigRepository):
-    def _run_transaction(self, db, fn):
-        tx = db.transaction()
-        result = fn(tx)
-        tx.commit()
-        return result
+    def _run_transaction(self, db, fn, *, operation: str = "transaction"):
+        try:
+            tx = db.transaction()
+            result = fn(tx)
+            tx.commit()
+            return result
+        except Exception as exc:
+            from fastapi import HTTPException
+
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error(operation, exc) from exc
 
 
 def test_validation_rejects_invalid_and_unsafe_configurations():
@@ -780,6 +787,249 @@ def test_notice_inclusive_version_boundaries_67_to_68_all_six_surfaces_and_maint
         assert any("Duplicate announcement id" in e["message"] for e in dup_errs)
     finally:
         config_service.set_config_repository_for_testing(None)
+
+
+def test_publish_app_version_enforcement_63_to_72_and_immediate_readback(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
+    _reset_env(repo)
+    try:
+        appcheck = _setup_appcheck(monkeypatch)
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+        admin_headers = {"X-Firebase-Session": "admin-cookie"}
+
+        # 1. Publish blocking policy for CI release codes 194 (v1.0.63) -> 206 (v1.0.72) alongside notices & maintenance
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["versionPolicy"] = {
+            "minimumSupportedVersionCode": 194,
+            "recommendedVersionCode": 206,
+            "enforcementEnabled": True,
+            "enforcementMode": "enforce",
+            "minimumSupportedTag": "v1.0.63",
+            "recommendedTag": "v1.0.72",
+            "updateMessage": "Please update to v1.0.72 to continue using online services.",
+        }
+        cfg["maintenance"] = {
+            "enabled": False,
+            "mode": "none",
+            "title": "Planned maintenance",
+            "message": "Routine maintenance tonight.",
+            "allowLocalOfflineAccess": True,
+            "showBannerInNormalMode": True,
+        }
+        cfg["announcements"] = [
+            {
+                "id": "enforcement-notice",
+                "title": "Update Recommended",
+                "message": "Builds 63 to 71 see this tip.",
+                "severity": "warning",
+                "surface": "inbox",
+                "surfaces": ["inbox", "movies"],
+                "dismissible": False,
+                "actionLabel": "Update",
+                "actionDestination": "",
+                "minVersionCode": 63,
+                "maxVersionCode": 71,
+                "enabled": True,
+            }
+        ]
+
+        val_resp = client.post("/config/v1/admin/draft/validate", json={"config": cfg}, headers=admin_headers)
+        assert val_resp.status_code == 200
+        assert val_resp.json()["valid"] is True
+
+        pub_resp = client.post(
+            "/config/v1/admin/publish",
+            json={
+                "expectedBaseRevision": 0,
+                "summary": "Enforce min v1.0.63 (194), recommend v1.0.72 (206)",
+                "confirm": True,
+                "config": cfg,
+            },
+            headers=admin_headers,
+        )
+        assert pub_resp.status_code == 200
+        pub_json = pub_resp.json()
+        assert pub_json["revision"] == 1
+        assert pub_json["config"]["versionPolicy"]["minimumSupportedVersionCode"] == 194
+        assert pub_json["config"]["versionPolicy"]["recommendedVersionCode"] == 206
+        assert pub_json["config"]["versionPolicy"]["enforcementEnabled"] is True
+        assert pub_json["config"]["versionPolicy"]["enforcementMode"] == "enforce"
+
+        # 2. Also verify sequential publish using raw build numbers 63 -> 72
+        cfg_raw = copy.deepcopy(cfg)
+        cfg_raw["versionPolicy"]["minimumSupportedVersionCode"] = 63
+        cfg_raw["versionPolicy"]["recommendedVersionCode"] = 72
+        pub2 = client.post(
+            "/config/v1/admin/publish",
+            json={
+                "expectedBaseRevision": 1,
+                "summary": "Enforce build 63 -> 72",
+                "confirm": True,
+                "config": cfg_raw,
+            },
+            headers=admin_headers,
+        )
+        assert pub2.status_code == 200
+        assert pub2.json()["revision"] == 2
+
+        # Immediate read-back from both admin and public published endpoints
+        admin_pub = client.get("/config/v1/admin/published", headers=admin_headers)
+        assert admin_pub.status_code == 200
+        assert admin_pub.json()["revision"] == 2
+        assert admin_pub.json()["config"]["versionPolicy"]["minimumSupportedVersionCode"] == 63
+        assert admin_pub.json()["config"]["versionPolicy"]["recommendedVersionCode"] == 72
+
+        public_pub = client.get(
+            "/config/v1/published?versionCode=63&refresh=true",
+            headers={"X-Firebase-AppCheck": appcheck},
+        )
+        assert public_pub.status_code == 200
+        assert public_pub.json()["revision"] == 2
+        assert public_pub.json()["versionPolicy"]["enforcementMode"] == "enforce"
+        assert public_pub.json()["versionPolicy"]["enforcementEnabled"] is True
+        assert [a["id"] for a in public_pub.json()["announcements"]] == ["enforcement-notice"]
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+def test_publish_firestore_failures_return_structured_errors_without_partial_writes(monkeypatch):
+    from google.api_core import exceptions as api_core_exceptions
+
+    db = _FakeFirestoreDb()
+    repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
+    _reset_env(repo)
+    try:
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+        admin_headers = {"X-Firebase-Session": "admin-cookie"}
+
+        # Seed initial valid published revision 1
+        seed_cfg = default_config_payload().model_dump(mode="json")
+        seed_res = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 0, "summary": "Seed rev 1", "confirm": True, "config": seed_cfg},
+            headers=admin_headers,
+        )
+        assert seed_res.status_code == 200
+        snapshot_before = copy.deepcopy(db.store)
+
+        failing_cfg = copy.deepcopy(seed_cfg)
+        failing_cfg["versionPolicy"] = {
+            "minimumSupportedVersionCode": 63,
+            "recommendedVersionCode": 72,
+            "enforcementEnabled": True,
+            "enforcementMode": "enforce",
+            "minimumSupportedTag": "v1.0.63",
+            "recommendedTag": "v1.0.72",
+            "updateMessage": "Blocking update.",
+        }
+
+        class _FailingTx(_FakeTransaction):
+            def __init__(self, store, exc_factory):
+                super().__init__(store)
+                self._exc_factory = exc_factory
+
+            def commit(self):
+                raise self._exc_factory()
+
+        cases = [
+            (lambda: api_core_exceptions.DeadlineExceeded("504 Deadline Exceeded"), 504, "firestore_timeout"),
+            (lambda: api_core_exceptions.ServiceUnavailable("503 Service Unavailable"), 503, "firestore_unavailable"),
+            (lambda: ValueError("Transaction failed after max_attempts."), 409, "transaction_conflict"),
+        ]
+        for exc_factory, expected_status, expected_code in cases:
+            repo._cached_db = db
+            repo._cached_db_id = ""
+            monkeypatch.setattr(db, "transaction", lambda f=exc_factory: _FailingTx(db.store, f))
+            resp = client.post(
+                "/config/v1/admin/publish",
+                json={"expectedBaseRevision": 1, "summary": "Should fail safely", "confirm": True, "config": failing_cfg},
+                headers=admin_headers,
+            )
+            assert resp.status_code == expected_status
+            assert resp.headers["content-type"].startswith("application/json")
+            body = resp.json()
+            assert body["detail"]["code"] == expected_code
+            # Verify atomic rollback / zero partial writes across published, revisions, draft, and audit
+            assert db.store == snapshot_before
+            if expected_status in (503, 504):
+                assert repo._cached_db is None
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+def test_admin_publish_rejects_invalid_payload_and_unauthenticated_requests(monkeypatch):
+    _reset_env()
+    try:
+        client = TestClient(api.app)
+
+        # Unauthenticated request must fail with 401/403, never 500
+        unauth = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 0, "summary": "Unauth", "confirm": True, "config": default_config_payload().model_dump(mode="json")},
+        )
+        assert unauth.status_code in (401, 403)
+
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        bad_cfg = default_config_payload().model_dump(mode="json")
+        bad_cfg["versionPolicy"] = {
+            "minimumSupportedVersionCode": 75,
+            "recommendedVersionCode": 72,
+            "enforcementEnabled": True,
+            "enforcementMode": "enforce",
+            "minimumSupportedTag": "v1.0.75",
+            "recommendedTag": "v1.0.72",
+            "updateMessage": "",
+        }
+        bad_resp = client.post(
+            "/config/v1/admin/publish",
+            json={"expectedBaseRevision": 0, "summary": "Invalid range", "confirm": True, "config": bad_cfg},
+            headers={"X-Firebase-Session": "admin-cookie"},
+        )
+        assert bad_resp.status_code == 422
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+def test_analytics_overview_firestore_failure_returns_structured_503(monkeypatch):
+    from analytics import repository as analytics_repository
+
+    class _FailingAnalyticsRepo:
+        def get_overview(self, **kwargs):
+            _ = kwargs
+            raise RuntimeError("simulated firestore timeout")
+
+    _reset_env()
+    analytics_repository.set_analytics_repository_for_testing(_FailingAnalyticsRepo())
+    try:
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        client = TestClient(api.app)
+        resp = client.get("/config/v1/admin/analytics/overview", headers={"X-Firebase-Session": "admin-cookie"})
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["detail"]["code"] == "analytics_unavailable"
+    finally:
+        analytics_repository.set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+
 
 
 

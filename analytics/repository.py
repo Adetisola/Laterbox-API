@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Protocol
+
+logger = logging.getLogger("laterbox_analytics_repository")
 
 from analytics.models import (
     ACTIVITY_EVENT_TYPES,
@@ -718,6 +721,11 @@ class FirestoreAnalyticsRepository:
             self._cached_db_id = database_id
             return client
 
+    def _reset_db_client(self) -> None:
+        with self._db_lock:
+            self._cached_db = None
+            self._cached_db_id = None
+
     def _is_event_id_seen_local(self, event_id: str) -> bool:
         with self._dedupe_lock:
             return event_id in self._seen_set
@@ -773,9 +781,10 @@ class FirestoreAnalyticsRepository:
                         doc_ref.set(payload, merge=True, timeout=3.0)
                     except TypeError:
                         doc_ref.set(payload, merge=True)
-            except Exception:
+            except Exception as exc:
                 # Best-effort telemetry counter; never fail or block live API traffic.
-                pass
+                self._reset_db_client()
+                logger.warning("Version-enforcement telemetry flush failed: %s", type(exc).__name__)
 
     def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None:
         clean = str(outcome or "").strip()

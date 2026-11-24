@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -12,7 +13,24 @@ from config import auth as config_auth
 from config import service as config_service
 from config.models import AdminPrincipal
 
+logger = logging.getLogger("laterbox_config_routes")
 router = APIRouter(prefix="/config/v1", tags=["remote-config"])
+
+
+def _run_admin_op(operation: str, fn):
+    try:
+        return fn()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Admin operation '%s' failed with %s", operation, type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "control_plane_error",
+                "message": f"Control Plane backend could not complete {operation}. Live settings were not changed.",
+            },
+        ) from exc
 
 
 class SessionCreateRequest(BaseModel):
@@ -153,7 +171,7 @@ def get_admin_me(principal: AdminPrincipal = Depends(config_auth.require_admin_a
 
 @router.get("/admin/overview")
 def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
-    return config_service.get_admin_overview()
+    return _run_admin_op("loading overview", config_service.get_admin_overview)
 
 
 @router.get("/admin/releases")
@@ -181,12 +199,18 @@ def get_admin_capabilities(_: AdminPrincipal = Depends(config_auth.require_admin
 
 @router.get("/admin/published")
 def get_admin_published(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
-    return config_service.get_config_repository().get_published().model_dump(mode="json")
+    return _run_admin_op(
+        "loading published configuration",
+        lambda: config_service.get_config_repository().get_published().model_dump(mode="json"),
+    )
 
 
 @router.get("/admin/draft")
 def get_admin_draft(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
-    return config_service.get_config_repository().get_draft().model_dump(mode="json")
+    return _run_admin_op(
+        "loading draft configuration",
+        lambda: config_service.get_config_repository().get_draft().model_dump(mode="json"),
+    )
 
 
 @router.put("/admin/draft")
@@ -194,8 +218,10 @@ def put_admin_draft(
     body: DraftSaveRequest,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    saved = config_service.save_draft(body.config, principal)
-    return saved.model_dump(mode="json")
+    return _run_admin_op(
+        "saving draft configuration",
+        lambda: config_service.save_draft(body.config, principal).model_dump(mode="json"),
+    )
 
 
 @router.post("/admin/draft/validate")
@@ -203,7 +229,10 @@ def validate_admin_draft(
     body: DraftSaveRequest,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    return config_service.validate_draft_payload(body.config)
+    return _run_admin_op(
+        "validating configuration",
+        lambda: config_service.validate_draft_payload(body.config),
+    )
 
 
 @router.post("/admin/publish")
@@ -213,13 +242,15 @@ def publish_admin_draft(
 ):
     if not body.confirm:
         raise HTTPException(status_code=400, detail="Explicit publish confirmation is required.")
-    published = config_service.publish_draft(
-        expected_base_revision=body.expectedBaseRevision,
-        summary=body.summary,
-        actor=principal,
-        raw_config=body.config,
+    return _run_admin_op(
+        "publishing configuration",
+        lambda: config_service.publish_draft(
+            expected_base_revision=body.expectedBaseRevision,
+            summary=body.summary,
+            actor=principal,
+            raw_config=body.config,
+        ).model_dump(mode="json"),
     )
-    return published.model_dump(mode="json")
 
 
 @router.get("/admin/revisions")
@@ -227,9 +258,10 @@ def list_admin_revisions(
     limit: int = Query(default=30, ge=1, le=100),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    return {
-        "revisions": [r.model_dump(mode="json") for r in config_service.list_revisions(limit=limit)]
-    }
+    return _run_admin_op(
+        "listing configuration revisions",
+        lambda: {"revisions": [r.model_dump(mode="json") for r in config_service.list_revisions(limit=limit)]},
+    )
 
 
 @router.get("/admin/revisions/{revision}")
@@ -237,7 +269,10 @@ def get_admin_revision(
     revision: int,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    return config_service.get_revision(revision).model_dump(mode="json")
+    return _run_admin_op(
+        "loading configuration revision",
+        lambda: config_service.get_revision(revision).model_dump(mode="json"),
+    )
 
 
 @router.post("/admin/rollback")
@@ -245,13 +280,15 @@ def rollback_admin_revision(
     body: RollbackRequest,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    published = config_service.rollback_revision(
-        target_revision=body.targetRevision,
-        expected_current_revision=body.expectedCurrentRevision,
-        summary=body.summary,
-        actor=principal,
+    return _run_admin_op(
+        "rolling back configuration",
+        lambda: config_service.rollback_revision(
+            target_revision=body.targetRevision,
+            expected_current_revision=body.expectedCurrentRevision,
+            summary=body.summary,
+            actor=principal,
+        ).model_dump(mode="json"),
     )
-    return published.model_dump(mode="json")
 
 
 @router.get("/admin/audit")
@@ -259,9 +296,10 @@ def list_admin_audit(
     limit: int = Query(default=50, ge=1, le=200),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    return {
-        "events": [e.model_dump(mode="json") for e in config_service.list_audit_events(limit=limit)]
-    }
+    return _run_admin_op(
+        "loading audit events",
+        lambda: {"events": [e.model_dump(mode="json") for e in config_service.list_audit_events(limit=limit)]},
+    )
 
 
 @router.post("/admin/hero-assets")

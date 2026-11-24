@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import threading
 import uuid
@@ -32,6 +33,14 @@ try:
     from firebase_admin import firestore as fb_firestore
 except Exception:  # pragma: no cover
     fb_firestore = None
+
+try:
+    from google.api_core import exceptions as api_core_exceptions
+except Exception:  # pragma: no cover
+    api_core_exceptions = None
+
+logger = logging.getLogger("laterbox_config_repository")
+_FIRESTORE_RPC_TIMEOUT_SEC = 10.0
 
 
 def compute_config_etag(revision: int, config: ConfigPayload) -> str:
@@ -357,6 +366,89 @@ class FirestoreConfigRepository:
             self._cached_db_id = database_id
             return client
 
+    def _reset_db_client(self) -> None:
+        with self._db_lock:
+            self._cached_db = None
+            self._cached_db_id = None
+
+    def _translate_firestore_error(self, operation: str, exc: Exception) -> HTTPException:
+        if isinstance(exc, HTTPException):
+            return exc
+        timeout_types = [TimeoutError]
+        aborted_types = []
+        if api_core_exceptions is not None:
+            for attr in ("DeadlineExceeded", "GatewayTimeout"):
+                cls = getattr(api_core_exceptions, attr, None)
+                if isinstance(cls, type):
+                    timeout_types.append(cls)
+            aborted_cls = getattr(api_core_exceptions, "Aborted", None)
+            if isinstance(aborted_cls, type):
+                aborted_types.append(aborted_cls)
+
+        if isinstance(exc, tuple(timeout_types)):
+            self._reset_db_client()
+            logger.warning("Firestore operation %s timed out: %s", operation, type(exc).__name__)
+            return HTTPException(
+                status_code=504,
+                detail={
+                    "code": "firestore_timeout",
+                    "message": (
+                        f"Firestore {operation} timed out before completing. "
+                        "No partial changes were committed."
+                    ),
+                    "operation": operation,
+                },
+            )
+
+        if (aborted_types and isinstance(exc, tuple(aborted_types))) or (
+            isinstance(exc, ValueError) and "transaction" in str(exc).lower()
+        ):
+            logger.warning("Firestore operation %s conflicted: %s", operation, type(exc).__name__)
+            return HTTPException(
+                status_code=409,
+                detail={
+                    "code": "transaction_conflict",
+                    "message": (
+                        "Firestore transaction conflicted with a concurrent update. "
+                        "Please reload and try publishing again."
+                    ),
+                    "operation": operation,
+                },
+            )
+
+        self._reset_db_client()
+        logger.warning("Firestore operation %s failed: %s", operation, type(exc).__name__)
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "firestore_unavailable",
+                "message": (
+                    f"Firestore {operation} failed temporarily ({type(exc).__name__}). "
+                    "Live configuration was not partially modified."
+                ),
+                "operation": operation,
+                "errorType": type(exc).__name__,
+            },
+        )
+
+    def _get_with_timeout(self, doc_ref: Any, **kwargs: Any) -> Any:
+        try:
+            return doc_ref.get(timeout=_FIRESTORE_RPC_TIMEOUT_SEC, **kwargs)
+        except TypeError:
+            return doc_ref.get(**kwargs)
+
+    def _set_with_timeout(self, doc_ref: Any, data: Dict[str, Any]) -> Any:
+        try:
+            return doc_ref.set(data, timeout=_FIRESTORE_RPC_TIMEOUT_SEC)
+        except TypeError:
+            return doc_ref.set(data)
+
+    def _stream_with_timeout(self, query: Any) -> List[Any]:
+        try:
+            return list(query.stream(timeout=_FIRESTORE_RPC_TIMEOUT_SEC))
+        except TypeError:
+            return list(query.stream())
+
     def _config_collection(self, db: Any):
         return db.collection(f"{self._prefix}_config")
 
@@ -396,71 +488,102 @@ class FirestoreConfigRepository:
         )
 
     def get_published(self) -> PublishedConfigRecord:
-        db = self._db()
-        snap = self._config_collection(db).document("published").get()
-        return self._parse_published_doc(snap.to_dict() if snap.exists else None)
+        try:
+            db = self._db()
+            snap = self._get_with_timeout(self._config_collection(db).document("published"))
+            return self._parse_published_doc(snap.to_dict() if snap.exists else None)
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("get_published", exc) from exc
 
     def get_draft(self) -> DraftConfigRecord:
-        db = self._db()
-        snap = self._config_collection(db).document("draft").get()
-        if not snap.exists:
-            published = self.get_published()
+        try:
+            db = self._db()
+            snap = self._get_with_timeout(self._config_collection(db).document("draft"))
+            if not snap.exists:
+                published = self.get_published()
+                return DraftConfigRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    baseRevision=published.revision,
+                    updatedAt=published.publishedAt,
+                    updatedByUid=published.publishedByUid,
+                    updatedByEmail=published.publishedByEmail,
+                    validationStatus="valid",
+                    config=published.config,
+                )
+            data = snap.to_dict() or {}
+            cfg_model, errors = validate_config_payload(data.get("config") or {})
+            if cfg_model is None:
+                raise HTTPException(status_code=502, detail=f"Stored draft failed validation: {errors}")
             return DraftConfigRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                baseRevision=published.revision,
-                updatedAt=published.publishedAt,
-                updatedByUid=published.publishedByUid,
-                updatedByEmail=published.publishedByEmail,
-                validationStatus="valid",
-                config=published.config,
+                schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
+                baseRevision=int(data.get("baseRevision") or 0),
+                updatedAt=str(data.get("updatedAt") or utc_now_iso()),
+                updatedByUid=str(data.get("updatedByUid") or "system"),
+                updatedByEmail=str(data.get("updatedByEmail") or "system"),
+                validationStatus=str(data.get("validationStatus") or "valid"),
+                config=cfg_model,
             )
-        data = snap.to_dict() or {}
-        cfg_model, errors = validate_config_payload(data.get("config") or {})
-        if cfg_model is None:
-            raise HTTPException(status_code=502, detail=f"Stored draft failed validation: {errors}")
-        return DraftConfigRecord(
-            schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
-            baseRevision=int(data.get("baseRevision") or 0),
-            updatedAt=str(data.get("updatedAt") or utc_now_iso()),
-            updatedByUid=str(data.get("updatedByUid") or "system"),
-            updatedByEmail=str(data.get("updatedByEmail") or "system"),
-            validationStatus=str(data.get("validationStatus") or "valid"),
-            config=cfg_model,
-        )
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("get_draft", exc) from exc
 
     def save_draft(self, config: ConfigPayload, actor: AdminPrincipal) -> DraftConfigRecord:
-        db = self._db()
-        now = utc_now_iso()
-        published = self.get_published()
-        diff = compute_config_diff(published.config, config)
-        record = DraftConfigRecord(
-            schemaVersion=CONFIG_SCHEMA_VERSION,
-            baseRevision=published.revision,
-            updatedAt=now,
-            updatedByUid=actor.uid,
-            updatedByEmail=actor.email,
-            validationStatus="valid",
-            config=config,
-        )
-        self._config_collection(db).document("draft").set(record.model_dump(mode="json"))
-        audit = AuditEventRecord(
-            id=uuid.uuid4().hex,
-            timestamp=now,
-            actorUid=actor.uid,
-            actorEmail=actor.email,
-            action="draft_updated",
-            revision=published.revision,
-            summary="Updated draft configuration",
-            diffSummary=diff,
-        )
-        self._audit_collection(db).document(audit.id).set(audit.model_dump(mode="json"))
-        return record
+        try:
+            db = self._db()
+            now = utc_now_iso()
+            published = self.get_published()
+            diff = compute_config_diff(published.config, config)
+            record = DraftConfigRecord(
+                schemaVersion=CONFIG_SCHEMA_VERSION,
+                baseRevision=published.revision,
+                updatedAt=now,
+                updatedByUid=actor.uid,
+                updatedByEmail=actor.email,
+                validationStatus="valid",
+                config=config,
+            )
+            audit = AuditEventRecord(
+                id=uuid.uuid4().hex,
+                timestamp=now,
+                actorUid=actor.uid,
+                actorEmail=actor.email,
+                action="draft_updated",
+                revision=published.revision,
+                summary="Updated draft configuration",
+                diffSummary=diff,
+            )
+            draft_ref = self._config_collection(db).document("draft")
+            audit_ref = self._audit_collection(db).document(audit.id)
+            if hasattr(db, "batch"):
+                batch = db.batch()
+                batch.set(draft_ref, record.model_dump(mode="json"))
+                batch.set(audit_ref, audit.model_dump(mode="json"))
+                try:
+                    batch.commit(timeout=_FIRESTORE_RPC_TIMEOUT_SEC)
+                except TypeError:
+                    batch.commit()
+            else:
+                self._set_with_timeout(draft_ref, record.model_dump(mode="json"))
+                self._set_with_timeout(audit_ref, audit.model_dump(mode="json"))
+            return record
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("save_draft", exc) from exc
 
-    def _run_transaction(self, db: Any, fn):
-        if fb_firestore is not None and hasattr(db, "transaction"):
-            tx = db.transaction()
-            return fb_firestore.transactional(fn)(tx)
-        return fn(db.transaction())
+    def _run_transaction(self, db: Any, fn, *, operation: str = "transaction"):
+        try:
+            if fb_firestore is not None and hasattr(db, "transaction"):
+                tx = db.transaction()
+                return fb_firestore.transactional(fn)(tx)
+            return fn(db.transaction())
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error(operation, exc) from exc
 
     def publish_draft(
         self,
@@ -470,131 +593,146 @@ class FirestoreConfigRepository:
         actor: AdminPrincipal,
         config: Optional[ConfigPayload] = None,
     ) -> PublishedConfigRecord:
-        db = self._db()
-        pub_ref = self._config_collection(db).document("published")
-        draft_ref = self._config_collection(db).document("draft")
-        now = utc_now_iso()
+        try:
+            db = self._db()
+            pub_ref = self._config_collection(db).document("published")
+            draft_ref = self._config_collection(db).document("draft")
+            now = utc_now_iso()
 
-        def _tx_publish(transaction: Any) -> PublishedConfigRecord:
-            pub_snap = pub_ref.get(transaction=transaction)
-            current_pub = self._parse_published_doc(pub_snap.to_dict() if pub_snap.exists else None)
-            if current_pub.revision != expected_base_revision:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "revision_conflict",
-                        "message": "Another administrator published newer live settings while you were editing. Reload or reconcile your changes before publishing.",
-                        "currentRevision": current_pub.revision,
-                    },
-                )
-            if config is not None:
-                candidate = config.model_copy(deep=True)
-            else:
-                draft_snap = draft_ref.get(transaction=transaction)
-                if draft_snap.exists:
-                    draft_data = draft_snap.to_dict() or {}
-                    parsed_cfg, errors = validate_config_payload(draft_data.get("config") or {})
-                    if parsed_cfg is None:
-                        raise HTTPException(status_code=400, detail={"errors": errors})
-                    candidate = parsed_cfg
+            def _tx_publish(transaction: Any) -> PublishedConfigRecord:
+                pub_snap = self._get_with_timeout(pub_ref, transaction=transaction)
+                current_pub = self._parse_published_doc(pub_snap.to_dict() if pub_snap.exists else None)
+                if current_pub.revision != expected_base_revision:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "revision_conflict",
+                            "message": "Another administrator published newer live settings while you were editing. Reload or reconcile your changes before publishing.",
+                            "currentRevision": current_pub.revision,
+                        },
+                    )
+                if config is not None:
+                    candidate = config.model_copy(deep=True)
                 else:
-                    candidate = current_pub.config
+                    draft_snap = self._get_with_timeout(draft_ref, transaction=transaction)
+                    if draft_snap.exists:
+                        draft_data = draft_snap.to_dict() or {}
+                        parsed_cfg, errors = validate_config_payload(draft_data.get("config") or {})
+                        if parsed_cfg is None:
+                            raise HTTPException(status_code=400, detail={"errors": errors})
+                        candidate = parsed_cfg
+                    else:
+                        candidate = current_pub.config
 
-            next_rev = current_pub.revision + 1
-            eff_summary = summary.strip() or f"Published update #{next_rev}"
-            diff = compute_config_diff(current_pub.config, candidate)
-            new_pub = PublishedConfigRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                revision=next_rev,
-                etag=compute_config_etag(next_rev, candidate),
-                publishedAt=now,
-                publishedByUid=actor.uid,
-                publishedByEmail=actor.email,
-                summary=eff_summary,
-                rollbackFromRevision=None,
-                config=candidate,
-            )
-            rev_rec = RevisionRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                revision=next_rev,
-                publishedAt=now,
-                publishedByUid=actor.uid,
-                publishedByEmail=actor.email,
-                summary=eff_summary,
-                rollbackFromRevision=None,
-                config=candidate,
-            )
-            new_draft = DraftConfigRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                baseRevision=next_rev,
-                updatedAt=now,
-                updatedByUid=actor.uid,
-                updatedByEmail=actor.email,
-                validationStatus="valid",
-                config=candidate,
-            )
-            audit = AuditEventRecord(
-                id=uuid.uuid4().hex,
-                timestamp=now,
-                actorUid=actor.uid,
-                actorEmail=actor.email,
-                action="publish",
-                revision=next_rev,
-                summary=eff_summary,
-                diffSummary=diff,
-            )
-            rev_ref = self._revisions_collection(db).document(str(next_rev))
-            audit_ref = self._audit_collection(db).document(audit.id)
-            transaction.set(pub_ref, new_pub.model_dump(mode="json"))
-            transaction.set(rev_ref, rev_rec.model_dump(mode="json"))
-            transaction.set(draft_ref, new_draft.model_dump(mode="json"))
-            transaction.set(audit_ref, audit.model_dump(mode="json"))
-            return new_pub
+                next_rev = current_pub.revision + 1
+                eff_summary = summary.strip() or f"Published update #{next_rev}"
+                diff = compute_config_diff(current_pub.config, candidate)
+                new_pub = PublishedConfigRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    revision=next_rev,
+                    etag=compute_config_etag(next_rev, candidate),
+                    publishedAt=now,
+                    publishedByUid=actor.uid,
+                    publishedByEmail=actor.email,
+                    summary=eff_summary,
+                    rollbackFromRevision=None,
+                    config=candidate,
+                )
+                rev_rec = RevisionRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    revision=next_rev,
+                    publishedAt=now,
+                    publishedByUid=actor.uid,
+                    publishedByEmail=actor.email,
+                    summary=eff_summary,
+                    rollbackFromRevision=None,
+                    config=candidate,
+                )
+                new_draft = DraftConfigRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    baseRevision=next_rev,
+                    updatedAt=now,
+                    updatedByUid=actor.uid,
+                    updatedByEmail=actor.email,
+                    validationStatus="valid",
+                    config=candidate,
+                )
+                audit = AuditEventRecord(
+                    id=uuid.uuid4().hex,
+                    timestamp=now,
+                    actorUid=actor.uid,
+                    actorEmail=actor.email,
+                    action="publish",
+                    revision=next_rev,
+                    summary=eff_summary,
+                    diffSummary=diff,
+                )
+                rev_ref = self._revisions_collection(db).document(str(next_rev))
+                audit_ref = self._audit_collection(db).document(audit.id)
+                transaction.set(pub_ref, new_pub.model_dump(mode="json"))
+                transaction.set(rev_ref, rev_rec.model_dump(mode="json"))
+                transaction.set(draft_ref, new_draft.model_dump(mode="json"))
+                transaction.set(audit_ref, audit.model_dump(mode="json"))
+                return new_pub
 
-        return self._run_transaction(db, _tx_publish)
+            return self._run_transaction(db, _tx_publish, operation="publish_draft")
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("publish_draft", exc) from exc
 
     def list_revisions(self, limit: int = 30) -> List[RevisionRecord]:
-        db = self._db()
-        query = self._revisions_collection(db).order_by("revision", direction="DESCENDING").limit(limit)
-        out: List[RevisionRecord] = []
-        for snap in query.stream():
-            data = snap.to_dict() or {}
-            cfg, _ = validate_config_payload(data.get("config") or {})
-            if cfg is None:
-                continue
-            out.append(
-                RevisionRecord(
-                    schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
-                    revision=int(data.get("revision") or 0),
-                    publishedAt=str(data.get("publishedAt") or ""),
-                    publishedByUid=str(data.get("publishedByUid") or ""),
-                    publishedByEmail=str(data.get("publishedByEmail") or ""),
-                    summary=str(data.get("summary") or ""),
-                    rollbackFromRevision=data.get("rollbackFromRevision"),
-                    config=cfg,
+        try:
+            db = self._db()
+            query = self._revisions_collection(db).order_by("revision", direction="DESCENDING").limit(limit)
+            out: List[RevisionRecord] = []
+            for snap in self._stream_with_timeout(query):
+                data = snap.to_dict() or {}
+                cfg, _ = validate_config_payload(data.get("config") or {})
+                if cfg is None:
+                    continue
+                out.append(
+                    RevisionRecord(
+                        schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
+                        revision=int(data.get("revision") or 0),
+                        publishedAt=str(data.get("publishedAt") or ""),
+                        publishedByUid=str(data.get("publishedByUid") or ""),
+                        publishedByEmail=str(data.get("publishedByEmail") or ""),
+                        summary=str(data.get("summary") or ""),
+                        rollbackFromRevision=data.get("rollbackFromRevision"),
+                        config=cfg,
+                    )
                 )
-            )
-        return out
+            return out
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("list_revisions", exc) from exc
 
     def get_revision(self, revision: int) -> Optional[RevisionRecord]:
-        db = self._db()
-        snap = self._revisions_collection(db).document(str(revision)).get()
-        if not snap.exists:
-            return None
-        data = snap.to_dict() or {}
-        cfg, errors = validate_config_payload(data.get("config") or {})
-        if cfg is None:
-            raise HTTPException(status_code=502, detail=f"Stored revision {revision} invalid: {errors}")
-        return RevisionRecord(
-            schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
-            revision=int(data.get("revision") or revision),
-            publishedAt=str(data.get("publishedAt") or ""),
-            publishedByUid=str(data.get("publishedByUid") or ""),
-            publishedByEmail=str(data.get("publishedByEmail") or ""),
-            summary=str(data.get("summary") or ""),
-            rollbackFromRevision=data.get("rollbackFromRevision"),
-            config=cfg,
-        )
+        try:
+            db = self._db()
+            snap = self._get_with_timeout(self._revisions_collection(db).document(str(revision)))
+            if not snap.exists:
+                return None
+            data = snap.to_dict() or {}
+            cfg, errors = validate_config_payload(data.get("config") or {})
+            if cfg is None:
+                raise HTTPException(status_code=502, detail=f"Stored revision {revision} invalid: {errors}")
+            return RevisionRecord(
+                schemaVersion=int(data.get("schemaVersion") or CONFIG_SCHEMA_VERSION),
+                revision=int(data.get("revision") or revision),
+                publishedAt=str(data.get("publishedAt") or ""),
+                publishedByUid=str(data.get("publishedByUid") or ""),
+                publishedByEmail=str(data.get("publishedByEmail") or ""),
+                summary=str(data.get("summary") or ""),
+                rollbackFromRevision=data.get("rollbackFromRevision"),
+                config=cfg,
+            )
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("get_revision", exc) from exc
 
     def rollback_to_revision(
         self,
@@ -604,159 +742,179 @@ class FirestoreConfigRepository:
         summary: str,
         actor: AdminPrincipal,
     ) -> PublishedConfigRecord:
-        db = self._db()
-        pub_ref = self._config_collection(db).document("published")
-        draft_ref = self._config_collection(db).document("draft")
-        target_ref = self._revisions_collection(db).document(str(target_revision))
-        now = utc_now_iso()
+        try:
+            db = self._db()
+            pub_ref = self._config_collection(db).document("published")
+            draft_ref = self._config_collection(db).document("draft")
+            target_ref = self._revisions_collection(db).document(str(target_revision))
+            now = utc_now_iso()
 
-        def _tx_rollback(transaction: Any) -> PublishedConfigRecord:
-            pub_snap = pub_ref.get(transaction=transaction)
-            current_pub = self._parse_published_doc(pub_snap.to_dict() if pub_snap.exists else None)
-            if current_pub.revision != expected_current_revision:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"Revision conflict: expected current revision {expected_current_revision}, "
-                        f"but published revision is {current_pub.revision}."
-                    ),
+            def _tx_rollback(transaction: Any) -> PublishedConfigRecord:
+                pub_snap = self._get_with_timeout(pub_ref, transaction=transaction)
+                current_pub = self._parse_published_doc(pub_snap.to_dict() if pub_snap.exists else None)
+                if current_pub.revision != expected_current_revision:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Revision conflict: expected current revision {expected_current_revision}, "
+                            f"but published revision is {current_pub.revision}."
+                        ),
+                    )
+                target_snap = self._get_with_timeout(target_ref, transaction=transaction)
+                if not target_snap.exists:
+                    raise HTTPException(status_code=404, detail=f"Revision {target_revision} was not found.")
+                target_data = target_snap.to_dict() or {}
+                restored_cfg, errors = validate_config_payload(target_data.get("config") or {})
+                if restored_cfg is None:
+                    raise HTTPException(status_code=502, detail=f"Historical revision invalid: {errors}")
+
+                next_rev = current_pub.revision + 1
+                eff_summary = summary.strip() or f"Rolled back to revision {target_revision}"
+                diff = compute_config_diff(current_pub.config, restored_cfg)
+                new_pub = PublishedConfigRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    revision=next_rev,
+                    etag=compute_config_etag(next_rev, restored_cfg),
+                    publishedAt=now,
+                    publishedByUid=actor.uid,
+                    publishedByEmail=actor.email,
+                    summary=eff_summary,
+                    rollbackFromRevision=target_revision,
+                    config=restored_cfg,
                 )
-            target_snap = target_ref.get(transaction=transaction)
-            if not target_snap.exists:
-                raise HTTPException(status_code=404, detail=f"Revision {target_revision} was not found.")
-            target_data = target_snap.to_dict() or {}
-            restored_cfg, errors = validate_config_payload(target_data.get("config") or {})
-            if restored_cfg is None:
-                raise HTTPException(status_code=502, detail=f"Historical revision invalid: {errors}")
+                rev_rec = RevisionRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    revision=next_rev,
+                    publishedAt=now,
+                    publishedByUid=actor.uid,
+                    publishedByEmail=actor.email,
+                    summary=eff_summary,
+                    rollbackFromRevision=target_revision,
+                    config=restored_cfg,
+                )
+                new_draft = DraftConfigRecord(
+                    schemaVersion=CONFIG_SCHEMA_VERSION,
+                    baseRevision=next_rev,
+                    updatedAt=now,
+                    updatedByUid=actor.uid,
+                    updatedByEmail=actor.email,
+                    validationStatus="valid",
+                    config=restored_cfg,
+                )
+                audit = AuditEventRecord(
+                    id=uuid.uuid4().hex,
+                    timestamp=now,
+                    actorUid=actor.uid,
+                    actorEmail=actor.email,
+                    action="rollback",
+                    revision=next_rev,
+                    summary=eff_summary,
+                    diffSummary=diff,
+                )
+                rev_ref = self._revisions_collection(db).document(str(next_rev))
+                audit_ref = self._audit_collection(db).document(audit.id)
+                transaction.set(pub_ref, new_pub.model_dump(mode="json"))
+                transaction.set(rev_ref, rev_rec.model_dump(mode="json"))
+                transaction.set(draft_ref, new_draft.model_dump(mode="json"))
+                transaction.set(audit_ref, audit.model_dump(mode="json"))
+                return new_pub
 
-            next_rev = current_pub.revision + 1
-            eff_summary = summary.strip() or f"Rolled back to revision {target_revision}"
-            diff = compute_config_diff(current_pub.config, restored_cfg)
-            new_pub = PublishedConfigRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                revision=next_rev,
-                etag=compute_config_etag(next_rev, restored_cfg),
-                publishedAt=now,
-                publishedByUid=actor.uid,
-                publishedByEmail=actor.email,
-                summary=eff_summary,
-                rollbackFromRevision=target_revision,
-                config=restored_cfg,
-            )
-            rev_rec = RevisionRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                revision=next_rev,
-                publishedAt=now,
-                publishedByUid=actor.uid,
-                publishedByEmail=actor.email,
-                summary=eff_summary,
-                rollbackFromRevision=target_revision,
-                config=restored_cfg,
-            )
-            new_draft = DraftConfigRecord(
-                schemaVersion=CONFIG_SCHEMA_VERSION,
-                baseRevision=next_rev,
-                updatedAt=now,
-                updatedByUid=actor.uid,
-                updatedByEmail=actor.email,
-                validationStatus="valid",
-                config=restored_cfg,
-            )
-            audit = AuditEventRecord(
-                id=uuid.uuid4().hex,
-                timestamp=now,
-                actorUid=actor.uid,
-                actorEmail=actor.email,
-                action="rollback",
-                revision=next_rev,
-                summary=eff_summary,
-                diffSummary=diff,
-            )
-            rev_ref = self._revisions_collection(db).document(str(next_rev))
-            audit_ref = self._audit_collection(db).document(audit.id)
-            transaction.set(pub_ref, new_pub.model_dump(mode="json"))
-            transaction.set(rev_ref, rev_rec.model_dump(mode="json"))
-            transaction.set(draft_ref, new_draft.model_dump(mode="json"))
-            transaction.set(audit_ref, audit.model_dump(mode="json"))
-            return new_pub
-
-        return self._run_transaction(db, _tx_rollback)
+            return self._run_transaction(db, _tx_rollback, operation="rollback_to_revision")
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("rollback_to_revision", exc) from exc
 
     def list_audit_events(self, limit: int = 50) -> List[AuditEventRecord]:
-        db = self._db()
-        query = self._audit_collection(db).order_by("timestamp", direction="DESCENDING").limit(limit)
-        out: List[AuditEventRecord] = []
-        for snap in query.stream():
-            data = snap.to_dict() or {}
-            out.append(
-                AuditEventRecord(
-                    id=str(data.get("id") or snap.id),
-                    timestamp=str(data.get("timestamp") or ""),
-                    actorUid=str(data.get("actorUid") or ""),
-                    actorEmail=str(data.get("actorEmail") or ""),
-                    action=str(data.get("action") or ""),
-                    revision=data.get("revision"),
-                    summary=str(data.get("summary") or ""),
-                    diffSummary=list(data.get("diffSummary") or []),
+        try:
+            db = self._db()
+            query = self._audit_collection(db).order_by("timestamp", direction="DESCENDING").limit(limit)
+            out: List[AuditEventRecord] = []
+            for snap in self._stream_with_timeout(query):
+                data = snap.to_dict() or {}
+                out.append(
+                    AuditEventRecord(
+                        id=str(data.get("id") or snap.id),
+                        timestamp=str(data.get("timestamp") or ""),
+                        actorUid=str(data.get("actorUid") or ""),
+                        actorEmail=str(data.get("actorEmail") or ""),
+                        action=str(data.get("action") or ""),
+                        revision=data.get("revision"),
+                        summary=str(data.get("summary") or ""),
+                        diffSummary=list(data.get("diffSummary") or []),
+                    )
                 )
-            )
-        return out
+            return out
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("list_audit_events", exc) from exc
 
     def _hero_assets_collection(self, db: Any):
         return db.collection(f"{self._prefix}_hero_assets")
 
     def save_hero_asset(self, asset: ValidatedHeroAsset, actor: AdminPrincipal) -> HeroAssetMetadata:
-        db = self._db()
-        now = utc_now_iso()
-        url = f"/config/v1/assets/{asset.asset_id}"
-        doc = {
-            "assetId": asset.asset_id,
-            "url": url,
-            "contentType": asset.content_type,
-            "width": asset.width,
-            "height": asset.height,
-            "sizeBytes": asset.size_bytes,
-            "sha256": asset.sha256,
-            "filename": asset.filename,
-            "uploadedAt": now,
-            "uploadedByUid": actor.uid,
-            "uploadedByEmail": actor.email,
-            "dataB64": base64.b64encode(asset.data).decode("ascii"),
-        }
-        self._hero_assets_collection(db).document(asset.asset_id).set(doc)
-        return HeroAssetMetadata(
-            assetId=asset.asset_id,
-            url=url,
-            contentType=asset.content_type,
-            width=asset.width,
-            height=asset.height,
-            sizeBytes=asset.size_bytes,
-            sha256=asset.sha256,
-            filename=asset.filename,
-            uploadedAt=now,
-            uploadedByEmail=actor.email,
-        )
+        try:
+            db = self._db()
+            now = utc_now_iso()
+            url = f"/config/v1/assets/{asset.asset_id}"
+            doc = {
+                "assetId": asset.asset_id,
+                "url": url,
+                "contentType": asset.content_type,
+                "width": asset.width,
+                "height": asset.height,
+                "sizeBytes": asset.size_bytes,
+                "sha256": asset.sha256,
+                "filename": asset.filename,
+                "uploadedAt": now,
+                "uploadedByUid": actor.uid,
+                "uploadedByEmail": actor.email,
+                "dataB64": base64.b64encode(asset.data).decode("ascii"),
+            }
+            self._set_with_timeout(self._hero_assets_collection(db).document(asset.asset_id), doc)
+            return HeroAssetMetadata(
+                assetId=asset.asset_id,
+                url=url,
+                contentType=asset.content_type,
+                width=asset.width,
+                height=asset.height,
+                sizeBytes=asset.size_bytes,
+                sha256=asset.sha256,
+                filename=asset.filename,
+                uploadedAt=now,
+                uploadedByEmail=actor.email,
+            )
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("save_hero_asset", exc) from exc
 
     def get_hero_asset(self, asset_id: str) -> Optional[Dict[str, Any]]:
-        db = self._db()
-        snap = self._hero_assets_collection(db).document(asset_id).get()
-        if not snap.exists:
-            return None
-        data = snap.to_dict() or {}
-        b64 = data.get("dataB64") or ""
         try:
-            raw = base64.b64decode(b64)
-        except Exception:
-            return None
-        return {
-            "assetId": str(data.get("assetId") or asset_id),
-            "url": str(data.get("url") or f"/config/v1/assets/{asset_id}"),
-            "contentType": str(data.get("contentType") or "application/octet-stream"),
-            "width": int(data.get("width") or 0),
-            "height": int(data.get("height") or 0),
-            "sizeBytes": int(data.get("sizeBytes") or len(raw)),
-            "sha256": str(data.get("sha256") or ""),
-            "filename": str(data.get("filename") or ""),
-            "uploadedAt": str(data.get("uploadedAt") or ""),
-            "data": raw,
-        }
+            db = self._db()
+            snap = self._get_with_timeout(self._hero_assets_collection(db).document(asset_id))
+            if not snap.exists:
+                return None
+            data = snap.to_dict() or {}
+            b64 = data.get("dataB64") or ""
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                return None
+            return {
+                "assetId": str(data.get("assetId") or asset_id),
+                "url": str(data.get("url") or f"/config/v1/assets/{asset_id}"),
+                "contentType": str(data.get("contentType") or "application/octet-stream"),
+                "width": int(data.get("width") or 0),
+                "height": int(data.get("height") or 0),
+                "sizeBytes": int(data.get("sizeBytes") or len(raw)),
+                "sha256": str(data.get("sha256") or ""),
+                "filename": str(data.get("filename") or ""),
+                "uploadedAt": str(data.get("uploadedAt") or ""),
+                "data": raw,
+            }
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise self._translate_firestore_error("get_hero_asset", exc) from exc

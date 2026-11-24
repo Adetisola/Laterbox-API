@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+import logging
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 import security
 from analytics.models import AnalyticsIngestRequest, AnalyticsRange
@@ -11,6 +12,7 @@ from config import auth as config_auth
 from config import service as config_service
 from config.models import AdminPrincipal
 
+logger = logging.getLogger("laterbox_analytics_routes")
 ingest_router = APIRouter(prefix="/analytics/v1", tags=["analytics"])
 admin_router = APIRouter(prefix="/config/v1/admin/analytics", tags=["analytics-admin"])
 
@@ -43,7 +45,19 @@ def get_admin_analytics_overview(
         else "disabled"
     )
     repo = get_analytics_repository()
-    overview = repo.get_overview(range_key=range)
+    try:
+        overview = repo.get_overview(range_key=range)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Failed loading analytics overview: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "analytics_unavailable",
+                "message": "Analytics store is temporarily unavailable.",
+            },
+        ) from exc
     overview["collectionEnabled"] = bool(ctl.collectionEnabled)
     overview["pausedReason"] = ctl.pausedReason
     if isinstance(overview.get("versionEnforcementSummary"), dict):

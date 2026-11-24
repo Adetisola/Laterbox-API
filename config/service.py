@@ -21,6 +21,7 @@ from config.models import (
     AnalyticsControlConfig,
     AuditEventRecord,
     CONFIG_SCHEMA_VERSION,
+    ConfigPayload,
     DraftConfigRecord,
     HeroAssetMetadata,
     MaintenanceConfig,

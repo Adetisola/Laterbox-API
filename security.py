@@ -237,9 +237,12 @@ def _parse_client_version_code(request: Request) -> tuple[Optional[int], str]:
     raw_vcode = (request.headers.get("x-laterbox-version-code") or "").strip()
     if not raw_vcode:
         return None, "missing_version"
-    if not raw_vcode.isdigit():
+    if not (raw_vcode.isascii() and raw_vcode.isdigit()):
         return None, "malformed_version"
-    parsed = int(raw_vcode)
+    try:
+        parsed = int(raw_vcode)
+    except ValueError:
+        return None, "malformed_version"
     if parsed <= 0 or parsed > 1_000_000:
         return None, "malformed_version"
     return parsed, "present"

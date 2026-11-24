@@ -424,3 +424,123 @@ def test_appcheck_valid_token_with_unsupported_version_returns_426_not_401(monke
         updates.reset_update_caches()
         security.reset_jwks_cache()
 
+
+def test_version_enforcement_boundary_62_to_73_and_unicode_digit_header(monkeypatch):
+    import security
+    from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+
+    security.reset_jwks_cache()
+    priv, jwk = _generate_rsa_jwk("kid-63-72")
+    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv(
+        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
+        "1:936855916350:android:faef1568ffc100c3a4a66f",
+    )
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "0")
+
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    analytics_repo = InMemoryAnalyticsRepository()
+    set_analytics_repository_for_testing(analytics_repo)
+    updates.reset_update_caches()
+
+    try:
+        _publish_version_policy(
+            min_code=63,
+            min_tag="v1.0.63",
+            rec_code=72,
+            rec_tag="v1.0.72",
+            mode="enforce",
+            update_message="Update to build 72 to continue.",
+        )
+        token = _mint_appcheck_token(priv, kid="kid-63-72")
+        client = TestClient(api.app)
+        eval_body = {"capabilities": ["movies_tv_enabled"]}
+
+        # Build 62 (< min 63) MUST be blocked with HTTP 426
+        r62 = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={
+                "X-Firebase-AppCheck": token,
+                "X-Laterbox-Client": "android",
+                "X-Laterbox-Version-Code": "62",
+            },
+            json=eval_body,
+        )
+        assert r62.status_code == 426
+        assert r62.json()["detail"]["code"] == "UNSUPPORTED_APP_VERSION"
+        assert r62.json()["detail"]["minimumSupportedVersionCode"] == 63
+        assert r62.json()["detail"]["recommendedVersionCode"] == 72
+
+        # Builds 63, 64, 71, 72, 73 (>= min 63) MUST succeed on protected API routes
+        for code in (63, 64, 71, 72, 73):
+            resp = client.post(
+                "/ai/v1/capabilities/evaluate",
+                headers={
+                    "X-Firebase-AppCheck": token,
+                    "X-Laterbox-Client": "android",
+                    "X-Laterbox-Version-Code": str(code),
+                },
+                json=eval_body,
+            )
+            assert resp.status_code == 200, f"Expected 200 for versionCode={code}, got {resp.status_code}: {resp.text}"
+
+        # Unicode superscript '²' passes str.isdigit() in Python; must return malformed_version cleanly, NEVER 500
+        class _FakeReq:
+            headers = {"x-laterbox-version-code": "²"}
+            query_params = {}
+
+        assert security._parse_client_version_code(_FakeReq()) == (None, "malformed_version")
+        r_malformed = client.post(
+            "/ai/v1/capabilities/evaluate",
+            headers={
+                "X-Firebase-AppCheck": token,
+                "X-Laterbox-Client": "android",
+                "X-Laterbox-Version-Code": "v1.0.72",
+            },
+            json=eval_body,
+        )
+        assert r_malformed.status_code == 426
+        assert r_malformed.json()["detail"]["reason"] == "malformed_version"
+    finally:
+        set_analytics_repository_for_testing(None)
+        config_service.set_config_repository_for_testing(None)
+        updates.reset_update_caches()
+        security.reset_jwks_cache()
+
+
+def test_analytics_enforcement_flush_error_is_non_blocking_and_resets_cache(monkeypatch, caplog):
+    from analytics.repository import FirestoreAnalyticsRepository
+
+    class _FailingDoc:
+        def set(self, payload, merge=True, timeout=None):
+            _ = (payload, merge, timeout)
+            raise RuntimeError("simulated grpc transport drop")
+
+    class _FailingCol:
+        def document(self, doc_id):
+            _ = doc_id
+            return _FailingDoc()
+
+    class _FailingDb:
+        def collection(self, name):
+            _ = name
+            return _FailingCol()
+
+    repo = FirestoreAnalyticsRepository(prefix="laterbox")
+    fake_db = _FailingDb()
+    repo._cached_db = fake_db
+    repo._cached_db_id = ""
+    monkeypatch.setattr(repo, "_db", lambda: fake_db)
+
+    with repo._enforcement_lock:
+        repo._pending_enforcement[("2026-11-23", "15", "supported")] = 2
+
+    repo.flush_version_enforcement_checks()
+    assert repo._cached_db is None
+    assert "Version-enforcement telemetry flush failed" in caplog.text
+
+
