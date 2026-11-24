@@ -291,7 +291,7 @@ def build_auth_headers(method: str, url: str, body: str | None = None, token: st
 def extract_policy_resource(sign_cookie: str | None) -> str | None:
     if not sign_cookie:
         return None
-    m_edge = re.search(r"Edge-Cache-Cookie=urlprefix=([^:;\s]+)", sign_cookie)
+    m_edge = re.search(r"Edge-Cache-Cookie=.*?urlprefix=([^:;\s]+)", sign_cookie, flags=re.IGNORECASE)
     if m_edge:
         try:
             decoded = _b64decode(m_edge.group(1)).decode("utf-8").rstrip("/")
@@ -620,7 +620,7 @@ class MovieBoxEngine:
             if not cookie and isinstance(st.get("headers"), dict):
                 cookie = str(st["headers"].get("Cookie") or "")
             if cookie:
-                m_exp = re.search(r"(?:^|[:;\s])exp=(\d{10,13})", cookie)
+                m_exp = re.search(r"(?:^|[:;\s])(?:exp|expires)=(\d{10,13})", cookie, flags=re.IGNORECASE)
                 if m_exp:
                     val = _coerce_int(m_exp.group(1))
                     if val and val > 10_000_000_000:
@@ -1855,10 +1855,11 @@ class MovieBoxEngine:
                         })
 
                     for d in dash_items:
-                        url = d.get("url")
+                        url = str(d.get("url") or "").strip()
                         cookie = d.get("signCookie")
-                        extracted_mpd = extract_policy_resource(cookie) if cookie else None
-                        final_url = extracted_mpd or url
+                        has_valid_url = bool(url) and not self._is_known_stub_stream(url)
+                        extracted_mpd = extract_policy_resource(cookie) if (cookie and not has_valid_url) else None
+                        final_url = url if has_valid_url else extracted_mpd
                         if final_url and final_url not in seen_urls and not self._is_known_stub_stream(final_url):
                             seen_urls.add(final_url)
                             res_tag = str(d.get("resolutions", "adaptive"))
@@ -2009,11 +2010,14 @@ class MovieBoxEngine:
                     dur_sec = st.get("duration")
                     cookie_raw = st.get("signCookie")
                     clean_cookie = str(cookie_raw).strip() if cookie_raw else ""
-                    policy_url = extract_policy_resource(clean_cookie) if clean_cookie else None
-                    final_url = (policy_url or raw_url or "").strip()
+                    raw_is_stub = self._is_known_stub_stream(raw_url, size_bytes, dur_sec)
+                    raw_lower = raw_url.lower()
+                    raw_is_manifest = not raw_is_stub and (".mpd" in raw_lower or ".m3u8" in raw_lower)
+                    policy_url = extract_policy_resource(clean_cookie) if (clean_cookie and not raw_is_manifest) else None
+                    final_url = (raw_url if raw_is_manifest else (policy_url or raw_url) or "").strip()
                     if not final_url:
                         continue
-                    if policy_url is None and self._is_known_stub_stream(raw_url, size_bytes, dur_sec):
+                    if policy_url is None and raw_is_stub:
                         continue
                     if self._is_known_stub_stream(final_url, size_bytes, dur_sec):
                         continue

@@ -527,3 +527,76 @@ def test_native_play_info_enriches_seen_url_when_h5_lacked_cookie(monkeypatch):
         api.MovieBoxEngine.reset_instance()
 
 
+def test_h5_and_native_preserve_valid_non_stub_dash_manifest_url(monkeypatch):
+    import base64
+
+    eng = _fresh_engine()
+    try:
+        prefix = "https://sbcdnw.hakunaymatata.com/dash/beast_1/"
+        web_mpd = f"{prefix}index_web.mpd"
+        native_mpd = f"{prefix}index_native.mpd"
+        b64_prefix = base64.urlsafe_b64encode(prefix.encode("utf-8")).decode("ascii").rstrip("=")
+        future_exp = int(time.time()) + 120
+        sign_cookie = f"Edge-Cache-Cookie=URLPrefix={b64_prefix}:Expires={future_exp}:Signature=sig_dash"
+
+        class _H5DashSess:
+            def get(self, url, headers=None, timeout=None):
+                if "/subject/play" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "data": {
+                                "streams": [
+                                    {
+                                        "id": "mp4-720",
+                                        "url": "https://bcdnxw.hakunaymatata.com/resource/ok.mp4?sign=1&t=1",
+                                        "format": "MP4",
+                                        "resolution": 720,
+                                        "size": 100_000_000,
+                                    }
+                                ],
+                                "dash": [
+                                    {
+                                        "url": web_mpd,
+                                        "resolutions": "1080,720",
+                                        "signCookie": sign_cookie,
+                                        "signHeaderKey": "X-MB-Token",
+                                    }
+                                ],
+                            }
+                        },
+                    )
+                return _MockResp(404)
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            return {
+                "data": {
+                    "streams": [
+                        {
+                            "id": "nat-dash-explicit",
+                            "url": native_mpd,
+                            "format": "DASH",
+                            "resolution": 1080,
+                            "signCookie": sign_cookie,
+                            "signHeaderKey": "X-MB-Token",
+                        }
+                    ]
+                }
+            }
+
+        eng.session = _H5DashSess()
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        streams = eng.get_streams("6103", season=0, episode=0, detail_path="beast", use_cache=True)
+
+        urls = {s["url"] for s in streams}
+        assert web_mpd in urls
+        assert native_mpd in urls
+        assert f"{prefix}index.mpd" not in urls
+        # Cookie Expires=+120s should cap stream cache TTL below default 900s
+        ttl = eng._extract_stream_expiry_ttl(streams, 900.0)
+        assert 30.0 <= ttl <= 120.0
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
