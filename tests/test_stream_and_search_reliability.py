@@ -599,4 +599,43 @@ def test_h5_and_native_preserve_valid_non_stub_dash_manifest_url(monkeypatch):
         api.MovieBoxEngine.reset_instance()
 
 
+def test_native_cookieless_bcdn_uses_minimal_okhttp_headers(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        bcdn_url = "https://bcdn.hakunaymatata.com/resource/h265/res-777.mp4"
+
+        class _EmptyH5Sess:
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(200, {"data": {"streams": []}})
+
+        def fake_api_request(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+            return {
+                "data": {
+                    "streams": [
+                        {
+                            "id": "bcdn-h265",
+                            "url": bcdn_url,
+                            "format": "MP4",
+                            "resolutions": "720",
+                            "codecName": "hevc",
+                            "size": "177211849",
+                        }
+                    ]
+                }
+            }
+
+        eng.session = _EmptyH5Sess()
+        monkeypatch.setattr(eng, "api_request", fake_api_request)
+        streams = eng.get_streams("777", season=0, episode=0, detail_path="beast", use_cache=False)
+
+        matched = [s for s in streams if s["url"] == bcdn_url]
+        assert len(matched) == 1
+        assert matched[0]["headers"] == {"User-Agent": "okhttp/4.9.3"}
+        assert "Cookie" not in matched[0]["headers"]
+        assert "Referer" not in matched[0]["headers"]
+        assert "Origin" not in matched[0]["headers"]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
 

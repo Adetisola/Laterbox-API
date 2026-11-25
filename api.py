@@ -663,6 +663,12 @@ class MovieBoxEngine:
         header_key = str(sign_header_key or "").strip()
         cookie_val = str(sign_cookie or "").strip()
 
+        # Direct cookieless bcdn.hakunaymatata.com MP4 streams match the official Android client's minimal OkHttp headers.
+        if not cookie_val and "bcdn.hakunaymatata.com" in lower_url:
+            return {
+                "User-Agent": "okhttp/4.9.3",
+            }
+
         # Direct query-signed MP4s (?sign=...&t=...) without signCookie play cleanly with browser UA and Accept: */*,
         # without injecting synthetic Origin/Referer headers that are unnecessary and often rejected/throttled by edges.
         if not cookie_val and ("?sign=" in lower_url or "&sign=" in lower_url or "hakunaymatata.com" in lower_url):
@@ -2032,13 +2038,18 @@ class MovieBoxEngine:
                         stream_format = raw_format or "MP4"
                     is_adaptive = stream_format in ("DASH", "HLS")
 
-                    native_headers: Dict[str, str] = {
-                        "User-Agent": MODERN_USER_AGENT,
-                        "Accept": "*/*",
-                    }
-                    if clean_cookie or is_adaptive:
-                        native_headers["Referer"] = f"{NATIVE_API_BASE}/"
-                        native_headers["Origin"] = NATIVE_API_BASE
+                    if not clean_cookie and not is_adaptive and "bcdn.hakunaymatata.com" in lower_url:
+                        native_headers: Dict[str, str] = {
+                            "User-Agent": "okhttp/4.9.3",
+                        }
+                    else:
+                        native_headers = {
+                            "User-Agent": MODERN_USER_AGENT,
+                            "Accept": "*/*",
+                        }
+                        if clean_cookie or is_adaptive:
+                            native_headers["Referer"] = f"{NATIVE_API_BASE}/"
+                            native_headers["Origin"] = NATIVE_API_BASE
                     if clean_cookie:
                         native_headers["Cookie"] = clean_cookie
                         sign_key = str(st.get("signHeaderKey") or "").strip()
