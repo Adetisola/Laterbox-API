@@ -638,4 +638,151 @@ def test_native_cookieless_bcdn_uses_minimal_okhttp_headers(monkeypatch):
         api.MovieBoxEngine.reset_instance()
 
 
+def test_build_auth_headers_attaches_x_client_build_and_decodes_fail_url():
+    import json
+
+    headers = api.build_auth_headers(
+        "GET",
+        "https://api6.aoneroom.com/wefeed-mobile-bff/subject-api/resource-position/v2?subjectId=123&resourceId=456&failUrl=https%3A%2F%2Fmacdn.aoneroom.com%2Fother%2Fnotice.mp4&failCode=404&resourceNum=0&isVip=true",
+        v4_profile=True,
+    )
+    tag = headers.get("x-client-build", "")
+    assert "." in tag
+    stamp, md5_part = tag.split(".", 1)
+    assert stamp.isdigit() and 17 <= len(stamp) <= 19
+    assert len(md5_part) == 32
+    info = json.loads(headers["x-client-info"])
+    assert info["X-Client-Build"] == tag
+    assert info["package_name"] == "com.community.oneroom"
+    assert info["sp_code"] == "40401"
+    assert info["X-Play-Mode"] == "2"
+
+    canon = api.build_canonical_string(
+        "GET",
+        "application/json",
+        "application/json",
+        "https://api6.aoneroom.com/wefeed-mobile-bff/subject-api/resource-position/v2?subjectId=123&resourceId=456&failUrl=https%3A%2F%2Fmacdn.aoneroom.com%2Fother%2Fnotice.mp4&failCode=404&resourceNum=0&isVip=true",
+        None,
+        1700000000000,
+    )
+    assert "failUrl=https://macdn.aoneroom.com/other/notice.mp4" in canon
+    assert "%3A%2F%2F" not in canon
+
+
+def test_native_v4_resource_v2_and_resource_position_v2_recover_bcdn_mp4_and_reject_stubs():
+    eng = _fresh_engine()
+    try:
+        calls = []
+
+        class _V4RecoverySess:
+            def get(self, url, headers=None, timeout=None):
+                calls.append(("GET", url, dict(headers or {})))
+                if "/wefeed-h5api-bff/" in url or "/subject/play" in url:
+                    return _MockResp(429, headers={"Retry-After": "10"})
+                if "/wefeed-mobile-bff/subject-api/resource/v2" in url:
+                    assert "se=0&epFrom=0&epTo=0&isVip=true" in url
+                    assert headers and "x-client-build" in {k.lower() for k in headers}
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {
+                                        "resourceId": "rid-stub-1080",
+                                        "resolution": 1080,
+                                        "size": "824720",
+                                        "duration": 23,
+                                        "resourceLink": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                if "/wefeed-mobile-bff/subject-api/resource-position/v2" in url:
+                    assert "resourceId=rid-stub-1080" in url
+                    assert "failCode=404" in url
+                    assert "isVip=true" in url
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {
+                                        "resourceId": "rid-stub-1080",
+                                        "resolution": 1080,
+                                        "size": "1206633838",
+                                        "duration": 6394,
+                                        "codecName": "h265",
+                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_1080.mp4?sign=ok",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                if "/wefeed-mobile-bff/subject-api/play-info/v2" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "streams": [
+                                    {
+                                        "id": "st-stub",
+                                        "size": "824720",
+                                        "duration": 23,
+                                        "url": "https://macdn.aoneroom.com/other/notice.mp4",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                return _MockResp(404)
+
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                calls.append(("POST", url, dict(headers or {})))
+                if "/wefeed-mobile-bff/user-api/visitor-login" in url:
+                    return _MockResp(200, {"code": 0, "data": {"token": "vis_tok_v4"}})
+                return _MockResp(404)
+
+        eng.session = _V4RecoverySess()
+        streams = eng.get_streams("9168495427082149592", season=0, episode=0, detail_path="steps", use_cache=False)
+
+        assert len(streams) == 1
+        st = streams[0]
+        assert st["url"] == "https://bcdn.hakunaymatata.com/resource/h265/real_1080.mp4?sign=ok"
+        assert st["quality"] == "1080p"
+        assert st["headers"] == {"User-Agent": "okhttp/4.9.3"}
+        assert "Referer" not in st["headers"]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_v4_api_request_rotates_visitor_session_on_403_and_respects_429_cooldown():
+    eng = _fresh_engine()
+    try:
+        login_tokens = ["tok_1", "tok_2"]
+        seen_auth = []
+
+        class _RotateSess:
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                return _MockResp(200, {"code": 0, "data": {"token": login_tokens.pop(0)}})
+
+            def get(self, url, headers=None, timeout=None):
+                seen_auth.append((headers or {}).get("authorization"))
+                if (headers or {}).get("authorization") == "Bearer tok_1":
+                    return _MockResp(403, {"code": 403})
+                return _MockResp(200, {"code": 0, "data": {"list": []}})
+
+        eng.session = _RotateSess()
+        res = eng._v4_api_request("GET", "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=1")
+        assert res == {"code": 0, "data": {"list": []}}
+        assert "Bearer tok_1" in seen_auth
+        assert "Bearer tok_2" in seen_auth
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
 
