@@ -192,3 +192,95 @@ def test_recent_action_results_survive_backend_restart_via_client_receipts():
     assert "action=OPEN_MOVIES_HOME status=executed detail=Opened Movies & TV id=act_1" in ctx
     assert "action=OPEN_MOVIE_PLAYER status=failed detail=Player launch failed id=act_2" in ctx
 
+
+def test_chat_stream_falls_back_when_google_search_or_model_returns_429_or_503(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeTestKey1234567890")
+
+    calls: List[Dict[str, Any]] = []
+    sleeps: List[float] = []
+
+    async def _fake_sleep(secs: float):
+        sleeps.append(secs)
+
+    chunk_ok = json.dumps({
+        "candidates": [{
+            "content": {"parts": [{"text": "Hello from fallback."}]},
+            "finishReason": "STOP",
+        }]
+    })
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: str = "", lines: List[str] | None = None):
+            self.status_code = status_code
+            self._body = body.encode()
+            self._lines = lines or []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self):
+            return self._body
+
+        async def aiter_lines(self):
+            for l in self._lines:
+                yield l
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            payload = kwargs.get("json") or {}
+            calls.append({"url": url, "has_tools": "tools" in payload})
+            idx = len(calls)
+            if idx == 1:
+                # Grounded request hits 429 quota limit -> immediately retries ungrounded
+                return _FakeResp(429, '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}')
+            if idx == 2:
+                # Primary model ungrounded hits transient 503 -> backs off & tries fallback model
+                return _FakeResp(503, '{"error":{"code":503,"status":"UNAVAILABLE"}}')
+            return _FakeResp(200, lines=[f"data: {chunk_ok}", "data: [DONE]"])
+
+    with patch("ai.orchestrator.httpx.AsyncClient", _FakeAsyncClient), patch(
+        "ai.orchestrator.asyncio.sleep", _fake_sleep
+    ), patch("ai.orchestrator._maybe_fetch_catalog_context", return_value=""):
+        client = TestClient(api.app)
+        resp = client.post(
+            "/ai/v1/chat/stream",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "conversationId": "conv_fallback",
+                "messages": [{"role": "user", "text": "Recommend something good"}],
+                "enableWebSearch": True,
+            },
+        )
+
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    assert any(e["event"] == "response_complete" for e in events)
+    complete = next(e["data"] for e in events if e["event"] == "response_complete")
+    assert complete["displayText"] == "Hello from fallback."
+    assert len(calls) == 3
+    assert calls[0]["has_tools"] is True
+    assert calls[1]["has_tools"] is False
+    assert calls[2]["has_tools"] is False
+    assert sleeps == [0.4]
+
+
+def test_chat_stream_allows_guest_auth_route():
+    import security
+
+    assert ("POST", "/ai/v1/chat/stream") in security.GUEST_ALLOWED_ROUTES
+
+

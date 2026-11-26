@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -30,7 +31,12 @@ def __getattr__(name: str):
         return _get_httpx()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-3-flash-preview"
+FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+)
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*(\[[\s\S]*?\])\s*\[/ACTIONS\]", re.IGNORECASE)
@@ -313,9 +319,20 @@ def _maybe_fetch_catalog_context(last_user_prompt: str) -> str:
         return ""
 
 
+def get_gemini_chat_model_candidates() -> List[str]:
+    primary = get_gemini_chat_model()
+    seen: List[str] = []
+    for candidate in (primary, *FALLBACK_GEMINI_CHAT_MODELS):
+        clean = (candidate or "").strip()
+        if clean and clean not in seen:
+            seen.append(clean)
+    return seen
+
+
 def _build_gemini_payload(
     request: ChatStreamRequest,
     system_instruction: str,
+    include_web_search: Optional[bool] = None,
 ) -> Dict[str, Any]:
     contents = [
         {"role": turn.role, "parts": [{"text": turn.text}]}
@@ -329,7 +346,8 @@ def _build_gemini_payload(
             "maxOutputTokens": 1280,
         },
     }
-    if request.enableWebSearch:
+    use_search = request.enableWebSearch if include_web_search is None else include_web_search
+    if use_search:
         payload["tools"] = [{"google_search": {}}]
     return payload
 
@@ -390,96 +408,165 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         external_search_enabled=request.enableWebSearch,
     )
 
-    model = get_gemini_chat_model()
-    url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
-    payload = _build_gemini_payload(request, system_instruction)
-
+    model_candidates = get_gemini_chat_model_candidates()
     accumulated_raw: List[str] = []
     sent_display_len = 0
     grounding_sources: List[Dict[str, str]] = []
     seen_urls: set[str] = set()
     finish_reason: Optional[str] = None
 
+    use_web_search = bool(request.enableWebSearch)
+    backoff_index = 0
+    last_status_code: Optional[int] = None
+    last_timed_out = False
+    succeeded = False
+
     try:
         hx = _get_httpx()
-        timeout = hx.Timeout(connect=15.0, read=60.0, write=15.0, pool=10.0)
+        timeout = hx.Timeout(connect=15.0, read=45.0, write=15.0, pool=10.0)
         async with hx.AsyncClient(timeout=timeout) as client:
-            async with client.stream(
-                "POST",
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
-                    "x-goog-api-key": api_key,
-                },
-                json=payload,
-            ) as resp:
-                if resp.status_code >= 400:
-                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                    err_clean = redact_sensitive_text(err_body, api_key)[:200]
-                    logger.warning("Gemini stream returned HTTP %s: %s", resp.status_code, err_clean)
-                    code = "UPSTREAM_RATE_LIMIT" if resp.status_code == 429 else "UPSTREAM_ERROR"
-                    msg = (
-                        "Laterbox Assistant is busy right now. Please try again in a moment."
-                        if resp.status_code == 429
-                        else "Unable to reach the assistant right now. Please try again."
-                    )
-                    yield _format_sse_event(
-                        "response_error",
-                        {"code": code, "message": msg, "retryable": resp.status_code in (429, 500, 502, 503, 504)},
-                    )
-                    return
+            idx = 0
+            while idx < len(model_candidates):
+                model = model_candidates[idx]
+                url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
+                payload = _build_gemini_payload(
+                    request,
+                    system_instruction,
+                    include_web_search=use_web_search,
+                )
+                try:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
+                            "x-goog-api-key": api_key,
+                        },
+                        json=payload,
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                            err_clean = redact_sensitive_text(err_body, api_key)[:240]
+                            logger.warning(
+                                "Gemini stream (%s, web_search=%s) returned HTTP %s: %s",
+                                model,
+                                use_web_search,
+                                resp.status_code,
+                                err_clean,
+                            )
+                            last_status_code = resp.status_code
+                            last_timed_out = False
 
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    try:
-                        chunk_json = json.loads(data_str)
-                    except Exception:
-                        continue
+                            if use_web_search and resp.status_code in (400, 403, 429):
+                                use_web_search = False
+                                continue
 
-                    candidates = chunk_json.get("candidates") or []
-                    if not candidates or not isinstance(candidates[0], dict):
+                            if idx + 1 < len(model_candidates) and resp.status_code in (
+                                404,
+                                429,
+                                500,
+                                502,
+                                503,
+                                504,
+                            ):
+                                if resp.status_code != 404:
+                                    await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
+                                    backoff_index += 1
+                                idx += 1
+                                continue
+
+                            break
+
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            try:
+                                chunk_json = json.loads(data_str)
+                            except Exception:
+                                continue
+
+                            candidates = chunk_json.get("candidates") or []
+                            if not candidates or not isinstance(candidates[0], dict):
+                                continue
+                            cand = candidates[0]
+                            if cand.get("finishReason"):
+                                finish_reason = str(cand["finishReason"])
+
+                            grounding_meta = cand.get("groundingMetadata") or {}
+                            for chunk_src in grounding_meta.get("groundingChunks") or []:
+                                web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
+                                if isinstance(web, dict):
+                                    src_url = str(web.get("uri") or "").strip()
+                                    src_title = str(web.get("title") or "").strip()
+                                    if src_url.startswith("https://") and src_url not in seen_urls:
+                                        seen_urls.add(src_url)
+                                        grounding_sources.append({"title": src_title or src_url, "url": src_url})
+
+                            parts = ((cand.get("content") or {}).get("parts")) or []
+                            delta_text = "".join(
+                                str(p.get("text", ""))
+                                for p in parts
+                                if isinstance(p, dict) and p.get("text")
+                            )
+                            if delta_text:
+                                accumulated_raw.append(delta_text)
+                                current_full = "".join(accumulated_raw)
+                                # Avoid flashing trailing [ACTIONS]...[/ACTIONS] markup live
+                                visible_end = current_full.find("[ACTIONS]")
+                                safe_slice_end = visible_end if visible_end >= 0 else len(current_full)
+                                # Also hold back a partial "[ACT" prefix right at the tail
+                                if visible_end < 0:
+                                    last_bracket = current_full.rfind("[")
+                                    if last_bracket >= 0 and "[ACTIONS]".startswith(current_full[last_bracket:]):
+                                        safe_slice_end = last_bracket
+                                if safe_slice_end > sent_display_len:
+                                    new_chunk = redact_sensitive_text(current_full[sent_display_len:safe_slice_end], api_key)
+                                    sent_display_len = safe_slice_end
+                                    if new_chunk:
+                                        yield _format_sse_event("text_delta", {"chunk": new_chunk})
+
+                        succeeded = True
+                        break
+                except hx.TimeoutException:
+                    last_timed_out = True
+                    if sent_display_len == 0 and idx + 1 < len(model_candidates):
+                        logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
+                        await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
+                        backoff_index += 1
+                        idx += 1
                         continue
-                    cand = candidates[0]
-                    if cand.get("finishReason"):
-                        finish_reason = str(cand["finishReason"])
+                    raise
 
-                    grounding_meta = cand.get("groundingMetadata") or {}
-                    for chunk_src in grounding_meta.get("groundingChunks") or []:
-                        web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
-                        if isinstance(web, dict):
-                            src_url = str(web.get("uri") or "").strip()
-                            src_title = str(web.get("title") or "").strip()
-                            if src_url.startswith("https://") and src_url not in seen_urls:
-                                seen_urls.add(src_url)
-                                grounding_sources.append({"title": src_title or src_url, "url": src_url})
-
-                    parts = ((cand.get("content") or {}).get("parts")) or []
-                    delta_text = "".join(
-                        str(p.get("text", ""))
-                        for p in parts
-                        if isinstance(p, dict) and p.get("text")
-                    )
-                    if delta_text:
-                        accumulated_raw.append(delta_text)
-                        current_full = "".join(accumulated_raw)
-                        # Avoid flashing trailing [ACTIONS]...[/ACTIONS] markup live
-                        visible_end = current_full.find("[ACTIONS]")
-                        safe_slice_end = visible_end if visible_end >= 0 else len(current_full)
-                        # Also hold back a partial "[ACT" prefix right at the tail
-                        if visible_end < 0:
-                            last_bracket = current_full.rfind("[")
-                            if last_bracket >= 0 and "[ACTIONS]".startswith(current_full[last_bracket:]):
-                                safe_slice_end = last_bracket
-                        if safe_slice_end > sent_display_len:
-                            new_chunk = redact_sensitive_text(current_full[sent_display_len:safe_slice_end], api_key)
-                            sent_display_len = safe_slice_end
-                            if new_chunk:
-                                yield _format_sse_event("text_delta", {"chunk": new_chunk})
+        if not succeeded:
+            if last_timed_out:
+                yield _format_sse_event(
+                    "response_error",
+                    {
+                        "code": "TIMEOUT",
+                        "message": "The assistant took too long to respond. Please try again.",
+                        "retryable": True,
+                    },
+                )
+            else:
+                code = "UPSTREAM_RATE_LIMIT" if last_status_code == 429 else "UPSTREAM_ERROR"
+                msg = (
+                    "Laterbox Assistant is busy right now. Please try again in a moment."
+                    if last_status_code == 429
+                    else "Unable to reach the assistant right now. Please try again."
+                )
+                yield _format_sse_event(
+                    "response_error",
+                    {
+                        "code": code,
+                        "message": msg,
+                        "retryable": (last_status_code or 500) in (429, 500, 502, 503, 504),
+                    },
+                )
+            return
 
         full_text = redact_sensitive_text("".join(accumulated_raw), api_key)
         display_text, parsed_actions = extract_actions_and_display_text(full_text)

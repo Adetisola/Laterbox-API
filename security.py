@@ -69,6 +69,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/api/inbox/resolve/spotify"): "inbox",
     ("GET", "/api/inbox/download/instagram"): "inbox",
     ("POST", "/api/assistant/tts"): "tts",
+    ("POST", "/ai/v1/chat/stream"): "chat",
     ("POST", "/analytics/v1/ingest"): "analytics",
 }
 
@@ -80,6 +81,7 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "stream": (20, 40, 60.0),
     "inbox": (30, 60, 60.0),
     "tts": (20, 40, 60.0),
+    "chat": (20, 40, 60.0),
     "analytics": (15, 30, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20
