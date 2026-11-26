@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import warnings
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -361,7 +362,9 @@ def _extract_spotify_audio_fields(payload: Any) -> Optional[Dict[str, str]]:
         return None
     nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     raw_mp3 = (
-        payload.get("mp3")
+        payload.get("download")
+        or nested.get("download")
+        or payload.get("mp3")
         or nested.get("mp3")
         or payload.get("audio_url")
         or nested.get("audio_url")
@@ -594,12 +597,19 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
 
     hx = _get_httpx()
     try:
-        with hx.Client(timeout=8.0, follow_redirects=True) as client:
-            resp = client.get(
-                "https://spotifydl-api.gleeze.com/spotifydl",
-                params={"url": clean_url},
-                headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
-            )
+        # gleeze upstream has a broken cert; verification disabled for this host only per known issue.
+        logger.warning(
+            "WARNING: Spotify resolver — TLS verification disabled for gleeze upstream "
+            "(cert is *.up.railway.app, hostname mismatch)."
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with hx.Client(verify=False, timeout=15.0, follow_redirects=True) as client:
+                resp = client.get(
+                    "https://spotifydl-api.gleeze.com/spotifydl",
+                    params={"url": clean_url},
+                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
+                )
         if resp.status_code == 200:
             extracted = _extract_spotify_audio_fields(resp.json())
             if extracted is not None:

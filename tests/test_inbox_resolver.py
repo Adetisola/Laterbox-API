@@ -281,23 +281,30 @@ def test_spotify_returns_audio_when_available_and_clean_fallback_on_failure(monk
     client = TestClient(api.app)
 
     orig_client = httpx.Client
+    seen_verify: list[object] = []
 
     def ok_handler(req: httpx.Request) -> httpx.Response:
         assert str(req.url).startswith("https://spotifydl-api.gleeze.com/spotifydl?")
         return httpx.Response(
             200,
-            json={"mp3": "https://cdn.gleeze.com/track.mp3", "title": "Nightcall", "artist": "Kavinsky"},
+            json={"download": "https://cdn.gleeze.com/track.mp3", "title": "Nightcall", "artist": "Kavinsky"},
             request=req,
         )
 
     transport_ok = httpx.MockTransport(ok_handler)
+
+    def fake_ok_client(*a, **kw):
+        seen_verify.append(kw.get("verify", True))
+        return orig_client(transport=transport_ok)
+
     monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
-        "Client": lambda *a, **kw: orig_client(transport=transport_ok),
+        "Client": fake_ok_client,
         "TimeoutException": httpx.TimeoutException,
     })())
 
     resp_ok = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
     assert resp_ok.status_code == 200
+    assert seen_verify == [False]
     assert resp_ok.json() == {
         "type": "audio",
         "url": "https://cdn.gleeze.com/track.mp3",
