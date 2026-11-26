@@ -56,7 +56,7 @@ def test_post_assistant_tts_returns_wav_and_uses_lru_cache(monkeypatch) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal call_count
         call_count += 1
-        assert str(req.url).endswith("/gemini-3.8-flash-tts:generateContent")
+        assert str(req.url).endswith(f"/{ai_tts.DEFAULT_GEMINI_TTS_MODEL}:generateContent")
         assert req.headers.get("x-goog-api-key") == "test-gemini-key"
         import json
         body = json.loads(req.content.decode("utf-8"))
@@ -112,27 +112,65 @@ def test_post_assistant_tts_returns_wav_and_uses_lru_cache(monkeypatch) -> None:
     assert call_count == 1
 
 
-def test_post_assistant_tts_returns_503_without_retrying_on_failure(monkeypatch) -> None:
+def test_post_assistant_tts_falls_back_on_429_and_returns_503_when_all_models_fail(monkeypatch) -> None:
     _bypass_auth(monkeypatch)
     ai_tts.reset_tts_cache()
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(ai_tts.time, "sleep", lambda *_: None)
 
     client = TestClient(api.app)
     orig_client = httpx.Client
-    attempts = 0
+    seen_models = []
+
+    def fallback_handler(req: httpx.Request) -> httpx.Response:
+        model_segment = str(req.url.path).split("/")[-1].split(":")[0]
+        seen_models.append(model_segment)
+        if len(seen_models) == 1:
+            return httpx.Response(429, json={"error": "rate_limited"}, request=req)
+        raw_pcm = b"\x00\x00" * 2400
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/L16; rate=24000; channels=1",
+                                        "data": base64.b64encode(raw_pcm).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            request=req,
+        )
+
+    transport = httpx.MockTransport(fallback_handler)
+    monkeypatch.setattr(ai_tts, "httpx", type("M", (), {"Client": lambda *a, **kw: orig_client(transport=transport)})())
+
+    ok_resp = client.post("/api/assistant/tts", json={"text": "Fallback test phrase."})
+    assert ok_resp.status_code == 200
+    assert seen_models == [ai_tts.DEFAULT_GEMINI_TTS_MODEL, ai_tts.FALLBACK_GEMINI_TTS_MODELS[1]]
+
+    ai_tts.reset_tts_cache()
+    all_fail_models = []
 
     def fail_handler(req: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
+        model_segment = str(req.url.path).split("/")[-1].split(":")[0]
+        all_fail_models.append(model_segment)
         return httpx.Response(500, json={"error": "upstream boom"}, request=req)
 
-    transport = httpx.MockTransport(fail_handler)
-    monkeypatch.setattr(ai_tts, "httpx", type("M", (), {"Client": lambda *a, **kw: orig_client(transport=transport)})())
+    fail_transport = httpx.MockTransport(fail_handler)
+    monkeypatch.setattr(ai_tts, "httpx", type("M", (), {"Client": lambda *a, **kw: orig_client(transport=fail_transport)})())
 
     resp = client.post("/api/assistant/tts", json={"text": "Hello from Laterbox."})
     assert resp.status_code == 503
     assert resp.json() == {"error": "tts_unavailable"}
-    assert attempts == 1  # Never retries on failure
+    assert all_fail_models == list(ai_tts.FALLBACK_GEMINI_TTS_MODELS)
 
     # Missing API key also returns 503 tts_unavailable
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

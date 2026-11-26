@@ -10,7 +10,8 @@ import logging
 import os
 import re
 import threading
-from typing import Any, Dict, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import wave
 
 from fastapi import APIRouter, Depends
@@ -24,10 +25,15 @@ logger = logging.getLogger("laterbox_ai.tts")
 
 router = APIRouter(tags=["ai"])
 
-DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+FALLBACK_GEMINI_TTS_MODELS = (
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-3.8-flash-tts",
+)
 GEMINI_GENERATE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TTS_CACHE_MAX_ENTRIES = 50
-TTS_REQUEST_TIMEOUT_SEC = 15.0
+TTS_REQUEST_TIMEOUT_SEC = 22.0
 
 _EXISTING_TAG_RE = re.compile(
     r"<\s*(?:sigh|chuckle|laugh|gasp|groan|yawn|cough|clear_throat)\s*>",
@@ -78,6 +84,15 @@ def __getattr__(name: str):
 def get_gemini_tts_model() -> str:
     val = os.environ.get("GEMINI_TTS_MODEL", "").strip()
     return val or DEFAULT_GEMINI_TTS_MODEL
+
+
+def get_gemini_tts_model_candidates() -> List[str]:
+    ordered: List[str] = []
+    primary = get_gemini_tts_model()
+    for candidate in (primary, *FALLBACK_GEMINI_TTS_MODELS):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return ordered
 
 
 def reset_tts_cache() -> None:
@@ -211,8 +226,6 @@ def post_assistant_tts(body: AssistantTtsRequest):
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     tagged_text = insert_contextual_expressive_tag(normalized_text)
-    tts_model = get_gemini_tts_model()
-    url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": tagged_text}]}],
         "generationConfig": {
@@ -227,33 +240,53 @@ def post_assistant_tts(body: AssistantTtsRequest):
         },
     }
 
-    try:
-        with _get_httpx().Client(timeout=TTS_REQUEST_TIMEOUT_SEC) as client:
-            resp = client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-                json=payload,
-            )
-    except Exception as exc:
-        logger.warning("Assistant TTS request failed (%s): %s", type(exc).__name__, exc)
-        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+    candidates = get_gemini_tts_model_candidates()
+    extracted: Optional[Tuple[bytes, str]] = None
+    with _get_httpx().Client(timeout=TTS_REQUEST_TIMEOUT_SEC) as client:
+        for idx, tts_model in enumerate(candidates):
+            if idx > 0:
+                time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
+            url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
+            try:
+                resp = client.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                    json=payload,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Assistant TTS request failed (%s) for model=%s: %s",
+                    type(exc).__name__,
+                    tts_model,
+                    exc,
+                )
+                continue
 
-    if not resp.is_success:
-        logger.warning("Assistant TTS upstream HTTP %s for model=%s", resp.status_code, tts_model)
-        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+            if not resp.is_success:
+                logger.warning(
+                    "Assistant TTS upstream HTTP %s for model=%s",
+                    resp.status_code,
+                    tts_model,
+                )
+                continue
 
-    try:
-        data = resp.json()
-    except Exception as exc:
-        logger.warning("Assistant TTS invalid JSON response: %s", exc)
-        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+            try:
+                data = resp.json()
+            except Exception as exc:
+                logger.warning("Assistant TTS invalid JSON response for model=%s: %s", tts_model, exc)
+                continue
 
-    extracted = _extract_audio_from_gemini_payload(data)
+            candidate_audio = _extract_audio_from_gemini_payload(data)
+            if candidate_audio is None:
+                logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
+                continue
+            extracted = candidate_audio
+            break
+
     if extracted is None:
-        logger.warning("Assistant TTS response contained no audio inlineData")
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     raw_bytes, raw_mime = extracted
