@@ -139,3 +139,4 @@ def test_post_assistant_tts_returns_503_without_retrying_on_failure(monkeypatch)
     resp_nokey = client.post("/api/assistant/tts", json={"text": "Hello without key."})
     assert resp_nokey.status_code == 503
     assert resp_nokey.json() == {"error": "tts_unavailable"}
+    assert ("POST", "/api/assistant/tts") in security.GUEST_ALLOWED_ROUTES
