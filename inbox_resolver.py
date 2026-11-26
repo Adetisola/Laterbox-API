@@ -411,18 +411,34 @@ def resolve_twitter(body: ResolveUrlRequest, response: Response) -> Dict[str, An
     hx = _get_httpx()
     method_used = "tokenless"
     tokenless_status: Optional[int] = None
+    parsed: Optional[Dict[str, Any]] = None
     try:
         with hx.Client(timeout=10.0, follow_redirects=True) as client:
             resp = client.get(tokenless_url, headers=headers)
             tokenless_status = resp.status_code
-            if 400 <= resp.status_code < 500:
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                    parsed = parse_twitter_syndication_payload(payload if isinstance(payload, dict) else {})
+                except Exception:
+                    parsed = None
+            if parsed is None and (400 <= resp.status_code < 500 or resp.status_code == 200):
                 logger.info(
-                    "inbox.resolve.twitter tokenless status=%s id=%s retrying_with_token",
+                    "inbox.resolve.twitter tokenless status=%s no_media_retrying_with_token id=%s",
                     resp.status_code,
                     tweet_id,
                 )
                 method_used = "tokenized"
                 resp = client.get(tokenized_url, headers=headers)
+                if resp.status_code == 200:
+                    try:
+                        payload = resp.json()
+                    except Exception as exc:
+                        logger.warning("inbox.resolve.twitter invalid json id=%s method=%s", tweet_id, method_used)
+                        raise HTTPException(status_code=502, detail="Invalid upstream payload") from exc
+                    parsed = parse_twitter_syndication_payload(payload if isinstance(payload, dict) else {})
+    except HTTPException:
+        raise
     except hx.TimeoutException as exc:
         logger.warning("inbox.resolve.twitter upstream timeout id=%s method=%s", tweet_id, method_used)
         raise HTTPException(status_code=504, detail="Upstream resolution timed out") from exc
@@ -453,13 +469,6 @@ def resolve_twitter(body: ResolveUrlRequest, response: Response) -> Dict[str, An
         )
         raise HTTPException(status_code=502, detail="Upstream resolution unavailable")
 
-    try:
-        payload = resp.json()
-    except Exception as exc:
-        logger.warning("inbox.resolve.twitter invalid json id=%s method=%s", tweet_id, method_used)
-        raise HTTPException(status_code=502, detail="Invalid upstream payload") from exc
-
-    parsed = parse_twitter_syndication_payload(payload if isinstance(payload, dict) else {})
     if parsed is None:
         logger.info("inbox.resolve.twitter no_video_variants id=%s method=%s", tweet_id, method_used)
         raise HTTPException(status_code=404, detail="no_media")
