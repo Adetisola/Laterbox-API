@@ -1,0 +1,273 @@
+"""Gemini Text-to-Speech endpoint with minimal contextual tags and in-memory LRU cache."""
+
+from __future__ import annotations
+
+import base64
+from collections import OrderedDict
+import hashlib
+import io
+import logging
+import os
+import re
+import threading
+from typing import Any, Dict, Optional, Tuple
+import wave
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+import security
+from ai import titles
+
+logger = logging.getLogger("laterbox_ai.tts")
+
+router = APIRouter(tags=["ai"])
+
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+GEMINI_GENERATE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+TTS_CACHE_MAX_ENTRIES = 50
+TTS_REQUEST_TIMEOUT_SEC = 15.0
+
+_EXISTING_TAG_RE = re.compile(
+    r"<\s*(?:sigh|chuckle|laugh|gasp|groan|yawn|cough|clear_throat)\s*>",
+    re.IGNORECASE,
+)
+_SELF_CORRECTION_CLAUSE_RE = re.compile(
+    r"(?:^|(?<=[.!?]\s)|(?<=,\s)|(?<=;\s)|(?<=—\s)|(?<=-\s))"
+    r"(?=(?:sorry\b|my mistake\b|i apologize\b|i misspoke\b|actually,))",
+    re.IGNORECASE,
+)
+_LIGHT_PARENTHETICAL_RE = re.compile(
+    r"\(([^()\n]{4,60})\)",
+)
+_LIGHT_ASIDE_SKIP_RE = re.compile(
+    r"https?://|\b\d{4}\b|^\d+(?:[.,:/-]\d+)*$|[{}[\]=]",
+    re.IGNORECASE,
+)
+_PCM_RATE_RE = re.compile(r"rate=(\d+)", re.IGNORECASE)
+_PCM_CHANNELS_RE = re.compile(r"channels=(\d+)", re.IGNORECASE)
+
+_tts_cache_lock = threading.Lock()
+_tts_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+
+class AssistantTtsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=4000)
+    voice: str = Field(default="Aoede", min_length=1, max_length=64)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def get_gemini_tts_model() -> str:
+    val = os.environ.get("GEMINI_TTS_MODEL", "").strip()
+    return val or DEFAULT_GEMINI_TTS_MODEL
+
+
+def reset_tts_cache() -> None:
+    with _tts_cache_lock:
+        _tts_cache.clear()
+
+
+def insert_contextual_expressive_tag(text: str) -> str:
+    """
+    Insert at most one subtle expressive tag when clearly warranted:
+    - <sigh> before an apology / self-correction clause (e.g. sorry, my mistake, actually,)
+    - <chuckle> at the end of a genuinely light parenthetical aside
+    Leaves text untouched if already tagged or uncertain.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if _EXISTING_TAG_RE.search(cleaned):
+        return cleaned
+
+    sigh_match = _SELF_CORRECTION_CLAUSE_RE.search(cleaned)
+    if sigh_match:
+        idx = sigh_match.start()
+        return f"{cleaned[:idx]}<sigh> {cleaned[idx:]}"
+
+    for paren_match in _LIGHT_PARENTHETICAL_RE.finditer(cleaned):
+        inner = paren_match.group(1).strip()
+        if not inner or _LIGHT_ASIDE_SKIP_RE.search(inner):
+            continue
+        if len(inner.split()) < 2:
+            continue
+        insert_pos = paren_match.end() - 1
+        return f"{cleaned[:insert_pos]} <chuckle>{cleaned[insert_pos:]}"
+
+    return cleaned
+
+
+def _estimate_duration_ms(text: str, speed: float) -> int:
+    word_count = max(1, len(re.findall(r"\S+", text)))
+    safe_speed = max(0.5, min(2.0, float(speed or 1.0)))
+    return max(350, int((word_count / (2.5 * safe_speed)) * 1000))
+
+
+def _normalize_to_wav(raw_bytes: bytes, mime_type: str, text: str, speed: float) -> Tuple[bytes, str, int]:
+    lower_mime = (mime_type or "").lower()
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate() or 24000
+                dur_ms = max(1, int((frames / float(rate)) * 1000))
+                return raw_bytes, "audio/wav", dur_ms
+        except Exception:
+            return raw_bytes, "audio/wav", _estimate_duration_ms(text, speed)
+
+    if "l16" in lower_mime or "pcm" in lower_mime or not lower_mime:
+        rate_match = _PCM_RATE_RE.search(lower_mime)
+        channels_match = _PCM_CHANNELS_RE.search(lower_mime)
+        sample_rate = int(rate_match.group(1)) if rate_match else 24000
+        channels = int(channels_match.group(1)) if channels_match else 1
+        sample_width = 2  # 16-bit PCM
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(sample_width)
+            wf.setframerate(sample_rate)
+            wf.writeframes(raw_bytes)
+        frame_bytes = max(1, channels * sample_width * sample_rate)
+        dur_ms = max(1, int((len(raw_bytes) / float(frame_bytes)) * 1000))
+        return buf.getvalue(), "audio/wav", dur_ms
+
+    return raw_bytes, mime_type or "audio/wav", _estimate_duration_ms(text, speed)
+
+
+def _extract_audio_from_gemini_payload(data: Dict[str, Any]) -> Optional[Tuple[bytes, str]]:
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list):
+        return None
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        content = cand.get("content")
+        if not isinstance(content, dict):
+            continue
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not isinstance(inline, dict):
+                continue
+            b64_data = str(inline.get("data") or "").strip()
+            if not b64_data:
+                continue
+            mime = str(inline.get("mimeType") or inline.get("mime_type") or "").strip()
+            try:
+                raw_bytes = base64.b64decode(b64_data, validate=False)
+            except Exception:
+                continue
+            if raw_bytes:
+                return raw_bytes, mime
+    return None
+
+
+def _cache_key(text: str, voice: str, speed: float) -> str:
+    canonical = f"{text}\x00{voice}\x00{speed:.2f}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@router.post("/api/assistant/tts", dependencies=[Depends(security.require_api_auth)])
+def post_assistant_tts(body: AssistantTtsRequest):
+    normalized_text = (body.text or "").strip()
+    if not normalized_text:
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    voice_name = (body.voice or "Aoede").strip() or "Aoede"
+    speed = float(body.speed or 1.0)
+    key = _cache_key(normalized_text, voice_name, speed)
+
+    with _tts_cache_lock:
+        cached = _tts_cache.get(key)
+        if cached is not None:
+            _tts_cache.move_to_end(key)
+            return dict(cached)
+
+    api_key = titles.get_gemini_api_key()
+    if not api_key:
+        logger.warning("Assistant TTS unavailable: GEMINI_API_KEY not configured")
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    tagged_text = insert_contextual_expressive_tag(normalized_text)
+    tts_model = get_gemini_tts_model()
+    url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": tagged_text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice_name,
+                    }
+                }
+            },
+        },
+    }
+
+    try:
+        with _get_httpx().Client(timeout=TTS_REQUEST_TIMEOUT_SEC) as client:
+            resp = client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+            )
+    except Exception as exc:
+        logger.warning("Assistant TTS request failed (%s): %s", type(exc).__name__, exc)
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    if not resp.is_success:
+        logger.warning("Assistant TTS upstream HTTP %s for model=%s", resp.status_code, tts_model)
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    try:
+        data = resp.json()
+    except Exception as exc:
+        logger.warning("Assistant TTS invalid JSON response: %s", exc)
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    extracted = _extract_audio_from_gemini_payload(data)
+    if extracted is None:
+        logger.warning("Assistant TTS response contained no audio inlineData")
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    raw_bytes, raw_mime = extracted
+    wav_bytes, out_mime, duration_ms = _normalize_to_wav(raw_bytes, raw_mime, tagged_text, speed)
+    result = {
+        "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+        "mime_type": out_mime,
+        "duration_estimate_ms": duration_ms,
+    }
+
+    with _tts_cache_lock:
+        _tts_cache[key] = dict(result)
+        _tts_cache.move_to_end(key)
+        while len(_tts_cache) > TTS_CACHE_MAX_ENTRIES:
+            _tts_cache.popitem(last=False)
+
+    return result

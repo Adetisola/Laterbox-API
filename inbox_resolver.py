@@ -11,10 +11,12 @@ import html
 import json
 import logging
 import math
+import os
 import re
-import warnings
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
@@ -69,7 +71,18 @@ _IG_CDN_HOST_SUFFIXES = (
 _TWEET_ID_RE = re.compile(r"/(?:status|statuses)/(\d{1,30})")
 _IG_SHORTCODE_RE = re.compile(r"/(?:p|reel|reels|tv|share/(?:p|reel))/([A-Za-z0-9_-]{4,40})")
 _SPOTIFY_TRACK_RE = re.compile(r"/(?:intl-[A-Za-z-]+/)?track/([A-Za-z0-9]{10,40})")
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DIM_IN_URL_RE = re.compile(r"/(\d{2,4})x(\d{2,4})/")
+
+_SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+_SPOTIFY_TRACK_API_BASE = "https://api.spotify.com/v1/tracks"
+_DEFAULT_PIPED_API_BASE = "https://piped.video/api/v1"
+_SPOTIFY_API_TIMEOUT_SEC = 5.0
+_PIPED_TIMEOUT_SEC = 8.0
+
+_spotify_token_lock = threading.Lock()
+_spotify_cached_token: str = ""
+_spotify_cached_token_expires_at: float = 0.0
 
 
 def _get_httpx():
@@ -151,32 +164,54 @@ def parse_twitter_syndication_payload(payload: Dict[str, Any]) -> Optional[Dict[
     thumbnail: Optional[str] = None
     duration_ms: Optional[int] = None
 
-    top_video = payload.get("video") if isinstance(payload.get("video"), dict) else None
-    if top_video:
-        thumbnail = str(top_video.get("poster") or "").strip() or None
-        raw_dur = top_video.get("durationMs")
-        if isinstance(raw_dur, (int, float)) and raw_dur > 0:
-            duration_ms = int(raw_dur)
-
-    media_details = payload.get("mediaDetails")
-    if isinstance(media_details, list):
-        for item in media_details:
-            if not isinstance(item, dict):
-                continue
+    def _collect_from_tweet_node(node: Dict[str, Any]) -> None:
+        nonlocal thumbnail, duration_ms
+        top_video = node.get("video") if isinstance(node.get("video"), dict) else None
+        if top_video:
             if not thumbnail:
-                cand_thumb = str(item.get("media_url_https") or "").strip()
-                if cand_thumb:
-                    thumbnail = cand_thumb
-            v_info = item.get("video_info")
-            if not isinstance(v_info, dict):
-                continue
-            if duration_ms is None and isinstance(v_info.get("duration_millis"), (int, float)):
-                duration_ms = int(v_info["duration_millis"])
-            for v in v_info.get("variants") or []:
+                thumbnail = str(top_video.get("poster") or "").strip() or None
+            if duration_ms is None:
+                raw_dur = top_video.get("durationMs")
+                if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                    duration_ms = int(raw_dur)
+
+        media_details = node.get("mediaDetails")
+        if isinstance(media_details, list):
+            for item in media_details:
+                if not isinstance(item, dict):
+                    continue
+                if not thumbnail:
+                    cand_thumb = str(item.get("media_url_https") or "").strip()
+                    if cand_thumb:
+                        thumbnail = cand_thumb
+                v_info = item.get("video_info")
+                if not isinstance(v_info, dict):
+                    continue
+                if duration_ms is None and isinstance(v_info.get("duration_millis"), (int, float)):
+                    duration_ms = int(v_info["duration_millis"])
+                for v in v_info.get("variants") or []:
+                    if not isinstance(v, dict):
+                        continue
+                    ctype = str(v.get("content_type") or "").lower()
+                    v_url = str(v.get("url") or "").strip()
+                    if "mp4" not in ctype or not v_url.startswith("http") or v_url in seen_urls:
+                        continue
+                    seen_urls.add(v_url)
+                    bitrate = int(v["bitrate"]) if isinstance(v.get("bitrate"), (int, float)) else None
+                    height_hint, quality = _infer_quality_label(v_url, bitrate)
+                    raw_variants.append({
+                        "url": v_url,
+                        "bitrate": bitrate,
+                        "quality": quality,
+                        "_sort_h": height_hint,
+                    })
+
+        if top_video:
+            for v in top_video.get("variants") or []:
                 if not isinstance(v, dict):
                     continue
-                ctype = str(v.get("content_type") or "").lower()
-                v_url = str(v.get("url") or "").strip()
+                ctype = str(v.get("type") or v.get("content_type") or "").lower()
+                v_url = str(v.get("src") or v.get("url") or "").strip()
                 if "mp4" not in ctype or not v_url.startswith("http") or v_url in seen_urls:
                     continue
                 seen_urls.add(v_url)
@@ -189,23 +224,10 @@ def parse_twitter_syndication_payload(payload: Dict[str, Any]) -> Optional[Dict[
                     "_sort_h": height_hint,
                 })
 
-    if top_video:
-        for v in top_video.get("variants") or []:
-            if not isinstance(v, dict):
-                continue
-            ctype = str(v.get("type") or v.get("content_type") or "").lower()
-            v_url = str(v.get("src") or v.get("url") or "").strip()
-            if "mp4" not in ctype or not v_url.startswith("http") or v_url in seen_urls:
-                continue
-            seen_urls.add(v_url)
-            bitrate = int(v["bitrate"]) if isinstance(v.get("bitrate"), (int, float)) else None
-            height_hint, quality = _infer_quality_label(v_url, bitrate)
-            raw_variants.append({
-                "url": v_url,
-                "bitrate": bitrate,
-                "quality": quality,
-                "_sort_h": height_hint,
-            })
+    _collect_from_tweet_node(payload)
+    quoted_tweet = payload.get("quoted_tweet")
+    if isinstance(quoted_tweet, dict):
+        _collect_from_tweet_node(quoted_tweet)
 
     if not raw_variants:
         return None
@@ -357,46 +379,169 @@ def _is_allowed_ig_cdn_url(raw_url: str) -> bool:
     return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _IG_CDN_HOST_SUFFIXES)
 
 
-def _extract_spotify_audio_fields(payload: Any) -> Optional[Dict[str, str]]:
-    if not isinstance(payload, dict):
-        return None
-    nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    raw_mp3 = (
-        payload.get("download")
-        or nested.get("download")
-        or payload.get("mp3")
-        or nested.get("mp3")
-        or payload.get("audio_url")
-        or nested.get("audio_url")
-        or payload.get("url")
-        or nested.get("url")
-        or ""
+def _get_piped_api_base() -> str:
+    configured = (os.environ.get("PIPED_API_BASE_URL") or "").strip().rstrip("/")
+    return configured or _DEFAULT_PIPED_API_BASE
+
+
+def _reset_spotify_token_cache() -> None:
+    global _spotify_cached_token, _spotify_cached_token_expires_at
+    with _spotify_token_lock:
+        _spotify_cached_token = ""
+        _spotify_cached_token_expires_at = 0.0
+
+
+def _extract_youtube_video_id(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    if _YOUTUBE_VIDEO_ID_RE.match(clean):
+        return clean
+    parsed = urlsplit(clean)
+    v_vals = parse_qs(parsed.query).get("v") or []
+    if v_vals and _YOUTUBE_VIDEO_ID_RE.match(v_vals[0]):
+        return v_vals[0]
+    seg = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    if _YOUTUBE_VIDEO_ID_RE.match(seg):
+        return seg
+    return ""
+
+
+def _get_spotify_client_credentials_token(client: Any) -> str:
+    global _spotify_cached_token, _spotify_cached_token_expires_at
+    client_id = (os.environ.get("SPOTIFY_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("SPOTIFY_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        raise PermissionError("spotify_credentials_missing")
+
+    now = time.monotonic()
+    with _spotify_token_lock:
+        if _spotify_cached_token and _spotify_cached_token_expires_at > now + 60.0:
+            return _spotify_cached_token
+
+        resp = client.post(
+            _SPOTIFY_TOKEN_URL,
+            data={"grant_type": "client_credentials"},
+            auth=(client_id, client_secret),
+            headers={"Accept": "application/json"},
+            timeout=_SPOTIFY_API_TIMEOUT_SEC,
+        )
+        if resp.status_code >= 500:
+            raise RuntimeError(f"spotify_token_http_{resp.status_code}")
+        if resp.status_code != 200:
+            raise ValueError(f"spotify_token_http_{resp.status_code}")
+
+        token_payload = resp.json()
+        access_token = str(token_payload.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError("spotify_token_missing")
+        expires_in = float(token_payload.get("expires_in") or 3600)
+        _spotify_cached_token = access_token
+        _spotify_cached_token_expires_at = now + min(max(60.0, expires_in), 3000.0)
+        return access_token
+
+
+def _fetch_spotify_track_metadata(track_id: str, client: Any) -> Tuple[Dict[str, Any], List[str]]:
+    token = _get_spotify_client_credentials_token(client)
+    resp = client.get(
+        f"{_SPOTIFY_TRACK_API_BASE}/{track_id}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=_SPOTIFY_API_TIMEOUT_SEC,
     )
-    mp3_url = str(raw_mp3).strip()
-    if not (mp3_url.startswith("https://") or mp3_url.startswith("http://")):
-        return None
-    raw_title = payload.get("title") or nested.get("title") or ""
-    raw_artist = payload.get("artist") or nested.get("artist") or payload.get("artists") or nested.get("artists") or ""
-    if isinstance(raw_artist, list):
-        parts = []
-        for entry in raw_artist:
-            if isinstance(entry, dict):
-                name = str(entry.get("name") or "").strip()
-                if name:
-                    parts.append(name)
-            else:
-                text = str(entry or "").strip()
-                if text:
-                    parts.append(text)
-        artist = ", ".join(parts)
-    else:
-        artist = str(raw_artist).strip()
-    return {
-        "type": "audio",
-        "url": mp3_url,
-        "title": str(raw_title).strip(),
-        "artist": artist,
+    if resp.status_code == 401:
+        _reset_spotify_token_cache()
+        token = _get_spotify_client_credentials_token(client)
+        resp = client.get(
+            f"{_SPOTIFY_TRACK_API_BASE}/{track_id}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=_SPOTIFY_API_TIMEOUT_SEC,
+        )
+    if resp.status_code >= 500:
+        raise RuntimeError(f"spotify_track_http_{resp.status_code}")
+    if resp.status_code != 200:
+        raise ValueError(f"spotify_track_http_{resp.status_code}")
+
+    data = resp.json()
+    if not isinstance(data, dict) or not str(data.get("name") or "").strip():
+        raise ValueError("spotify_track_invalid_payload")
+
+    artist_names: List[str] = []
+    for entry in data.get("artists") or []:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+            if name:
+                artist_names.append(name)
+
+    album_obj = data.get("album") if isinstance(data.get("album"), dict) else {}
+    images = album_obj.get("images") if isinstance(album_obj.get("images"), list) else []
+    cover_url = ""
+    if images:
+        best_img = max(
+            (img for img in images if isinstance(img, dict) and img.get("url")),
+            key=lambda img: int(img.get("width") or 0),
+            default=None,
+        )
+        if best_img:
+            cover_url = str(best_img.get("url") or "").strip()
+
+    duration_ms = int(data.get("duration_ms") or 0)
+    spotify_meta = {
+        "title": str(data.get("name") or "").strip(),
+        "artist": ", ".join(artist_names),
+        "album": str(album_obj.get("name") or "").strip(),
+        "cover": cover_url,
+        "duration_ms": duration_ms,
     }
+    return spotify_meta, artist_names
+
+
+def _select_best_youtube_match(
+    items: List[Dict[str, Any]],
+    spotify_duration_ms: int,
+    artist_names: List[str],
+) -> Optional[Dict[str, Any]]:
+    if spotify_duration_ms <= 0 or not isinstance(items, list):
+        return None
+    spotify_duration_sec = spotify_duration_ms / 1000.0
+    normalized_artists = [a.lower().strip() for a in artist_names if a.strip()]
+
+    candidates: List[Tuple[int, int, float, Dict[str, Any]]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        video_id = _extract_youtube_video_id(str(item.get("url") or ""))
+        if not video_id:
+            continue
+        raw_dur = item.get("duration")
+        if not isinstance(raw_dur, (int, float)) or raw_dur <= 0:
+            continue
+        diff_sec = abs(float(raw_dur) - spotify_duration_sec)
+        if diff_sec > 5.0:
+            continue
+
+        uploader = str(item.get("uploaderName") or "").strip()
+        uploader_lower = uploader.lower()
+        uploader_matches_artist = any(a in uploader_lower for a in normalized_artists) if normalized_artists else False
+        raw_views = item.get("views")
+        views = int(raw_views) if isinstance(raw_views, (int, float)) and raw_views > 0 else 0
+        confidence = "high" if (diff_sec <= 2.0 and uploader_matches_artist) else "medium"
+        candidates.append((
+            1 if uploader_matches_artist else 0,
+            views,
+            -diff_sec,
+            {
+                "video_id": video_id,
+                "title": str(item.get("title") or "").strip(),
+                "duration_ms": int(round(float(raw_dur) * 1000)),
+                "confidence": confidence,
+            },
+        ))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    return candidates[0][3]
 
 
 @router.post("/resolve/twitter", dependencies=[Depends(security.require_api_auth)])
@@ -593,44 +738,146 @@ async def download_instagram_proxy(
 def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, Any]:
     clean_url, path = _normalize_http_url(body.url, _SPOTIFY_HOSTS, "Spotify")
     match = _SPOTIFY_TRACK_RE.search(path)
-    track_id = match.group(1) if match else "unknown"
-
     hx = _get_httpx()
-    try:
-        # gleeze upstream has a broken cert; verification disabled for this host only per known issue.
-        logger.warning(
-            "WARNING: Spotify resolver — TLS verification disabled for gleeze upstream "
-            "(cert is *.up.railway.app, hostname mismatch)."
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            with hx.Client(verify=False, timeout=15.0, follow_redirects=True) as client:
-                resp = client.get(
-                    "https://spotifydl-api.gleeze.com/spotifydl",
-                    params={"url": clean_url},
-                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
-                )
-        if resp.status_code == 200:
-            extracted = _extract_spotify_audio_fields(resp.json())
-            if extracted is not None:
-                logger.info("inbox.resolve.spotify ok track_id=%s", track_id)
-                response.headers["Cache-Control"] = "private, max-age=120"
-                return extracted
-        logger.info(
-            "inbox.resolve.spotify unavailable track_id=%s status=%s",
-            track_id,
-            resp.status_code,
-        )
-    except Exception as exc:
-        logger.info(
-            "inbox.resolve.spotify unavailable track_id=%s err=%s",
-            track_id,
-            type(exc).__name__,
-        )
 
-    response.headers["Cache-Control"] = "no-store"
-    return {
-        "type": "unsupported",
-        "reason": "spotify_api_unavailable",
-        "fallback": "open_in_browser",
-    }
+    def _unsupported(reason: str, spotify_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        out: Dict[str, Any] = {
+            "type": "unsupported",
+            "reason": reason,
+            "fallback": "open_in_spotify",
+        }
+        if spotify_meta is not None:
+            out["spotify"] = spotify_meta
+        return out
+
+    spotify_meta: Optional[Dict[str, Any]] = None
+    try:
+        with hx.Client(timeout=_PIPED_TIMEOUT_SEC, follow_redirects=True) as client:
+            if not match:
+                resolved_resp = client.head(
+                    clean_url,
+                    headers={"User-Agent": _BROWSER_USER_AGENT},
+                    timeout=_SPOTIFY_API_TIMEOUT_SEC,
+                )
+                resolved_url = str(resolved_resp.url)
+                resolved_parsed = urlsplit(resolved_url)
+                if (resolved_parsed.hostname or "").lower() in _SPOTIFY_HOSTS:
+                    match = _SPOTIFY_TRACK_RE.search(resolved_parsed.path or "")
+
+            if not match:
+                logger.info("inbox.resolve.spotify missing_track_id")
+                return _unsupported("spotify_api_unavailable")
+
+            track_id = match.group(1)
+
+            # 1. Fetch public Spotify track metadata via client credentials flow (5s timeout)
+            try:
+                spotify_meta, artist_names = _fetch_spotify_track_metadata(track_id, client)
+            except hx.TimeoutException:
+                logger.warning("inbox.resolve.spotify spotify_timeout track_id=%s", track_id)
+                return _unsupported("upstream_timeout")
+            except RuntimeError as exc:
+                logger.warning("inbox.resolve.spotify spotify_5xx track_id=%s err=%s", track_id, exc)
+                return _unsupported("upstream_timeout")
+            except PermissionError:
+                logger.warning("inbox.resolve.spotify spotify_credentials_missing track_id=%s", track_id)
+                return _unsupported("spotify_api_unavailable")
+            except Exception as exc:
+                logger.warning("inbox.resolve.spotify spotify_unavailable track_id=%s err=%s", track_id, exc)
+                return _unsupported("spotify_api_unavailable")
+
+            # 2. Search YouTube via Piped (8s timeout)
+            piped_base = _get_piped_api_base()
+            primary_artist = artist_names[0] if artist_names else spotify_meta["artist"]
+            search_query = f"{primary_artist} {spotify_meta['title']}".strip()
+            try:
+                search_resp = client.get(
+                    f"{piped_base}/search",
+                    params={"q": search_query, "filter": "videos"},
+                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
+                    timeout=_PIPED_TIMEOUT_SEC,
+                )
+                if search_resp.status_code >= 500:
+                    logger.warning("inbox.resolve.spotify piped_search_5xx track_id=%s status=%s", track_id, search_resp.status_code)
+                    return _unsupported("upstream_timeout", spotify_meta)
+                if search_resp.status_code != 200:
+                    logger.warning("inbox.resolve.spotify piped_search_status track_id=%s status=%s", track_id, search_resp.status_code)
+                    return _unsupported("no_youtube_match", spotify_meta)
+                search_json = search_resp.json()
+            except hx.TimeoutException:
+                logger.warning("inbox.resolve.spotify piped_search_timeout track_id=%s", track_id)
+                return _unsupported("upstream_timeout", spotify_meta)
+            except Exception as exc:
+                logger.warning("inbox.resolve.spotify piped_search_error track_id=%s err=%s", track_id, type(exc).__name__)
+                return _unsupported("no_youtube_match", spotify_meta)
+
+            matched = _select_best_youtube_match(
+                items=search_json.get("items") or [],
+                spotify_duration_ms=spotify_meta["duration_ms"],
+                artist_names=artist_names,
+            )
+            if matched is None:
+                logger.info("inbox.resolve.spotify no_youtube_match track_id=%s", track_id)
+                return _unsupported("no_youtube_match", spotify_meta)
+
+            # 3. Resolve best audio stream via Piped streams endpoint (8s timeout)
+            video_id = matched["video_id"]
+            try:
+                stream_resp = client.get(
+                    f"{piped_base}/streams/{video_id}",
+                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
+                    timeout=_PIPED_TIMEOUT_SEC,
+                )
+                if stream_resp.status_code >= 500:
+                    logger.warning("inbox.resolve.spotify piped_streams_5xx track_id=%s video_id=%s status=%s", track_id, video_id, stream_resp.status_code)
+                    return _unsupported("upstream_timeout", spotify_meta)
+                if stream_resp.status_code != 200:
+                    logger.warning("inbox.resolve.spotify piped_streams_status track_id=%s video_id=%s status=%s", track_id, video_id, stream_resp.status_code)
+                    return _unsupported("no_youtube_match", spotify_meta)
+                stream_json = stream_resp.json()
+            except hx.TimeoutException:
+                logger.warning("inbox.resolve.spotify piped_streams_timeout track_id=%s video_id=%s", track_id, video_id)
+                return _unsupported("upstream_timeout", spotify_meta)
+            except Exception as exc:
+                logger.warning("inbox.resolve.spotify piped_streams_error track_id=%s video_id=%s err=%s", track_id, video_id, type(exc).__name__)
+                return _unsupported("no_youtube_match", spotify_meta)
+
+            audio_streams = [
+                s
+                for s in (stream_json.get("audioStreams") or [])
+                if isinstance(s, dict)
+                and str(s.get("mimeType") or "").lower().startswith("audio/")
+                and str(s.get("url") or "").strip().startswith(("https://", "http://"))
+            ]
+            if not audio_streams:
+                logger.info("inbox.resolve.spotify no_audio_streams track_id=%s video_id=%s", track_id, video_id)
+                return _unsupported("no_youtube_match", spotify_meta)
+
+            best_stream = max(audio_streams, key=lambda s: int(s.get("bitrate") or 0))
+            audio_url = str(best_stream["url"]).strip()
+            logger.info(
+                "inbox.resolve.spotify ok track_id=%s video_id=%s confidence=%s",
+                track_id,
+                video_id,
+                matched["confidence"],
+            )
+            response.headers["Cache-Control"] = "private, max-age=120"
+            return {
+                "type": "audio",
+                "source": "youtube",
+                "spotify": spotify_meta,
+                "youtube": {
+                    "video_id": video_id,
+                    "title": matched["title"],
+                    "duration_ms": matched["duration_ms"],
+                    "audio_url": audio_url,
+                    "confidence": matched["confidence"],
+                },
+            }
+    except hx.TimeoutException:
+        logger.warning("inbox.resolve.spotify timeout")
+        return _unsupported("upstream_timeout", spotify_meta)
+    except Exception as exc:
+        logger.warning("inbox.resolve.spotify unexpected_error err=%s", type(exc).__name__)
+        return _unsupported("upstream_timeout", spotify_meta)

@@ -276,20 +276,71 @@ def test_instagram_download_proxy_enforces_cdn_allowlist_and_adds_referer(monkey
     assert ok_fb.status_code == 200
 
 
-def test_spotify_returns_audio_when_available_and_clean_fallback_on_failure(monkeypatch) -> None:
+def test_spotify_resolves_via_spotify_metadata_and_piped_youtube_match(monkeypatch) -> None:
     _bypass_auth(monkeypatch)
+    inbox_resolver._reset_spotify_token_cache()
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "sp_test_id")
+    monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "sp_test_secret")
+    monkeypatch.setenv("PIPED_API_BASE_URL", "https://piped.video/api/v1")
     client = TestClient(api.app)
 
     orig_client = httpx.Client
     seen_verify: list[object] = []
 
     def ok_handler(req: httpx.Request) -> httpx.Response:
-        assert str(req.url).startswith("https://spotifydl-api.gleeze.com/spotifydl?")
-        return httpx.Response(
-            200,
-            json={"download": "https://cdn.gleeze.com/track.mp3", "title": "Nightcall", "artist": "Kavinsky"},
-            request=req,
-        )
+        url = str(req.url)
+        if url == "https://accounts.spotify.com/api/token":
+            return httpx.Response(200, json={"access_token": "sp_tok_123", "expires_in": 3600}, request=req)
+        if url == "https://api.spotify.com/v1/tracks/4cOdK2wGLETKBW3PvgPWqT":
+            assert req.headers.get("authorization") == "Bearer sp_tok_123"
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Never Gonna Give You Up",
+                    "duration_ms": 213000,
+                    "artists": [{"name": "Rick Astley"}],
+                    "album": {
+                        "name": "Whenever You Need Somebody",
+                        "images": [{"url": "https://i.scdn.co/image/cover640.jpg", "width": 640}],
+                    },
+                },
+                request=req,
+            )
+        if url.startswith("https://piped.video/api/v1/search?"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "title": "Cover Song",
+                            "duration": 213,
+                            "url": "/watch?v=AAAAAAAAAAA",
+                            "uploaderName": "RandomCovers",
+                            "views": 999999999,
+                        },
+                        {
+                            "title": "Rick Astley - Never Gonna Give You Up",
+                            "duration": 214,
+                            "url": "/watch?v=dQw4w9WgXcQ",
+                            "uploaderName": "Rick Astley",
+                            "views": 1500000000,
+                        },
+                    ]
+                },
+                request=req,
+            )
+        if url == "https://piped.video/api/v1/streams/dQw4w9WgXcQ":
+            return httpx.Response(
+                200,
+                json={
+                    "audioStreams": [
+                        {"mimeType": "audio/webm", "bitrate": 64000, "url": "https://rr1.googlevideo.com/low.webm"},
+                        {"mimeType": "audio/mp4", "bitrate": 128000, "url": "https://rr1.googlevideo.com/best.m4a"},
+                    ]
+                },
+                request=req,
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
 
     transport_ok = httpx.MockTransport(ok_handler)
 
@@ -302,33 +353,163 @@ def test_spotify_returns_audio_when_available_and_clean_fallback_on_failure(monk
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    resp_ok = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
+    resp_ok = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"})
     assert resp_ok.status_code == 200
-    assert seen_verify == [False]
+    assert seen_verify == [True]
     assert resp_ok.json() == {
         "type": "audio",
-        "url": "https://cdn.gleeze.com/track.mp3",
-        "title": "Nightcall",
-        "artist": "Kavinsky",
+        "source": "youtube",
+        "spotify": {
+            "title": "Never Gonna Give You Up",
+            "artist": "Rick Astley",
+            "album": "Whenever You Need Somebody",
+            "cover": "https://i.scdn.co/image/cover640.jpg",
+            "duration_ms": 213000,
+        },
+        "youtube": {
+            "video_id": "dQw4w9WgXcQ",
+            "title": "Rick Astley - Never Gonna Give You Up",
+            "duration_ms": 214000,
+            "audio_url": "https://rr1.googlevideo.com/best.m4a",
+            "confidence": "high",
+        },
     }
 
-    def fail_handler(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="unavailable", request=req)
 
-    transport_fail = httpx.MockTransport(fail_handler)
+def test_spotify_returns_no_youtube_match_or_timeout_with_spotify_metadata(monkeypatch) -> None:
+    _bypass_auth(monkeypatch)
+    inbox_resolver._reset_spotify_token_cache()
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "sp_test_id")
+    monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "sp_test_secret")
+    client = TestClient(api.app)
+
+    orig_client = httpx.Client
+
+    def mismatch_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url == "https://accounts.spotify.com/api/token":
+            return httpx.Response(200, json={"access_token": "sp_tok_123", "expires_in": 3600}, request=req)
+        if url == "https://api.spotify.com/v1/tracks/5XeFesFbtLpXzIVDNQP22n":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "I Wanna Be Yours",
+                    "duration_ms": 183000,
+                    "artists": [{"name": "Arctic Monkeys"}],
+                    "album": {"name": "AM", "images": [{"url": "https://i.scdn.co/image/am.jpg", "width": 640}]},
+                },
+                request=req,
+            )
+        if url.startswith("https://piped.video/api/v1/search?"):
+            # Duration diff > 5s (220s vs 183s) -> must NOT match as audio
+            return httpx.Response(
+                200,
+                json={"items": [{"title": "Live Extended", "duration": 220, "url": "/watch?v=12345678901", "uploaderName": "Arctic Monkeys", "views": 100000}]},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    transport_mismatch = httpx.MockTransport(mismatch_handler)
     monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
-        "Client": lambda *a, **kw: orig_client(transport=transport_fail),
+        "Client": lambda *a, **kw: orig_client(transport=transport_mismatch),
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    resp = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
-    assert resp.status_code == 200
-    assert resp.json() == {
+    resp_nm = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
+    assert resp_nm.status_code == 200
+    assert resp_nm.json() == {
         "type": "unsupported",
-        "reason": "spotify_api_unavailable",
-        "fallback": "open_in_browser",
+        "reason": "no_youtube_match",
+        "fallback": "open_in_spotify",
+        "spotify": {
+            "title": "I Wanna Be Yours",
+            "artist": "Arctic Monkeys",
+            "album": "AM",
+            "cover": "https://i.scdn.co/image/am.jpg",
+            "duration_ms": 183000,
+        },
     }
+
+    # Timeout / 5xx on Piped -> upstream_timeout preserving Spotify metadata
+    def piped_5xx_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.startswith("https://api.spotify.com/v1/tracks/"):
+            return httpx.Response(
+                200,
+                json={"name": "I Wanna Be Yours", "duration_ms": 183000, "artists": [{"name": "Arctic Monkeys"}], "album": {"name": "AM", "images": []}},
+                request=req,
+            )
+        return httpx.Response(503, text="piped unavailable", request=req)
+
+    transport_5xx = httpx.MockTransport(piped_5xx_handler)
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
+        "Client": lambda *a, **kw: orig_client(transport=transport_5xx),
+        "TimeoutException": httpx.TimeoutException,
+    })())
+
+    resp_to = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
+    assert resp_to.status_code == 200
+    assert resp_to.json()["type"] == "unsupported"
+    assert resp_to.json()["reason"] == "upstream_timeout"
+    assert resp_to.json()["fallback"] == "open_in_spotify"
+    assert resp_to.json()["spotify"]["title"] == "I Wanna Be Yours"
     assert ("POST", "/api/inbox/resolve/twitter") in security.GUEST_ALLOWED_ROUTES
     assert ("POST", "/api/inbox/resolve/instagram") in security.GUEST_ALLOWED_ROUTES
     assert ("POST", "/api/inbox/resolve/spotify") in security.GUEST_ALLOWED_ROUTES
     assert ("GET", "/api/inbox/download/instagram") in security.GUEST_ALLOWED_ROUTES
+
+
+def test_twitter_syndication_merges_quoted_tweet_media_and_ignores_tombstone() -> None:
+    quoted_payload = {
+        "__typename": "Tweet",
+        "text": "Look at this clip",
+        "quoted_tweet": {
+            "__typename": "Tweet",
+            "mediaDetails": [
+                {
+                    "type": "video",
+                    "media_url_https": "https://pbs.twimg.com/media/quoted_poster.jpg",
+                    "video_info": {
+                        "duration_millis": 12500,
+                        "variants": [
+                            {"content_type": "video/mp4", "bitrate": 832000, "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/640x360/quoted.mp4"},
+                            {"content_type": "video/mp4", "bitrate": 2176000, "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/1280x720/quoted.mp4"},
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+    parsed = inbox_resolver.parse_twitter_syndication_payload(quoted_payload)
+    assert parsed is not None
+    assert parsed["type"] == "video"
+    assert parsed["thumbnail"] == "https://pbs.twimg.com/media/quoted_poster.jpg"
+    assert parsed["duration_ms"] == 12500
+    assert [v["quality"] for v in parsed["variants"]] == ["720p", "360p"]
+
+    # Duplicate URL between parent and quoted_tweet is deduplicated
+    dup_payload = {
+        "mediaDetails": [
+            {
+                "video_info": {
+                    "variants": [
+                        {"content_type": "video/mp4", "bitrate": 832000, "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/640x360/same.mp4"},
+                    ]
+                }
+            }
+        ],
+        "quoted_tweet": {
+            "video": {
+                "variants": [
+                    {"type": "video/mp4", "bitrate": 832000, "src": "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/640x360/same.mp4"},
+                ]
+            }
+        },
+    }
+    parsed_dup = inbox_resolver.parse_twitter_syndication_payload(dup_payload)
+    assert parsed_dup is not None
+    assert len(parsed_dup["variants"]) == 1
+
+    tombstone_payload = {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "This Post is unavailable."}}}
+    assert inbox_resolver.parse_twitter_syndication_payload(tombstone_payload) is None
+
