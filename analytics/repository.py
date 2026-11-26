@@ -28,10 +28,23 @@ from analytics.models import (
 )
 from config.auth import get_firebase_app
 
-try:
-    from firebase_admin import firestore as fb_firestore
-except Exception:  # pragma: no cover
-    fb_firestore = None
+_SDK_SENTINEL = object()
+_fb_firestore_mod: Any = _SDK_SENTINEL
+_fb_firestore_lock = threading.Lock()
+
+
+def _get_fb_firestore() -> Any:
+    global _fb_firestore_mod
+    if _fb_firestore_mod is not _SDK_SENTINEL:
+        return _fb_firestore_mod
+    with _fb_firestore_lock:
+        if _fb_firestore_mod is _SDK_SENTINEL:
+            try:
+                from firebase_admin import firestore as fb_firestore
+                _fb_firestore_mod = fb_firestore
+            except Exception:  # pragma: no cover
+                _fb_firestore_mod = None
+    return _fb_firestore_mod
 
 
 def _utc_now_ms() -> int:
@@ -707,6 +720,7 @@ class FirestoreAnalyticsRepository:
         self._enforcement_flush_inflight = False
 
     def _db(self) -> Any:
+        fb_firestore = _get_fb_firestore()
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
         with self._db_lock:
             if self._cached_db is not None and self._cached_db_id == database_id:
@@ -741,6 +755,7 @@ class FirestoreAnalyticsRepository:
             self._seen_set.add(event_id)
 
     def _run_transaction(self, db: Any, fn: Callable[[Any], Any]) -> Any:
+        fb_firestore = _get_fb_firestore()
         txn = db.transaction()
         if fb_firestore is not None and hasattr(txn, "_max_attempts"):
             @fb_firestore.transactional
@@ -753,6 +768,7 @@ class FirestoreAnalyticsRepository:
         return fn(txn)
 
     def flush_version_enforcement_checks(self) -> None:
+        fb_firestore = _get_fb_firestore()
         inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
         while True:
             with self._enforcement_lock:
@@ -809,6 +825,7 @@ class FirestoreAnalyticsRepository:
             worker.start()
 
     def _build_daily_increment_payload(self, ev: AnalyticsEventInput, effective_ts: int) -> Dict[str, Any]:
+        fb_firestore = _get_fb_firestore()
         day = _day_key(effective_ts)
         hr = datetime.fromtimestamp(effective_ts / 1000.0, tz=timezone.utc).strftime("%H")
         inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
@@ -1210,7 +1227,7 @@ def get_analytics_repository() -> AnalyticsRepositoryProtocol:
                 and os.environ.get("FIREBASE_PRIVATE_KEY", "").strip()
             )
         )
-        if has_creds and fb_firestore is not None:
+        if has_creds and _get_fb_firestore() is not None:
             _analytics_repository = FirestoreAnalyticsRepository()
         else:
             _analytics_repository = InMemoryAnalyticsRepository()

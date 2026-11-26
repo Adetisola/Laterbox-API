@@ -342,7 +342,10 @@ async def upload_hero_asset(
         filename = unquote(request.headers.get("x-asset-filename") or "")
         declared_mime = content_type_header or None
 
-    metadata = config_service.upload_hero_asset(
+    from starlette.concurrency import run_in_threadpool
+
+    metadata = await run_in_threadpool(
+        config_service.upload_hero_asset,
         data,
         filename=filename,
         declared_content_type=declared_mime,

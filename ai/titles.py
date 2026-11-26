@@ -7,11 +7,24 @@ import os
 import re
 from typing import Optional, Tuple
 
-import httpx
-
 from ai.voice_policy import sanitize_title_text
 
 logger = logging.getLogger("laterbox_ai.titles")
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DEFAULT_GEMINI_TITLE_MODEL = "gemini-flash-lite-latest"
 GEMINI_GENERATE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -90,7 +103,7 @@ def generate_conversation_title(
             "generationConfig": {"temperature": 0.3, "maxOutputTokens": 32},
         }
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with _get_httpx().Client(timeout=5.0) as client:
                 resp = client.post(
                     url,
                     headers={

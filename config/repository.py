@@ -29,26 +29,70 @@ from config.models import (
 )
 from config.validation import compute_config_diff, validate_config_payload
 
-try:
-    from firebase_admin import firestore as fb_firestore
-except Exception:  # pragma: no cover
-    fb_firestore = None
+_SDK_SENTINEL = object()
+_fb_firestore_mod: Any = _SDK_SENTINEL
+_api_core_exceptions_mod: Any = _SDK_SENTINEL
+_requests_mod: Any = _SDK_SENTINEL
+_firestore_v1_bundle: Any = _SDK_SENTINEL
+_sdk_import_lock = threading.Lock()
 
-try:
-    from google.api_core import exceptions as api_core_exceptions
-except Exception:  # pragma: no cover
-    api_core_exceptions = None
 
-try:
-    import requests as _requests_lib
-    from google.cloud import firestore_v1 as _firestore_v1
-    from google.cloud.firestore_v1.services.firestore import client as _firestore_gapic_client
-    from google.cloud.firestore_v1.services.firestore.transports import rest as _firestore_rest
-except Exception:  # pragma: no cover
-    _requests_lib = None
-    _firestore_v1 = None
-    _firestore_gapic_client = None
-    _firestore_rest = None
+def _get_fb_firestore() -> Any:
+    global _fb_firestore_mod
+    if _fb_firestore_mod is not _SDK_SENTINEL:
+        return _fb_firestore_mod
+    with _sdk_import_lock:
+        if _fb_firestore_mod is _SDK_SENTINEL:
+            try:
+                from firebase_admin import firestore as fb_firestore
+                _fb_firestore_mod = fb_firestore
+            except Exception:  # pragma: no cover
+                _fb_firestore_mod = None
+    return _fb_firestore_mod
+
+
+def _get_api_core_exceptions() -> Any:
+    global _api_core_exceptions_mod
+    if _api_core_exceptions_mod is not _SDK_SENTINEL:
+        return _api_core_exceptions_mod
+    with _sdk_import_lock:
+        if _api_core_exceptions_mod is _SDK_SENTINEL:
+            try:
+                from google.api_core import exceptions as api_core_exceptions
+                _api_core_exceptions_mod = api_core_exceptions
+            except Exception:  # pragma: no cover
+                _api_core_exceptions_mod = None
+    return _api_core_exceptions_mod
+
+
+def _get_requests_lib() -> Any:
+    global _requests_mod
+    if _requests_mod is not _SDK_SENTINEL:
+        return _requests_mod
+    with _sdk_import_lock:
+        if _requests_mod is _SDK_SENTINEL:
+            try:
+                import requests as _requests_lib
+                _requests_mod = _requests_lib
+            except Exception:  # pragma: no cover
+                _requests_mod = None
+    return _requests_mod
+
+
+def _get_firestore_v1_modules() -> tuple[Any, Any, Any]:
+    global _firestore_v1_bundle
+    if _firestore_v1_bundle is not _SDK_SENTINEL:
+        return _firestore_v1_bundle
+    with _sdk_import_lock:
+        if _firestore_v1_bundle is _SDK_SENTINEL:
+            try:
+                from google.cloud import firestore_v1 as _firestore_v1
+                from google.cloud.firestore_v1.services.firestore import client as _firestore_gapic_client
+                from google.cloud.firestore_v1.services.firestore.transports import rest as _firestore_rest
+                _firestore_v1_bundle = (_firestore_v1, _firestore_gapic_client, _firestore_rest)
+            except Exception:  # pragma: no cover
+                _firestore_v1_bundle = (None, None, None)
+    return _firestore_v1_bundle
 
 logger = logging.getLogger("laterbox_config_repository")
 _FIRESTORE_RPC_TIMEOUT_SEC = 10.0
@@ -363,11 +407,12 @@ class FirestoreConfigRepository:
         mode = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
         if mode == "grpc":
             return client
+        firestore_v1, firestore_gapic_client, firestore_rest = _get_firestore_v1_modules()
         if (
-            _firestore_v1 is None
-            or _firestore_gapic_client is None
-            or _firestore_rest is None
-            or not isinstance(client, _firestore_v1.Client)
+            firestore_v1 is None
+            or firestore_gapic_client is None
+            or firestore_rest is None
+            or not isinstance(client, firestore_v1.Client)
         ):
             return client
         try:
@@ -375,7 +420,7 @@ class FirestoreConfigRepository:
             target = getattr(client, "_target", None)
             if credentials is None or not target:
                 return client
-            transport = _firestore_rest.FirestoreRestTransport(
+            transport = firestore_rest.FirestoreRestTransport(
                 host=target,
                 credentials=credentials,
             )
@@ -393,7 +438,7 @@ class FirestoreConfigRepository:
 
             transport._session.request = _bounded_request
             client._transport = transport
-            client._firestore_api_internal = _firestore_gapic_client.FirestoreClient(
+            client._firestore_api_internal = firestore_gapic_client.FirestoreClient(
                 transport=transport,
                 client_options=getattr(client, "_client_options", None),
             )
@@ -404,6 +449,7 @@ class FirestoreConfigRepository:
     def _db(self) -> Any:
         if self._db_override is not None:
             return self._db_override
+        fb_firestore = _get_fb_firestore()
         if fb_firestore is None:
             raise HTTPException(status_code=503, detail="Firestore SDK is unavailable.")
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
@@ -429,9 +475,11 @@ class FirestoreConfigRepository:
     def _translate_firestore_error(self, operation: str, exc: Exception) -> HTTPException:
         if isinstance(exc, HTTPException):
             return exc
+        requests_lib = _get_requests_lib()
+        api_core_exceptions = _get_api_core_exceptions()
         timeout_types = [TimeoutError]
-        if _requests_lib is not None:
-            timeout_types.append(_requests_lib.exceptions.Timeout)
+        if requests_lib is not None:
+            timeout_types.append(requests_lib.exceptions.Timeout)
         aborted_types = []
         if api_core_exceptions is not None:
             for attr in ("DeadlineExceeded", "GatewayTimeout"):
@@ -675,6 +723,7 @@ class FirestoreConfigRepository:
 
     def _run_transaction(self, db: Any, fn, *, operation: str = "transaction"):
         try:
+            fb_firestore = _get_fb_firestore()
             if fb_firestore is not None and hasattr(db, "transaction"):
                 try:
                     tx = db.transaction(max_attempts=2)

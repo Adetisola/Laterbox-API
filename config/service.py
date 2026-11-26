@@ -82,21 +82,24 @@ _single_flight = _SingleFlight()
 _repo_override: Optional[ConfigRepositoryProtocol] = None
 _default_firestore_repo: Optional[FirestoreConfigRepository] = None
 _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
+_policy_refresh_inflight: bool = False
 
 
 def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
-    global _repo_override, _published_cache, _default_firestore_repo
+    global _repo_override, _published_cache, _default_firestore_repo, _policy_refresh_inflight
     with _state_lock:
         _repo_override = repo
         _published_cache = None
+        _policy_refresh_inflight = False
         if repo is None:
             _default_firestore_repo = None
 
 
 def reset_config_cache() -> None:
-    global _published_cache
+    global _published_cache, _policy_refresh_inflight
     with _state_lock:
         _published_cache = None
+        _policy_refresh_inflight = False
 
 
 def get_config_repository() -> ConfigRepositoryProtocol:
@@ -126,7 +129,7 @@ def get_published_cached(
     allow_stale_fallback: bool = True,
 ) -> Tuple[PublishedConfigRecord, str]:
     default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 5.0, 1.0, 3600.0)
-    cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, min(default_ttl, ttl_override_sec))
+    cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, ttl_override_sec)
     stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
     now = time.monotonic()
 
@@ -183,8 +186,52 @@ def _is_repo_configured_fast() -> bool:
         )
 
 
+def _trigger_policy_swr_refresh() -> None:
+    global _policy_refresh_inflight
+    with _state_lock:
+        if _policy_refresh_inflight:
+            return
+        _policy_refresh_inflight = True
+
+    def _refresh() -> None:
+        global _policy_refresh_inflight
+        try:
+            get_published_cached(force_refresh=True, allow_stale_fallback=True)
+        except Exception as exc:
+            logger.debug("Background policy cache refresh skipped/failed: %s", type(exc).__name__)
+        finally:
+            with _state_lock:
+                _policy_refresh_inflight = False
+
+    worker = threading.Thread(
+        target=_refresh,
+        name="laterbox-policy-swr-refresh",
+        daemon=True,
+    )
+    worker.start()
+
+
 def get_published_policy_cached() -> PublishedConfigRecord:
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 5.0, 0.0, 60.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 15.0, 0.0, 60.0)
+    if policy_ttl <= 0.0:
+        record, _ = get_published_cached(ttl_override_sec=0.0)
+        return record
+
+    hard_ttl = max(
+        policy_ttl,
+        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 30.0, 1.0, 300.0),
+    )
+    now = time.monotonic()
+    with _state_lock:
+        cached = _published_cache
+    if cached is not None:
+        age = now - cached["fetched_at"]
+        if age < policy_ttl:
+            return cached["record"]
+        if age <= hard_ttl:
+            _trigger_policy_swr_refresh()
+            return cached["record"]
+
     record, _ = get_published_cached(ttl_override_sec=policy_ttl)
     return record
 
@@ -346,7 +393,7 @@ def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
     """Return authoritative AnalyticsControlConfig for ingestion, failing safely (503) if configured store fails."""
     if not _is_repo_configured_fast():
         return AnalyticsControlConfig(collectionEnabled=True)
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 5.0, 0.0, 60.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 15.0, 0.0, 60.0)
     record, _ = get_published_cached(
         ttl_override_sec=policy_ttl,
         allow_stale_fallback=False,

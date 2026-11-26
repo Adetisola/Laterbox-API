@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
@@ -15,9 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -33,6 +35,44 @@ logger = logging.getLogger("moviebox_api")
 _REQUEST_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("moviebox_request_id", default=None)
 
 
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+_CR_SENTINEL = object()
+_cr_mod: Any = _CR_SENTINEL
+_cr_lock = threading.Lock()
+
+
+def _get_curl_cffi_requests():
+    global _cr_mod
+    if "cr" in globals():
+        return globals()["cr"]
+    if _cr_mod is not _CR_SENTINEL:
+        return _cr_mod
+    with _cr_lock:
+        if _cr_mod is _CR_SENTINEL:
+            try:
+                from curl_cffi import requests as _cr
+                _cr_mod = _cr
+            except Exception:
+                _cr_mod = None
+    return _cr_mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    if name == "cr":
+        return _get_curl_cffi_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _current_request_id() -> str:
     rid = _REQUEST_ID_CTX.get()
     if rid:
@@ -45,12 +85,6 @@ def _sanitized_host(url: str) -> str:
         return urlsplit(url).netloc or "unknown"
     except Exception:
         return "unknown"
-
-
-try:
-    from curl_cffi import requests as cr
-except Exception:
-    cr = None
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -105,6 +139,7 @@ app.add_middleware(
         "X-Laterbox-Version-Name",
     ],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 _MAINTENANCE_EXEMPT_EXACT = {
     "/health",
@@ -505,22 +540,28 @@ class MovieBoxEngine:
         self._home_sf = _SingleFlightGroup()
         self._catalogue_sf = _SingleFlightGroup()
         self._thread_local = threading.local()
-        self.http_backend = "httpx" if (self._prefer_httpx or cr is None) else "curl_cffi"
+        self.http_backend = (
+            "httpx"
+            if self._prefer_httpx
+            else ("curl_cffi" if _get_curl_cffi_requests() is not None else "httpx")
+        )
 
     def _create_httpx_session(self, timeout: Optional[float] = None) -> httpx.Client:
+        hx = _get_httpx()
         eff_timeout = float(timeout if timeout is not None else _upstream_timeout())
         self.http_backend = "httpx"
-        return httpx.Client(
-            timeout=httpx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
+        return hx.Client(
+            timeout=hx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
             follow_redirects=True,
             **proxy_config.httpx_kwargs(self.proxy_url),
         )
 
     def _create_session(self):
         timeout = _upstream_timeout()
-        if cr and not self._prefer_httpx:
+        cr_mod = _get_curl_cffi_requests()
+        if cr_mod and not self._prefer_httpx:
             try:
-                client = cr.Session(impersonate="chrome120", **proxy_config.curl_cffi_kwargs(self.proxy_url))
+                client = cr_mod.Session(impersonate="chrome120", **proxy_config.curl_cffi_kwargs(self.proxy_url))
                 self.http_backend = "curl_cffi"
                 return client
             except Exception as exc:
@@ -1313,7 +1354,7 @@ class MovieBoxEngine:
                 "genre": sub.get("genre"),
                 "country": sub.get("countryName"),
                 "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
-                "stills": self._normalize_image_meta(sub.get("stills")),
+                "stills": self._normalize_image_meta(sub.get("stills"), include_dimensions=False),
                 "detail_path": sub.get("detailPath"),
                 "language": sub.get("language")
             })
@@ -1371,18 +1412,26 @@ class MovieBoxEngine:
                 raise native_exc
 
     @staticmethod
-    def _normalize_image_meta(raw: Any) -> Optional[Dict[str, Any]]:
+    def _normalize_image_meta(raw: Any, *, include_dimensions: bool = True) -> Optional[Dict[str, Any]]:
         if isinstance(raw, dict):
             url = str(raw.get("url") or "").strip()
             if not url:
                 return None
+            blur_hash = str(raw.get("blurHash") or raw.get("blur_hash") or "").strip() or None
+            if not include_dimensions:
+                out: Dict[str, Any] = {"url": url}
+                if blur_hash:
+                    out["blur_hash"] = blur_hash
+                return out
             return {
                 "url": url,
                 "width": _coerce_int(raw.get("width")),
                 "height": _coerce_int(raw.get("height")),
-                "blur_hash": str(raw.get("blurHash") or raw.get("blur_hash") or "").strip() or None,
+                "blur_hash": blur_hash,
             }
         if isinstance(raw, str) and raw.strip():
+            if not include_dimensions:
+                return {"url": raw.strip()}
             return {"url": raw.strip(), "width": None, "height": None, "blur_hash": None}
         return None
 
@@ -1513,20 +1562,28 @@ class MovieBoxEngine:
             if cached is not None and cached[0] > now:
                 return dict(cached[1])
 
-        native_data: Dict[str, Any] = {}
-        native_error: Optional[HTTPException] = None
-        if not self._is_native_region_blocked():
+        def _fetch_native_detail() -> tuple[Dict[str, Any], Optional[HTTPException]]:
+            if self._is_native_region_blocked():
+                return {}, None
             try:
                 url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
                 raw_native = self.api_request("GET", url).get("data", {})
                 if isinstance(raw_native, dict):
-                    native_data = raw_native
+                    return raw_native, None
             except HTTPException as exc:
-                native_error = exc
+                return {}, exc
             except Exception as exc:
-                native_error = HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
+                return {}, HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
+            return {}, None
 
-        h5_data = self._fetch_h5_detail(subject_id)
+        with ThreadPoolExecutor(max_workers=3) as detail_pool:
+            native_future = detail_pool.submit(_fetch_native_detail)
+            h5_detail_future = detail_pool.submit(self._fetch_h5_detail, subject_id)
+            h5_related_future = detail_pool.submit(self._fetch_h5_related, subject_id)
+            native_data, native_error = native_future.result()
+            h5_data = h5_detail_future.result()
+            raw_related = h5_related_future.result()
+
         h5_subject = h5_data.get("subject") if isinstance(h5_data.get("subject"), dict) else {}
 
         if not native_data and not h5_subject:
@@ -1594,7 +1651,6 @@ class MovieBoxEngine:
                 "resolutions": s.get("resolutions", []),
             })
 
-        raw_related = self._fetch_h5_related(subject_id)
         related = []
         for item in raw_related:
             rel_id = str(item.get("subjectId") or item.get("subject_id") or "").strip()
@@ -3362,17 +3418,20 @@ def diagnostics_egress(probe: bool = False):
 
 @app.get("/search", dependencies=[Depends(security.require_api_auth)])
 def search(
+    response: Response,
     q: str = Query(..., min_length=1, max_length=120),
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(20, ge=1, le=50),
 ):
+    response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
     return {"query": q, "page": page, "results": _get_engine().search(q, page=page, per_page=per_page)}
 
 
 @app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
-def search_suggest(q: str = Query(..., min_length=1, max_length=120)):
+def search_suggest(response: Response, q: str = Query(..., min_length=1, max_length=120)):
     current_engine = _get_engine()
     norm_q = re.sub(r"\s+", " ", q).strip().lower()
+    response.headers["Cache-Control"] = "private, max-age=30"
     now_mono = time.monotonic()
     with current_engine._meta_cache_lock:
         cached = current_engine._suggest_cache.get(norm_q)
@@ -3477,7 +3536,7 @@ class MovieRuntimeBatchRequest(BaseModel):
 
 
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
-def get_detail(subject_id: str):
+def get_detail(subject_id: str, response: Response):
     clean_id = security.validate_subject_id(subject_id)
     details = _get_engine().get_details(clean_id)
     if isinstance(details, dict) and details.get("subject_type") == 1:
@@ -3499,6 +3558,7 @@ def get_detail(subject_id: str):
                     details["duration"] = runtime_min * 60
             except Exception:
                 pass
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     return details
 
 
@@ -3534,14 +3594,16 @@ def post_movie_runtimes(body: MovieRuntimeBatchRequest):
 
 
 @app.get("/episodes/{subject_id}", dependencies=[Depends(security.require_api_auth)])
-def get_episodes(subject_id: str):
+def get_episodes(subject_id: str, response: Response):
     clean_id = security.validate_subject_id(subject_id)
+    response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
     return {"subject_id": clean_id, "seasons": _get_engine().get_episodes(clean_id)}
 
 
 @app.get("/episodes/{subject_id}/sizes", dependencies=[Depends(security.require_api_auth)])
 def get_episode_sizes(
     subject_id: str,
+    response: Response,
     se: int = Query(1, ge=1, le=200),
     eps: Optional[str] = Query(None, max_length=256),
     detail_path: Optional[str] = Query(None, max_length=256),
@@ -3554,6 +3616,7 @@ def get_episode_sizes(
             val = _coerce_int(token.strip())
             if val is not None and 1 <= val <= 2000:
                 parsed_eps.append(val)
+    response.headers["Cache-Control"] = "no-store"
     return _get_engine().get_season_episode_sizes(
         clean_id,
         season=se,
@@ -3565,6 +3628,7 @@ def get_episode_sizes(
 @app.get("/episodes/{subject_id}/metadata", dependencies=[Depends(security.require_api_auth)])
 def get_episode_metadata(
     subject_id: str,
+    response: Response,
     se: int = Query(1, ge=1, le=200),
     imdb_id: Optional[str] = Query(None, max_length=32),
 ):
@@ -3578,6 +3642,7 @@ def get_episode_metadata(
             resolved_imdb = metadata_enrichment.normalize_imdb_id(details.get("imdb_id"))
         except Exception:
             resolved_imdb = None
+    response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
     return metadata_enrichment.resolve_season_episode_metadata(
         subject_id=clean_id,
         season=se,
@@ -3588,16 +3653,19 @@ def get_episode_metadata(
 @app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])
 def get_staff_titles(
     staff_id: str,
+    response: Response,
     page: int = Query(1, ge=1, le=200),
     per_page: int = Query(24, ge=1, le=50),
 ):
     clean_staff_id = security.validate_staff_id(staff_id)
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     return _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
 
 
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_streams(
     subject_id: str,
+    response: Response,
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
     detail_path: Optional[str] = Query(None, max_length=256),
@@ -3606,6 +3674,7 @@ def get_streams(
     current_engine = _get_engine()
     streams = current_engine.get_streams(clean_id, season=se, episode=ep, detail_path=detail_path)
     markers = current_engine.get_playback_markers(clean_id, season=se, episode=ep)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "subject_id": clean_id,
         "season": se,
@@ -3619,12 +3688,14 @@ def get_streams(
 @app.get("/api/stream/{subject_id}/captions", dependencies=[Depends(security.require_api_auth)])
 def get_captions(
     subject_id: str,
+    response: Response,
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
     stream_id: Optional[str] = Query(None, max_length=64),
 ):
     clean_id = security.validate_subject_id(subject_id)
     subs = _get_engine().get_subtitles(clean_id, stream_id=stream_id, season=se, episode=ep)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "subject_id": clean_id,
         "season": se,
@@ -3787,6 +3858,121 @@ def _matches_home_kind(subject_type: Optional[int], kind: Optional[str]) -> bool
     return True
 
 
+_HOME_IMAGE_KEYS = ("url", "blurHash", "blur_hash")
+_HOME_SUBJECT_SCALAR_KEYS = (
+    "subjectId",
+    "subject_id",
+    "subjectType",
+    "subject_type",
+    "title",
+    "type",
+    "detailPath",
+    "detail_path",
+    "cover_blur_hash",
+    "stills_blur_hash",
+    "blurHash",
+    "blur_hash",
+    "releaseDate",
+    "release_date",
+    "year",
+    "imdbRatingValue",
+    "imdb_rating",
+    "rating",
+    "duration",
+    "duration_sec",
+    "runtime_minutes",
+    "genre",
+    "description",
+    "language",
+    "countryName",
+    "country",
+    "imdbId",
+    "imdb_id",
+    "hasResource",
+)
+_HOME_BANNER_SCALAR_KEYS = (
+    "id",
+    "subjectId",
+    "subjectType",
+    "title",
+    "type",
+    "detailPath",
+    "cover_blur_hash",
+    "releaseDate",
+    "release_date",
+    "year",
+    "duration",
+    "language",
+    "countryName",
+    "country",
+)
+
+
+def _project_home_image(raw: Any) -> Any:
+    if isinstance(raw, dict):
+        out: Dict[str, Any] = {}
+        url = raw.get("url")
+        if url:
+            out["url"] = url
+        blur_hash = raw.get("blurHash") or raw.get("blur_hash")
+        if blur_hash:
+            out["blurHash"] = blur_hash
+        return out or None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _project_home_trailer(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    projected: Dict[str, Any] = {}
+    if raw.get("url"):
+        projected["url"] = raw["url"]
+    if isinstance(raw.get("headers"), dict) and raw["headers"]:
+        projected["headers"] = raw["headers"]
+    va = raw.get("videoAddress")
+    if isinstance(va, dict) and va.get("url"):
+        projected["videoAddress"] = {"url": va["url"]}
+    return projected or None
+
+
+def _project_home_subject(sub: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key in _HOME_SUBJECT_SCALAR_KEYS:
+        if key in sub and sub[key] is not None:
+            out[key] = sub[key]
+    for img_key in ("cover", "stills", "image"):
+        if img_key in sub and sub[img_key] is not None:
+            proj = _project_home_image(sub[img_key])
+            if proj is not None:
+                out[img_key] = proj
+    if "trailer" in sub and sub["trailer"] is not None:
+        proj_trailer = _project_home_trailer(sub["trailer"])
+        if proj_trailer is not None:
+            out["trailer"] = proj_trailer
+    return out
+
+
+def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key in _HOME_BANNER_SCALAR_KEYS:
+        if key in entry and entry[key] is not None:
+            out[key] = entry[key]
+    for img_key in ("image", "cover"):
+        if img_key in entry and entry[img_key] is not None:
+            proj = _project_home_image(entry[img_key])
+            if proj is not None:
+                out[img_key] = proj
+    if "trailer" in entry and entry["trailer"] is not None:
+        proj_trailer = _project_home_trailer(entry["trailer"])
+        if proj_trailer is not None:
+            out["trailer"] = proj_trailer
+    if sub is not None:
+        out["subject"] = _project_home_subject(sub)
+    return out
+
+
 def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None) -> Dict[str, Any]:
     data = raw_payload.get("data")
     if not isinstance(data, dict):
@@ -3823,13 +4009,15 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
                     continue
                 if not _matches_home_kind(stype, kind):
                     continue
-                kept_banner_items.append(entry)
+                kept_banner_items.append(_project_home_banner_entry(entry, sub))
 
             if kept_banner_items:
-                updated_op = dict(op)
-                updated_banner = dict(banner_obj)
-                updated_banner["items"] = kept_banner_items
-                updated_op["banner"] = updated_banner
+                updated_op: Dict[str, Any] = {
+                    k: op[k]
+                    for k in ("type", "opId", "title", "subTitle", "description")
+                    if k in op and op[k] is not None
+                }
+                updated_op["banner"] = {"items": kept_banner_items}
                 updated_op["section_kind"] = "banner"
                 filtered_ops.append(updated_op)
             continue
@@ -3843,31 +4031,42 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
             if not isinstance(sub, dict):
                 continue
             sid_raw = sub.get("subjectId") or sub.get("subject_id")
-            sid_str = str(sid_raw).strip() if sid_raw is not None else ""
+            sid_str = str(sid_raw).strip() if raw_sid_check(sid_raw) else ""
             stype = _coerce_int(sub.get("subjectType"))
             if not sid_str or sid_str == "0":
                 continue
             if not _matches_home_kind(stype, kind):
                 continue
-            kept_subjects.append(sub)
+            kept_subjects.append(_project_home_subject(sub))
 
         if not kept_subjects:
             continue
 
-        updated_op = dict(op)
+        updated_op = {
+            k: op[k]
+            for k in ("type", "opId", "title", "subTitle", "description")
+            if k in op and op[k] is not None
+        }
         updated_op["subjects"] = kept_subjects
         updated_op["section_kind"] = "upcoming" if op_type == "APPOINTMENT_LIST" else "rail"
         filtered_ops.append(updated_op)
 
-    updated_data = dict(data)
-    updated_data["operatingList"] = filtered_ops
-    updated_data["genres"] = list(VERIFIED_CATALOGUE_GENRES)
-    result = dict(raw_payload)
-    result["data"] = updated_data
+    updated_data = {
+        "operatingList": filtered_ops,
+        "genres": list(VERIFIED_CATALOGUE_GENRES),
+    }
+    result: Dict[str, Any] = {"data": updated_data}
+    if "code" in raw_payload:
+        result["code"] = raw_payload["code"]
     return result
 
 
+def raw_sid_check(sid_raw: Any) -> bool:
+    return sid_raw is not None
+
+
 def _fetch_filter_catalogue(
+    *,
     channel_id: int,
     page: int,
     per_page: int,
@@ -3974,25 +4173,24 @@ def _fetch_filter_catalogue(
         if not sid_str or sid_str == "0" or sid_str.lower() == "none" or sid_str in seen_ids:
             continue
         seen_ids.add(sid_str)
-        deduped_items.append(
-            {
-                "title": s.get("title"),
-                "subject_id": sid_str,
-                "subject_type": s.get("subjectType"),
-                "detail_path": s.get("detailPath"),
-                "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
-                "cover_width": s.get("cover", {}).get("width") if isinstance(s.get("cover"), dict) else None,
-                "cover_height": s.get("cover", {}).get("height") if isinstance(s.get("cover"), dict) else None,
-                "stills": MovieBoxEngine._normalize_image_meta(s.get("stills")),
-                "rating": s.get("imdbRatingValue"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
-                "release_date": s.get("releaseDate"),
-                "duration": s.get("duration"),
-                "language": s.get("language"),
-                "genre": s.get("genre"),
-                "country": s.get("countryName"),
-            }
-        )
+        cover_raw = s.get("cover")
+        cover_url = cover_raw.get("url") if isinstance(cover_raw, dict) else (cover_raw if isinstance(cover_raw, str) else None)
+        item_dict: Dict[str, Any] = {
+            "title": s.get("title"),
+            "subject_id": sid_str,
+            "subject_type": s.get("subjectType"),
+            "detail_path": s.get("detailPath"),
+            "cover": cover_url,
+            "stills": MovieBoxEngine._normalize_image_meta(s.get("stills"), include_dimensions=False),
+            "rating": s.get("imdbRatingValue"),
+            "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+            "release_date": s.get("releaseDate"),
+            "duration": s.get("duration"),
+            "language": s.get("language"),
+            "genre": s.get("genre"),
+            "country": s.get("countryName"),
+        }
+        deduped_items.append(item_dict)
     response_body = {
         "page": page,
         "per_page": per_page,
@@ -4017,6 +4215,7 @@ def _fetch_filter_catalogue(
 
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
 def get_movies(
+    response: Response,
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
     sort: str = Query("ForYou", max_length=32),
@@ -4025,6 +4224,7 @@ def get_movies(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     return _fetch_filter_catalogue(
         channel_id=1,
         page=page,
@@ -4039,6 +4239,7 @@ def get_movies(
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
 def get_tv_series(
+    response: Response,
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
     sort: str = Query("ForYou", max_length=32),
@@ -4047,6 +4248,7 @@ def get_tv_series(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     return _fetch_filter_catalogue(
         channel_id=2,
         page=page,
@@ -4060,7 +4262,7 @@ def get_tv_series(
 
 
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
-def get_home(kind: Optional[str] = Query(None, max_length=16)):
+def get_home(response: Response, kind: Optional[str] = Query(None, max_length=16)):
     normalized_kind: Optional[str] = None
     if kind is not None and kind.strip():
         clean_kind = kind.strip().lower()
@@ -4068,6 +4270,7 @@ def get_home(kind: Optional[str] = Query(None, max_length=16)):
             raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
         normalized_kind = clean_kind
 
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     current_engine = _get_engine()
     now_mono = time.monotonic()
     with current_engine._catalogue_cache_lock:

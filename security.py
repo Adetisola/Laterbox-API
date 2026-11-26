@@ -1,4 +1,6 @@
 """Access control, validation, and operational hardening for MovieBox API."""
+from __future__ import annotations
+
 import os
 import re
 import secrets
@@ -6,9 +8,23 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import httpx
 import jwt
 from fastapi import HTTPException, Request, Response
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -111,7 +127,7 @@ def reset_jwks_cache() -> None:
 
 
 def _fetch_appcheck_jwks() -> Dict[str, Any]:
-    with httpx.Client(timeout=5.0) as client:
+    with _get_httpx().Client(timeout=5.0) as client:
         resp = client.get(APPCHECK_JWKS_URL)
         resp.raise_for_status()
         payload = resp.json()

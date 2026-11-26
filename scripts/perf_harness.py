@@ -216,7 +216,13 @@ def measure_asgi_endpoints(repo_root: str) -> Dict[str, Any]:
             raw_bytes = len(resp.content)
             content_encoding = resp.headers.get("content-encoding", "none")
             cache_control = resp.headers.get("cache-control", "")
-            wire_bytes = len(gzip.compress(resp.content)) if content_encoding == "none" else raw_bytes
+            content_length_hdr = resp.headers.get("content-length")
+            if content_encoding == "gzip" and content_length_hdr and content_length_hdr.isdigit():
+                wire_bytes = int(content_length_hdr)
+            elif content_encoding == "gzip":
+                wire_bytes = len(gzip.compress(resp.content))
+            else:
+                wire_bytes = raw_bytes
         results[path] = {
             "median_ms": round(statistics.median(timings), 3),
             "raw_payload_bytes": raw_bytes,
@@ -230,9 +236,10 @@ def measure_asgi_endpoints(repo_root: str) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    parser.add_argument("--import-runs", type=int, default=5)
     args = parser.parse_args()
     report = {
-        "cold_import": measure_cold_import_ms(args.repo_root),
+        "cold_import": measure_cold_import_ms(args.repo_root, iterations=args.import_runs),
         "asgi_endpoints": measure_asgi_endpoints(args.repo_root),
     }
     print(json.dumps(report, indent=2))

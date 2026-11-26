@@ -8,13 +8,27 @@ import os
 import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai import capability_manifest, titles, voice_policy
 from config import service as config_service
 
 logger = logging.getLogger("laterbox_ai.orchestrator")
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -387,8 +401,9 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     finish_reason: Optional[str] = None
 
     try:
-        timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        hx = _get_httpx()
+        timeout = hx.Timeout(connect=15.0, read=60.0, write=15.0, pool=10.0)
+        async with hx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "POST",
                 url,
@@ -507,7 +522,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                 "groundingSources": grounding_sources[:5],
             },
         )
-    except httpx.TimeoutException:
+    except _get_httpx().TimeoutException:
         yield _format_sse_event(
             "response_error",
             {

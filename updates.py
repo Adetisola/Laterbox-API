@@ -17,13 +17,27 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-import httpx
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import security
 
 logger = logging.getLogger("laterbox_updates")
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 router = APIRouter(prefix="/updates/laterbox", tags=["updates"])
 
@@ -167,10 +181,11 @@ def _float_env(name: str, default: float, min_val: float, max_val: float) -> flo
         return default
 
 
-def _create_github_http_client(follow_redirects: bool = False) -> httpx.Client:
+def _create_github_http_client(follow_redirects: bool = False) -> "httpx.Client":
+    hx = _get_httpx()
     timeout_sec = _float_env("LATERBOX_GITHUB_TIMEOUT_SEC", 12.0, 2.0, 30.0)
-    return httpx.Client(
-        timeout=httpx.Timeout(timeout_sec, connect=5.0),
+    return hx.Client(
+        timeout=hx.Timeout(timeout_sec, connect=5.0),
         follow_redirects=follow_redirects,
     )
 
@@ -275,13 +290,13 @@ def _get_installation_access_token(
         try:
             with _create_github_http_client(follow_redirects=False) as client:
                 resp = client.post(url, headers=headers)
-        except httpx.TimeoutException as exc:
+        except _get_httpx().TimeoutException as exc:
             raise _UpdateUpstreamError(
                 504,
                 "github_upstream_error",
                 "Timed out authenticating with GitHub.",
             ) from exc
-        except httpx.HTTPError as exc:
+        except _get_httpx().HTTPError as exc:
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",
@@ -468,7 +483,7 @@ def _github_request(
         try:
             with _create_github_http_client(follow_redirects=follow_redirects) as client:
                 resp = client.request(method, url, headers=headers)
-        except httpx.TimeoutException as exc:
+        except _get_httpx().TimeoutException as exc:
             if attempt + 1 < max_attempts:
                 _sleep_backoff(attempt)
                 continue
@@ -477,7 +492,7 @@ def _github_request(
                 "github_upstream_error",
                 "Timed out communicating with GitHub Releases API.",
             ) from exc
-        except httpx.HTTPError as exc:
+        except _get_httpx().HTTPError as exc:
             if attempt + 1 < max_attempts:
                 _sleep_backoff(attempt)
                 continue
@@ -655,9 +670,9 @@ def _fetch_delta_manifest_for_asset(
                     signed_url,
                     headers={"User-Agent": "Laterbox-Update-Service", "Accept": "application/json"},
                 )
-        except httpx.TimeoutException:
+        except _get_httpx().TimeoutException:
             return None, "Timed out downloading manifest JSON"
-        except httpx.HTTPError as exc:
+        except _get_httpx().HTTPError as exc:
             return None, f"Failed downloading manifest JSON ({type(exc).__name__})"
 
         if cdn_resp.status_code not in (200, 206):

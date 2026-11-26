@@ -19,9 +19,22 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
-import httpx
-
 _IMDB_RE = re.compile(r"^tt\d{5,12}$", re.IGNORECASE)
+
+
+def _get_httpx():
+    mod = globals().get("httpx")
+    if mod is None:
+        import httpx as _httpx
+        globals()["httpx"] = _httpx
+        return _httpx
+    return mod
+
+
+def __getattr__(name: str):
+    if name == "httpx":
+        return _get_httpx()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
@@ -288,7 +301,7 @@ def resolve_season_episode_metadata(
     primary_source: Optional[str] = None
 
     def _default_client() -> httpx.Client:
-        return httpx.Client(timeout=8.0, follow_redirects=True)
+        return _get_httpx().Client(timeout=8.0, follow_redirects=True)
 
     factory = http_client_factory or _default_client
     with factory() as client:
@@ -493,7 +506,7 @@ def resolve_movie_runtime_minutes(
     runtime_minutes: Optional[int] = None
     try:
         def _default_client() -> httpx.Client:
-            return httpx.Client(timeout=5.0, follow_redirects=True)
+            return _get_httpx().Client(timeout=5.0, follow_redirects=True)
 
         factory = http_client_factory or _default_client
         with factory() as client:

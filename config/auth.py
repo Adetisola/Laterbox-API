@@ -17,21 +17,42 @@ from config.models import AdminPrincipal
 
 logger = logging.getLogger("laterbox_config_auth")
 
-try:
-    import firebase_admin
-    from firebase_admin import auth as fb_auth
-    from firebase_admin import credentials as fb_credentials
-except Exception:  # pragma: no cover - defensive import
-    firebase_admin = None
-    fb_auth = None
-    fb_credentials = None
-
 _APP_NAME = "laterbox_control_plane"
+_firebase_import_lock = threading.Lock()
 _firebase_lock = threading.Lock()
 _rate_lock = threading.Lock()
 _rate_buckets: Dict[str, List[float]] = {}
 
 ADMIN_SESSION_COOKIE_NAME = "laterbox_admin_session"
+
+
+def _ensure_firebase_sdk():
+    """Lazily import Firebase Admin SDK once, honoring test monkeypatches on module globals."""
+    g = globals()
+    if "firebase_admin" in g or "fb_auth" in g or "fb_credentials" in g:
+        return g.get("firebase_admin"), g.get("fb_auth"), g.get("fb_credentials")
+    with _firebase_import_lock:
+        if "firebase_admin" in g or "fb_auth" in g or "fb_credentials" in g:
+            return g.get("firebase_admin"), g.get("fb_auth"), g.get("fb_credentials")
+        try:
+            import firebase_admin as _fb_admin
+            from firebase_admin import auth as _fb_auth
+            from firebase_admin import credentials as _fb_credentials
+        except Exception:  # pragma: no cover - defensive import
+            _fb_admin = None
+            _fb_auth = None
+            _fb_credentials = None
+        g["firebase_admin"] = _fb_admin
+        g["fb_auth"] = _fb_auth
+        g["fb_credentials"] = _fb_credentials
+        return _fb_admin, _fb_auth, _fb_credentials
+
+
+def __getattr__(name: str):
+    if name in ("firebase_admin", "fb_auth", "fb_credentials"):
+        _ensure_firebase_sdk()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def reset_auth_state() -> None:
@@ -84,11 +105,12 @@ def _load_service_account_dict() -> Optional[Dict[str, Any]]:
 
 
 def get_firebase_app():
-    if firebase_admin is None or fb_credentials is None:
+    fb_admin_mod, _, fb_creds_mod = _ensure_firebase_sdk()
+    if fb_admin_mod is None or fb_creds_mod is None:
         raise HTTPException(status_code=503, detail="Firebase Admin SDK is not installed.")
     with _firebase_lock:
         try:
-            return firebase_admin.get_app(_APP_NAME)
+            return fb_admin_mod.get_app(_APP_NAME)
         except ValueError:
             pass
         sa_info = _load_service_account_dict()
@@ -98,8 +120,8 @@ def get_firebase_app():
                 detail="Firebase Admin credentials are not configured on the server.",
             )
         try:
-            cred = fb_credentials.Certificate(sa_info)
-            return firebase_admin.initialize_app(cred, name=_APP_NAME)
+            cred = fb_creds_mod.Certificate(sa_info)
+            return fb_admin_mod.initialize_app(cred, name=_APP_NAME)
         except HTTPException:
             raise
         except Exception as exc:
@@ -133,9 +155,10 @@ def _client_ip(request: Request) -> str:
 
 
 def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
+    _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
     try:
-        claims = fb_auth.verify_id_token(id_token, app=app, check_revoked=True)
+        claims = fb_auth_mod.verify_id_token(id_token, app=app, check_revoked=True)
     except HTTPException:
         raise
     except Exception as exc:
@@ -145,9 +168,10 @@ def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
 
 
 def verify_firebase_admin_session_cookie(session_cookie: str) -> AdminPrincipal:
+    _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
     try:
-        claims = fb_auth.verify_session_cookie(session_cookie, app=app, check_revoked=True)
+        claims = fb_auth_mod.verify_session_cookie(session_cookie, app=app, check_revoked=True)
     except HTTPException:
         raise
     except Exception as exc:
@@ -175,11 +199,12 @@ def _principal_from_claims(claims: Dict[str, Any]) -> AdminPrincipal:
 
 
 def create_admin_session_cookie(id_token: str, expires_hours: int = 8) -> tuple[AdminPrincipal, str]:
+    _, fb_auth_mod, _ = _ensure_firebase_sdk()
     principal = verify_firebase_admin_id_token(id_token)
     app = get_firebase_app()
     expires_delta = timedelta(hours=max(1, min(24, expires_hours)))
     try:
-        cookie = fb_auth.create_session_cookie(id_token, expires_in=expires_delta, app=app)
+        cookie = fb_auth_mod.create_session_cookie(id_token, expires_in=expires_delta, app=app)
     except Exception as exc:
         logger.warning("Failed creating Firebase session cookie: %s", type(exc).__name__)
         raise HTTPException(status_code=401, detail="Unable to establish administrator session.") from exc
@@ -187,8 +212,9 @@ def create_admin_session_cookie(id_token: str, expires_hours: int = 8) -> tuple[
 
 
 def revoke_admin_sessions(uid: str) -> None:
+    _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
-    fb_auth.revoke_refresh_tokens(uid, app=app)
+    fb_auth_mod.revoke_refresh_tokens(uid, app=app)
 
 
 def require_admin_auth(request: Request) -> AdminPrincipal:
