@@ -30,7 +30,7 @@ from config.models import (
     VersionPolicy,
 )
 from config.repository import ConfigRepositoryProtocol, FirestoreConfigRepository
-from config.validation import compute_config_diff, filter_config_for_client, validate_config_payload
+from config.validation import compute_config_diff, filter_config_for_client, is_notice_active_at, validate_config_payload
 
 logger = logging.getLogger("laterbox_config_service")
 
@@ -267,6 +267,34 @@ def build_client_published_payload(
     return response_body, etag, cache_status
 
 
+def build_client_notices_payload(
+    *,
+    client_version_code: Optional[int] = None,
+    client_capabilities: Optional[Set[str]] = None,
+    force_refresh: bool = False,
+) -> Tuple[Dict[str, Any], str, str]:
+    published_body, etag, cache_status = build_client_published_payload(
+        client_version_code=client_version_code,
+        client_capabilities=client_capabilities,
+        force_refresh=force_refresh,
+    )
+    top_strip = published_body.get("maintenance", {})
+    screen_notices = [
+        ann for ann in (published_body.get("announcements") or [])
+        if ann.get("enabled", True)
+    ]
+    notices_body: Dict[str, Any] = {
+        "schemaVersion": published_body["schemaVersion"],
+        "revision": published_body["revision"],
+        "publishedAt": published_body["publishedAt"],
+        "topStrip": top_strip,
+        "maintenance": top_strip,
+        "screenNotices": screen_notices,
+        "announcements": screen_notices,
+    }
+    return notices_body, etag, cache_status
+
+
 def validate_draft_payload(raw_config: Dict[str, Any]) -> Dict[str, Any]:
     validated, errors = validate_config_payload(raw_config)
     if errors or validated is None:
@@ -373,7 +401,11 @@ def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
     except Exception:
         return None
     maint = record.config.maintenance
-    if maint.enabled and maint.mode in ("partial", "full"):
+    if (
+        maint.enabled
+        and maint.mode in ("partial", "full")
+        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
+    ):
         return maint
     return None
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
@@ -56,6 +56,91 @@ def _parse_iso_dt(raw: Optional[str]) -> Optional[datetime]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_notice_schedule(
+    notice: Any,
+    raw_notice: Any,
+    field_prefix: str,
+    errors: List[Dict[str, str]],
+    now_dt: datetime,
+) -> None:
+    notice.starts_at = (notice.starts_at or "").strip() or None
+    notice.ends_at = (notice.ends_at or "").strip() or None
+    notice.expires_at = (notice.expires_at or "").strip() or None
+
+    starts_dt: Optional[datetime] = None
+    ends_dt: Optional[datetime] = None
+    explicit_exp_dt: Optional[datetime] = None
+
+    if notice.starts_at:
+        try:
+            starts_dt = _parse_iso_dt(notice.starts_at)
+            if starts_dt is not None:
+                notice.starts_at = _format_utc_iso(starts_dt)
+        except ValueError:
+            errors.append({"field": f"{field_prefix}.starts_at", "message": "starts_at must be a valid ISO-8601 timestamp."})
+
+    if notice.ends_at:
+        try:
+            ends_dt = _parse_iso_dt(notice.ends_at)
+            if ends_dt is not None:
+                notice.ends_at = _format_utc_iso(ends_dt)
+        except ValueError:
+            errors.append({"field": f"{field_prefix}.ends_at", "message": "ends_at must be a valid ISO-8601 timestamp."})
+
+    if notice.expires_at:
+        try:
+            explicit_exp_dt = _parse_iso_dt(notice.expires_at)
+            if explicit_exp_dt is not None:
+                notice.expires_at = _format_utc_iso(explicit_exp_dt)
+        except ValueError:
+            errors.append({"field": f"{field_prefix}.expires_at", "message": "expires_at must be a valid ISO-8601 timestamp."})
+
+    if starts_dt is not None and ends_dt is not None and ends_dt <= starts_dt:
+        errors.append({"field": f"{field_prefix}.ends_at", "message": "ends_at must be after starts_at."})
+        return
+
+    raw_dict = raw_notice if isinstance(raw_notice, dict) else {}
+    raw_has_expires = bool(str(raw_dict.get("expires_at") or "").strip())
+
+    if ends_dt is not None:
+        notice.expires_at = _format_utc_iso(ends_dt)
+    elif float(notice.duration_hours or 0.0) > 0.0:
+        if not raw_has_expires or notice.expires_at is None:
+            base_dt = starts_dt or now_dt
+            notice.expires_at = _format_utc_iso(base_dt + timedelta(hours=float(notice.duration_hours)))
+    elif not raw_has_expires:
+        notice.expires_at = None
+
+
+def is_notice_active_at(
+    starts_at: Optional[str],
+    ends_at: Optional[str],
+    expires_at: Optional[str],
+    now_dt: Optional[datetime] = None,
+) -> bool:
+    ref = now_dt or datetime.now(timezone.utc)
+    if starts_at:
+        try:
+            s_dt = _parse_iso_dt(starts_at)
+            if s_dt is not None and s_dt > ref:
+                return False
+        except ValueError:
+            return False
+    exp_raw = ends_at or expires_at
+    if exp_raw:
+        try:
+            e_dt = _parse_iso_dt(exp_raw)
+            if e_dt is not None and e_dt < ref:
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[ConfigPayload], List[Dict[str, str]]]:
@@ -161,6 +246,8 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     if _contains_unsafe_markup(parsed.analytics.pausedReason):
         errors.append({"field": "analytics.pausedReason", "message": "HTML/script markup is not permitted."})
 
+    now_dt = datetime.now(timezone.utc)
+
     # Validate maintenance semantics
     maint = parsed.maintenance
     if maint.enabled and maint.mode == "none":
@@ -179,6 +266,7 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
         )
     if _contains_unsafe_markup(maint.title) or _contains_unsafe_markup(maint.message):
         errors.append({"field": "maintenance", "message": "HTML/script markup is not permitted."})
+    _normalize_notice_schedule(maint, raw_payload.get("maintenance"), "maintenance", errors, now_dt)
 
     # Validate features allowlist and fill missing defaults cleanly
     unknown_features = [k for k in parsed.features.keys() if k not in ALLOWLISTED_FEATURE_SPECS]
@@ -196,6 +284,7 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     parsed.features = merged_features
 
     # Validate announcements and normalize single/multi surface targeting
+    raw_anns = raw_payload.get("announcements") if isinstance(raw_payload.get("announcements"), list) else []
     seen_ann_ids: Set[str] = set()
     for idx, ann in enumerate(parsed.announcements):
         if ann.id in seen_ann_ids:
@@ -227,6 +316,8 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
             or _contains_unsafe_markup(ann.actionLabel)
         ):
             errors.append({"field": f"announcements[{idx}]", "message": "HTML/script markup is not permitted."})
+        raw_ann = raw_anns[idx] if idx < len(raw_anns) else None
+        _normalize_notice_schedule(ann, raw_ann, f"announcements[{idx}]", errors, now_dt)
 
     # Validate UI components
     seen_ui_ids: Set[str] = set()
@@ -393,13 +484,30 @@ def filter_config_for_client(
     *,
     client_version_code: Optional[int] = None,
     client_capabilities: Optional[Set[str]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Filters published configuration so clients only receive features, multi-surface
-    notices, and native UI components compatible with their versionCode and capabilities.
+    notices, and native UI components compatible with their versionCode, capabilities,
+    and active notice schedule timers.
     """
     data = config.model_dump(mode="json")
     vcode = client_version_code if client_version_code and client_version_code > 0 else None
+    current_dt = now or datetime.now(timezone.utc)
+
+    maint = data.get("maintenance") or {}
+    if maint.get("enabled") and not is_notice_active_at(
+        maint.get("starts_at"),
+        maint.get("ends_at"),
+        maint.get("expires_at"),
+        now_dt=current_dt,
+    ):
+        data["maintenance"] = {
+            **maint,
+            "enabled": False,
+            "mode": "none",
+            "showBannerInNormalMode": False,
+        }
 
     if client_capabilities is not None:
         data["features"] = {
@@ -424,6 +532,13 @@ def filter_config_for_client(
 
     filtered_announcements: List[Dict[str, Any]] = []
     for ann in data["announcements"]:
+        if not is_notice_active_at(
+            ann.get("starts_at"),
+            ann.get("ends_at"),
+            ann.get("expires_at"),
+            now_dt=current_dt,
+        ):
+            continue
         if vcode is not None:
             if not ann.get("enabled", True):
                 continue

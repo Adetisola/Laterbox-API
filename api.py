@@ -144,6 +144,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 _MAINTENANCE_EXEMPT_EXACT = {
     "/health",
+    "/notices",
     "/diagnostics/egress",
     "/ai/v1/health",
     "/ai/v1/capabilities/manifest",
@@ -4328,6 +4329,26 @@ def get_home(response: Response, kind: Optional[str] = Query(None, max_length=16
 
     raw_home, _ = current_engine._home_sf.run("home", _fetch_home_raw)
     return _filter_home_payload(raw_home, kind=normalized_kind)
+
+
+@app.get("/notices", dependencies=[Depends(security.require_api_auth)])
+def get_notices(
+    request: Request,
+    response: Response,
+    versionCode: Optional[int] = Query(default=None, ge=1, le=1000000),
+    versionName: Optional[str] = Query(default=None, max_length=32),
+    capabilities: Optional[str] = Query(default=None, max_length=1024),
+    refresh: bool = Query(default=False),
+):
+    return config_routes.get_published_notices(
+        request=request,
+        response=response,
+        versionCode=versionCode,
+        versionName=versionName,
+        capabilities=capabilities,
+        refresh=refresh,
+    )
+
 
 if __name__ == "__main__":
     import uvicorn

@@ -1098,6 +1098,140 @@ def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(mo
         config_service.set_config_repository_for_testing(None)
 
 
+def test_notice_duration_timers_and_notices_endpoint_filter_expired(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from config import validation as cfg_validation
+
+    repo = InMemoryConfigRepository()
+    _reset_env(repo)
+    try:
+        appcheck = _setup_appcheck(monkeypatch)
+        monkeypatch.setattr(
+            config_auth,
+            "verify_firebase_admin_session_cookie",
+            lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
+        )
+        admin_headers = {"X-Firebase-Session": "admin-cookie"}
+        client = TestClient(api.app)
+
+        base_now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+
+        cfg = default_config_payload().model_dump(mode="json")
+        cfg["maintenance"] = {
+            "enabled": True,
+            "mode": "partial",
+            "title": "Timed Strip",
+            "message": "Strip active for 1 hour",
+            "allowLocalOfflineAccess": True,
+            "showBannerInNormalMode": True,
+            "duration_hours": 1,
+        }
+        cfg["announcements"] = [
+            {
+                "id": "timed_screen_notice",
+                "title": "1h Notice",
+                "message": "Expires after 1 hour",
+                "severity": "info",
+                "surface": "inbox",
+                "surfaces": ["inbox", "movies"],
+                "dismissible": True,
+                "actionLabel": "",
+                "actionDestination": "",
+                "minVersionCode": 0,
+                "maxVersionCode": 0,
+                "enabled": True,
+                "duration_hours": 1,
+            },
+            {
+                "id": "endless_screen_notice",
+                "title": "Ongoing",
+                "message": "No expiry notice",
+                "severity": "info",
+                "surface": "inbox",
+                "surfaces": ["inbox"],
+                "dismissible": True,
+                "actionLabel": "",
+                "actionDestination": "",
+                "minVersionCode": 0,
+                "maxVersionCode": 0,
+                "enabled": True,
+                "duration_hours": 0,
+            },
+        ]
+
+        pub_resp = client.post(
+            "/config/v1/admin/publish",
+            json={
+                "expectedBaseRevision": 0,
+                "summary": "Add 1h timed notices",
+                "confirm": True,
+                "config": cfg,
+            },
+            headers=admin_headers,
+        )
+        assert pub_resp.status_code == 200
+        pub_cfg = pub_resp.json()["config"]
+        assert pub_cfg["maintenance"]["expires_at"] is not None
+        assert pub_cfg["announcements"][0]["expires_at"] is not None
+        assert pub_cfg["announcements"][1]["expires_at"] is None
+
+        # Active right now via /notices and /config/v1/notices
+        n_active = client.get("/notices?refresh=true", headers={"X-Firebase-AppCheck": appcheck})
+        assert n_active.status_code == 200
+        n_data = n_active.json()
+        assert n_data["topStrip"]["enabled"] is True
+        assert {item["id"] for item in n_data["screenNotices"]} == {
+            "timed_screen_notice",
+            "endless_screen_notice",
+        }
+
+        # Verify mocked clock 61 minutes past starts_at filters out expired top strip + 1h screen notice
+        validated_model, errs = cfg_validation.validate_config_payload(
+            {
+                **cfg,
+                "maintenance": {**cfg["maintenance"], "starts_at": base_now.isoformat().replace("+00:00", "Z")},
+                "announcements": [
+                    {**cfg["announcements"][0], "starts_at": base_now.isoformat().replace("+00:00", "Z")},
+                    cfg["announcements"][1],
+                ],
+            }
+        )
+        assert not errs and validated_model is not None
+        filtered_at_30m = cfg_validation.filter_config_for_client(
+            validated_model,
+            now=base_now + timedelta(minutes=30),
+        )
+        assert filtered_at_30m["maintenance"]["enabled"] is True
+        assert len(filtered_at_30m["announcements"]) == 2
+
+        filtered_at_61m = cfg_validation.filter_config_for_client(
+            validated_model,
+            now=base_now + timedelta(minutes=61),
+        )
+        assert filtered_at_61m["maintenance"]["enabled"] is False
+        assert filtered_at_61m["maintenance"]["mode"] == "none"
+        assert [a["id"] for a in filtered_at_61m["announcements"]] == ["endless_screen_notice"]
+
+        # Verify /config/v1/notices with expired notice stored in repo returns filtered payload
+        validated_model.maintenance.expires_at = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        validated_model.announcements[0].expires_at = validated_model.maintenance.expires_at
+        repo.publish_draft(
+            expected_base_revision=1,
+            summary="Expired notice test",
+            actor=AdminPrincipal(uid="admin-1", email="admin@laterbox.app"),
+            config=validated_model,
+        )
+        config_service.reset_config_cache()
+        n_after = client.get("/config/v1/notices?refresh=true", headers={"X-Firebase-AppCheck": appcheck})
+        assert n_after.status_code == 200
+        assert n_after.json()["topStrip"]["enabled"] is False
+        assert [item["id"] for item in n_after.json()["screenNotices"]] == ["endless_screen_notice"]
+        assert ("GET", "/notices") in security.GUEST_ALLOWED_ROUTES
+        assert ("GET", "/config/v1/notices") in security.GUEST_ALLOWED_ROUTES
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
 
 
 

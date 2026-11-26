@@ -123,6 +123,37 @@ def get_published_config(
     return payload
 
 
+@router.get("/notices", dependencies=[Depends(security.require_api_auth)])
+def get_published_notices(
+    request: Request,
+    response: Response,
+    versionCode: Optional[int] = Query(default=None, ge=1, le=1000000),
+    versionName: Optional[str] = Query(default=None, max_length=32),
+    capabilities: Optional[str] = Query(default=None, max_length=1024),
+    refresh: bool = Query(default=False),
+):
+    _ = versionName
+    parsed_caps = _parse_capabilities_param(capabilities)
+    payload, etag, cache_status = config_service.build_client_notices_payload(
+        client_version_code=versionCode,
+        client_capabilities=parsed_caps,
+        force_refresh=refresh,
+    )
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["X-Laterbox-Config-Cache"] = cache_status
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(
+            status_code=304,
+            headers={
+                "ETag": etag,
+                "Cache-Control": "private, no-cache",
+                "X-Laterbox-Config-Cache": cache_status,
+            },
+        )
+    return payload
+
+
 @router.get("/capabilities", dependencies=[Depends(security.require_api_auth)])
 def get_capabilities_catalog():
     return config_service.get_capabilities_catalog()

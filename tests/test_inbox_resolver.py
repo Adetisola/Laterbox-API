@@ -80,7 +80,60 @@ def test_twitter_syndication_token_and_multi_video_variants(monkeypatch) -> None
     assert body["duration_ms"] == 11093
     assert [v["quality"] for v in body["variants"]] == ["1080p", "720p", "270p"]
     assert body["variants"][0]["bitrate"] == 3200000
-    assert seen_urls[0].startswith("https://cdn.syndication.twimg.com/tweet-result?id=1460323737035677698&token=")
+    assert seen_urls == ["https://cdn.syndication.twimg.com/tweet-result?id=1460323737035677698"]
+
+
+def test_twitter_retries_with_token_on_4xx_and_returns_404_if_both_fail(monkeypatch) -> None:
+    _bypass_auth(monkeypatch)
+
+    seen_urls: list[str] = []
+
+    def retry_handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        if "token=" not in str(req.url):
+            return httpx.Response(403, json={"error": "forbidden"}, request=req)
+        return httpx.Response(
+            200,
+            json={
+                "video": {
+                    "durationMs": 5000,
+                    "variants": [
+                        {"type": "video/mp4", "src": "https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/b.mp4", "bitrate": 2176000},
+                    ],
+                }
+            },
+            request=req,
+        )
+
+    transport = httpx.MockTransport(retry_handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
+        "Client": lambda *a, **kw: orig_client(transport=transport),
+        "TimeoutException": httpx.TimeoutException,
+    })())
+
+    client = TestClient(api.app)
+    resp = client.post("/api/inbox/resolve/twitter", json={"url": "https://x.com/NASA/status/1460323737035677698"})
+    assert resp.status_code == 200
+    assert len(seen_urls) == 2
+    assert "token=" not in seen_urls[0]
+    assert "token=" in seen_urls[1]
+
+    both_fail_urls: list[str] = []
+
+    def fail_handler(req: httpx.Request) -> httpx.Response:
+        both_fail_urls.append(str(req.url))
+        return httpx.Response(403 if "token=" not in str(req.url) else 404, json={}, request=req)
+
+    transport_fail = httpx.MockTransport(fail_handler)
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
+        "Client": lambda *a, **kw: orig_client(transport=transport_fail),
+        "TimeoutException": httpx.TimeoutException,
+    })())
+    resp_fail = client.post("/api/inbox/resolve/twitter", json={"url": "https://x.com/NASA/status/1460323737035677698"})
+    assert resp_fail.status_code == 404
+    assert resp_fail.json()["detail"] == "no_media"
+    assert len(both_fail_urls) == 2
 
 
 def test_twitter_returns_404_no_media_for_photo_or_text_only(monkeypatch) -> None:
@@ -182,6 +235,15 @@ def test_instagram_download_proxy_enforces_cdn_allowlist_and_adds_referer(monkey
     bad_host = client.get("/api/inbox/download/instagram", params={"url": "https://evil.example.com/payload.mp4"})
     assert bad_host.status_code == 400
 
+    ssrf_metadata = client.get("/api/inbox/download/instagram", params={"url": "http://169.254.169.254/"})
+    assert ssrf_metadata.status_code == 400
+
+    ssrf_https_metadata = client.get("/api/inbox/download/instagram", params={"url": "https://169.254.169.254/latest/meta-data/"})
+    assert ssrf_https_metadata.status_code == 400
+
+    non_cdn_ig = client.get("/api/inbox/download/instagram", params={"url": "https://www.instagram.com/p/ABC123/"})
+    assert non_cdn_ig.status_code == 400
+
     bad_scheme = client.get("/api/inbox/download/instagram", params={"url": "http://scontent.cdninstagram.com/v.mp4"})
     assert bad_scheme.status_code == 400
 
@@ -210,15 +272,53 @@ def test_instagram_download_proxy_enforces_cdn_allowlist_and_adds_referer(monkey
     assert ok.headers["cache-control"] == "no-store"
     assert seen_headers.get("referer") == "https://www.instagram.com/"
 
+    ok_fb = client.get("/api/inbox/download/instagram", params={"url": "https://video-sin6-1.xx.fbcdn.net/v/clip.mp4"})
+    assert ok_fb.status_code == 200
 
-def test_spotify_returns_unsupported_fallback_and_guest_allowlist_present(monkeypatch) -> None:
+
+def test_spotify_returns_audio_when_available_and_clean_fallback_on_failure(monkeypatch) -> None:
     _bypass_auth(monkeypatch)
     client = TestClient(api.app)
+
+    orig_client = httpx.Client
+
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url).startswith("https://spotifydl-api.gleeze.com/spotifydl?")
+        return httpx.Response(
+            200,
+            json={"mp3": "https://cdn.gleeze.com/track.mp3", "title": "Nightcall", "artist": "Kavinsky"},
+            request=req,
+        )
+
+    transport_ok = httpx.MockTransport(ok_handler)
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
+        "Client": lambda *a, **kw: orig_client(transport=transport_ok),
+        "TimeoutException": httpx.TimeoutException,
+    })())
+
+    resp_ok = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
+    assert resp_ok.status_code == 200
+    assert resp_ok.json() == {
+        "type": "audio",
+        "url": "https://cdn.gleeze.com/track.mp3",
+        "title": "Nightcall",
+        "artist": "Kavinsky",
+    }
+
+    def fail_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="unavailable", request=req)
+
+    transport_fail = httpx.MockTransport(fail_handler)
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
+        "Client": lambda *a, **kw: orig_client(transport=transport_fail),
+        "TimeoutException": httpx.TimeoutException,
+    })())
+
     resp = client.post("/api/inbox/resolve/spotify", json={"url": "https://open.spotify.com/track/5XeFesFbtLpXzIVDNQP22n"})
     assert resp.status_code == 200
     assert resp.json() == {
         "type": "unsupported",
-        "reason": "token_refresh_required",
+        "reason": "spotify_api_unavailable",
         "fallback": "open_in_browser",
     }
     assert ("POST", "/api/inbox/resolve/twitter") in security.GUEST_ALLOWED_ROUTES

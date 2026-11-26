@@ -343,12 +343,57 @@ def _is_allowed_ig_cdn_url(raw_url: str) -> bool:
         return False
     if parsed.scheme.lower() != "https":
         return False
-    host = (parsed.hostname or "").lower()
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        if parsed.port not in (None, 443):
+            return False
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         return False
-    if host in ("instagram.com", "www.instagram.com"):
-        return True
-    return any(host.endswith(suffix) for suffix in _IG_CDN_HOST_SUFFIXES)
+    return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _IG_CDN_HOST_SUFFIXES)
+
+
+def _extract_spotify_audio_fields(payload: Any) -> Optional[Dict[str, str]]:
+    if not isinstance(payload, dict):
+        return None
+    nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw_mp3 = (
+        payload.get("mp3")
+        or nested.get("mp3")
+        or payload.get("audio_url")
+        or nested.get("audio_url")
+        or payload.get("url")
+        or nested.get("url")
+        or ""
+    )
+    mp3_url = str(raw_mp3).strip()
+    if not (mp3_url.startswith("https://") or mp3_url.startswith("http://")):
+        return None
+    raw_title = payload.get("title") or nested.get("title") or ""
+    raw_artist = payload.get("artist") or nested.get("artist") or payload.get("artists") or nested.get("artists") or ""
+    if isinstance(raw_artist, list):
+        parts = []
+        for entry in raw_artist:
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or "").strip()
+                if name:
+                    parts.append(name)
+            else:
+                text = str(entry or "").strip()
+                if text:
+                    parts.append(text)
+        artist = ", ".join(parts)
+    else:
+        artist = str(raw_artist).strip()
+    return {
+        "type": "audio",
+        "url": mp3_url,
+        "title": str(raw_title).strip(),
+        "artist": artist,
+    }
 
 
 @router.post("/resolve/twitter", dependencies=[Depends(security.require_api_auth)])
@@ -359,41 +404,67 @@ def resolve_twitter(body: ResolveUrlRequest, response: Response) -> Dict[str, An
         raise HTTPException(status_code=400, detail="Missing tweet status ID in URL")
 
     tweet_id = match.group(1)
-    token = compute_twitter_syndication_token(tweet_id)
-    syndication_url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token={token}"
+    tokenless_url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}"
+    tokenized_url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token={compute_twitter_syndication_token(tweet_id)}"
+    headers = {"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"}
 
     hx = _get_httpx()
+    method_used = "tokenless"
+    tokenless_status: Optional[int] = None
     try:
         with hx.Client(timeout=10.0, follow_redirects=True) as client:
-            resp = client.get(
-                syndication_url,
-                headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
-            )
+            resp = client.get(tokenless_url, headers=headers)
+            tokenless_status = resp.status_code
+            if 400 <= resp.status_code < 500:
+                logger.info(
+                    "inbox.resolve.twitter tokenless status=%s id=%s retrying_with_token",
+                    resp.status_code,
+                    tweet_id,
+                )
+                method_used = "tokenized"
+                resp = client.get(tokenized_url, headers=headers)
     except hx.TimeoutException as exc:
-        logger.warning("inbox.resolve.twitter upstream timeout id=%s", tweet_id)
+        logger.warning("inbox.resolve.twitter upstream timeout id=%s method=%s", tweet_id, method_used)
         raise HTTPException(status_code=504, detail="Upstream resolution timed out") from exc
     except Exception as exc:
-        logger.warning("inbox.resolve.twitter upstream error id=%s err=%s", tweet_id, type(exc).__name__)
+        logger.warning(
+            "inbox.resolve.twitter upstream error id=%s method=%s err=%s",
+            tweet_id,
+            method_used,
+            type(exc).__name__,
+        )
         raise HTTPException(status_code=502, detail="Upstream resolution failed") from exc
 
-    if resp.status_code == 404:
-        logger.info("inbox.resolve.twitter status=404 id=%s", tweet_id)
+    if 400 <= resp.status_code < 500:
+        logger.warning(
+            "inbox.resolve.twitter failed_no_media id=%s tokenless_status=%s final_status=%s method=%s",
+            tweet_id,
+            tokenless_status,
+            resp.status_code,
+            method_used,
+        )
         raise HTTPException(status_code=404, detail="no_media")
     if resp.status_code != 200:
-        logger.warning("inbox.resolve.twitter upstream status=%s id=%s", resp.status_code, tweet_id)
+        logger.warning(
+            "inbox.resolve.twitter upstream status=%s id=%s method=%s",
+            resp.status_code,
+            tweet_id,
+            method_used,
+        )
         raise HTTPException(status_code=502, detail="Upstream resolution unavailable")
 
     try:
         payload = resp.json()
     except Exception as exc:
-        logger.warning("inbox.resolve.twitter invalid json id=%s", tweet_id)
+        logger.warning("inbox.resolve.twitter invalid json id=%s method=%s", tweet_id, method_used)
         raise HTTPException(status_code=502, detail="Invalid upstream payload") from exc
 
     parsed = parse_twitter_syndication_payload(payload if isinstance(payload, dict) else {})
     if parsed is None:
-        logger.info("inbox.resolve.twitter no_video_variants id=%s", tweet_id)
+        logger.info("inbox.resolve.twitter no_video_variants id=%s method=%s", tweet_id, method_used)
         raise HTTPException(status_code=404, detail="no_media")
 
+    logger.info("inbox.resolve.twitter ok id=%s method=%s variants=%s", tweet_id, method_used, len(parsed["variants"]))
     response.headers["Cache-Control"] = "private, max-age=120"
     return parsed
 
@@ -508,16 +579,39 @@ async def download_instagram_proxy(
 
 @router.post("/resolve/spotify", dependencies=[Depends(security.require_api_auth)])
 def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, Any]:
-    _, path = _normalize_http_url(body.url, _SPOTIFY_HOSTS, "Spotify")
+    clean_url, path = _normalize_http_url(body.url, _SPOTIFY_HOSTS, "Spotify")
     match = _SPOTIFY_TRACK_RE.search(path)
     track_id = match.group(1) if match else "unknown"
-    logger.info(
-        "inbox.resolve.spotify unsupported track_id=%s reason=token_refresh_required upstream_status=turnstile_gated",
-        track_id,
-    )
+
+    hx = _get_httpx()
+    try:
+        with hx.Client(timeout=8.0, follow_redirects=True) as client:
+            resp = client.get(
+                "https://spotifydl-api.gleeze.com/spotifydl",
+                params={"url": clean_url},
+                headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
+            )
+        if resp.status_code == 200:
+            extracted = _extract_spotify_audio_fields(resp.json())
+            if extracted is not None:
+                logger.info("inbox.resolve.spotify ok track_id=%s", track_id)
+                response.headers["Cache-Control"] = "private, max-age=120"
+                return extracted
+        logger.info(
+            "inbox.resolve.spotify unavailable track_id=%s status=%s",
+            track_id,
+            resp.status_code,
+        )
+    except Exception as exc:
+        logger.info(
+            "inbox.resolve.spotify unavailable track_id=%s err=%s",
+            track_id,
+            type(exc).__name__,
+        )
+
     response.headers["Cache-Control"] = "no-store"
     return {
         "type": "unsupported",
-        "reason": "token_refresh_required",
+        "reason": "spotify_api_unavailable",
         "fallback": "open_in_browser",
     }

@@ -199,6 +199,10 @@ class MaintenanceConfig(BaseModel):
     message: str = Field(default="", max_length=600)
     allowLocalOfflineAccess: bool = True
     showBannerInNormalMode: bool = False
+    duration_hours: float = Field(default=0.0, ge=0.0, le=8760.0)
+    starts_at: Optional[str] = Field(default=None, max_length=64)
+    ends_at: Optional[str] = Field(default=None, max_length=64)
+    expires_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class AnnouncementItem(BaseModel):
@@ -216,6 +220,10 @@ class AnnouncementItem(BaseModel):
     minVersionCode: int = Field(default=0, ge=0, le=1000000)
     maxVersionCode: int = Field(default=0, ge=0, le=1000000)
     enabled: bool = True
+    duration_hours: float = Field(default=0.0, ge=0.0, le=8760.0)
+    starts_at: Optional[str] = Field(default=None, max_length=64)
+    ends_at: Optional[str] = Field(default=None, max_length=64)
+    expires_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class HeroSlideItem(BaseModel):
