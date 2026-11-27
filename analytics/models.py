@@ -166,6 +166,7 @@ class AnalyticsEventInput(BaseModel):
     durationMs: Optional[int] = Field(default=None, ge=0, le=MAX_PERFORMANCE_DURATION_MS)
     timestampMs: int = Field(ge=1_600_000_000_000, le=4_102_444_800_000)
     isOfflineReplay: bool = False
+    coldStart: Optional[bool] = None
 
     @field_validator("eventId", "installId", "sessionId")
     @classmethod
@@ -241,6 +242,8 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError("errorCategory is required when eventType is app_error_observed.")
         if self.httpStatus is not None and self.eventType != "app_error_observed":
             raise ValueError("httpStatus is only supported when eventType is app_error_observed.")
+        if self.coldStart is not None and self.eventType != "app_session_started":
+            raise ValueError("coldStart is only supported when eventType is app_session_started.")
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
         return self

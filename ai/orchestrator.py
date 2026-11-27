@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
@@ -67,8 +68,21 @@ ACTION_CATEGORY_MAP: Dict[str, str] = {
     "DELETE_DOWNLOAD": "LIBRARY_MANAGEMENT",
 }
 
-ALWAYS_AUTO_ALLOWED_CATEGORIES = {"NAVIGATION_DISCOVERY", "PLAYBACK_CONTROL"}
+ALWAYS_AUTO_ALLOWED_CATEGORIES: set[str] = set()
 IRREVERSIBLE_DESTRUCTIVE_ACTIONS = {"DELETE_CONVERSATION", "DELETE_DOWNLOAD"}
+
+_CASUAL_GREETING_RE = re.compile(
+    r"^\s*(?:hi+|hello+|hey+|yo+|sup|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+doing)?|what'?s\s+up|thanks?(?:\s+you)?|thank\s+you|"
+    r"okay|ok|cool|nice|great|awesome|bye|goodbye|see\s+ya)[!?.~\s]*$",
+    re.IGNORECASE,
+)
+
+
+def is_casual_or_greeting_prompt(prompt: str) -> bool:
+    """Returns True when the prompt is purely casual chat or greeting with no explicit task intent."""
+    clean = (prompt or "").strip()
+    return bool(clean and _CASUAL_GREETING_RE.match(clean))
 
 
 class ChatTurnInput(BaseModel):
@@ -522,9 +536,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         request.conversationId,
         client_receipts=request.recentActionResults,
     )
+    runtime_ctx_str = request.runtimeContextBlock.strip()
+    time_fallback_block = ""
+    if "currentepochmillis" not in runtime_ctx_str.lower():
+        now_utc = datetime.now(timezone.utc)
+        time_fallback_block = (
+            f"Server reference UTC time: {now_utc.isoformat().replace('+00:00', 'Z')} "
+            f"(epochMillis={int(now_utc.timestamp() * 1000)})"
+        )
     combined_runtime_context = "\n\n".join(
         block
-        for block in (request.runtimeContextBlock.strip(), recent_action_context, catalog_context)
+        for block in (runtime_ctx_str, time_fallback_block, recent_action_context, catalog_context)
         if block
     )
 
@@ -700,6 +722,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
         full_text = redact_sensitive_text("".join(accumulated_raw), api_key)
         display_text, parsed_actions = extract_actions_and_display_text(full_text)
+        if is_casual_or_greeting_prompt(last_user_prompt):
+            parsed_actions = []
 
         if not display_text and finish_reason == "SAFETY":
             yield _format_sse_event(

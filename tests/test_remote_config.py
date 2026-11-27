@@ -1277,6 +1277,41 @@ def test_experience_intelligence_kill_switches_validation_and_filtering(monkeypa
         config_service.set_config_repository_for_testing(None)
 
 
+def test_normal_mode_top_strip_banner_respects_schedule_window():
+    from datetime import datetime, timedelta, timezone
+    from config import models as cfg_models, validation as cfg_validation
+
+    base_now = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+    cfg = cfg_models.default_config_payload().model_dump(mode="json")
+    cfg["maintenance"] = {
+        **cfg["maintenance"],
+        "enabled": False,
+        "mode": "none",
+        "showBannerInNormalMode": True,
+        "title": "Normal Strip",
+        "message": "Scheduled top banner in normal mode",
+        "starts_at": (base_now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+        "duration_hours": 1.0,
+    }
+    validated, errs = cfg_validation.validate_config_payload(cfg)
+    assert not errs and validated is not None
+
+    before_start = cfg_validation.filter_config_for_client(validated, now=base_now)
+    assert before_start["maintenance"]["showBannerInNormalMode"] is False
+
+    during_window = cfg_validation.filter_config_for_client(
+        validated, now=base_now + timedelta(minutes=30)
+    )
+    assert during_window["maintenance"]["showBannerInNormalMode"] is True
+    assert during_window["maintenance"]["enabled"] is False
+
+    after_end = cfg_validation.filter_config_for_client(
+        validated, now=base_now + timedelta(minutes=75)
+    )
+    assert after_end["maintenance"]["showBannerInNormalMode"] is False
+
+
+
 
 
 

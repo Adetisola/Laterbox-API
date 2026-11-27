@@ -758,5 +758,144 @@ def test_analytics_ingest_requires_auth_and_allows_guest_emulator_compatibility(
         set_analytics_repository_for_testing(None)
 
 
+def test_analytics_multi_hour_session_active_buckets_cold_start_and_sanity_validation(monkeypatch, caplog):
+    import logging
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+
+    # Anchor at 15:30 UTC so 14:55 -> 15:20 spans two hourly buckets
+    anchor_dt = datetime(2026, 11, 27, 15, 30, 0, tzinfo=timezone.utc)
+    now_ms = int(anchor_dt.timestamp() * 1000)
+    t_1455 = int(datetime(2026, 11, 27, 14, 55, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t_1502 = int(datetime(2026, 11, 27, 15, 2, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t_1520 = int(datetime(2026, 11, 27, 15, 20, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t_1525 = int(datetime(2026, 11, 27, 15, 25, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+
+        # Reject coldStart on non-session_started event
+        bad_cold = client.post(
+            "/analytics/v1/ingest",
+            headers={"X-API-Key": "test-key"},
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_bad_cold_1",
+                        "eventType": "screen_viewed",
+                        "installId": "inst_sess_01",
+                        "sessionId": "sess_cold_bad1",
+                        "versionCode": 81,
+                        "versionName": "1.0.81",
+                        "screenId": "inbox",
+                        "coldStart": True,
+                        "timestampMs": t_1502,
+                    }
+                ]
+            },
+        )
+        assert bad_cold.status_code == 422
+
+        # Continuous session starting at 14:55 (coldStart=True), opening 5 screens at 15:02, ending at 15:20,
+        # plus warm foreground reopen at 15:25 (coldStart=False) with 1 screen opened
+        events = [
+            {
+                "eventId": "ev_mh_start_1",
+                "eventType": "app_session_started",
+                "installId": "inst_sess_01",
+                "sessionId": "sess_cont_1",
+                "versionCode": 81,
+                "versionName": "1.0.81",
+                "coldStart": True,
+                "timestampMs": t_1455,
+            },
+            *[
+                {
+                    "eventId": f"ev_mh_scrn_{idx}",
+                    "eventType": "screen_viewed",
+                    "installId": "inst_sess_01",
+                    "sessionId": "sess_cont_1",
+                    "versionCode": 81,
+                    "versionName": "1.0.81",
+                    "screenId": ["inbox", "movies", "collections", "downloads", "settings"][idx],
+                    "timestampMs": t_1502 + (idx * 1000),
+                }
+                for idx in range(5)
+            ],
+            {
+                "eventId": "ev_mh_end_1",
+                "eventType": "app_session_ended",
+                "installId": "inst_sess_01",
+                "sessionId": "sess_cont_1",
+                "versionCode": 81,
+                "versionName": "1.0.81",
+                "timestampMs": t_1520,
+            },
+            {
+                "eventId": "ev_mh_start_2",
+                "eventType": "app_session_started",
+                "installId": "inst_sess_01",
+                "sessionId": "sess_warm_2",
+                "versionCode": 81,
+                "versionName": "1.0.81",
+                "coldStart": False,
+                "timestampMs": t_1525,
+            },
+            {
+                "eventId": "ev_mh_scrn_warm",
+                "eventType": "screen_viewed",
+                "installId": "inst_sess_01",
+                "sessionId": "sess_warm_2",
+                "versionCode": 81,
+                "versionName": "1.0.81",
+                "screenId": "chat",
+                "timestampMs": t_1525 + 1000,
+            },
+        ]
+        res = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json={"events": events})
+        assert res.status_code == 200
+        assert res.json()["acceptedCount"] == 9
+
+        ov_24 = client.get("/config/v1/admin/analytics/overview?range=24h").json()
+        by_hour = {pt["bucketLabel"]: pt for pt in ov_24["trend"]}
+        assert by_hour["14:00"]["sessionsStarted"] == 1
+        assert by_hour["14:00"]["sessionsActive"] == 1
+        assert by_hour["15:00"]["sessionsStarted"] == 1  # only warm reopen started in 15:00
+        assert by_hour["15:00"]["sessionsActive"] == 2   # both continuous (14:55-15:20) and warm (15:25+) overlap 15:00
+        assert by_hour["15:00"]["screenViews"] == 6
+
+        # Sanity validation: contradictory bucket with screens opened and 0 active sessions + 0 prior sessions is excluded & logged
+        bad_repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+        bad_repo._hourly["2026-11-27T13"] = {
+            "eventsCount": 10,
+            "rawSignalsCount": 10,
+            "sessionsStarted": 0,
+            "screenViews": 10,
+            "featureUses": 0,
+            "errorsCount": 0,
+            "screens": {"inbox": 10},
+            "features": {},
+            "errors": {},
+            "perf": {},
+            "enforcementChecks": {},
+        }
+        with caplog.at_level(logging.WARNING, logger="laterbox_analytics_repository"):
+            sanitized = bad_repo.get_overview("24h", now_ms=now_ms)
+        labels = [pt["bucketLabel"] for pt in sanitized["trend"]]
+        assert "13:00" not in labels
+        assert any("Excluding contradictory analytics bucket 13:00" in rec.message for rec in caplog.records)
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+
+
 
 

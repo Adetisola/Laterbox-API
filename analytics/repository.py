@@ -162,6 +162,109 @@ def _merge_perf_counts(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any]) -> 
                 dest_buckets[str(b_key)] = int(dest_buckets.get(str(b_key), 0) or 0) + int(b_cnt or 0)
 
 
+SESSION_WINDOW_EVENT_TYPES = (
+    "app_session_started",
+    "app_session_heartbeat",
+    "screen_viewed",
+    "feature_used",
+    "app_session_ended",
+)
+
+
+def _compute_session_window_state(
+    existing: Optional[Dict[str, Any]],
+    *,
+    session_id: str,
+    install_id: str,
+    event_type: str,
+    effective_ts: int,
+    expire_dt: datetime,
+) -> Dict[str, Any]:
+    prev = existing or {}
+    prev_start = int(prev.get("startMs", effective_ts) or effective_ts)
+    prev_last = int(prev.get("lastEventMs", 0) or 0)
+    prev_ended_at = int(prev.get("endedAtMs", 0) or 0)
+    prev_has_start = bool(prev.get("hasExplicitStart", False))
+
+    new_start = min(prev_start, effective_ts)
+    new_last = max(prev_last, effective_ts)
+    new_has_start = prev_has_start or (event_type == "app_session_started")
+    new_ended_at = max(effective_ts, prev_ended_at) if event_type == "app_session_ended" else prev_ended_at
+    is_ended = new_ended_at >= new_last and new_ended_at > 0
+    effective_end = new_ended_at if is_ended else (new_last + LIVE_SESSION_WINDOW_MS)
+
+    return {
+        "sessionId": session_id,
+        "installId": install_id,
+        "hasExplicitStart": new_has_start,
+        "startMs": new_start,
+        "lastEventMs": new_last,
+        "endedAtMs": new_ended_at,
+        "ended": is_ended,
+        "endMs": effective_end,
+        "expireAt": expire_dt,
+    }
+
+
+def _finalize_trend_with_session_sanity(
+    raw_buckets: List[Dict[str, Any]],
+    session_windows: List[Dict[str, Any]],
+    *,
+    has_prior_session_before_range: bool = False,
+) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen_preceding_start = has_prior_session_before_range
+
+    for item in raw_buckets:
+        b_start = int(item["startMs"])
+        b_end = int(item["endMs"])
+        started_cnt = int(item.get("sessionsStarted", 0) or 0)
+        screen_cnt = int(item.get("screenViews", 0) or 0)
+
+        overlapping_cnt = 0
+        has_window_started_before_end = False
+        for w in session_windows:
+            w_start = int(w.get("startMs", 0) or 0)
+            w_end = int(w.get("endMs", 0) or 0)
+            if w_start < b_end and w_end >= b_start:
+                overlapping_cnt += 1
+            if w_start < b_end and bool(w.get("hasExplicitStart", True)):
+                has_window_started_before_end = True
+
+        if started_cnt > 0 or has_window_started_before_end:
+            seen_preceding_start = True
+
+        sessions_active = max(started_cnt, overlapping_cnt)
+        if screen_cnt > 0 and sessions_active == 0:
+            if seen_preceding_start:
+                logger.warning(
+                    "Analytics bucket %s had %d screens opened with 0 recorded active sessions; backfilling sessionsActive=1 from nearest preceding session.",
+                    item["bucketLabel"],
+                    screen_cnt,
+                )
+                sessions_active = 1
+            else:
+                logger.warning(
+                    "Excluding contradictory analytics bucket %s (%d screens opened, 0 active sessions, no preceding app_session_started).",
+                    item["bucketLabel"],
+                    screen_cnt,
+                )
+                continue
+
+        result.append(
+            {
+                "bucketLabel": item["bucketLabel"],
+                "timestampIso": item["timestampIso"],
+                "eventsCount": int(item.get("eventsCount", 0) or 0),
+                "sessionsStarted": started_cnt,
+                "sessionsActive": sessions_active,
+                "screenViews": screen_cnt,
+                "featureUses": int(item.get("featureUses", 0) or 0),
+            }
+        )
+    return result
+
+
 class AnalyticsRepositoryProtocol(Protocol):
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
@@ -180,6 +283,7 @@ class InMemoryAnalyticsRepository:
         self._hourly: Dict[str, Dict[str, Any]] = {}
         self._installs: Dict[str, Dict[str, Any]] = {}
         self._live_sessions: Dict[str, Dict[str, Any]] = {}
+        self._session_windows: Dict[str, Dict[str, Any]] = {}
 
     def _remember_event_id(self, event_id: str) -> bool:
         if event_id in self._seen_set:
@@ -201,6 +305,8 @@ class InMemoryAnalyticsRepository:
         retention_cutoff_ms = now_ms - RETENTION_WINDOW_MS
         for iid in [k for k, v in self._installs.items() if int(v.get("lastSeenAtMs", 0)) < retention_cutoff_ms]:
             del self._installs[iid]
+        for sid in [k for k, v in self._session_windows.items() if int(v.get("endMs", 0)) < retention_cutoff_ms]:
+            del self._session_windows[sid]
         stale_session_cutoff = now_ms - (LIVE_SESSION_WINDOW_MS * 6)
         for sid in [k for k, v in self._live_sessions.items() if v.get("lastHeartbeatAtMs", 0) < stale_session_cutoff]:
             del self._live_sessions[sid]
@@ -298,6 +404,16 @@ class InMemoryAnalyticsRepository:
                         p_entry["count"] += 1
                         p_buckets = p_entry.setdefault("buckets", {})
                         p_buckets[bkt_key] = int(p_buckets.get(bkt_key, 0) or 0) + 1
+
+                if ev.eventType in SESSION_WINDOW_EVENT_TYPES:
+                    self._session_windows[ev.sessionId] = _compute_session_window_state(
+                        self._session_windows.get(ev.sessionId),
+                        session_id=ev.sessionId,
+                        install_id=ev.installId,
+                        event_type=ev.eventType,
+                        effective_ts=effective_ts,
+                        expire_dt=expire_dt,
+                    )
 
                 # Live active session updates ONLY for real-time non-replay events inside active window
                 if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
@@ -429,11 +545,14 @@ class InMemoryAnalyticsRepository:
             perf_totals: Dict[str, Dict[str, int]] = {}
             enforcement_totals: Dict[str, int] = {}
 
-            trend: List[Dict[str, Any]] = []
+            raw_trend: List[Dict[str, Any]] = []
             if range_key == "24h":
                 for offset in reversed(range(24)):
                     dt = now_dt - timedelta(hours=offset)
                     hk = dt.strftime("%Y-%m-%dT%H")
+                    hr_start_dt = dt.replace(minute=0, second=0, microsecond=0)
+                    hr_start_ms = int(hr_start_dt.timestamp() * 1000)
+                    hr_end_ms = hr_start_ms + 3_600_000
                     hb = self._hourly.get(hk, {})
                     total_events += int(hb.get("eventsCount", 0))
                     total_raw_signals += int(hb.get("rawSignalsCount", hb.get("eventsCount", 0)))
@@ -446,10 +565,12 @@ class InMemoryAnalyticsRepository:
                     _merge_nested_counts(error_totals, hb.get("errors") or {})
                     _merge_perf_counts(perf_totals, hb.get("perf") or {})
                     _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
-                    trend.append(
+                    raw_trend.append(
                         {
                             "bucketLabel": dt.strftime("%H:00"),
                             "timestampIso": dt.strftime("%Y-%m-%dT%H:00:00Z"),
+                            "startMs": hr_start_ms,
+                            "endMs": hr_end_ms,
                             "eventsCount": int(hb.get("eventsCount", 0)),
                             "sessionsStarted": int(hb.get("sessionsStarted", 0)),
                             "screenViews": int(hb.get("screenViews", 0)),
@@ -459,6 +580,9 @@ class InMemoryAnalyticsRepository:
             else:
                 for day in target_days:
                     b = self._daily.get(day) or {}
+                    day_start_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    day_start_ms = int(day_start_dt.timestamp() * 1000)
+                    day_end_ms = day_start_ms + 86_400_000
                     total_events += int(b.get("eventsCount", 0))
                     total_raw_signals += int(b.get("rawSignalsCount", b.get("eventsCount", 0)))
                     total_sessions += int(b.get("sessionsStarted", 0))
@@ -470,16 +594,39 @@ class InMemoryAnalyticsRepository:
                     _merge_nested_counts(error_totals, b.get("errors") or {})
                     _merge_perf_counts(perf_totals, b.get("perf") or {})
                     _merge_nested_counts(enforcement_totals, b.get("enforcementChecks") or {})
-                    trend.append(
+                    raw_trend.append(
                         {
                             "bucketLabel": day[5:],
                             "timestampIso": f"{day}T00:00:00Z",
+                            "startMs": day_start_ms,
+                            "endMs": day_end_ms,
                             "eventsCount": int(b.get("eventsCount", 0)),
                             "sessionsStarted": int(b.get("sessionsStarted", 0)),
                             "screenViews": int(b.get("screenViews", 0)),
                             "featureUses": int(b.get("featureUses", 0)),
                         }
                     )
+
+            earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
+            windows = [
+                w
+                for w in self._session_windows.values()
+                if not _is_doc_expired(w, now_dt) and int(w.get("endMs", 0)) >= earliest_start_ms
+            ]
+            has_prior_session = any(
+                bool(w.get("hasExplicitStart", False)) and int(w.get("startMs", 0)) < earliest_start_ms
+                for w in self._session_windows.values()
+                if not _is_doc_expired(w, now_dt)
+            ) or any(
+                int(db.get("sessionsStarted", 0) or 0) > 0
+                for dk, db in self._daily.items()
+                if dk < (target_days[0] if target_days else "")
+            )
+            trend = _finalize_trend_with_session_sanity(
+                raw_trend,
+                windows,
+                has_prior_session_before_range=has_prior_session,
+            )
 
         return _format_overview_response(
             range_key=range_key,
@@ -885,6 +1032,7 @@ class FirestoreAnalyticsRepository:
         daily_col = db.collection(f"{self._prefix}_analytics_daily")
         installs_col = db.collection(f"{self._prefix}_analytics_installs")
         live_col = db.collection(f"{self._prefix}_analytics_live_sessions")
+        windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
 
         accepted = 0
         duplicates = 0
@@ -906,15 +1054,10 @@ class FirestoreAnalyticsRepository:
             is_live_candidate = (
                 not ev.isOfflineReplay
                 and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS
-                and ev.eventType in (
-                    "app_session_started",
-                    "app_session_heartbeat",
-                    "screen_viewed",
-                    "feature_used",
-                    "app_session_ended",
-                )
+                and ev.eventType in SESSION_WINDOW_EVENT_TYPES
             )
             sess_ref = live_col.document(ev.sessionId) if is_live_candidate else None
+            win_ref = windows_col.document(ev.sessionId) if ev.eventType in SESSION_WINDOW_EVENT_TYPES else None
             is_activity = ev.eventType in ACTIVITY_EVENT_TYPES
 
             def _apply_event_txn(transaction: Any) -> tuple[bool, bool]:
@@ -928,6 +1071,7 @@ class FirestoreAnalyticsRepository:
 
                 inst_snap = inst_ref.get(transaction=transaction)
                 sess_snap = sess_ref.get(transaction=transaction) if sess_ref is not None else None
+                win_snap = win_ref.get(transaction=transaction) if win_ref is not None else None
 
                 # Compute all writes only after all transactional reads have completed.
                 transaction.set(
@@ -964,6 +1108,18 @@ class FirestoreAnalyticsRepository:
                             }
                         )
                     transaction.set(inst_ref, inst_payload, merge=True)
+
+                if win_ref is not None:
+                    existing_win = win_snap.to_dict() if getattr(win_snap, "exists", False) else {}
+                    win_payload = _compute_session_window_state(
+                        existing_win,
+                        session_id=ev.sessionId,
+                        install_id=ev.installId,
+                        event_type=ev.eventType,
+                        effective_ts=effective_ts,
+                        expire_dt=expire_dt,
+                    )
+                    transaction.set(win_ref, win_payload, merge=True)
 
                 event_live_updated = False
                 if sess_ref is not None:
@@ -1122,12 +1278,15 @@ class FirestoreAnalyticsRepository:
         perf_totals: Dict[str, Dict[str, Any]] = {}
         enforcement_totals: Dict[str, int] = {}
 
-        trend: List[Dict[str, Any]] = []
+        raw_trend: List[Dict[str, Any]] = []
         if range_key == "24h":
             for offset in reversed(range(24)):
                 dt = now_dt - timedelta(hours=offset)
                 d_str = dt.strftime("%Y-%m-%d")
                 h_str = dt.strftime("%H")
+                hr_start_dt = dt.replace(minute=0, second=0, microsecond=0)
+                hr_start_ms = int(hr_start_dt.timestamp() * 1000)
+                hr_end_ms = hr_start_ms + 3_600_000
                 raw_doc = docs_by_day.get(d_str) or {}
                 hb = _extract_firestore_hourly_bucket(raw_doc, h_str) if raw_doc else {}
                 total_events += int(hb.get("eventsCount", 0))
@@ -1141,10 +1300,12 @@ class FirestoreAnalyticsRepository:
                 _merge_nested_counts(error_totals, hb.get("errors") or {})
                 _merge_perf_counts(perf_totals, hb.get("perf") or {})
                 _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
-                trend.append(
+                raw_trend.append(
                     {
                         "bucketLabel": dt.strftime("%H:00"),
                         "timestampIso": dt.strftime("%Y-%m-%dT%H:00:00Z"),
+                        "startMs": hr_start_ms,
+                        "endMs": hr_end_ms,
                         "eventsCount": int(hb.get("eventsCount", 0)),
                         "sessionsStarted": int(hb.get("sessionsStarted", 0)),
                         "screenViews": int(hb.get("screenViews", 0)),
@@ -1155,6 +1316,9 @@ class FirestoreAnalyticsRepository:
             for day in target_days:
                 raw_doc = docs_by_day.get(day) or {}
                 db_doc = _extract_firestore_daily_bucket(raw_doc) if raw_doc else {}
+                day_start_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                day_start_ms = int(day_start_dt.timestamp() * 1000)
+                day_end_ms = day_start_ms + 86_400_000
                 total_events += int(db_doc.get("eventsCount", 0))
                 total_raw_signals += int(db_doc.get("rawSignalsCount", db_doc.get("eventsCount", 0)))
                 total_sessions += int(db_doc.get("sessionsStarted", 0))
@@ -1166,16 +1330,43 @@ class FirestoreAnalyticsRepository:
                 _merge_nested_counts(error_totals, db_doc.get("errors") or {})
                 _merge_perf_counts(perf_totals, db_doc.get("perf") or {})
                 _merge_nested_counts(enforcement_totals, db_doc.get("enforcementChecks") or {})
-                trend.append(
+                raw_trend.append(
                     {
                         "bucketLabel": day[5:],
                         "timestampIso": f"{day}T00:00:00Z",
+                        "startMs": day_start_ms,
+                        "endMs": day_end_ms,
                         "eventsCount": int(db_doc.get("eventsCount", 0)),
                         "sessionsStarted": int(db_doc.get("sessionsStarted", 0)),
                         "screenViews": int(db_doc.get("screenViews", 0)),
                         "featureUses": int(db_doc.get("featureUses", 0)),
                     }
                 )
+
+        earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
+        windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
+        window_docs: List[Dict[str, Any]] = []
+        for snap in windows_col.where("endMs", ">=", earliest_start_ms).stream():
+            w_doc = snap.to_dict() or {}
+            if not _is_doc_expired(w_doc, now_dt):
+                window_docs.append(w_doc)
+
+        has_prior_session = False
+        if range_key == "24h" and raw_trend:
+            earliest_dt = datetime.fromtimestamp(earliest_start_ms / 1000.0, tz=timezone.utc)
+            earliest_day = earliest_dt.strftime("%Y-%m-%d")
+            raw_earliest_doc = docs_by_day.get(earliest_day) or {}
+            for prev_hr in range(earliest_dt.hour):
+                prev_hb = _extract_firestore_hourly_bucket(raw_earliest_doc, f"{prev_hr:02d}")
+                if int(prev_hb.get("sessionsStarted", 0) or 0) > 0:
+                    has_prior_session = True
+                    break
+
+        trend = _finalize_trend_with_session_sanity(
+            raw_trend,
+            window_docs,
+            has_prior_session_before_range=has_prior_session,
+        )
 
         return _format_overview_response(
             range_key=range_key,

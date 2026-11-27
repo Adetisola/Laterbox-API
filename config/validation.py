@@ -496,7 +496,7 @@ def filter_config_for_client(
     current_dt = now or datetime.now(timezone.utc)
 
     maint = data.get("maintenance") or {}
-    if maint.get("enabled") and not is_notice_active_at(
+    if (maint.get("enabled") or maint.get("showBannerInNormalMode")) and not is_notice_active_at(
         maint.get("starts_at"),
         maint.get("ends_at"),
         maint.get("expires_at"),

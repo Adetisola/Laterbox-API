@@ -30,8 +30,10 @@ def _parse_sse_events(body: str) -> List[Dict[str, Any]]:
 
 
 def test_action_classification_and_destructive_guardrails():
-    assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, []) == ("NAVIGATION_DISCOVERY", False)
-    assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, []) == ("PLAYBACK_CONTROL", False)
+    assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, []) == ("NAVIGATION_DISCOVERY", True)
+    assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, ["NAVIGATION_DISCOVERY"]) == ("NAVIGATION_DISCOVERY", False)
+    assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, []) == ("PLAYBACK_CONTROL", True)
+    assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, ["PLAYBACK_CONTROL"]) == ("PLAYBACK_CONTROL", False)
 
     # Library management requires approval until category is granted
     assert orchestrator.classify_action_approval({"type": "TOGGLE_MOVIE_WATCHLIST"}, []) == ("LIBRARY_MANAGEMENT", True)
@@ -44,6 +46,22 @@ def test_action_classification_and_destructive_guardrails():
     assert orchestrator.classify_action_approval(
         {"type": "DELETE_CONVERSATION"}, ["CONVERSATION_MANAGEMENT"]
     ) == ("CONVERSATION_MANAGEMENT", True)
+
+
+def test_casual_greeting_prompt_detection_and_voice_policy():
+    from ai import voice_policy
+
+    assert orchestrator.is_casual_or_greeting_prompt("hello") is True
+    assert orchestrator.is_casual_or_greeting_prompt("Hey!") is True
+    assert orchestrator.is_casual_or_greeting_prompt("Thanks!") is True
+    assert orchestrator.is_casual_or_greeting_prompt("play Inception") is False
+    assert orchestrator.is_casual_or_greeting_prompt("remind me to watch Severance tonight") is False
+    prompt = voice_policy.build_system_prompt(
+        effective_capabilities_block="",
+        runtime_context_block="Current local time: 2026-11-27T15:00:00Z (currentEpochMillis=1795801200000)",
+    )
+    assert "NEVER emit an [ACTIONS] block for greetings" in prompt
+    assert "currentEpochMillis" in prompt
 
 
 def test_chat_stream_emits_structured_sse_events_and_strips_actions(monkeypatch):
