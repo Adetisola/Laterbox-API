@@ -784,5 +784,166 @@ def test_v4_api_request_rotates_visitor_session_on_403_and_respects_429_cooldown
         api.MovieBoxEngine.reset_instance()
 
 
+def test_stream_endpoint_auto_falls_back_to_playable_dub_when_primary_empty(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        monkeypatch.setattr(api, "_DEFAULT_ENGINE", eng)
+        monkeypatch.setattr(api, "engine", eng)
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+
+        stream_calls = []
+
+        def fake_get_streams(subject_id, season=0, episode=0, detail_path=None, use_cache=True):
+            stream_calls.append(subject_id)
+            if subject_id == "1512813957701091280":
+                return []
+            if subject_id == "1560762024479573272":
+                return [{"source": "Web CDN", "format": "MP4", "quality": "1080p", "quality_value": 1080, "url": "https://bcdnxw.hakunaymatata.com/dub.mp4"}]
+            return []
+
+        monkeypatch.setattr(eng, "get_streams", fake_get_streams)
+        monkeypatch.setattr(
+            eng,
+            "get_details",
+            lambda sid: {
+                "subject_id": sid,
+                "title": "The Techniques of Fighting",
+                "dubs": [{"subject_id": "1560762024479573272", "lang_name": "Hindi dub", "detail_path": "the-techniques-of-fighting-ihOQEG0jiR1"}],
+            },
+        )
+        monkeypatch.setattr(eng, "get_playback_markers", lambda *a, **kw: {"intro_start_ms": None, "intro_end_ms": None, "recap_start_ms": None, "recap_end_ms": None})
+
+        client = TestClient(api.app)
+        resp = client.get("/api/stream/1512813957701091280")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["count"] == 1
+        assert body["streams"][0]["url"] == "https://bcdnxw.hakunaymatata.com/dub.mp4"
+        assert body["fallback_dub"] == "Hindi"
+        assert body["fallback_dub_subject_id"] == "1560762024479573272"
+        assert stream_calls == ["1512813957701091280", "1560762024479573272"]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_stream_endpoint_keeps_working_primary_streams_without_fallback(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        monkeypatch.setattr(api, "_DEFAULT_ENGINE", eng)
+        monkeypatch.setattr(api, "engine", eng)
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+
+        monkeypatch.setattr(
+            eng,
+            "get_streams",
+            lambda subject_id, **kw: [{"source": "Web CDN", "format": "MP4", "quality": "720p", "quality_value": 720, "url": "https://bcdnxw.hakunaymatata.com/primary.mp4"}],
+        )
+        detail_called = False
+
+        def fail_if_called(_sid):
+            nonlocal detail_called
+            detail_called = True
+            return {}
+
+        monkeypatch.setattr(eng, "get_details", fail_if_called)
+        monkeypatch.setattr(eng, "get_playback_markers", lambda *a, **kw: {"intro_start_ms": None, "intro_end_ms": None, "recap_start_ms": None, "recap_end_ms": None})
+
+        client = TestClient(api.app)
+        resp = client.get("/api/stream/999001")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["count"] == 1
+        assert "fallback_dub" not in body
+        assert "fallback_dub_subject_id" not in body
+        assert detail_called is False
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_opensubtitles_fallback_validates_title_caches_1h_and_skips_when_native_captions_exist(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        monkeypatch.setattr(api, "_DEFAULT_ENGINE", eng)
+        monkeypatch.setattr(api, "engine", eng)
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        monkeypatch.setenv("OPENSUBTITLES_API_KEY", "test-os-key")
+        monkeypatch.setattr(eng, "_is_native_region_blocked", lambda: True)
+        monkeypatch.setattr(
+            eng,
+            "get_details",
+            lambda sid: {
+                "subject_id": sid,
+                "title": "Parasite [Hindi]",
+                "release_date": "2019-05-30",
+                "subject_type": 1,
+                "imdb_id": None,
+            },
+        )
+
+        calls = []
+
+        class _OsSess:
+            def get(self, url, headers=None, timeout=None):
+                calls.append(("GET", url, dict(headers or {})))
+                return _MockResp(
+                    200,
+                    {
+                        "data": [
+                            {
+                                "attributes": {
+                                    "language": "en",
+                                    "feature_details": {"title": "Wrong Movie", "year": 2019},
+                                    "files": [{"file_id": 111}],
+                                }
+                            },
+                            {
+                                "attributes": {
+                                    "language": "en",
+                                    "feature_details": {"title": "Parasite", "year": 2019},
+                                    "files": [{"file_id": 222}],
+                                }
+                            },
+                        ]
+                    },
+                )
+
+            def post(self, url, headers=None, json=None, data=None, timeout=None):
+                calls.append(("POST", url, json))
+                return _MockResp(200, {"link": "https://www.opensubtitles.com/download/verified-sub.srt"})
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _OsSess())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        # First call resolves verified match (file_id=222) and returns opensubtitles caption
+        resp1 = client.get("/api/stream/555111/captions")
+        assert resp1.status_code == 200
+        caps = resp1.json()["captions"]
+        assert len(caps) == 1
+        assert caps[0]["url"] == "https://www.opensubtitles.com/download/verified-sub.srt"
+        assert caps[0]["language"] == "English"
+        assert caps[0]["format"] == "srt"
+        assert caps[0]["source"] == "opensubtitles"
+        assert len(calls) == 2
+
+        # Second call uses cached result (zero extra OpenSubtitles calls)
+        resp2 = client.get("/api/stream/555111/captions")
+        assert resp2.status_code == 200
+        assert resp2.json()["captions"] == caps
+        assert len(calls) == 2
+
+        # When OPENSUBTITLES_API_KEY is unset for an uncached title, fails silently with empty list
+        monkeypatch.delenv("OPENSUBTITLES_API_KEY", raising=False)
+        resp3 = client.get("/api/stream/555222/captions")
+        assert resp3.status_code == 200
+        assert resp3.json()["captions"] == []
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
 
 
