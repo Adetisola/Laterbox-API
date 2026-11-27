@@ -132,6 +132,22 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
         safe_to_disable=True,
         fallback_behaviour="Uses bundled/installed local yt-dlp runtime without background GitHub checks.",
     ),
+    "experience_intelligence_enabled": FeatureSpec(
+        key="experience_intelligence_enabled",
+        default_enabled=True,
+        description="Enables the 100% on-device Experience Intelligence personalization, signal logging, and Picked For You ranking.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Falls back immediately to non-personalized catalogue ranking and hides the Picked For You shelf.",
+    ),
+    "contextual_notification_governor_enabled": FeatureSpec(
+        key="contextual_notification_governor_enabled",
+        default_enabled=True,
+        description="Enables Tier-3 proactive contextual digests, helpful tips, and Movies & TV discovery nudges under NotificationGovernor.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Halts Tier-3 proactive nudges while leaving Tier-1 user-scheduled reminders and Tier-2 alerts unaffected.",
+    ),
 }
 
 ALLOWLISTED_UI_COMPONENT_TYPES = (

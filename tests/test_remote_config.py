@@ -1232,6 +1232,52 @@ def test_notice_duration_timers_and_notices_endpoint_filter_expired(monkeypatch)
         config_service.set_config_repository_for_testing(None)
 
 
+def test_experience_intelligence_kill_switches_validation_and_filtering(monkeypatch):
+    _reset_env()
+    appcheck = _setup_appcheck(monkeypatch)
+    db = _FakeFirestoreDb()
+    repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
+    config_service.set_config_repository_for_testing(repo)
+    config_service.reset_config_cache()
+    try:
+        cfg = default_config_payload()
+        assert cfg.features["experience_intelligence_enabled"] is True
+        assert cfg.features["contextual_notification_governor_enabled"] is True
+        cfg.features["experience_intelligence_enabled"] = False
+        cfg.features["contextual_notification_governor_enabled"] = False
+
+        validated, errs = validate_config_payload(cfg.model_dump(mode="json"))
+        assert not errs and validated is not None
+        repo.publish_draft(
+            expected_base_revision=0,
+            summary="Test Experience Intelligence kill switches",
+            actor=AdminPrincipal(uid="admin-1", email="admin@laterbox.app"),
+            config=validated,
+        )
+        config_service.reset_config_cache()
+
+        client = TestClient(api.app)
+        resp_old = client.get(
+            "/config/v1/published?versionCode=83&capabilities=feature:experience_intelligence_enabled,feature:contextual_notification_governor_enabled",
+            headers={"X-Firebase-AppCheck": appcheck},
+        )
+        assert resp_old.status_code == 200
+        assert resp_old.json()["features"] == {}
+
+        resp_new = client.get(
+            "/config/v1/published?versionCode=84&capabilities=feature:experience_intelligence_enabled,feature:contextual_notification_governor_enabled",
+            headers={"X-Firebase-AppCheck": appcheck},
+        )
+        assert resp_new.status_code == 200
+        assert resp_new.json()["features"] == {
+            "experience_intelligence_enabled": False,
+            "contextual_notification_governor_enabled": False,
+        }
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+
 
 
 
