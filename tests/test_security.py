@@ -293,19 +293,108 @@ def test_firebase_guest_auth_allowlist_separation_and_error_classification(monke
     assert restricted_root.status_code == 403
     assert restricted_root.json()["detail"]["code"] == "guest_endpoint_restricted"
 
-    restricted_ai_manifest = client.get("/ai/v1/capabilities/manifest", headers={"X-Firebase-Auth": "guest-ok"})
-    assert restricted_ai_manifest.status_code == 403
-    assert restricted_ai_manifest.json()["detail"]["code"] == "guest_endpoint_restricted"
-
-    restricted_ai_chat = client.post(
-        "/ai/v1/titles/generate",
-        json={"firstUserMessage": "hi"},
+    restricted_eval = client.post(
+        "/ai/v1/capabilities/evaluate",
+        json={"clientVersionCode": 70},
         headers={"X-Firebase-Auth": "guest-ok"},
     )
-    assert restricted_ai_chat.status_code == 403
+    assert restricted_eval.status_code == 403
+    assert restricted_eval.json()["detail"]["code"] == "guest_endpoint_restricted"
 
     restricted_admin = client.get("/config/v1/admin/overview", headers={"X-Firebase-Auth": "guest-ok"})
     assert restricted_admin.status_code == 401  # admin requires admin session cookie/bearer
+
+    # Bounded guest AI/TTS routes succeed with valid guest tokens while titles & action-result fail closed (403)
+    guest_manifest = client.get("/ai/v1/capabilities/manifest", headers={"X-Firebase-Auth": "guest-ok"})
+    assert guest_manifest.status_code == 200
+    assert guest_manifest.headers.get("x-laterbox-auth-path") == "firebase_guest"
+    assert guest_manifest.json()["manifestVersion"] == 3
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    guest_titles = client.post(
+        "/ai/v1/titles/generate",
+        json={"firstUserMessage": "Recommend a classic mystery movie"},
+        headers={"X-Firebase-Auth": "guest-ok"},
+    )
+    assert guest_titles.status_code == 403
+    assert guest_titles.json()["detail"]["code"] == "guest_endpoint_restricted"
+
+    guest_action = client.post(
+        "/ai/v1/chat/action-result",
+        json={
+            "conversationId": "conv-guest-1",
+            "actionType": "OPEN_MOVIES_HOME",
+            "status": "executed",
+            "detail": "Opened Movies & TV",
+        },
+        headers={"X-Firebase-Auth": "guest-ok"},
+    )
+    assert guest_action.status_code == 403
+    assert guest_action.json()["detail"]["code"] == "guest_endpoint_restricted"
+
+    guest_stream = client.post(
+        "/ai/v1/chat/stream",
+        json={
+            "conversationId": "conv-guest-1",
+            "messages": [{"role": "user", "text": "Hello"}],
+        },
+        headers={"X-Firebase-Auth": "guest-ok"},
+    )
+    assert guest_stream.status_code == 200
+    assert "event: response_start" in guest_stream.text
+
+    from ai import tts as ai_tts
+
+    ai_tts.reset_tts_cache()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGuestTestKey12345")
+
+    class _FakeTtsResp:
+        status_code = 200
+        is_success = True
+
+        @staticmethod
+        def json():
+            import base64
+
+            pcm = b"\x00\x00" * 100
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "data": base64.b64encode(pcm).decode("ascii"),
+                                        "mimeType": "audio/L16;rate=24000;channels=1",
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    class _FakeTtsClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return _FakeTtsResp()
+
+    monkeypatch.setattr(ai_tts._get_httpx(), "Client", _FakeTtsClient)
+    guest_tts = client.post(
+        "/api/assistant/tts",
+        json={"text": "Hello from Laterbox"},
+        headers={"X-Firebase-Auth": "guest-ok"},
+    )
+    assert guest_tts.status_code == 200
+    assert guest_tts.headers.get("x-laterbox-auth-path") == "firebase_guest"
 
     # Verified App Check can still access AI manifest cleanly
     valid_appcheck = _mint_appcheck_token(priv1, kid="kid-guest-sep")
@@ -436,3 +525,48 @@ def test_firebase_guest_rate_limits_abuse_controls_updates_and_version_426(monke
     assert brute_limited.status_code == 429
     assert brute_limited.json()["detail"]["code"] == "auth_rate_limited"
 
+
+def test_guest_ai_routes_enforce_dedicated_rate_limits(monkeypatch):
+    security.reset_guest_rate_limits()
+    assert security._GUEST_CATEGORY_LIMITS["ai_manifest"] == (30, 60, 60.0)
+    assert security._GUEST_CATEGORY_LIMITS["chat"] == (20, 40, 60.0)
+    assert security._GUEST_CATEGORY_LIMITS["tts"] == (20, 40, 60.0)
+    assert "ai_titles" not in security._GUEST_CATEGORY_LIMITS
+    assert "ai_action" not in security._GUEST_CATEGORY_LIMITS
+    assert ("POST", "/ai/v1/titles/generate") not in security.GUEST_ALLOWED_ROUTES
+    assert ("POST", "/ai/v1/chat/action-result") not in security.GUEST_ALLOWED_ROUTES
+
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "1")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setitem(security._GUEST_CATEGORY_LIMITS, "ai_manifest", (2, 4, 60.0))
+
+    monkeypatch.setattr(
+        security,
+        "verify_firebase_guest_id_token",
+        lambda tok: {"uid": tok.split(":", 1)[1], "firebase": {"sign_in_provider": "anonymous"}},
+    )
+
+    client = TestClient(api.app)
+    headers = {"X-Firebase-Auth": "uid:ai-guest-1", "X-Real-IP": "5.6.7.8"}
+
+    # Closed AI routes fail closed with 403 before consuming guest rate limits
+    assert client.post(
+        "/ai/v1/titles/generate",
+        json={"firstUserMessage": "Find sci-fi"},
+        headers=headers,
+    ).status_code == 403
+    assert client.post(
+        "/ai/v1/chat/action-result",
+        json={"conversationId": "c1", "actionType": "OPEN_MOVIES_HOME", "status": "executed"},
+        headers=headers,
+    ).status_code == 403
+
+    # ai_manifest has its own dedicated bucket (2 per UID, 3rd returns 429 with Retry-After)
+    for _ in range(2):
+        assert client.get("/ai/v1/capabilities/manifest", headers=headers).status_code == 200
+    r_manifest_limit = client.get("/ai/v1/capabilities/manifest", headers=headers)
+    assert r_manifest_limit.status_code == 429
+    assert r_manifest_limit.headers.get("retry-after") is not None

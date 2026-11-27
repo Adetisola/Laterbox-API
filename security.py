@@ -42,8 +42,11 @@ _guest_failure_buckets: Dict[str, List[float]] = {}
 _MAX_RATE_BUCKET_KEYS = 5000
 
 # Explicit allowlist of (HTTP_METHOD, FastAPI_route_template) accessible via lower-trust
-# Firebase Anonymous guest authentication. Any unlisted route (admin, diagnostics, AI/Gemini,
-# share metadata, root info, cache invalidation) fails closed with HTTP 403.
+# Firebase Anonymous guest authentication. Bounded /ai/v1/capabilities/manifest,
+# /ai/v1/chat/stream, and /api/assistant/tts routes are guest-allowlisted with
+# per-UID/per-IP quotas, while admin, diagnostics, /ai/v1/titles/generate,
+# /ai/v1/chat/action-result, /ai/v1/capabilities/evaluate, share metadata,
+# root info, and cache invalidation routes fail closed with HTTP 403.
 GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/config/v1/published"): "config",
     ("GET", "/config/v1/notices"): "config",
@@ -69,6 +72,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/api/inbox/resolve/spotify"): "inbox",
     ("GET", "/api/inbox/download/instagram"): "inbox",
     ("POST", "/api/assistant/tts"): "tts",
+    ("GET", "/ai/v1/capabilities/manifest"): "ai_manifest",
     ("POST", "/ai/v1/chat/stream"): "chat",
     ("POST", "/analytics/v1/ingest"): "analytics",
 }
@@ -82,6 +86,7 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "inbox": (30, 60, 60.0),
     "tts": (20, 40, 60.0),
     "chat": (20, 40, 60.0),
+    "ai_manifest": (30, 60, 60.0),
     "analytics": (15, 30, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20

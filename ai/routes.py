@@ -39,14 +39,24 @@ def get_ai_health():
 @router.get("/capabilities/manifest", dependencies=[Depends(security.require_api_auth)])
 def get_capability_manifest(
     clientHash: Optional[str] = Query(default=None, max_length=128),
+    clientVersion: Optional[int] = Query(default=None, ge=1),
 ):
     manifest = capability_manifest.get_default_manifest()
-    in_sync = bool(clientHash and clientHash.strip() == manifest.manifestHash)
+    clean_hash = (clientHash or "").strip()
+    in_sync = (
+        capability_manifest.is_manifest_hash_synced(
+            clean_hash,
+            client_manifest_version=clientVersion,
+            allow_v2_without_version=True,
+        )
+        if clean_hash
+        else None
+    )
     return {
         "manifestVersion": manifest.manifestVersion,
         "manifestRevision": manifest.manifestRevision,
         "manifestHash": manifest.manifestHash,
-        "clientInSync": in_sync if clientHash else None,
+        "clientInSync": in_sync,
         "items": [item.model_dump(mode="json") for item in manifest.items],
     }
 

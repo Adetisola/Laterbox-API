@@ -9,10 +9,11 @@ import os
 import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai import capability_manifest, titles, voice_policy
-from config import service as config_service
+from config import models as config_models, service as config_service
 
 logger = logging.getLogger("laterbox_ai.orchestrator")
 
@@ -40,6 +41,7 @@ FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*(\[[\s\S]*?\])\s*\[/ACTIONS\]", re.IGNORECASE)
+_ACTIONS_OPEN_RE = re.compile(r"\[ACTIONS\]", re.IGNORECASE)
 
 ACTION_CATEGORY_MAP: Dict[str, str] = {
     "SEARCH_LINKS": "NAVIGATION_DISCOVERY",
@@ -131,7 +133,12 @@ def _format_action_receipt_line(
 
 def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
     action_type = report.actionType.strip().upper()
-    category = report.category or ACTION_CATEGORY_MAP.get(action_type, "LIBRARY_MANAGEMENT")
+    if action_type not in ACTION_CATEGORY_MAP:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported actionType: {report.actionType}",
+        )
+    category = report.category or ACTION_CATEGORY_MAP[action_type]
     detail = report.detail.strip()
     action_id = (report.actionId or "").strip()
     entry = {
@@ -164,7 +171,7 @@ def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
         "accepted": True,
         "conversationId": report.conversationId,
         "actionId": report.actionId,
-        "actionType": report.actionType,
+        "actionType": action_type,
         "category": category,
         "status": report.status,
         "followUpMessage": follow_up,
@@ -242,9 +249,9 @@ def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str
     raw = (full_text or "").strip()
     match = _ACTIONS_BLOCK_RE.search(raw)
     if not match:
-        partial_idx = raw.find("[ACTIONS]")
-        if partial_idx >= 0:
-            return raw[:partial_idx].strip(), []
+        partial_match = _ACTIONS_OPEN_RE.search(raw)
+        if partial_match:
+            return raw[: partial_match.start()].strip(), []
         return raw, []
 
     actions: List[Dict[str, Any]] = []
@@ -254,9 +261,13 @@ def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str
             for entry in parsed:
                 if isinstance(entry, dict) and isinstance(entry.get("type"), str):
                     action_type = entry.get("type", "").strip().upper()
-                    if action_type == "RUN_HEALTH_CHECK":
+                    if action_type not in ACTION_CATEGORY_MAP:
                         continue
-                    actions.append(entry)
+                    normalized_entry = dict(entry)
+                    normalized_entry["type"] = action_type
+                    actions.append(normalized_entry)
+                    if len(actions) >= 4:
+                        break
     except Exception:
         actions = []
 
@@ -283,8 +294,41 @@ def _format_sse_event(event_name: str, data: Dict[str, Any]) -> str:
     return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _maybe_fetch_catalog_context(last_user_prompt: str) -> str:
+def _sanitize_catalog_attr(value: Any) -> str:
+    return re.sub(r"[\r\n\t]+", " ", str(value or "")).strip().replace('"', "'")
+
+
+def _maybe_fetch_catalog_context(
+    last_user_prompt: str,
+    *,
+    runtime_snapshot: Optional[capability_manifest.RuntimeCapabilitySnapshot] = None,
+    remote_config: Optional[config_models.ConfigPayload] = None,
+) -> str:
     """Safely inspect active catalog items matching a recommendation/search prompt without failing the chat."""
+    features = dict(remote_config.features) if remote_config and remote_config.features else {}
+    maint = remote_config.maintenance if remote_config else None
+    online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
+    services_paused = online_maintenance or (
+        runtime_snapshot is not None and runtime_snapshot.onlineServicesPaused is True
+    )
+    movies_tv_on = (features.get("movies_tv_enabled") is not False) and (
+        runtime_snapshot.moviesTvEnabled is not False if runtime_snapshot is not None else True
+    )
+    if services_paused or not movies_tv_on:
+        return ""
+
+    moviebox_on = (features.get("provider_moviebox_enabled") is not False) and (
+        runtime_snapshot.providerMovieboxEnabled is not False if runtime_snapshot is not None else True
+    )
+    ia_on = (features.get("provider_internet_archive_enabled") is not False) and (
+        runtime_snapshot.providerInternetArchiveEnabled is not False if runtime_snapshot is not None else True
+    )
+    tvmaze_on = (features.get("provider_tvmaze_enabled") is not False) and (
+        runtime_snapshot.providerTvmazeEnabled is not False if runtime_snapshot is not None else True
+    )
+    if not (moviebox_on or ia_on or tvmaze_on):
+        return ""
+
     lower = (last_user_prompt or "").lower()
     triggers = ("movie", "series", "show", "watch", "recommend", "film", "stream", "catalog", "similar")
     if not any(t in lower for t in triggers):
@@ -295,28 +339,107 @@ def _maybe_fetch_catalog_context(last_user_prompt: str) -> str:
     if not tokens:
         return ""
     query = " ".join(tokens)
-    try:
-        import api as main_api
 
-        engine = main_api._get_engine()
-        raw = engine.search(query=query, page=1, per_page=5)
-        items = raw.get("items") if isinstance(raw, dict) else None
-        if not isinstance(items, list) or not items:
-            return ""
-        lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
-        for item in items[:5]:
-            if not isinstance(item, dict):
-                continue
-            sid = str(item.get("subjectId") or "").strip()
-            title = str(item.get("title") or "").strip()
-            if not sid or not title:
-                continue
-            release = str(item.get("releaseDate") or "")[:4]
-            stype = "TV Series" if str(item.get("subjectType") or "") == "2" else "Movie"
-            lines.append(f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"')
-        return "\n".join(lines) if len(lines) > 1 else ""
-    except Exception:
-        return ""
+    lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
+
+    if moviebox_on:
+        try:
+            import api as main_api
+
+            engine = main_api._get_engine()
+            raw = engine.search(query=query, page=1, per_page=3)
+            items = raw.get("items") if isinstance(raw, dict) else None
+            if isinstance(items, list):
+                for item in items[:3]:
+                    if not isinstance(item, dict):
+                        continue
+                    sid = _sanitize_catalog_attr(item.get("subjectId"))
+                    title = _sanitize_catalog_attr(item.get("title"))
+                    if not sid or not title:
+                        continue
+                    release = _sanitize_catalog_attr(item.get("releaseDate"))[:4]
+                    stype = "TV Series" if str(item.get("subjectType") or "") == "2" else "Movie"
+                    lines.append(
+                        f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"'
+                    )
+        except Exception:
+            pass
+
+    if ia_on:
+        try:
+            hx = _get_httpx()
+            ia_query = (
+                "(collection:feature_films OR collection:film_noir OR collection:sci_fi_horror "
+                "OR collection:comedy_films OR collection:animationandcartoons) "
+                f"AND mediatype:movies AND format:h.264 AND ({query})"
+            )
+            with hx.Client(timeout=2.5) as client:
+                resp = client.get(
+                    "https://archive.org/advancedsearch.php",
+                    params={
+                        "q": ia_query,
+                        "fl[]": ["identifier", "title", "year"],
+                        "sort[]": "downloads desc",
+                        "rows": 3,
+                        "page": 1,
+                        "output": "json",
+                    },
+                    headers={"User-Agent": "LaterboxAPI/1.0"},
+                )
+                if resp.status_code < 400:
+                    payload = resp.json()
+                    docs = ((payload.get("response") or {}).get("docs")) if isinstance(payload, dict) else None
+                    if isinstance(docs, list):
+                        for doc in docs[:3]:
+                            if not isinstance(doc, dict):
+                                continue
+                            ident = _sanitize_catalog_attr(doc.get("identifier"))
+                            raw_title = doc.get("title")
+                            if isinstance(raw_title, list):
+                                raw_title = raw_title[0] if raw_title else ""
+                            title = _sanitize_catalog_attr(raw_title)
+                            if not ident or not title:
+                                continue
+                            raw_year = doc.get("year")
+                            if isinstance(raw_year, list):
+                                raw_year = raw_year[0] if raw_year else ""
+                            year = _sanitize_catalog_attr(raw_year)[:4]
+                            lines.append(
+                                f'- providerId="ia" titleId="{ident}" type="Movie" title="{title}" year="{year}"'
+                            )
+        except Exception:
+            pass
+
+    if tvmaze_on:
+        try:
+            hx = _get_httpx()
+            with hx.Client(timeout=2.5) as client:
+                resp = client.get(
+                    "https://api.tvmaze.com/search/shows",
+                    params={"q": query},
+                    headers={"User-Agent": "LaterboxAPI/1.0"},
+                )
+                if resp.status_code < 400:
+                    entries = resp.json()
+                    if isinstance(entries, list):
+                        for entry in entries[:3]:
+                            if not isinstance(entry, dict):
+                                continue
+                            show = entry.get("show")
+                            if not isinstance(show, dict):
+                                continue
+                            show_id = _sanitize_catalog_attr(show.get("id"))
+                            name = _sanitize_catalog_attr(show.get("name"))
+                            if not show_id or not name:
+                                continue
+                            premiered = _sanitize_catalog_attr(show.get("premiered"))[:4]
+                            lines.append(
+                                f'- providerId="tvmaze" titleId="{show_id}" type="TV Series" title="{name}" year="{premiered}"'
+                            )
+        except Exception:
+            pass
+
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 def get_gemini_chat_model_candidates() -> List[str]:
@@ -390,7 +513,11 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         (m.text for m in reversed(request.messages) if m.role == "user"),
         "",
     )
-    catalog_context = _maybe_fetch_catalog_context(last_user_prompt)
+    catalog_context = _maybe_fetch_catalog_context(
+        last_user_prompt,
+        runtime_snapshot=request.runtimeSnapshot,
+        remote_config=remote_cfg,
+    )
     recent_action_context = get_recent_action_context(
         request.conversationId,
         client_receipts=request.recentActionResults,
@@ -516,13 +643,16 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                                 accumulated_raw.append(delta_text)
                                 current_full = "".join(accumulated_raw)
                                 # Avoid flashing trailing [ACTIONS]...[/ACTIONS] markup live
-                                visible_end = current_full.find("[ACTIONS]")
+                                open_match = _ACTIONS_OPEN_RE.search(current_full)
+                                visible_end = open_match.start() if open_match else -1
                                 safe_slice_end = visible_end if visible_end >= 0 else len(current_full)
                                 # Also hold back a partial "[ACT" prefix right at the tail
                                 if visible_end < 0:
                                     last_bracket = current_full.rfind("[")
-                                    if last_bracket >= 0 and "[ACTIONS]".startswith(current_full[last_bracket:]):
-                                        safe_slice_end = last_bracket
+                                    if last_bracket >= 0:
+                                        tail = current_full[last_bracket:]
+                                        if len(tail) <= len("[actions]") and "[actions]".startswith(tail.lower()):
+                                            safe_slice_end = last_bracket
                                 if safe_slice_end > sent_display_len:
                                     new_chunk = redact_sensitive_text(current_full[sent_display_len:safe_slice_end], api_key)
                                     sent_display_len = safe_slice_end
