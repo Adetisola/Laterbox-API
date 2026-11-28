@@ -454,7 +454,7 @@ def get_capabilities_catalog() -> Dict[str, Any]:
     return {
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "features": [spec.model_dump(mode="json") for spec in ALLOWLISTED_FEATURE_SPECS.values()],
-        "uiComponentTypes": ["hero_carousel", "featured_callout_card"],
+        "uiComponentTypes": list(ALLOWLISTED_UI_COMPONENT_TYPES),
         "surfaces": ["inbox", "collections", "movies", "downloads", "archive", "assistant"],
         "railIds": list(ALLOWLISTED_RAIL_IDS),
         "destinations": ["movies", "downloads", "collections", "inbox", "archive", "assistant", "settings"],

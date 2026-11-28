@@ -104,7 +104,7 @@ class RuntimeCapabilitySnapshot(BaseModel):
 
 
 MANIFEST_VERSION = 3
-MANIFEST_REVISION = "2026.12.01-v3"
+MANIFEST_REVISION = "2026.11.27-v3"
 MANIFEST_V2_HASH = "6ed39aead335cfd17c4e8525a4d7bcb16fc00fd6750ffbca1b51ca4d04ff9edc"
 
 ONLINE_BLOCKED_CAPABILITY_IDS = frozenset(
@@ -294,24 +294,24 @@ _DEFAULT_CAPABILITY_ITEMS: List[ProductCapabilityItem] = [
         id="movies.recommendations",
         section="Movies & TV",
         title="Personalized Recommendations & Surprise Me",
-        description="Shows Because You Watched, More Like This, and Surprise Me suggestions.",
+        description="Shows Picked For You, content-aware Because You Watched & More Like This, Surprise Me, and Like/Dislike feedback powered by always-on local Experience Intelligence.",
         defaultStatus=CapabilityAvailability.SUPPORTED,
         remoteFeatureKey="movies_recommendations_enabled",
         availableActions=["OPEN_MOVIES_HOME", "SEARCH_MOVIES", "OPEN_MOVIE_DETAIL"],
         preconditions=[
             "Remote feature movies_recommendations_enabled is active",
-            "At least one watch history or watchlist entry improves personalization",
+            "On-device Experience Intelligence learns continuously from likes, dislikes, watch completions, collections, reminders, and searches",
         ],
         requiresBackend=True,
         aiCopyRequiresBackend=False,
         reversible=True,
         requiresConfirmation=False,
-        sideEffects=["Computes discovery rails locally from watchlist and watch history"],
+        sideEffects=["Computes discovery rails locally in Room from behavioral signals, feedback, and content understanding"],
         failureRecoveryPaths=[
             FailureRecoveryPath(
                 condition="recommendations_disabled",
-                explanation="Personalized recommendations are disabled in settings or Remote Configuration.",
-                recoveryDestination="settings/movies_tv",
+                explanation="Personalized recommendations are currently disabled in Remote Configuration.",
+                recoveryDestination="movies",
             ),
         ],
     ),

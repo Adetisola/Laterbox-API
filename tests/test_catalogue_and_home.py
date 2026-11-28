@@ -379,3 +379,54 @@ def test_home_and_tv_series_failover_caching_and_compound_genre_fallback(monkeyp
     finally:
         api.MovieBoxEngine.reset_instance()
 
+
+def test_movies_catalogue_forwards_description_and_imdb_id(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        eng = api._get_engine()
+
+        class _MetaSession:
+            def get(self, url, headers=None, params=None, timeout=None):
+                return _RecordingResponse(status_code=404, json_data={})
+
+            def post(self, url, headers=None, json=None, timeout=None):
+                return _RecordingResponse(
+                    status_code=200,
+                    json_data={
+                        "data": {
+                            "items": [
+                                {
+                                    "subjectId": 501,
+                                    "title": "Chrono Signal",
+                                    "subjectType": 1,
+                                    "genre": "Sci-Fi",
+                                    "description": "A physicist trapped in a time loop solves a cold case.",
+                                    "imdbId": "tt7654321",
+                                },
+                                {
+                                    "subjectId": 502,
+                                    "title": "Bare Title",
+                                    "subjectType": 1,
+                                    "genre": "Drama",
+                                },
+                            ],
+                            "pager": {"page": 1, "perPage": 24, "totalCount": 2},
+                        }
+                    },
+                )
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _MetaSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        res = client.get("/movies?sort=Popular")
+        assert res.status_code == 200
+        items = res.json()["items"]
+        assert items[0]["description"] == "A physicist trapped in a time loop solves a cold case."
+        assert items[0]["imdb_id"] == "tt7654321"
+        assert "description" not in items[1]
+        assert "imdb_id" not in items[1]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+

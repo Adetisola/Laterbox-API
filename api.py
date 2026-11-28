@@ -4475,6 +4475,11 @@ def _fetch_filter_catalogue(
             "genre": s.get("genre"),
             "country": s.get("countryName"),
         }
+        if s.get("description"):
+            item_dict["description"] = s.get("description")
+        raw_imdb = s.get("imdbId") or s.get("imdb_id")
+        if raw_imdb:
+            item_dict["imdb_id"] = raw_imdb
         deduped_items.append(item_dict)
     response_body = {
         "page": page,

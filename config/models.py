@@ -40,10 +40,8 @@ AllowedRailId = Literal[
     "watchlist",
     "recently_viewed",
     "because_you_watched",
-    "quick_picks",
     "recently_added",
     "top_rated",
-    "newest",
     "discovery_sections",
 ]
 
@@ -95,7 +93,7 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
     "movies_recommendations_enabled": FeatureSpec(
         key="movies_recommendations_enabled",
         default_enabled=True,
-        description="Shows Because You Watched, Surprise Me, and Quick Picks recommendation rails.",
+        description="Shows Picked For You, Because You Watched, and Surprise Me recommendation rails.",
         min_supported_version_code=62,
         safe_to_disable=True,
         fallback_behaviour="Omits recommendation rails without affecting Watchlist, Continue Watching, or Catalogue browsing.",
@@ -135,7 +133,7 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
     "experience_intelligence_enabled": FeatureSpec(
         key="experience_intelligence_enabled",
         default_enabled=True,
-        description="Enables the 100% on-device Experience Intelligence personalization, signal logging, and Picked For You ranking.",
+        description="Enables always-on 100% on-device Experience Intelligence learning, Like/Dislike feedback, and Picked For You ranking.",
         min_supported_version_code=84,
         safe_to_disable=True,
         fallback_behaviour="Falls back immediately to non-personalized catalogue ranking and hides the Picked For You shelf.",
@@ -162,10 +160,8 @@ ALLOWLISTED_RAIL_IDS = (
     "watchlist",
     "recently_viewed",
     "because_you_watched",
-    "quick_picks",
     "recently_added",
     "top_rated",
-    "newest",
     "discovery_sections",
 )
 

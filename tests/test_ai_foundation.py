@@ -18,8 +18,8 @@ def test_capability_manifest_hash_is_deterministic_and_nonempty():
     m1 = capability_manifest.get_default_manifest()
     m2 = capability_manifest.get_default_manifest()
     assert m1.manifestVersion == 3
-    assert m1.manifestRevision == "2026.12.01-v3"
-    assert capability_manifest.MANIFEST_REVISION == "2026.12.01-v3"
+    assert m1.manifestRevision == "2026.11.27-v3"
+    assert capability_manifest.MANIFEST_REVISION == "2026.11.27-v3"
     assert len(m1.manifestHash) == 64
     assert m1.manifestHash == m2.manifestHash
     assert len(m1.items) == 13
