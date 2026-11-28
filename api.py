@@ -500,7 +500,6 @@ class MovieBoxEngine:
     _EPISODES_CACHE_TTL_SEC = 180.0
     _SUGGEST_CACHE_TTL_SEC = 60.0
     _SUBTITLE_CACHE_TTL_SEC = 300.0
-    _OPENSUBTITLES_CACHE_TTL_SEC = 3600.0
     _SIZES_CACHE_TTL_SEC = 300.0
     _NATIVE_REGION_BLOCK_TTL_SEC = 900.0
     _NATIVE_STUB_COOLDOWN_SEC = 900.0
@@ -529,7 +528,6 @@ class MovieBoxEngine:
         self._episodes_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._suggest_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._subtitle_cache: Dict[Tuple[str, int, int, str], Tuple[float, List[Dict[str, Any]]]] = {}
-        self._opensubtitles_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
         self._sizes_cache: Dict[Tuple[str, int, Tuple[int, ...]], Tuple[float, Dict[str, Any]]] = {}
         self._home_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._catalogue_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
@@ -635,7 +633,6 @@ class MovieBoxEngine:
             self._episodes_cache.clear()
             self._suggest_cache.clear()
             self._subtitle_cache.clear()
-            self._opensubtitles_cache.clear()
             self._sizes_cache.clear()
         client = getattr(self._thread_local, "session", None)
         self._thread_local.session = None
@@ -2865,179 +2862,6 @@ class MovieBoxEngine:
             "fallback_dub_subject_id": None,
         }
 
-    @staticmethod
-    def _clean_title_for_subtitle_search(raw_title: Any) -> str:
-        title = str(raw_title or "").strip()
-        if not title:
-            return ""
-        # Strip MovieBox bracketed dub tags like "[Hindi]" or "[English]" cleanly.
-        title = re.sub(r"\s*\[[^\]]+\]\s*", " ", title).strip()
-        return re.sub(r"\s+", " ", title).strip()
-
-    @staticmethod
-    def _normalize_subtitle_match_title(raw_title: Any) -> str:
-        text = MovieBoxEngine._clean_title_for_subtitle_search(raw_title).lower()
-        text = re.sub(r"[^a-z0-9]+", " ", text)
-        return re.sub(r"\s+", " ", text).strip()
-
-    @staticmethod
-    def _extract_release_year(release_date: Any) -> Optional[int]:
-        match = re.match(r"^\s*(\d{4})\b", str(release_date or ""))
-        if not match:
-            return None
-        year = int(match.group(1))
-        return year if 1900 <= year <= 2100 else None
-
-    def _fetch_opensubtitles_english_fallback(
-        self,
-        subject_id: str,
-        season: int = 0,
-        episode: int = 0,
-    ) -> List[Dict[str, Any]]:
-        api_key = (os.getenv("OPENSUBTITLES_API_KEY") or "").strip()
-        if not api_key:
-            return []
-
-        cache_key = (str(subject_id), int(season), int(episode))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = self._opensubtitles_cache.get(cache_key)
-            if cached is not None and cached[0] > now:
-                return [dict(item) for item in cached[1]]
-
-        try:
-            details = self.get_details(str(subject_id))
-        except Exception:
-            details = {}
-        if not isinstance(details, dict) or not details:
-            return []
-
-        clean_title = self._clean_title_for_subtitle_search(details.get("title"))
-        imdb_digits = re.sub(r"[^0-9]", "", str(details.get("imdb_id") or "")).lstrip("0")
-        release_year = self._extract_release_year(details.get("release_date"))
-        is_series = (details.get("subject_type") == 2) or (season > 0 and episode > 0)
-
-        if not clean_title and not imdb_digits:
-            return []
-
-        os_headers = {
-            "Api-Key": api_key,
-            "User-Agent": "Laterbox/1.0",
-            "Accept": "application/json",
-        }
-        search_params: Dict[str, Any] = {"languages": "en"}
-        if imdb_digits:
-            search_params["imdb_id"] = imdb_digits
-        else:
-            search_params["query"] = clean_title
-            search_params["type"] = "episode" if is_series else "movie"
-            if release_year is not None and not is_series:
-                search_params["year"] = str(release_year)
-        if is_series and season > 0 and episode > 0:
-            search_params["season_number"] = str(season)
-            search_params["episode_number"] = str(episode)
-
-        subs: List[Dict[str, Any]] = []
-        try:
-            search_url = f"https://api.opensubtitles.com/api/v1/subtitles?{urlencode(search_params)}"
-            search_resp = self._http_get(search_url, headers=os_headers, timeout=6.0)
-            if search_resp.status_code == 200:
-                payload = search_resp.json()
-                candidates = payload.get("data") if isinstance(payload, dict) else None
-                norm_target = self._normalize_subtitle_match_title(clean_title)
-                selected_file_id: Optional[int] = None
-
-                for item in (candidates or []):
-                    if not isinstance(item, dict):
-                        continue
-                    attrs = item.get("attributes")
-                    if not isinstance(attrs, dict):
-                        continue
-                    lang = str(attrs.get("language") or "").strip().lower()
-                    if lang != "en":
-                        continue
-                    files = attrs.get("files")
-                    if not isinstance(files, list) or not files:
-                        continue
-                    first_file = files[0] if isinstance(files[0], dict) else None
-                    file_id = _coerce_int((first_file or {}).get("file_id"))
-                    if not file_id or file_id <= 0:
-                        continue
-
-                    feat = attrs.get("feature_details") if isinstance(attrs.get("feature_details"), dict) else {}
-                    feat_imdb = re.sub(r"[^0-9]", "", str(feat.get("imdb_id") or "")).lstrip("0")
-                    feat_title_raw = feat.get("parent_title") if is_series else feat.get("title")
-                    if not feat_title_raw:
-                        feat_title_raw = feat.get("title") or feat.get("movie_name")
-                    feat_norm = self._normalize_subtitle_match_title(feat_title_raw)
-                    feat_year = _coerce_int(feat.get("year"))
-
-                    if imdb_digits and feat_imdb:
-                        if feat_imdb != imdb_digits:
-                            continue
-                    else:
-                        if norm_target and feat_norm and feat_norm != norm_target:
-                            continue
-                        if not feat_norm and norm_target:
-                            continue
-                        if release_year is not None and feat_year is not None and abs(feat_year - release_year) > 1:
-                            continue
-                        if is_series and season > 0 and episode > 0:
-                            feat_se = _coerce_int(feat.get("season_number"))
-                            feat_ep = _coerce_int(feat.get("episode_number"))
-                            if feat_se is not None and feat_se != season:
-                                continue
-                            if feat_ep is not None and feat_ep != episode:
-                                continue
-
-                    selected_file_id = file_id
-                    break
-
-                if selected_file_id is not None:
-                    dl_headers = {**os_headers, "Content-Type": "application/json"}
-                    dl_resp = self._http_post(
-                        "https://api.opensubtitles.com/api/v1/download",
-                        headers=dl_headers,
-                        json={"file_id": selected_file_id},
-                        timeout=6.0,
-                    )
-                    if dl_resp.status_code == 200:
-                        dl_data = dl_resp.json() if isinstance(dl_resp.json(), dict) else {}
-                        dl_url = str(dl_data.get("link") or "").strip()
-                        if dl_url.startswith("http://") or dl_url.startswith("https://"):
-                            subs.append({
-                                "id": f"opensubtitles_{selected_file_id}",
-                                "language": "English",
-                                "code": "en",
-                                "format": "srt",
-                                "source": "opensubtitles",
-                                "url": dl_url,
-                                "size": None,
-                            })
-        except Exception as exc:
-            logger.warning(
-                "opensubtitles fallback error req_id=%s subject_id=%s err=%s",
-                _current_request_id(),
-                subject_id,
-                type(exc).__name__,
-            )
-            return []
-
-        cache_now = time.monotonic()
-        with self._meta_cache_lock:
-            if len(self._opensubtitles_cache) >= 256:
-                expired = [k for k, v in self._opensubtitles_cache.items() if v[0] <= cache_now]
-                for k in expired:
-                    self._opensubtitles_cache.pop(k, None)
-                if len(self._opensubtitles_cache) >= 256:
-                    oldest = min(self._opensubtitles_cache.items(), key=lambda kv: kv[1][0])[0]
-                    self._opensubtitles_cache.pop(oldest, None)
-            self._opensubtitles_cache[cache_key] = (
-                cache_now + self._OPENSUBTITLES_CACHE_TTL_SEC,
-                [dict(item) for item in subs],
-            )
-        return subs
-
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
         cache_key = (str(subject_id), int(season), int(episode), str(stream_id or ""))
         now = time.monotonic()
@@ -3099,15 +2923,7 @@ class MovieBoxEngine:
             except Exception:
                 pass
 
-        used_opensubtitles = False
-        if not subs:
-            os_subs = self._fetch_opensubtitles_english_fallback(str(subject_id), season=season, episode=episode)
-            if os_subs:
-                subs.extend(os_subs)
-                used_opensubtitles = True
-
         cache_now = time.monotonic()
-        ttl = self._OPENSUBTITLES_CACHE_TTL_SEC if used_opensubtitles else self._SUBTITLE_CACHE_TTL_SEC
         with self._meta_cache_lock:
             if len(self._subtitle_cache) >= 256:
                 expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
@@ -3116,7 +2932,7 @@ class MovieBoxEngine:
                 if len(self._subtitle_cache) >= 256:
                     oldest = min(self._subtitle_cache.items(), key=lambda kv: kv[1][0])[0]
                     self._subtitle_cache.pop(oldest, None)
-            self._subtitle_cache[cache_key] = (cache_now + ttl, [dict(item) for item in subs])
+            self._subtitle_cache[cache_key] = (cache_now + self._SUBTITLE_CACHE_TTL_SEC, [dict(item) for item in subs])
         return subs
 
 _DEFAULT_ENGINE = MovieBoxEngine.get_instance()

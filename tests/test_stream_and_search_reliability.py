@@ -862,84 +862,22 @@ def test_stream_endpoint_keeps_working_primary_streams_without_fallback(monkeypa
         api.MovieBoxEngine.reset_instance()
 
 
-def test_opensubtitles_fallback_validates_title_caches_1h_and_skips_when_native_captions_exist(monkeypatch):
+def test_captions_endpoint_returns_empty_without_opensubtitles_when_native_unavailable(monkeypatch):
     eng = _fresh_engine()
     try:
         monkeypatch.setattr(api, "_DEFAULT_ENGINE", eng)
         monkeypatch.setattr(api, "engine", eng)
         monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
         monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
-        monkeypatch.setenv("OPENSUBTITLES_API_KEY", "test-os-key")
+        monkeypatch.setenv("OPENSUBTITLES_API_KEY", "unused-key")
         monkeypatch.setattr(eng, "_is_native_region_blocked", lambda: True)
-        monkeypatch.setattr(
-            eng,
-            "get_details",
-            lambda sid: {
-                "subject_id": sid,
-                "title": "Parasite [Hindi]",
-                "release_date": "2019-05-30",
-                "subject_type": 1,
-                "imdb_id": None,
-            },
-        )
 
-        calls = []
-
-        class _OsSess:
-            def get(self, url, headers=None, timeout=None):
-                calls.append(("GET", url, dict(headers or {})))
-                return _MockResp(
-                    200,
-                    {
-                        "data": [
-                            {
-                                "attributes": {
-                                    "language": "en",
-                                    "feature_details": {"title": "Wrong Movie", "year": 2019},
-                                    "files": [{"file_id": 111}],
-                                }
-                            },
-                            {
-                                "attributes": {
-                                    "language": "en",
-                                    "feature_details": {"title": "Parasite", "year": 2019},
-                                    "files": [{"file_id": 222}],
-                                }
-                            },
-                        ]
-                    },
-                )
-
-            def post(self, url, headers=None, json=None, data=None, timeout=None):
-                calls.append(("POST", url, json))
-                return _MockResp(200, {"link": "https://www.opensubtitles.com/download/verified-sub.srt"})
-
-        monkeypatch.setattr(eng, "_create_session", lambda: _OsSess())
-        eng.reset_session()
         client = TestClient(api.app)
-
-        # First call resolves verified match (file_id=222) and returns opensubtitles caption
-        resp1 = client.get("/api/stream/555111/captions")
-        assert resp1.status_code == 200
-        caps = resp1.json()["captions"]
-        assert len(caps) == 1
-        assert caps[0]["url"] == "https://www.opensubtitles.com/download/verified-sub.srt"
-        assert caps[0]["language"] == "English"
-        assert caps[0]["format"] == "srt"
-        assert caps[0]["source"] == "opensubtitles"
-        assert len(calls) == 2
-
-        # Second call uses cached result (zero extra OpenSubtitles calls)
-        resp2 = client.get("/api/stream/555111/captions")
-        assert resp2.status_code == 200
-        assert resp2.json()["captions"] == caps
-        assert len(calls) == 2
-
-        # When OPENSUBTITLES_API_KEY is unset for an uncached title, fails silently with empty list
-        monkeypatch.delenv("OPENSUBTITLES_API_KEY", raising=False)
-        resp3 = client.get("/api/stream/555222/captions")
-        assert resp3.status_code == 200
-        assert resp3.json()["captions"] == []
+        resp = client.get("/api/stream/555111/captions")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["captions"] == []
+        assert body["count"] == 0
     finally:
         api.MovieBoxEngine.reset_instance()
 
