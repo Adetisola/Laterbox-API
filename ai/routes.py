@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import security
-from ai import capability_manifest, orchestrator, titles, voice_policy
+from ai import capability_manifest, digest_transcribe, orchestrator, titles, voice_policy
 from config import service as config_service
+from gateway import GatewayError, GatewayErrorKind, get_model_gateway
 
 router = APIRouter(prefix="/ai/v1", tags=["ai"])
 
@@ -26,9 +27,12 @@ class TitleGenerateRequest(BaseModel):
 @router.get("/health")
 def get_ai_health():
     manifest = capability_manifest.get_default_manifest()
+    gw = get_model_gateway()
+    metrics = gw.get_metrics_snapshot()
     return {
         "status": "ok",
         "geminiConfigured": bool(titles.get_gemini_api_key()),
+        "gatewayPaused": bool(metrics.get("globalPaused", False)),
         "voicePolicyVersion": voice_policy.VOICE_POLICY_VERSION,
         "manifestVersion": manifest.manifestVersion,
         "manifestRevision": manifest.manifestRevision,
@@ -85,6 +89,25 @@ def post_generate_title(body: TitleGenerateRequest):
         current_title=body.currentTitle,
     )
     return {"title": title, "source": source}
+
+
+@router.post("/digest", dependencies=[Depends(security.require_api_auth)])
+async def post_generate_digest(body: digest_transcribe.DigestRequest):
+    return await digest_transcribe.generate_digest_copy(body)
+
+
+@router.post("/transcribe", dependencies=[Depends(security.require_api_auth)])
+async def post_transcribe_audio(body: digest_transcribe.TranscribeRequest):
+    try:
+        return await digest_transcribe.transcribe_speech_audio(body)
+    except GatewayError as exc:
+        if exc.kind == GatewayErrorKind.NOT_CONFIGURED:
+            raise HTTPException(status_code=503, detail={"code": "AI_NOT_CONFIGURED", "message": exc.message}) from exc
+        if exc.kind == GatewayErrorKind.RATE_LIMITED or exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+            raise HTTPException(status_code=429, detail={"code": exc.kind.value, "message": exc.message}) from exc
+        if exc.kind == GatewayErrorKind.INVALID_REQUEST:
+            raise HTTPException(status_code=400, detail={"code": exc.kind.value, "message": exc.message}) from exc
+        raise HTTPException(status_code=502, detail={"code": exc.kind.value, "message": exc.message}) from exc
 
 
 @router.post("/chat/stream", dependencies=[Depends(security.require_api_auth)])

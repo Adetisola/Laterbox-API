@@ -32,6 +32,7 @@ from ai import tts as ai_tts
 from analytics import routes as analytics_routes
 from config import routes as config_routes
 from config import service as config_service
+from ei import routes as ei_routes
 
 logger = logging.getLogger("moviebox_api")
 _REQUEST_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("moviebox_request_id", default=None)
@@ -136,6 +137,9 @@ app.add_middleware(
         "X-Laterbox-Api-Key",
         "X-Firebase-AppCheck",
         "X-Firebase-Auth",
+        "X-Laterbox-User-Token",
+        "X-Laterbox-Guest-Token",
+        "X-Laterbox-Install-Id",
         "X-Laterbox-Client",
         "X-Laterbox-Version-Code",
         "X-Laterbox-Version-Name",
@@ -203,6 +207,8 @@ app.include_router(ai_routes.router)
 app.include_router(ai_tts.router)
 app.include_router(analytics_routes.ingest_router)
 app.include_router(analytics_routes.admin_router)
+app.include_router(ei_routes.router)
+app.include_router(ei_routes.admin_router)
 app.include_router(inbox_resolver.router)
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="

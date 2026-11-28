@@ -1,0 +1,781 @@
+"""Central Laterbox Model Gateway with routing, fallbacks, circuit breakers, quotas, caching, and usage accounting."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+import random
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+
+from pydantic import BaseModel
+
+from gateway.adapters import GeminiRestAdapter, ProviderAdapter
+from gateway.models import (
+    DEFAULT_TASK_ROUTES,
+    DecisionQuestion,
+    DecisionResponse,
+    GatewayError,
+    GatewayErrorKind,
+    GatewayRequestOptions,
+    GatewayResult,
+    GatewayRuntimeConfig,
+    TaskKind,
+    TaskPriority,
+    TaskRouteConfig,
+    estimate_cost_usd,
+    validate_decisions_response,
+)
+
+logger = logging.getLogger("laterbox_gateway")
+
+
+def _extract_gemini_text(payload: Dict[str, Any]) -> str:
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+
+
+def _extract_gemini_usage(payload: Dict[str, Any]) -> Tuple[int, int, int]:
+    meta = payload.get("usageMetadata")
+    if not isinstance(meta, dict):
+        return 0, 0, 0
+    in_tok = int(meta.get("promptTokenCount") or 0)
+    out_tok = int(meta.get("candidatesTokenCount") or 0) + int(meta.get("thoughtsTokenCount") or 0)
+    cached_tok = int(meta.get("cachedContentTokenCount") or 0)
+    return max(0, in_tok), max(0, out_tok), max(0, cached_tok)
+
+
+def _extract_decision_usage(payload: Dict[str, Any]) -> Tuple[int, int, int]:
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    in_tok = int(usage.get("total_input_tokens") or usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("total_output_tokens") or 0)
+    return max(0, in_tok), max(0, out_tok), 0
+
+
+def _strip_json_fences(raw: str) -> str:
+    clean = (raw or "").strip()
+    if clean.startswith("```"):
+        lines = clean.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        clean = "\n".join(lines).strip()
+    return clean
+
+
+class ModelGateway:
+    """Thread- and async-safe central orchestration gateway across Laterbox AI and EI 2.0 workloads."""
+
+    _CACHE_MAX_ENTRIES = 512
+
+    def __init__(
+        self,
+        *,
+        adapter: Optional[ProviderAdapter] = None,
+        policy_loader: Optional[Callable[[], GatewayRuntimeConfig]] = None,
+    ) -> None:
+        self._adapters: Dict[str, ProviderAdapter] = {
+            "google_gemini": adapter or GeminiRestAdapter(),
+        }
+        self._policy_loader = policy_loader
+        self._lock = threading.RLock()
+        self._async_semaphores: Dict[str, asyncio.Semaphore] = {}
+        self._cache: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
+        self._inflight: Dict[str, asyncio.Future[Any]] = {}
+
+        # Circuit breakers and shared project quota cooldown
+        self._model_failures: Dict[str, int] = {}
+        self._model_open_until: Dict[str, float] = {}
+        self._project_quota_open_until: float = 0.0
+
+        # Usage and operational counters
+        self._day_key: str = self._current_day_key()
+        self._month_key: str = self._current_month_key()
+        self._daily_requests: int = 0
+        self._daily_tokens: int = 0
+        self._daily_cost_usd: float = 0.0
+        self._monthly_tokens: int = 0
+        self._monthly_cost_usd: float = 0.0
+        self._cache_hits: int = 0
+        self._cache_misses: int = 0
+        self._model_stats: Dict[str, Dict[str, Any]] = {}
+        self._error_counts: Dict[str, int] = {}
+        self._task_counts: Dict[str, int] = {}
+
+    @staticmethod
+    def _current_day_key() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _current_month_key() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def register_adapter(self, provider_id: str, adapter: ProviderAdapter) -> None:
+        with self._lock:
+            self._adapters[provider_id] = adapter
+
+    def get_policy(self) -> GatewayRuntimeConfig:
+        if self._policy_loader is not None:
+            try:
+                loaded = self._policy_loader()
+                if loaded is not None:
+                    return loaded
+            except Exception:
+                pass
+        return _load_policy_from_remote_config()
+
+    def _roll_periods_if_needed_locked(self) -> None:
+        dkey = self._current_day_key()
+        mkey = self._current_month_key()
+        if dkey != self._day_key:
+            self._day_key = dkey
+            self._daily_requests = 0
+            self._daily_tokens = 0
+            self._daily_cost_usd = 0.0
+        if mkey != self._month_key:
+            self._month_key = mkey
+            self._monthly_tokens = 0
+            self._monthly_cost_usd = 0.0
+
+    def _resolve_route(self, task: TaskKind, policy: GatewayRuntimeConfig) -> TaskRouteConfig:
+        override = policy.taskRoutes.get(task)
+        if override is not None:
+            return override
+        return DEFAULT_TASK_ROUTES.get(
+            task,
+            TaskRouteConfig(primaryModel="gemini-3.5-flash-lite", fallbackModels=[], timeoutSec=15.0),
+        )
+
+    def _candidate_models(self, task: TaskKind, policy: GatewayRuntimeConfig) -> List[str]:
+        route = self._resolve_route(task, policy)
+        disabled = set(policy.disabledModels or [])
+        out: List[str] = []
+        for m in [route.primaryModel, *route.fallbackModels]:
+            clean = (m or "").strip()
+            if clean and clean not in disabled and clean not in out:
+                out.append(clean)
+        return out
+
+    def _get_semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
+        with self._lock:
+            sem = self._async_semaphores.get(key)
+            if sem is None:
+                sem = asyncio.Semaphore(max(1, limit))
+                self._async_semaphores[key] = sem
+            return sem
+
+    def _check_gate_and_budget(self, options: GatewayRequestOptions, policy: GatewayRuntimeConfig) -> None:
+        if policy.globalPaused:
+            raise GatewayError(
+                GatewayErrorKind.GATEWAY_PAUSED,
+                policy.pausedReason or "Intelligence Model Gateway is paused by administrator policy.",
+                retryable=False,
+            )
+
+        now = time.monotonic()
+        with self._lock:
+            self._roll_periods_if_needed_locked()
+            if now < self._project_quota_open_until:
+                wait_left = max(1.0, round(self._project_quota_open_until - now, 1))
+                raise GatewayError(
+                    GatewayErrorKind.QUOTA_EXHAUSTED,
+                    f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                    status_code=429,
+                    retryable=False,
+                    retry_after_sec=wait_left,
+                )
+
+            # Background work yields early before consuming the final 10% of daily/monthly budgets
+            headroom_factor = 0.90 if options.priority >= TaskPriority.CATALOGUE_BACKGROUND else 1.0
+            if policy.dailyTokenBudget > 0:
+                if (self._daily_tokens + options.budgetReservationTokens) >= (policy.dailyTokenBudget * headroom_factor):
+                    raise GatewayError(
+                        GatewayErrorKind.QUOTA_EXHAUSTED,
+                        "Daily token budget reached.",
+                        status_code=429,
+                        retryable=False,
+                    )
+            if policy.monthlyCostBudgetUsd > 0:
+                if self._monthly_cost_usd >= (policy.monthlyCostBudgetUsd * headroom_factor):
+                    raise GatewayError(
+                        GatewayErrorKind.QUOTA_EXHAUSTED,
+                        "Monthly Gateway cost budget reached.",
+                        status_code=429,
+                        retryable=False,
+                    )
+
+    def _is_circuit_open(self, model: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            until = self._model_open_until.get(model, 0.0)
+            if now < until:
+                return True
+            if until > 0.0:
+                self._model_open_until.pop(model, None)
+                self._model_failures[model] = 0
+            return False
+
+    def _record_success(
+        self,
+        *,
+        task: str,
+        model: str,
+        latency_ms: int,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int,
+    ) -> float:
+        cost = estimate_cost_usd(
+            model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+        )
+        with self._lock:
+            self._roll_periods_if_needed_locked()
+            self._model_failures[model] = 0
+            self._model_open_until.pop(model, None)
+            self._daily_requests += 1
+            tot_tok = input_tokens + output_tokens
+            self._daily_tokens += tot_tok
+            self._monthly_tokens += tot_tok
+            self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
+            self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
+            self._task_counts[task] = self._task_counts.get(task, 0) + 1
+
+            ms = self._model_stats.setdefault(
+                model,
+                {
+                    "requests": 0,
+                    "errors": 0,
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "cachedTokens": 0,
+                    "estimatedCostUsd": 0.0,
+                    "totalLatencyMs": 0,
+                },
+            )
+            ms["requests"] += 1
+            ms["inputTokens"] += input_tokens
+            ms["outputTokens"] += output_tokens
+            ms["cachedTokens"] += cached_tokens
+            ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
+            ms["totalLatencyMs"] += latency_ms
+        return cost
+
+    def _record_failure(self, model: Optional[str], err: GatewayError, policy: GatewayRuntimeConfig) -> None:
+        now = time.monotonic()
+        with self._lock:
+            key = err.kind.value
+            self._error_counts[key] = self._error_counts.get(key, 0) + 1
+            if model:
+                ms = self._model_stats.setdefault(
+                    model,
+                    {
+                        "requests": 0,
+                        "errors": 0,
+                        "inputTokens": 0,
+                        "outputTokens": 0,
+                        "cachedTokens": 0,
+                        "estimatedCostUsd": 0.0,
+                        "totalLatencyMs": 0,
+                    },
+                )
+                ms["errors"] += 1
+
+            if err.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+                cooldown = err.retry_after_sec or policy.projectQuotaCooldownSec
+                self._project_quota_open_until = max(self._project_quota_open_until, now + cooldown)
+            elif model and err.kind in (
+                GatewayErrorKind.RATE_LIMITED,
+                GatewayErrorKind.SERVER_ERROR,
+                GatewayErrorKind.TIMEOUT,
+                GatewayErrorKind.CONNECTION_ERROR,
+                GatewayErrorKind.AUTH_FAILED,
+            ):
+                fails = self._model_failures.get(model, 0) + 1
+                self._model_failures[model] = fails
+                if fails >= policy.circuitFailureThreshold or err.kind == GatewayErrorKind.AUTH_FAILED:
+                    self._model_open_until[model] = now + policy.circuitCooldownSec
+
+    def _cache_get(self, key: Optional[str]) -> Optional[Any]:
+        if not key:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if now >= expires_at:
+                self._cache.pop(key, None)
+                return None
+            self._cache.move_to_end(key)
+            self._cache_hits += 1
+            return value
+
+    def _cache_put(self, key: Optional[str], ttl_sec: float, value: Any) -> None:
+        if not key or ttl_sec <= 0.0:
+            return
+        with self._lock:
+            self._cache[key] = (time.monotonic() + ttl_sec, value)
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
+
+    @staticmethod
+    def make_cache_key(prefix: str, payload: Any) -> str:
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return f"{prefix}:{digest}"
+
+    async def _run_with_singleflight(self, dedupe_key: Optional[str], coro_factory):
+        if not dedupe_key:
+            return await coro_factory()
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            existing = self._inflight.get(dedupe_key)
+            if existing is None or existing.done():
+                fut: asyncio.Future[Any] = loop.create_future()
+                fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                self._inflight[dedupe_key] = fut
+                is_leader = True
+            else:
+                fut = existing
+                is_leader = False
+        if not is_leader:
+            return await asyncio.shield(fut)
+        try:
+            result = await coro_factory()
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                if self._inflight.get(dedupe_key) is fut:
+                    self._inflight.pop(dedupe_key, None)
+
+    async def generate_structured(
+        self,
+        *,
+        options: GatewayRequestOptions,
+        contents: List[Dict[str, Any]],
+        system_instruction: Optional[str] = None,
+        response_schema_model: Optional[Type[BaseModel]] = None,
+        temperature: float = 0.2,
+        max_output_tokens: int = 2048,
+        thinking_level: Optional[str] = None,
+        provider_id: str = "google_gemini",
+    ) -> GatewayResult:
+        """Executes a structured JSON or text generation call with fallback, caching, retries, and metrics."""
+        cached = self._cache_get(options.cacheKey)
+        if cached is not None:
+            if isinstance(cached, GatewayResult):
+                return cached.model_copy(update={"cached": True})
+            return cached
+
+        if options.cacheKey:
+            with self._lock:
+                self._cache_misses += 1
+
+        async def _execute() -> GatewayResult:
+            policy = self.get_policy()
+            self._check_gate_and_budget(options, policy)
+            adapter = self._adapters.get(provider_id)
+            if adapter is None or not adapter.is_configured():
+                err = GatewayError(
+                    GatewayErrorKind.NOT_CONFIGURED,
+                    "Model provider key is not configured.",
+                    retryable=False,
+                    provider=provider_id,
+                )
+                self._record_failure(None, err, policy)
+                raise err
+
+            models = self._candidate_models(options.task, policy)
+            if not models:
+                err = GatewayError(
+                    GatewayErrorKind.MODEL_DISABLED,
+                    f"No enabled models configured for task '{options.task}'.",
+                    retryable=False,
+                    provider=provider_id,
+                )
+                self._record_failure(None, err, policy)
+                raise err
+
+            route = self._resolve_route(options.task, policy)
+            sem = self._get_semaphore(f"task:{options.task}", route.maxConcurrency)
+            effective_thinking = thinking_level if thinking_level is not None else route.thinkingLevel
+
+            gen_cfg: Dict[str, Any] = {
+                "temperature": temperature,
+                "maxOutputTokens": max_output_tokens,
+            }
+            if response_schema_model is not None:
+                gen_cfg["responseMimeType"] = "application/json"
+
+            payload: Dict[str, Any] = {
+                "contents": contents,
+                "generationConfig": gen_cfg,
+            }
+            if system_instruction:
+                payload["system_instruction"] = {"parts": [{"text": system_instruction}]}
+
+            last_err: Optional[GatewayError] = None
+            async with sem:
+                for model in models:
+                    if self._is_circuit_open(model):
+                        last_err = GatewayError(
+                            GatewayErrorKind.CIRCUIT_OPEN,
+                            f"Circuit breaker open for model '{model}'.",
+                            model=model,
+                            provider=provider_id,
+                        )
+                        continue
+
+                    model_payload = dict(payload)
+                    model_gen_cfg = dict(gen_cfg)
+                    if effective_thinking and (model.startswith("gemini-3") or model.startswith("gemini-4")):
+                        model_gen_cfg["thinkingConfig"] = {"thinkingLevel": effective_thinking}
+                    model_payload["generationConfig"] = model_gen_cfg
+
+                    attempts = 1 + max(0, policy.maxRetriesPerModel)
+                    for attempt in range(attempts):
+                        started = time.monotonic()
+                        try:
+                            raw = await adapter.generate_content(
+                                model=model,
+                                payload=model_payload,
+                                timeout_sec=route.timeoutSec,
+                            )
+                            latency_ms = int((time.monotonic() - started) * 1000)
+                            text = _extract_gemini_text(raw)
+                            in_tok, out_tok, cached_tok = _extract_gemini_usage(raw)
+
+                            parsed_obj: Any = None
+                            if response_schema_model is not None:
+                                cleaned = _strip_json_fences(text)
+                                try:
+                                    raw_json = json.loads(cleaned)
+                                    validated = response_schema_model.model_validate(raw_json)
+                                    parsed_obj = validated.model_dump(mode="json")
+                                except Exception as exc:
+                                    schema_err = GatewayError(
+                                        GatewayErrorKind.SCHEMA_MISMATCH,
+                                        f"Model '{model}' output failed schema validation: {type(exc).__name__}",
+                                        retryable=False,
+                                        model=model,
+                                        provider=provider_id,
+                                    )
+                                    self._record_failure(model, schema_err, policy)
+                                    last_err = schema_err
+                                    break
+
+                            cost = self._record_success(
+                                task=options.task,
+                                model=model,
+                                latency_ms=latency_ms,
+                                input_tokens=in_tok,
+                                output_tokens=out_tok,
+                                cached_tokens=cached_tok,
+                            )
+                            result = GatewayResult(
+                                provider=provider_id,
+                                model=model,
+                                task=options.task,
+                                cached=False,
+                                latencyMs=latency_ms,
+                                inputTokens=in_tok,
+                                outputTokens=out_tok,
+                                cachedTokens=cached_tok,
+                                estimatedCostUsd=cost,
+                                text=text,
+                                parsedJson=parsed_obj,
+                                rawPayload=raw if response_schema_model is None else None,
+                            )
+                            self._cache_put(options.cacheKey, options.cacheTtlSec, result)
+                            return result
+
+                        except asyncio.CancelledError:
+                            raise
+                        except GatewayError as exc:
+                            self._record_failure(model, exc, policy)
+                            last_err = exc
+                            if exc.kind in (
+                                GatewayErrorKind.INVALID_REQUEST,
+                                GatewayErrorKind.AUTH_FAILED,
+                                GatewayErrorKind.SAFETY_BLOCKED,
+                                GatewayErrorKind.NOT_CONFIGURED,
+                            ):
+                                # Never retry invalid requests or auth errors on the same or fallback model unless invalid model syntax
+                                raise exc
+                            if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+                                raise exc
+                            if exc.retryable and attempt + 1 < attempts:
+                                base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
+                                await asyncio.sleep(min(4.0, base_delay + random.uniform(0.05, 0.25)))
+                                continue
+                            break
+
+            if last_err is not None:
+                raise last_err
+            raise GatewayError(GatewayErrorKind.UNKNOWN, "All gateway model attempts failed.")
+
+        return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
+
+    async def decide(
+        self,
+        *,
+        options: GatewayRequestOptions,
+        shared_input: Any,
+        questions: Dict[str, DecisionQuestion],
+        provider_id: str = "google_gemini",
+    ) -> DecisionResponse:
+        """Executes a Gemini Decision 1 request via `POST /v1beta/decisions` with strict contract validation."""
+        if not questions or len(questions) > 1000:
+            raise GatewayError(
+                GatewayErrorKind.INVALID_REQUEST,
+                "Decisions API requires between 1 and 1000 questions.",
+                retryable=False,
+                model="gemini-decision-1",
+            )
+
+        cached = self._cache_get(options.cacheKey)
+        if cached is not None and isinstance(cached, DecisionResponse):
+            return cached.model_copy(update={"cached": True})
+        if options.cacheKey:
+            with self._lock:
+                self._cache_misses += 1
+
+        async def _execute() -> DecisionResponse:
+            policy = self.get_policy()
+            self._check_gate_and_budget(options, policy)
+            adapter = self._adapters.get(provider_id)
+            if adapter is None or not adapter.is_configured():
+                err = GatewayError(
+                    GatewayErrorKind.NOT_CONFIGURED,
+                    "Model provider key is not configured.",
+                    retryable=False,
+                    model="gemini-decision-1",
+                    provider=provider_id,
+                )
+                self._record_failure(None, err, policy)
+                raise err
+
+            models = self._candidate_models(options.task, policy) or ["gemini-decision-1"]
+            model = models[0]
+            if model in (policy.disabledModels or []):
+                err = GatewayError(
+                    GatewayErrorKind.MODEL_DISABLED,
+                    f"Model '{model}' is disabled by administrator policy.",
+                    retryable=False,
+                    model=model,
+                    provider=provider_id,
+                )
+                self._record_failure(model, err, policy)
+                raise err
+
+            if self._is_circuit_open(model):
+                raise GatewayError(
+                    GatewayErrorKind.CIRCUIT_OPEN,
+                    f"Circuit breaker open for model '{model}'.",
+                    model=model,
+                    provider=provider_id,
+                )
+
+            route = self._resolve_route(options.task, policy)
+            sem = self._get_semaphore(f"task:{options.task}", route.maxConcurrency)
+            serialized_questions = {
+                key: q.model_dump(mode="json", exclude_none=True)
+                for key, q in questions.items()
+            }
+            req_payload = {
+                "input": shared_input,
+                "questions": serialized_questions,
+            }
+
+            attempts = 1 + max(0, policy.maxRetriesPerModel)
+            async with sem:
+                for attempt in range(attempts):
+                    started = time.monotonic()
+                    try:
+                        raw = await adapter.decide(
+                            model=model,
+                            payload=req_payload,
+                            timeout_sec=route.timeoutSec,
+                        )
+                        latency_ms = int((time.monotonic() - started) * 1000)
+                        validated = validate_decisions_response(raw, questions, model=model)
+                        in_tok, out_tok, cached_tok = _extract_decision_usage(raw)
+                        self._record_success(
+                            task=options.task,
+                            model=model,
+                            latency_ms=latency_ms,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                            cached_tokens=cached_tok,
+                        )
+                        final = validated.model_copy(update={"latencyMs": latency_ms, "cached": False})
+                        self._cache_put(options.cacheKey, options.cacheTtlSec, final)
+                        return final
+                    except asyncio.CancelledError:
+                        raise
+                    except GatewayError as exc:
+                        self._record_failure(model, exc, policy)
+                        if exc.kind in (
+                            GatewayErrorKind.INVALID_REQUEST,
+                            GatewayErrorKind.AUTH_FAILED,
+                            GatewayErrorKind.SAFETY_BLOCKED,
+                            GatewayErrorKind.SCHEMA_MISMATCH,
+                            GatewayErrorKind.NOT_CONFIGURED,
+                            GatewayErrorKind.QUOTA_EXHAUSTED,
+                        ):
+                            raise exc
+                        if exc.retryable and attempt + 1 < attempts:
+                            base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
+                            await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
+                            continue
+                        raise
+
+            raise GatewayError(GatewayErrorKind.UNKNOWN, "Decision request failed.", model=model)
+
+        return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
+
+    def record_external_call(
+        self,
+        *,
+        task: str,
+        model: str,
+        latency_ms: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cached_tokens: int = 0,
+        error_kind: Optional[GatewayErrorKind] = None,
+    ) -> None:
+        """Allows streaming endpoints (e.g., SSE chat) to record gateway metrics and accounting."""
+        if error_kind is None:
+            self._record_success(
+                task=task,
+                model=model,
+                latency_ms=latency_ms,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+            )
+        else:
+            policy = self.get_policy()
+            self._record_failure(model, GatewayError(error_kind, error_kind.value, model=model), policy)
+
+    def get_metrics_snapshot(self) -> Dict[str, Any]:
+        policy = self.get_policy()
+        now = time.monotonic()
+        with self._lock:
+            self._roll_periods_if_needed_locked()
+            total_cache = self._cache_hits + self._cache_misses
+            hit_rate = round((self._cache_hits / total_cache), 4) if total_cache > 0 else 0.0
+            open_circuits = {
+                m: round(until - now, 1)
+                for m, until in self._model_open_until.items()
+                if until > now
+            }
+            models_summary: Dict[str, Dict[str, Any]] = {}
+            for m, s in self._model_stats.items():
+                reqs = max(1, s["requests"])
+                models_summary[m] = {
+                    **s,
+                    "avgLatencyMs": int(round(s["totalLatencyMs"] / reqs)) if s["requests"] > 0 else 0,
+                    "circuitOpen": m in open_circuits,
+                    "circuitRetryAfterSec": open_circuits.get(m, 0.0),
+                    "disabled": m in (policy.disabledModels or []),
+                }
+
+            effective_routes: Dict[str, Dict[str, Any]] = {}
+            for tname in DEFAULT_TASK_ROUTES.keys():
+                r = self._resolve_route(tname, policy)  # type: ignore[arg-type]
+                effective_routes[tname] = r.model_dump(mode="json")
+
+            return {
+                "providerConfigured": self._adapters["google_gemini"].is_configured(),
+                "globalPaused": policy.globalPaused,
+                "pausedReason": policy.pausedReason,
+                "disabledModels": list(policy.disabledModels or []),
+                "projectQuotaCooldownSec": max(0.0, round(self._project_quota_open_until - now, 1)),
+                "dayKey": self._day_key,
+                "monthKey": self._month_key,
+                "dailyRequests": self._daily_requests,
+                "dailyTokens": self._daily_tokens,
+                "dailyTokenBudget": policy.dailyTokenBudget,
+                "dailyBudgetUtilization": (
+                    round(self._daily_tokens / policy.dailyTokenBudget, 4)
+                    if policy.dailyTokenBudget > 0
+                    else 0.0
+                ),
+                "dailyCostUsd": self._daily_cost_usd,
+                "monthlyTokens": self._monthly_tokens,
+                "monthlyCostUsd": self._monthly_cost_usd,
+                "monthlyCostBudgetUsd": policy.monthlyCostBudgetUsd,
+                "cacheHits": self._cache_hits,
+                "cacheMisses": self._cache_misses,
+                "cacheHitRate": hit_rate,
+                "cacheEntries": len(self._cache),
+                "openCircuits": open_circuits,
+                "errorCounts": dict(self._error_counts),
+                "taskCounts": dict(self._task_counts),
+                "models": models_summary,
+                "taskRoutes": effective_routes,
+                "decision1Thresholds": {
+                    "fitConfidenceMin": policy.decision1FitConfidenceMin,
+                    "classificationConfidenceMin": policy.decision1ClassificationConfidenceMin,
+                },
+            }
+
+
+def _load_policy_from_remote_config() -> GatewayRuntimeConfig:
+    try:
+        from config import service as config_service
+
+        published = config_service.get_published_cached(allow_stale_fallback=True)[0]
+        raw_intel = getattr(published.config, "intelligence", None)
+        if raw_intel is not None:
+            return GatewayRuntimeConfig.model_validate(raw_intel.model_dump(mode="json"))
+    except Exception:
+        pass
+    return GatewayRuntimeConfig()
+
+
+_gateway_lock = threading.Lock()
+_gateway_singleton: Optional[ModelGateway] = None
+
+
+def get_model_gateway() -> ModelGateway:
+    global _gateway_singleton
+    with _gateway_lock:
+        if _gateway_singleton is None:
+            _gateway_singleton = ModelGateway()
+        return _gateway_singleton
+
+
+def reset_model_gateway_for_testing(gateway: Optional[ModelGateway] = None) -> ModelGateway:
+    global _gateway_singleton
+    with _gateway_lock:
+        _gateway_singleton = gateway or ModelGateway()
+        return _gateway_singleton

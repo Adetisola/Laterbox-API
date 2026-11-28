@@ -450,6 +450,10 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
         changes.append(
             f"analytics.collectionEnabled: {previous.analytics.collectionEnabled}->{candidate.analytics.collectionEnabled}"
         )
+    if previous.intelligence != candidate.intelligence:
+        changes.append(
+            f"intelligence.globalPaused: {previous.intelligence.globalPaused}->{candidate.intelligence.globalPaused}"
+        )
     if previous.maintenance != candidate.maintenance:
         if (
             previous.maintenance.mode == candidate.maintenance.mode
@@ -492,6 +496,7 @@ def filter_config_for_client(
     and active notice schedule timers.
     """
     data = config.model_dump(mode="json")
+    data.pop("intelligence", None)
     vcode = client_version_code if client_version_code and client_version_code > 0 else None
     current_dt = now or datetime.now(timezone.utc)
 

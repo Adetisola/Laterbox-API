@@ -1,0 +1,511 @@
+"""Hybrid Recommendation Intelligence 2.0 orchestrator combining semantic profiles, Decision 1 scoring, and MMR."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ei.media_understanding import analyze_media_deterministic, enrich_media_item
+from ei.models import (
+    BecauseYouWatchedGroupResponse,
+    CloudUserProfile,
+    MediaCatalogueItemInput,
+    MediaContentProfileV2,
+    RankedRecommendationItem,
+    RecommendationRequestV2,
+    RecommendationResponseV2,
+)
+from ei.repository import get_ei_repository
+from gateway import (
+    DecisionQuestionChoice,
+    DecisionQuestionNoul,
+    DecisionQuestionScore,
+    GatewayError,
+    GatewayRequestOptions,
+    TaskPriority,
+    get_model_gateway,
+)
+
+logger = logging.getLogger("laterbox_ei.recommendations")
+
+RANKING_VERSION = "ei-rec-2.0"
+
+
+class _SemanticCandidateBonus(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mediaKey: str
+    bonus: float = Field(default=0.0, ge=-2.0, le=3.0)
+    reason: str = Field(default="", max_length=200)
+
+
+class _GenerativeRerankResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    adjustments: List[_SemanticCandidateBonus] = Field(default_factory=list, max_length=20)
+
+
+def _jaccard(a: Set[str], b: Set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / float(union) if union > 0 else 0.0
+
+
+def _compute_profile_similarity(a: MediaContentProfileV2, b: MediaContentProfileV2) -> float:
+    if {a.audienceClass, b.audienceClass} == {"KIDS_FAMILY", "MATURE"}:
+        return 0.0
+    score = (
+        0.26 * _jaccard(set(a.narrativeThemes), set(b.narrativeThemes))
+        + 0.20 * _jaccard(set(a.subgenres), set(b.subgenres))
+        + 0.16 * _jaccard(set(a.emotionalTone), set(b.emotionalTone))
+        + 0.14 * _jaccard(set(a.genres), set(b.genres))
+        + 0.10 * _jaccard(set(a.characterDynamics), set(b.characterDynamics))
+        + 0.08 * _jaccard(set(a.synopsisTokens), set(b.synopsisTokens))
+        + 0.06 * _jaccard(set(a.storyStructure), set(b.storyStructure))
+    )
+    if a.franchiseStem and a.franchiseStem == b.franchiseStem:
+        score += 0.18
+    if a.pacing != "UNKNOWN" and a.pacing == b.pacing:
+        score += 0.05
+    return min(1.0, score * (0.4 + 0.6 * min(a.metadataQuality, b.metadataQuality)))
+
+
+def _score_deterministic_candidate(
+    candidate: MediaCatalogueItemInput,
+    cprof: MediaContentProfileV2,
+    user_profile: Optional[CloudUserProfile],
+    *,
+    disliked_keys: Set[str],
+    hidden_keys: Set[str],
+    muted_keys: Set[str],
+    session_exposure_counts: Dict[str, int],
+) -> Tuple[float, List[str], List[str]]:
+    if cprof.mediaKey in disliked_keys or cprof.mediaKey in hidden_keys:
+        return -50.0, ["excluded_by_explicit_feedback"], []
+
+    score = 0.0
+    matched: List[str] = []
+    reasons: List[str] = []
+
+    if user_profile is None:
+        base = (0.4 if candidate.isPopular else 0.0) + ((candidate.imdbRating or 6.5) - 6.0) * 0.25
+        return round(base, 4), ["popular_baseline"], []
+
+    # 1. Explicit facet & genre alignment
+    facet_scores: Dict[str, float] = {}
+    for f in user_profile.facets:
+        if f.isSuppressedByUser:
+            continue
+        label_norm = f.displayLabel.strip().lower().replace(" ", "_")
+        if label_norm:
+            facet_scores[label_norm] = max(facet_scores.get(label_norm, -10.0), f.score * f.confidence)
+
+    for g in cprof.genres:
+        g_norm = g.lower()
+        pref = float(user_profile.genrePreferences.get(g_norm, 0.0)) + float(facet_scores.get(g_norm, 0.0)) * 0.5
+        if pref > 0.1:
+            score += min(1.8, pref * 0.45)
+            matched.append(f"genre:{g_norm}")
+        elif pref < -0.2:
+            score += max(-1.8, pref * 0.45)
+
+    # 2. Multi-dimensional semantic matches (themes, tone, narrative structure, characters, pacing, settings, regional)
+    dim_pairs = [
+        ("narrative", cprof.narrativeThemes + cprof.storyStructure, user_profile.narrativePreferences, 1.35),
+        ("tone", cprof.emotionalTone, user_profile.tonalPreferences, 1.15),
+        ("characters", cprof.characterDynamics, user_profile.characterDynamics, 1.10),
+        ("setting", cprof.settings, user_profile.settingPreferences, 0.85),
+    ]
+    for dim_name, item_tags, pref_map, weight in dim_pairs:
+        for t in item_tags:
+            w = float(pref_map.get(t.lower(), 0.0))
+            if w > 0.15:
+                contrib = min(1.5, w * weight)
+                score += contrib
+                matched.append(f"{dim_name}:{t}")
+            elif w < -0.25:
+                score -= min(1.5, abs(w) * weight)
+
+    if cprof.pacing != "UNKNOWN":
+        pw = float(user_profile.pacingPreferences.get(cprof.pacing.lower(), 0.0))
+        if pw > 0.15:
+            score += min(0.8, pw * 0.5)
+            matched.append(f"pacing:{cprof.pacing.lower()}")
+
+    if cprof.regionalContext:
+        rw = float(user_profile.regionalPreferences.get(cprof.regionalContext.lower(), 0.0))
+        if rw > 0.15:
+            score += min(0.7, rw * 0.45)
+            matched.append(f"region:{cprof.regionalContext}")
+
+    # 3. Disliked genres/avoidance soft penalties
+    for tag in set(cprof.genres + cprof.narrativeThemes + cprof.emotionalTone):
+        avoid_w = float(user_profile.avoidancePreferences.get(tag.lower(), 0.0))
+        if avoid_w > 0.1:
+            score -= min(2.0, avoid_w * 0.8)
+
+    # 4. Liked-title affinity bonus via cached media profiles
+    for fb in user_profile.explicitTitleFeedback:
+        if fb.reaction == "LIKE" and fb.genres:
+            overlap = len(set(g.lower() for g in fb.genres) & set(cprof.genres))
+            if overlap > 0:
+                score += min(1.1, overlap * 0.4)
+                if fb.title:
+                    reasons.append(f"aligns with liked title {fb.title}")
+
+    # 5. Muted series / session exposure fatigue
+    if cprof.mediaKey in muted_keys:
+        score -= 1.2
+    exposures = int(session_exposure_counts.get(cprof.mediaKey, 0) or 0)
+    if exposures > 0:
+        score -= min(5, exposures) * 1.15
+
+    # 6. Mild quality prior
+    if candidate.imdbRating and candidate.imdbRating >= 7.0:
+        score += min(0.6, (candidate.imdbRating - 6.8) * 0.2)
+
+    if matched:
+        reasons.insert(0, "matched " + ", ".join(matched[:3]))
+    return round(score, 4), reasons, matched
+
+
+def _rerank_with_mmr(
+    scored: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]],
+    *,
+    lam: float = 0.68,
+    limit: int = 16,
+) -> List[RankedRecommendationItem]:
+    if not scored:
+        return []
+    pool = sorted(scored, key=lambda pair: pair[0].score, reverse=True)
+    max_s = max(p[0].score for p in pool)
+    min_s = min(p[0].score for p in pool)
+    span = max(0.001, max_s - min_s)
+
+    selected: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]] = []
+    remaining = list(pool)
+
+    while remaining and len(selected) < limit:
+        best_idx = 0
+        best_val = -1e9
+        for i, (item, prof) in enumerate(remaining):
+            norm_rel = (item.score - min_s) / span
+            max_sim = max(
+                (_compute_profile_similarity(prof, sel_prof) for _, sel_prof in selected),
+                default=0.0,
+            )
+            mmr = lam * norm_rel - (1.0 - lam) * max_sim
+            if mmr > best_val:
+                best_val = mmr
+                best_idx = i
+        selected.append(remaining.pop(best_idx))
+
+    return [pair[0] for pair in selected]
+
+
+async def compute_recommendations_v2(
+    scope_key: str,
+    req: RecommendationRequestV2,
+) -> RecommendationResponseV2:
+    """Orchestrates EI 2.0 cloud recommendations with Decision 1 scoring, MMR, and deterministic fallback."""
+    repo = get_ei_repository()
+    user_profile = repo.get_profile(scope_key) or req.seedProfile
+    if user_profile is not None and not user_profile.scopeKey:
+        user_profile.scopeKey = scope_key
+
+    disliked_keys: Set[str] = set()
+    liked_feedback = []
+    if user_profile is not None:
+        for fb in user_profile.explicitTitleFeedback:
+            if fb.reaction == "DISLIKE":
+                disliked_keys.add(fb.mediaKey)
+            elif fb.reaction == "LIKE":
+                liked_feedback.append(fb)
+
+    hidden_keys = set(req.hiddenKeys)
+    muted_keys = set(req.mutedKeys)
+    watch_history_set = set(req.watchHistoryKeys)
+
+    # Filter hard exclusions (disliked or hidden)
+    eligible_candidates: List[MediaCatalogueItemInput] = [
+        c for c in req.candidates
+        if c.mediaKey not in disliked_keys and c.mediaKey not in hidden_keys
+    ]
+
+    # Resolve stored enriched media profiles (enriching only missing cache entries lazily without exceeding timeout)
+    profiles_by_key: Dict[str, MediaContentProfileV2] = {}
+    cloud_enrichment_budget = 4 if req.useCloudModels else 0
+    for item in eligible_candidates:
+        stored = repo.get_media_profile(item.mediaKey)
+        if stored is not None:
+            profiles_by_key[item.mediaKey] = stored
+        elif cloud_enrichment_budget > 0 and len(item.synopsis.strip()) >= 40:
+            prof, _, _ = await enrich_media_item(item, use_cloud_enrichment=True)
+            profiles_by_key[item.mediaKey] = prof
+            cloud_enrichment_budget -= 1
+        else:
+            profiles_by_key[item.mediaKey] = analyze_media_deterministic(item)
+
+    # Stage B: Deterministic + semantic match scoring
+    det_scored: List[Tuple[MediaCatalogueItemInput, MediaContentProfileV2, float, List[str], List[str]]] = []
+    for item in eligible_candidates:
+        cprof = profiles_by_key[item.mediaKey]
+        det_score, reasons, matched = _score_deterministic_candidate(
+            item,
+            cprof,
+            user_profile,
+            disliked_keys=disliked_keys,
+            hidden_keys=hidden_keys,
+            muted_keys=muted_keys,
+            session_exposure_counts=req.sessionExposureCounts,
+        )
+        det_scored.append((item, cprof, det_score, reasons, matched))
+
+    det_scored.sort(key=lambda x: x[2], reverse=True)
+    shortlist = det_scored[:16]
+
+    used_d1 = False
+    used_cloud = False
+    degraded = False
+    d1_fit_by_key: Dict[str, Tuple[float, float, float]] = {}  # (fit_norm, mismatch_prob, conf)
+    gen_bonus_by_key: Dict[str, Tuple[float, str]] = {}
+
+    gw = get_model_gateway()
+    should_call_models = (
+        req.useCloudModels
+        and bool(shortlist)
+        and user_profile is not None
+        and (bool(user_profile.facets) or bool(user_profile.explicitTitleFeedback))
+        and not gw.get_policy().globalPaused
+    )
+
+    if should_call_models and user_profile is not None:
+        # Build compact shared context for single-pass Decision 1 scoring
+        user_summary = {
+            "summary": user_profile.summaryNarrative[:300],
+            "likes": [fb.title for fb in user_profile.explicitTitleFeedback if fb.reaction == "LIKE"][:8],
+            "dislikes": [fb.title for fb in user_profile.explicitTitleFeedback if fb.reaction == "DISLIKE"][:8],
+            "genres": dict(list(user_profile.genrePreferences.items())[:10]),
+            "narrative": dict(list(user_profile.narrativePreferences.items())[:8]),
+            "tones": dict(list(user_profile.tonalPreferences.items())[:8]),
+            "characters": dict(list(user_profile.characterDynamics.items())[:6]),
+            "avoid": dict(list(user_profile.avoidancePreferences.items())[:6]),
+        }
+        cand_summaries = []
+        questions: Dict[str, Any] = {}
+        for idx, (item, cprof, _, _, _) in enumerate(shortlist):
+            cand_summaries.append({
+                "idx": idx,
+                "mediaKey": item.mediaKey,
+                "title": item.title[:80],
+                "genres": cprof.genres[:5],
+                "themes": cprof.narrativeThemes[:5],
+                "tones": cprof.emotionalTone[:4],
+                "pacing": cprof.pacing,
+                "audience": cprof.audienceClass,
+                "synopsis": item.synopsis[:220],
+            })
+            questions[f"fit_{idx}"] = DecisionQuestionScore(
+                instructions=f"Based strictly on USER_PROFILE and candidate idx={idx} ('{item.title[:60]}'), rate overall taste and narrative fit.",
+                criteria=[
+                    "Poor fit or conflicts with avoidance/dislikes.",
+                    "Weak fit with only tenuous overlap.",
+                    "Moderate fit with some genre or tone alignment.",
+                    "Strong fit matching multiple themes, tones, or narrative traits.",
+                    "Exceptional fit deeply aligned with user profile.",
+                ],
+            )
+            questions[f"mismatch_{idx}"] = DecisionQuestionNoul(
+                instructions=f"Does candidate idx={idx} ('{item.title[:60]}') show signs of matching the user's explicit dislikes or avoidance traits?",
+            )
+
+        shared_input = json.dumps(
+            {"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries},
+            ensure_ascii=False,
+        )
+        try:
+            d1_cache = gw.make_cache_key(
+                "d1_rec",
+                {"scope": scope_key, "pver": user_profile.profileVersion, "keys": [c[0].mediaKey for c in shortlist]},
+            )
+            d1_resp = await gw.decide(
+                options=GatewayRequestOptions(
+                    task="decision_validation",
+                    priority=TaskPriority.USER_FACING,
+                    cacheKey=d1_cache,
+                    cacheTtlSec=180.0,
+                ),
+                shared_input=shared_input,
+                questions=questions,
+            )
+            policy = gw.get_policy()
+            for idx, (item, _, _, _, _) in enumerate(shortlist):
+                a_fit = d1_resp.answers.get(f"fit_{idx}")
+                a_mis = d1_resp.answers.get(f"mismatch_{idx}")
+                fit_score = (float(a_fit.score or 0.0) / 4.0) if a_fit else 0.5
+                fit_conf = float(a_fit.confidence) if a_fit else 0.0
+                mis_prob = float(a_mis.noul or 0.1) if a_mis else 0.1
+                if fit_conf >= policy.decision1FitConfidenceMin or mis_prob >= 0.65:
+                    d1_fit_by_key[item.mediaKey] = (round(fit_score, 3), round(mis_prob, 3), round(fit_conf, 3))
+            used_d1 = True
+        except GatewayError as exc:
+            logger.debug("Decision 1 candidate scoring fallback (%s): %s", scope_key, exc.kind.value)
+            degraded = True
+        except Exception as exc:
+            logger.debug("Decision 1 candidate scoring error: %s", type(exc).__name__)
+            degraded = True
+
+        # Optional bounded semantic rerank via generative model for nuance
+        try:
+            rec_cache = gw.make_cache_key(
+                "gen_rec",
+                {"scope": scope_key, "pver": user_profile.profileVersion, "keys": [c[0].mediaKey for c in shortlist[:10]]},
+            )
+            gen_prompt = json.dumps({"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries[:10]}, ensure_ascii=False)
+            gen_res = await gw.generate_structured(
+                options=GatewayRequestOptions(
+                    task="recommendation_reasoning",
+                    priority=TaskPriority.USER_FACING,
+                    cacheKey=rec_cache,
+                    cacheTtlSec=180.0,
+                ),
+                system_instruction=(
+                    "You are Laterbox's Recommendation Orchestrator. Score deeper narrative, tonal, and character fit "
+                    "beyond genre labels for the listed candidates (-1.5 to +2.5 bonus) with a short internal technical reason. "
+                    "Never boost disliked titles or fabricate metadata. Return JSON {adjustments: [{mediaKey, bonus, reason}]}."
+                ),
+                contents=[{"role": "user", "parts": [{"text": gen_prompt}]}],
+                response_schema_model=_GenerativeRerankResponse,
+                temperature=0.15,
+                max_output_tokens=650,
+            )
+            if isinstance(gen_res.parsedJson, dict):
+                parsed = _GenerativeRerankResponse.model_validate(gen_res.parsedJson)
+                for adj in parsed.adjustments:
+                    gen_bonus_by_key[adj.mediaKey] = (float(adj.bonus), adj.reason)
+                used_cloud = True
+        except GatewayError:
+            degraded = True
+        except Exception:
+            degraded = True
+
+    # Stage D: Orchestrate final scores reproducibly
+    ranked_pairs: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]] = []
+    for item, cprof, det_score, reasons, matched in det_scored:
+        d1_entry = d1_fit_by_key.get(item.mediaKey)
+        d1_fit = d1_entry[0] if d1_entry else None
+        d1_mis = d1_entry[1] if d1_entry else None
+        d1_conf = d1_entry[2] if d1_entry else 0.0
+        gen_bonus, gen_reason = gen_bonus_by_key.get(item.mediaKey, (0.0, ""))
+
+        final_score = det_score + gen_bonus
+        if d1_fit is not None:
+            final_score += (d1_fit - 0.5) * 3.0
+        if d1_mis is not None and d1_mis >= 0.65:
+            final_score -= d1_mis * 2.5
+
+        combined_reason = "; ".join([r for r in [gen_reason, *reasons] if r])[:240]
+        ranked_item = RankedRecommendationItem(
+            mediaKey=item.mediaKey,
+            score=round(final_score, 4),
+            deterministicScore=round(det_score, 4),
+            decision1FitScore=d1_fit,
+            decision1MismatchProb=d1_mis,
+            semanticBoost=round(gen_bonus, 3),
+            confidence=round(max(cprof.confidence, d1_conf), 3),
+            internalReason=combined_reason,
+            matchedDimensions=matched[:6],
+        )
+        ranked_pairs.append((ranked_item, cprof))
+
+    # 1. Picked For You (MMR diversified, high relevance)
+    picked_for_you = _rerank_with_mmr(ranked_pairs, lam=0.66, limit=14)
+
+    # 2. Because You Watched groups anchored on liked or watched titles present in candidates or feedback
+    anchor_pool: List[Tuple[str, str, MediaContentProfileV2]] = []
+    candidates_by_key = {c.mediaKey: c for c in req.candidates}
+    for fb in liked_feedback[:4]:
+        ap = repo.get_media_profile(fb.mediaKey)
+        if ap is None and fb.mediaKey in candidates_by_key:
+            ap = profiles_by_key.get(fb.mediaKey) or analyze_media_deterministic(candidates_by_key[fb.mediaKey])
+        elif ap is None:
+            ap = analyze_media_deterministic(
+                MediaCatalogueItemInput(mediaKey=fb.mediaKey, title=fb.title or fb.mediaKey, genres=fb.genres)
+            )
+        anchor_pool.append((fb.mediaKey, fb.title or fb.mediaKey, ap))
+
+    if not anchor_pool:
+        for wkey in req.watchHistoryKeys[:4]:
+            if wkey in disliked_keys or wkey in hidden_keys:
+                continue
+            cand = candidates_by_key.get(wkey)
+            ap = repo.get_media_profile(wkey) or (analyze_media_deterministic(cand) if cand else None)
+            if ap is not None:
+                anchor_pool.append((wkey, ap.title or wkey, ap))
+
+    byw_groups: List[BecauseYouWatchedGroupResponse] = []
+    for ak, atitle, aprof in anchor_pool[:2]:
+        sim_scored: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]] = []
+        for ranked_item, cprof in ranked_pairs:
+            if ranked_item.mediaKey == ak or ranked_item.mediaKey in disliked_keys:
+                continue
+            sim = _compute_profile_similarity(aprof, cprof)
+            if sim < 0.14:
+                continue
+            combined = sim * 5.0 + max(0.0, ranked_item.score) * 0.25
+            item_copy = ranked_item.model_copy(
+                update={
+                    "score": round(combined, 4),
+                    "internalReason": f"similarity={sim:.2f} to {atitle}; {ranked_item.internalReason}".strip("; "),
+                }
+            )
+            sim_scored.append((item_copy, cprof))
+        if sim_scored:
+            byw_items = _rerank_with_mmr(sim_scored, lam=0.72, limit=10)
+            byw_groups.append(
+                BecauseYouWatchedGroupResponse(
+                    anchorMediaKey=ak,
+                    anchorTitle=atitle,
+                    items=byw_items,
+                )
+            )
+
+    # 3. Surprise Me (controlled adjacent exploration: avoid exact repeats & disliked items)
+    picked_keys = {p.mediaKey for p in picked_for_you[:4]}
+    surprise_pool = [
+        (r, p) for r, p in ranked_pairs
+        if r.mediaKey not in picked_keys and r.mediaKey not in watch_history_set and r.score > -2.0
+    ]
+    surprise_item: Optional[RankedRecommendationItem] = None
+    if surprise_pool:
+        # Favor moderate-to-high quality titles from adjacent subgenres/themes
+        surprise_pool.sort(key=lambda pair: (pair[0].confidence * 1.5 + max(-0.5, pair[0].score * 0.35)), reverse=True)
+        surprise_item = surprise_pool[min(len(surprise_pool) - 1, 2 if len(surprise_pool) > 3 else 0)][0]
+
+    # 4. Recently Added (strictly chronological freshness primary, EI mild tie-break only)
+    ranked_map = {r.mediaKey: r for r, _ in ranked_pairs}
+    recent_candidates = sorted(
+        eligible_candidates,
+        key=lambda c: (c.addedAtMs, c.releaseDate, ranked_map.get(c.mediaKey).score if ranked_map.get(c.mediaKey) else 0.0),
+        reverse=True,
+    )
+    recently_added = [ranked_map[c.mediaKey] for c in recent_candidates[:14] if c.mediaKey in ranked_map]
+
+    return RecommendationResponseV2(
+        rankingVersion=RANKING_VERSION,
+        profileVersion=user_profile.profileVersion if user_profile else 0,
+        usedCloudModel=used_cloud,
+        usedDecision1=used_d1,
+        degradedToDeterministic=degraded,
+        pickedForYou=picked_for_you,
+        becauseYouWatchedGroups=byw_groups,
+        surpriseMe=surprise_item,
+        recentlyAdded=recently_added,
+        enrichedProfiles=[profiles_by_key[p.mediaKey] for p in picked_for_you[:8] if p.mediaKey in profiles_by_key],
+    )

@@ -33,11 +33,11 @@ def __getattr__(name: str):
         return _get_httpx()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-DEFAULT_GEMINI_CHAT_MODEL = "gemini-3-flash-preview"
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
-    "gemini-3-flash-preview",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -557,12 +557,42 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         external_search_enabled=request.enableWebSearch,
     )
 
-    model_candidates = get_gemini_chat_model_candidates()
+    from gateway import GatewayErrorKind, get_model_gateway
+    import time as _time
+
+    gw = get_model_gateway()
+    gw_policy = gw.get_policy()
+    if gw_policy.globalPaused:
+        yield _format_sse_event(
+            "response_error",
+            {
+                "code": "GATEWAY_PAUSED",
+                "message": gw_policy.pausedReason or "Laterbox Assistant is temporarily paused for maintenance.",
+                "retryable": True,
+            },
+        )
+        return
+
+    route_cfg = gw_policy.taskRoutes.get("assistant_reasoning")
+    disabled_models = set(gw_policy.disabledModels or [])
+    if route_cfg is not None:
+        base_candidates = [route_cfg.primaryModel, *route_cfg.fallbackModels]
+    else:
+        base_candidates = get_gemini_chat_model_candidates()
+    model_candidates = [m for m in base_candidates if m and m not in disabled_models and not gw._is_circuit_open(m)]
+    if not model_candidates:
+        model_candidates = [m for m in base_candidates if m and m not in disabled_models] or get_gemini_chat_model_candidates()
+
     accumulated_raw: List[str] = []
     sent_display_len = 0
     grounding_sources: List[Dict[str, str]] = []
     seen_urls: set[str] = set()
     finish_reason: Optional[str] = None
+    stream_usage_in = 0
+    stream_usage_out = 0
+    stream_usage_cached = 0
+    active_model_used = model_candidates[0]
+    stream_started_at = _time.monotonic()
 
     use_web_search = bool(request.enableWebSearch)
     backoff_index = 0
@@ -577,6 +607,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
             idx = 0
             while idx < len(model_candidates):
                 model = model_candidates[idx]
+                active_model_used = model
                 url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
                 payload = _build_gemini_payload(
                     request,
@@ -638,6 +669,14 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                             except Exception:
                                 continue
 
+                            u_meta = chunk_json.get("usageMetadata")
+                            if isinstance(u_meta, dict):
+                                stream_usage_in = int(u_meta.get("promptTokenCount") or stream_usage_in)
+                                out_cand = int(u_meta.get("candidatesTokenCount") or 0) + int(u_meta.get("thoughtsTokenCount") or 0)
+                                if out_cand > 0:
+                                    stream_usage_out = out_cand
+                                stream_usage_cached = int(u_meta.get("cachedContentTokenCount") or stream_usage_cached)
+
                             candidates = chunk_json.get("candidates") or []
                             if not candidates or not isinstance(candidates[0], dict):
                                 continue
@@ -685,6 +724,12 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                         break
                 except hx.TimeoutException:
                     last_timed_out = True
+                    gw.record_external_call(
+                        task="assistant_reasoning",
+                        model=model,
+                        latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                        error_kind=GatewayErrorKind.TIMEOUT,
+                    )
                     if sent_display_len == 0 and idx + 1 < len(model_candidates):
                         logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
                         await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
@@ -704,6 +749,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                     },
                 )
             else:
+                err_kind = (
+                    GatewayErrorKind.RATE_LIMITED
+                    if last_status_code == 429
+                    else (GatewayErrorKind.AUTH_FAILED if last_status_code in (401, 403) else GatewayErrorKind.SERVER_ERROR)
+                )
+                gw.record_external_call(
+                    task="assistant_reasoning",
+                    model=active_model_used,
+                    latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                    error_kind=err_kind,
+                )
                 code = "UPSTREAM_RATE_LIMIT" if last_status_code == 429 else "UPSTREAM_ERROR"
                 msg = (
                     "Laterbox Assistant is busy right now. Please try again in a moment."
@@ -719,6 +775,15 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                     },
                 )
             return
+
+        gw.record_external_call(
+            task="assistant_reasoning",
+            model=active_model_used,
+            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+            input_tokens=stream_usage_in,
+            output_tokens=stream_usage_out,
+            cached_tokens=stream_usage_cached,
+        )
 
         full_text = redact_sensitive_text("".join(accumulated_raw), api_key)
         display_text, parsed_actions = extract_actions_and_display_text(full_text)

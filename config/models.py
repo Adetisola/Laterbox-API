@@ -293,6 +293,33 @@ class UiConfiguration(BaseModel):
     components: List[UiComponentConfig] = Field(default_factory=list, max_length=20)
 
 
+class TaskRouteSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    primaryModel: str = Field(min_length=1, max_length=96)
+    fallbackModels: List[str] = Field(default_factory=list, max_length=6)
+    timeoutSec: float = Field(default=25.0, ge=2.0, le=55.0)
+    maxConcurrency: int = Field(default=6, ge=1, le=64)
+    thinkingLevel: Optional[str] = Field(default=None, max_length=16)
+
+
+class IntelligenceGatewayControlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    globalPaused: bool = False
+    pausedReason: str = Field(default="", max_length=240)
+    disabledModels: List[str] = Field(default_factory=list, max_length=32)
+    dailyTokenBudget: int = Field(default=2_000_000, ge=0, le=500_000_000)
+    monthlyCostBudgetUsd: float = Field(default=50.0, ge=0.0, le=50_000.0)
+    maxRetriesPerModel: int = Field(default=1, ge=0, le=4)
+    circuitFailureThreshold: int = Field(default=4, ge=2, le=20)
+    circuitCooldownSec: float = Field(default=45.0, ge=5.0, le=600.0)
+    projectQuotaCooldownSec: float = Field(default=20.0, ge=5.0, le=300.0)
+    taskRoutes: Dict[str, TaskRouteSpec] = Field(default_factory=dict)
+    decision1FitConfidenceMin: float = Field(default=0.55, ge=0.0, le=0.99)
+    decision1ClassificationConfidenceMin: float = Field(default=0.60, ge=0.0, le=0.99)
+
+
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -302,6 +329,7 @@ class ConfigPayload(BaseModel):
     versionPolicy: VersionPolicy = Field(default_factory=VersionPolicy)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
     analytics: AnalyticsControlConfig = Field(default_factory=AnalyticsControlConfig)
+    intelligence: IntelligenceGatewayControlConfig = Field(default_factory=IntelligenceGatewayControlConfig)
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
     features: Dict[str, bool] = Field(default_factory=dict)
     ui: UiConfiguration = Field(default_factory=UiConfiguration)

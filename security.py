@@ -74,7 +74,19 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/api/assistant/tts"): "tts",
     ("GET", "/ai/v1/capabilities/manifest"): "ai_manifest",
     ("POST", "/ai/v1/chat/stream"): "chat",
+    ("POST", "/ai/v1/digest"): "chat",
+    ("POST", "/ai/v1/transcribe"): "tts",
     ("POST", "/analytics/v1/ingest"): "analytics",
+    ("POST", "/ei/v2/signals/batch"): "ei_signals",
+    ("GET", "/ei/v2/understanding/profile"): "ei_understanding",
+    ("POST", "/ei/v2/understanding/refresh"): "ei_understanding",
+    ("POST", "/ei/v2/media/analyze"): "ei_media",
+    ("GET", "/ei/v2/media/profile/{media_key}"): "ei_media",
+    ("POST", "/ei/v2/recommendations"): "ei_recommendations",
+    ("POST", "/ei/v2/assistant/context"): "ei_assistant",
+    ("POST", "/ei/v2/sync/push"): "ei_sync",
+    ("GET", "/ei/v2/sync/pull"): "ei_sync",
+    ("DELETE", "/ei/v2/account/data"): "ei_sync",
 }
 
 # (max_requests_per_uid, max_requests_per_ip, window_seconds)
@@ -88,6 +100,12 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "chat": (20, 40, 60.0),
     "ai_manifest": (30, 60, 60.0),
     "analytics": (15, 30, 60.0),
+    "ei_signals": (40, 80, 60.0),
+    "ei_understanding": (20, 40, 60.0),
+    "ei_media": (40, 80, 60.0),
+    "ei_recommendations": (30, 60, 60.0),
+    "ei_assistant": (30, 60, 60.0),
+    "ei_sync": (30, 60, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20
 _GUEST_FAILURE_WINDOW_SECONDS = 300.0
@@ -506,7 +524,43 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
         _guest_rate_buckets[ip_key] = ip_entries
 
 
-def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
+_INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{6,128}$")
+_EI_SCOPE_SAFE_RE = re.compile(r"^[A-Za-z0-9._:-]{3,160}$")
+
+
+class EiCallerIdentity:
+    """Verified per-user or per-install identity scope for Experience Intelligence 2.0."""
+
+    def __init__(
+        self,
+        *,
+        scope_key: str,
+        auth_kind: str,
+        uid: Optional[str] = None,
+        install_id: Optional[str] = None,
+        email: Optional[str] = None,
+        sign_in_provider: Optional[str] = None,
+        is_account: bool = False,
+        is_anonymous: bool = True,
+    ) -> None:
+        self.scope_key = scope_key
+        self.auth_kind = auth_kind
+        self.uid = uid
+        self.install_id = install_id
+        self.email = email
+        self.sign_in_provider = sign_in_provider
+        self.is_account = is_account
+        self.is_anonymous = is_anonymous
+
+
+def _parse_install_id_header(request: Request) -> Optional[str]:
+    raw = (request.headers.get("x-laterbox-install-id") or "").strip()
+    if raw and _INSTALL_ID_RE.match(raw):
+        return raw
+    return None
+
+
+def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[bool]) -> Dict[str, Any]:
     from config import auth as config_auth
 
     if config_auth.firebase_admin is None or config_auth.fb_auth is None:
@@ -514,7 +568,7 @@ def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
             status_code=503,
             detail={
                 "code": "auth_service_unavailable",
-                "message": "Guest authentication verifier is temporarily unavailable.",
+                "message": "Authentication verifier is temporarily unavailable.",
             },
         )
     try:
@@ -526,52 +580,57 @@ def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
                 status_code=503,
                 detail={
                     "code": "auth_service_unavailable",
-                    "message": "Guest authentication service is temporarily unavailable.",
+                    "message": "Authentication service is temporarily unavailable.",
                 },
             ) from exc
         raise
     except Exception as exc:
         fb_auth = config_auth.fb_auth
         if hasattr(fb_auth, "ExpiredIdTokenError") and isinstance(exc, fb_auth.ExpiredIdTokenError):
+            code = "guest_token_expired" if require_anonymous is True else "user_token_expired"
             raise HTTPException(
                 status_code=401,
-                detail={"code": "guest_token_expired", "message": "Guest authentication token expired."},
+                detail={"code": code, "message": "Authentication token expired."},
             ) from exc
         if (
             (hasattr(fb_auth, "RevokedIdTokenError") and isinstance(exc, fb_auth.RevokedIdTokenError))
             or (hasattr(fb_auth, "UserDisabledError") and isinstance(exc, fb_auth.UserDisabledError))
         ):
+            code = "guest_session_revoked" if require_anonymous is True else "user_session_revoked"
             raise HTTPException(
                 status_code=401,
-                detail={"code": "guest_session_revoked", "message": "Guest session has been revoked or disabled."},
+                detail={"code": code, "message": "Session has been revoked or disabled."},
             ) from exc
         if hasattr(fb_auth, "CertificateFetchError") and isinstance(exc, fb_auth.CertificateFetchError):
             raise HTTPException(
                 status_code=503,
                 detail={
                     "code": "auth_service_unavailable",
-                    "message": "Guest authentication certificates temporarily unavailable.",
+                    "message": "Authentication certificates temporarily unavailable.",
                 },
             ) from exc
+        code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
         raise HTTPException(
             status_code=401,
-            detail={"code": "guest_token_invalid", "message": "Invalid guest authentication token."},
+            detail={"code": code, "message": "Invalid authentication token."},
         ) from exc
 
     if not isinstance(claims, dict):
+        code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
         raise HTTPException(
             status_code=401,
-            detail={"code": "guest_token_invalid", "message": "Malformed guest authentication token claims."},
+            detail={"code": code, "message": "Malformed authentication token claims."},
         )
     uid = str(claims.get("uid") or claims.get("sub") or "").strip()
     if not uid:
+        code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
         raise HTTPException(
             status_code=401,
-            detail={"code": "guest_token_invalid", "message": "Guest authentication token missing subject."},
+            detail={"code": code, "message": "Authentication token missing subject."},
         )
     fb_meta = claims.get("firebase")
     sign_in_provider = str(fb_meta.get("sign_in_provider") or "").strip().lower() if isinstance(fb_meta, dict) else ""
-    if sign_in_provider != "anonymous":
+    if require_anonymous is True and sign_in_provider != "anonymous":
         raise HTTPException(
             status_code=401,
             detail={
@@ -579,7 +638,19 @@ def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
                 "message": "Alternative authentication requires an anonymous session.",
             },
         )
+    if require_anonymous is False and (not sign_in_provider or sign_in_provider == "anonymous"):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "user_account_required",
+                "message": "Signed-in Laterbox account token is required.",
+            },
+        )
     return claims
+
+
+def _verify_firebase_guest_id_token_with_admin(token: str) -> Dict[str, Any]:
+    return _verify_firebase_id_token_common(token, require_anonymous=True)
 
 
 def verify_firebase_guest_id_token(token: str) -> Dict[str, Any]:
@@ -592,11 +663,89 @@ def verify_firebase_guest_id_token(token: str) -> Dict[str, Any]:
     return _verify_firebase_guest_id_token_with_admin(clean)
 
 
+def verify_firebase_user_id_token(token: str) -> Dict[str, Any]:
+    clean = (token or "").strip()
+    if not clean:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "user_token_invalid", "message": "Missing user authentication token."},
+        )
+    return _verify_firebase_id_token_common(clean, require_anonymous=False)
+
+
+def _attach_verified_user_claims(request: Request, response: Response, claims: Dict[str, Any]) -> str:
+    uid = str(claims.get("uid") or claims.get("sub") or "").strip()
+    fb_meta = claims.get("firebase")
+    sign_in_provider = str(fb_meta.get("sign_in_provider") or "").strip().lower() if isinstance(fb_meta, dict) else "account"
+    request.state.account_uid = uid
+    request.state.auth_uid = uid
+    request.state.is_anonymous = False
+    request.state.sign_in_provider = sign_in_provider
+    request.state.auth_email = str(claims.get("email") or "").strip()
+    response.headers["X-Laterbox-User-Kind"] = "account"
+    return uid
+
+
+def resolve_ei_identity(request: Request, *, require_account: bool = False) -> EiCallerIdentity:
+    account_uid = getattr(request.state, "account_uid", None)
+    if isinstance(account_uid, str) and account_uid.strip():
+        clean_uid = account_uid.strip()
+        return EiCallerIdentity(
+            scope_key=f"account:{clean_uid}",
+            auth_kind="account",
+            uid=clean_uid,
+            install_id=_parse_install_id_header(request),
+            email=getattr(request.state, "auth_email", None) or None,
+            sign_in_provider=getattr(request.state, "sign_in_provider", None) or None,
+            is_account=True,
+            is_anonymous=False,
+        )
+
+    if require_account:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "user_account_required",
+                "message": "Sign in to a Laterbox account to perform this action.",
+            },
+        )
+
+    guest_uid = getattr(request.state, "guest_uid", None)
+    install_id = _parse_install_id_header(request)
+    if isinstance(guest_uid, str) and guest_uid.strip():
+        clean_guest = guest_uid.strip()
+        return EiCallerIdentity(
+            scope_key=f"guest:{clean_guest}",
+            auth_kind="guest",
+            uid=clean_guest,
+            install_id=install_id,
+            sign_in_provider="anonymous",
+            is_account=False,
+            is_anonymous=True,
+        )
+
+    if install_id:
+        return EiCallerIdentity(
+            scope_key=f"install:{install_id}",
+            auth_kind=str(getattr(request.state, "auth_method", None) or "install"),
+            install_id=install_id,
+            is_account=False,
+            is_anonymous=True,
+        )
+
+    return EiCallerIdentity(
+        scope_key="dev:local",
+        auth_kind=str(getattr(request.state, "auth_method", None) or "dev"),
+        is_account=False,
+        is_anonymous=True,
+    )
+
+
 def require_api_auth(request: Request, response: Response) -> None:
     """
-    Enforces Firebase App Check (primary verified Android path), alternative Firebase anonymous
-    guest authentication (for restricted emulator/compatibility routes), and optional legacy API key,
-    then checks app version policy (HTTP 426).
+    Enforces Firebase App Check (primary verified Android path), optional signed-in Laterbox
+    Firebase account token (`X-Laterbox-User-Token`), alternative Firebase anonymous guest
+    authentication (`X-Firebase-Auth`), and optional legacy API key, then checks version policy (HTTP 426).
     """
     configured_key = get_api_key()
     project_number = get_firebase_project_number()
@@ -619,6 +768,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         )
 
     app_check_token = request.headers.get("x-firebase-appcheck", "").strip()
+    user_auth_token = request.headers.get("x-laterbox-user-token", "").strip()
     guest_auth_token = request.headers.get("x-firebase-auth", "").strip()
     legacy_token = _extract_presented_token(request)
 
@@ -629,6 +779,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         and not configured_key
         and not project_number
         and not app_check_token
+        and not user_auth_token
         and not guest_auth_token
     ):
         enforce_minimum_app_version(request)
@@ -649,13 +800,51 @@ def require_api_auth(request: Request, response: Response) -> None:
             )
         except Exception as exc:
             raise HTTPException(status_code=401, detail=f"Unauthorized: {exc}") from exc
+
+        if user_auth_token:
+            claims = verify_firebase_user_id_token(user_auth_token)
+            _attach_verified_user_claims(request, response, claims)
+        elif guest_auth_token:
+            gclaims = verify_firebase_guest_id_token(guest_auth_token)
+            guid = str(gclaims.get("uid") or gclaims.get("sub") or "").strip()
+            request.state.guest_uid = guid
+            request.state.auth_uid = guid
+            request.state.is_anonymous = True
+            request.state.sign_in_provider = "anonymous"
+            response.headers["X-Laterbox-User-Kind"] = "guest"
+
         request.state.auth_method = "appcheck"
         request.state.legacy_auth_deprecated = False
         response.headers["X-Laterbox-Auth-Path"] = "appcheck"
         enforce_minimum_app_version(request)
         return
 
-    # 2. Alternative Firebase Anonymous Guest Auth path (explicit endpoint allowlist + quotas)
+    # 2. Signed-in Laterbox User Account path (non-anonymous Firebase ID token)
+    if user_auth_token:
+        if not allow_guest and require_appcheck:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "appcheck_required", "message": "App verification is required."},
+            )
+        client_ip = _guest_client_ip(request)
+        _check_auth_failure_rate_limit(client_ip)
+        try:
+            claims = verify_firebase_user_id_token(user_auth_token)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(client_ip)
+            raise
+        uid = _attach_verified_user_claims(request, response, claims)
+        route_path = _resolve_request_route_template(request)
+        category = GUEST_ALLOWED_ROUTES.get((request.method.upper(), route_path), "account")
+        _check_guest_rate_limits(uid, client_ip, category)
+        request.state.auth_method = "firebase_account"
+        request.state.legacy_auth_deprecated = False
+        response.headers["X-Laterbox-Auth-Path"] = "firebase_account"
+        enforce_minimum_app_version(request)
+        return
+
+    # 3. Alternative Firebase Anonymous Guest Auth path (explicit endpoint allowlist + quotas)
     if guest_auth_token:
         if not allow_guest:
             raise HTTPException(
@@ -687,12 +876,16 @@ def require_api_auth(request: Request, response: Response) -> None:
         _check_guest_rate_limits(uid, client_ip, category)
         request.state.auth_method = "firebase_guest"
         request.state.guest_uid = uid
+        request.state.auth_uid = uid
+        request.state.is_anonymous = True
+        request.state.sign_in_provider = "anonymous"
         request.state.legacy_auth_deprecated = False
         response.headers["X-Laterbox-Auth-Path"] = "firebase_guest"
+        response.headers["X-Laterbox-User-Kind"] = "guest"
         enforce_minimum_app_version(request)
         return
 
-    # 3. Legacy static API key fallback (only when permitted)
+    # 4. Legacy static API key fallback (only when permitted)
     can_accept_legacy = (
         allow_legacy
         and not require_appcheck
