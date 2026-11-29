@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
 from config.auth import get_firebase_app
 from ei.models import (
@@ -53,6 +53,7 @@ class EiRepositoryProtocol(Protocol):
     def ingest_signals(self, scope_key: str, events: List[EiSignalEvent]) -> Tuple[int, int, List[EiSignalEvent]]: ...
     def list_recent_signals(self, scope_key: str, limit: int = 120) -> List[EiSignalEvent]: ...
     def get_media_profile(self, media_key: str) -> Optional[MediaContentProfileV2]: ...
+    def get_media_profiles_batch(self, media_keys: Sequence[str]) -> Dict[str, MediaContentProfileV2]: ...
     def save_media_profile(self, profile: MediaContentProfileV2) -> MediaContentProfileV2: ...
     def upsert_sync_items(self, scope_key: str, items: List[SyncEntityEnvelope]) -> Tuple[int, int]: ...
     def pull_sync_items(self, scope_key: str, since_ms: int = 0, limit: int = 400) -> Tuple[List[SyncEntityEnvelope], int, bool]: ...
@@ -114,6 +115,18 @@ class InMemoryEiRepository:
         with self._lock:
             prof = self._media_profiles.get(media_key)
             return prof.model_copy(deep=True) if prof else None
+
+    def get_media_profiles_batch(self, media_keys: Sequence[str]) -> Dict[str, MediaContentProfileV2]:
+        out: Dict[str, MediaContentProfileV2] = {}
+        with self._lock:
+            for mk in media_keys:
+                clean = (mk or "").strip()
+                if not clean or clean in out:
+                    continue
+                prof = self._media_profiles.get(clean)
+                if prof is not None:
+                    out[clean] = prof.model_copy(deep=True)
+        return out
 
     def save_media_profile(self, profile: MediaContentProfileV2) -> MediaContentProfileV2:
         with self._lock:
@@ -377,6 +390,50 @@ class FirestoreEiRepository:
         except Exception as exc:
             logger.warning("Firestore get_media_profile error: %s", type(exc).__name__)
         return None
+
+    def get_media_profiles_batch(self, media_keys: Sequence[str]) -> Dict[str, MediaContentProfileV2]:
+        out: Dict[str, MediaContentProfileV2] = {}
+        missing_keys: List[str] = []
+        seen: Set[str] = set()
+        for mk in media_keys:
+            clean = (mk or "").strip()
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            cached = self._fallback.get_media_profile(clean)
+            if cached is not None:
+                out[clean] = cached
+            else:
+                missing_keys.append(clean)
+
+        if not missing_keys:
+            return out
+
+        db = self._get_client()
+        if db is None:
+            return out
+
+        media_col = self._media_col(db)
+        try:
+            for idx in range(0, len(missing_keys), 200):
+                chunk = missing_keys[idx : idx + 200]
+                refs = [media_col.document(_safe_doc_id(k)) for k in chunk]
+                snaps = db.get_all(refs) if hasattr(db, "get_all") else [r.get() for r in refs]
+                id_to_key = {_safe_doc_id(k): k for k in chunk}
+                for snap in snaps:
+                    if not getattr(snap, "exists", False):
+                        continue
+                    data = snap.to_dict()
+                    if not isinstance(data, dict):
+                        continue
+                    prof = MediaContentProfileV2.model_validate(data)
+                    key = prof.mediaKey or id_to_key.get(getattr(snap, "id", ""), "")
+                    if key:
+                        out[key] = prof
+                    self._fallback.save_media_profile(prof)
+        except Exception as exc:
+            logger.warning("Firestore get_media_profiles_batch error: %s", type(exc).__name__)
+        return out
 
     def save_media_profile(self, profile: MediaContentProfileV2) -> MediaContentProfileV2:
         saved = self._fallback.save_media_profile(profile)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -19,6 +21,7 @@ from ei.models import (
     RecommendationRequestV2,
     RecommendationResponseV2,
     SurfaceScope,
+    compute_metadata_version,
 )
 from ei.repository import get_ei_repository
 from gateway import (
@@ -277,7 +280,8 @@ async def compute_recommendations_v2(
 ) -> RecommendationResponseV2:
     """Orchestrates EI 2.0 cloud recommendations with Decision 1 scoring, MMR, and deterministic fallback."""
     repo = get_ei_repository()
-    user_profile = repo.get_profile(scope_key) or req.seedProfile
+    stored_user_profile = await asyncio.to_thread(repo.get_profile, scope_key)
+    user_profile = stored_user_profile or req.seedProfile
     if user_profile is not None and not user_profile.scopeKey:
         user_profile.scopeKey = scope_key
 
@@ -295,25 +299,65 @@ async def compute_recommendations_v2(
     watch_history_set = set(req.watchHistoryKeys)
     surface_scope: SurfaceScope = "LIBRARY" if (req.surfaceKey or "").strip().lower().startswith("library") else "MOVIES"
 
-    # Filter hard exclusions (disliked or hidden)
-    eligible_candidates: List[MediaCatalogueItemInput] = [
-        c for c in req.candidates
-        if c.mediaKey not in disliked_keys and c.mediaKey not in hidden_keys
-    ]
+    # Filter hard exclusions and deduplicate candidate mediaKeys (first occurrence wins)
+    eligible_candidates: List[MediaCatalogueItemInput] = []
+    seen_candidate_keys: Set[str] = set()
+    for cand in req.candidates:
+        if cand.mediaKey in disliked_keys or cand.mediaKey in hidden_keys:
+            continue
+        if cand.mediaKey in seen_candidate_keys:
+            continue
+        seen_candidate_keys.add(cand.mediaKey)
+        eligible_candidates.append(cand)
 
-    # Resolve stored enriched media profiles (enriching only missing cache entries lazily without exceeding timeout)
+    # Batch-resolve all candidate and BYW anchor media profiles in a single repository batch call
+    liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]]
+    history_anchor_keys = [
+        wk for wk in req.watchHistoryKeys[:4]
+        if wk not in disliked_keys and wk not in hidden_keys
+    ]
+    lookup_keys = list(
+        dict.fromkeys([c.mediaKey for c in eligible_candidates] + liked_anchor_keys + history_anchor_keys)
+    )
+    stored_profiles_map: Dict[str, MediaContentProfileV2] = (
+        await asyncio.to_thread(repo.get_media_profiles_batch, lookup_keys)
+        if lookup_keys
+        else {}
+    )
+
+    degraded = False
     profiles_by_key: Dict[str, MediaContentProfileV2] = {}
+    items_to_enrich: List[MediaCatalogueItemInput] = []
     cloud_enrichment_budget = 4 if req.useCloudModels else 0
+
     for item in eligible_candidates:
-        stored = repo.get_media_profile(item.mediaKey)
+        stored = stored_profiles_map.get(item.mediaKey)
         if stored is not None:
             profiles_by_key[item.mediaKey] = stored
-        elif cloud_enrichment_budget > 0 and len(item.synopsis.strip()) >= 40:
-            prof, _, _ = await enrich_media_item(item, use_cloud_enrichment=True)
-            profiles_by_key[item.mediaKey] = prof
-            cloud_enrichment_budget -= 1
+        elif len(items_to_enrich) < cloud_enrichment_budget and len(item.synopsis.strip()) >= 40:
+            items_to_enrich.append(item)
         else:
             profiles_by_key[item.mediaKey] = analyze_media_deterministic(item)
+
+    if items_to_enrich:
+        enrich_sem = asyncio.Semaphore(4)
+
+        async def _enrich_bounded(target: MediaCatalogueItemInput) -> MediaContentProfileV2:
+            async with enrich_sem:
+                prof, _, _ = await enrich_media_item(target, use_cloud_enrichment=True)
+                return prof
+
+        enrich_results = await asyncio.gather(
+            *(_enrich_bounded(item) for item in items_to_enrich),
+            return_exceptions=True,
+        )
+        for item, res in zip(items_to_enrich, enrich_results):
+            if isinstance(res, Exception):
+                logger.debug("Bounded enrichment fallback (%s): %s", item.mediaKey, type(res).__name__)
+                degraded = True
+                profiles_by_key[item.mediaKey] = analyze_media_deterministic(item)
+            else:
+                profiles_by_key[item.mediaKey] = res
 
     # Stage B: Deterministic + semantic match scoring
     det_scored: List[Tuple[MediaCatalogueItemInput, MediaContentProfileV2, float, List[str], List[str]]] = []
@@ -336,7 +380,6 @@ async def compute_recommendations_v2(
 
     used_d1 = False
     used_cloud = False
-    degraded = False
     d1_fit_by_key: Dict[str, Tuple[float, float, float]] = {}  # (fit_norm, mismatch_prob, conf)
     gen_bonus_by_key: Dict[str, Tuple[float, str]] = {}
 
@@ -350,7 +393,7 @@ async def compute_recommendations_v2(
     )
 
     if should_call_models and user_profile is not None:
-        # Build compact shared context for single-pass Decision 1 scoring
+        # Build compact shared context for parallel Decision 1 & generative rerank scoring
         user_summary = {
             "surfaceScope": surface_scope,
             "summary": user_profile.summaryNarrative[:300],
@@ -394,81 +437,99 @@ async def compute_recommendations_v2(
             {"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries},
             ensure_ascii=False,
         )
-        try:
-            d1_cache = gw.make_cache_key(
-                "d1_rec",
-                {
-                    "scope": scope_key,
-                    "surface": req.surfaceKey,
-                    "pver": user_profile.profileVersion,
-                    "keys": [c[0].mediaKey for c in shortlist],
-                },
-            )
-            d1_resp = await gw.decide(
-                options=GatewayRequestOptions(
-                    task="decision_validation",
-                    priority=TaskPriority.USER_FACING,
-                    cacheKey=d1_cache,
-                    cacheTtlSec=180.0,
-                ),
-                shared_input=shared_input,
-                questions=questions,
-            )
-            policy = gw.get_policy()
-            for idx, (item, _, _, _, _) in enumerate(shortlist):
-                a_fit = d1_resp.answers.get(f"fit_{idx}")
-                a_mis = d1_resp.answers.get(f"mismatch_{idx}")
-                fit_score = (float(a_fit.score or 0.0) / 4.0) if a_fit else 0.5
-                fit_conf = float(a_fit.confidence) if a_fit else 0.0
-                mis_prob = float(a_mis.noul or 0.1) if a_mis else 0.1
-                if fit_conf >= policy.decision1FitConfidenceMin or mis_prob >= 0.65:
-                    d1_fit_by_key[item.mediaKey] = (round(fit_score, 3), round(mis_prob, 3), round(fit_conf, 3))
-            used_d1 = True
-        except GatewayError as exc:
-            logger.debug("Decision 1 candidate scoring fallback (%s): %s", scope_key, exc.kind.value)
-            degraded = True
-        except Exception as exc:
-            logger.debug("Decision 1 candidate scoring error: %s", type(exc).__name__)
-            degraded = True
+        seed_sig = (
+            hashlib.sha256(
+                json.dumps(user_profile.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:12]
+        )
 
-        # Optional bounded semantic rerank via generative model for nuance
-        try:
-            rec_cache = gw.make_cache_key(
-                "gen_rec",
-                {
-                    "scope": scope_key,
-                    "surface": req.surfaceKey,
-                    "pver": user_profile.profileVersion,
-                    "keys": [c[0].mediaKey for c in shortlist[:10]],
-                },
-            )
-            gen_prompt = json.dumps({"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries[:10]}, ensure_ascii=False)
-            gen_res = await gw.generate_structured(
-                options=GatewayRequestOptions(
-                    task="recommendation_reasoning",
-                    priority=TaskPriority.USER_FACING,
-                    cacheKey=rec_cache,
-                    cacheTtlSec=180.0,
-                ),
-                system_instruction=(
-                    "You are Laterbox's Recommendation Orchestrator. Score deeper narrative, tonal, and character fit "
-                    "beyond genre labels for the listed candidates (-1.5 to +2.5 bonus) with a short internal technical reason. "
-                    "Never boost disliked titles or fabricate metadata. Return JSON {adjustments: [{mediaKey, bonus, reason}]}."
-                ),
-                contents=[{"role": "user", "parts": [{"text": gen_prompt}]}],
-                response_schema_model=_GenerativeRerankResponse,
-                temperature=0.15,
-                max_output_tokens=650,
-            )
-            if isinstance(gen_res.parsedJson, dict):
-                parsed = _GenerativeRerankResponse.model_validate(gen_res.parsedJson)
-                for adj in parsed.adjustments:
-                    gen_bonus_by_key[adj.mediaKey] = (float(adj.bonus), adj.reason)
-                used_cloud = True
-        except GatewayError:
-            degraded = True
-        except Exception:
-            degraded = True
+        async def _run_d1() -> Tuple[Dict[str, Tuple[float, float, float]], bool, bool]:
+            local_fits: Dict[str, Tuple[float, float, float]] = {}
+            try:
+                d1_cache = gw.make_cache_key(
+                    "d1_rec",
+                    {
+                        "scope": scope_key,
+                        "surface": req.surfaceKey,
+                        "pver": user_profile.profileVersion,
+                        "seedSig": seed_sig,
+                        "cands": [[c[0].mediaKey, compute_metadata_version(c[0])] for c in shortlist],
+                    },
+                )
+                d1_resp = await gw.decide(
+                    options=GatewayRequestOptions(
+                        task="decision_validation",
+                        priority=TaskPriority.USER_FACING,
+                        cacheKey=d1_cache,
+                        cacheTtlSec=180.0,
+                    ),
+                    shared_input=shared_input,
+                    questions=questions,
+                )
+                policy = gw.get_policy()
+                for idx, (item, _, _, _, _) in enumerate(shortlist):
+                    a_fit = d1_resp.answers.get(f"fit_{idx}")
+                    a_mis = d1_resp.answers.get(f"mismatch_{idx}")
+                    fit_score = (float(a_fit.score or 0.0) / 4.0) if a_fit else 0.5
+                    fit_conf = float(a_fit.confidence) if a_fit else 0.0
+                    mis_prob = float(a_mis.noul or 0.1) if a_mis else 0.1
+                    if fit_conf >= policy.decision1FitConfidenceMin or mis_prob >= 0.65:
+                        local_fits[item.mediaKey] = (round(fit_score, 3), round(mis_prob, 3), round(fit_conf, 3))
+                return local_fits, True, False
+            except GatewayError as exc:
+                logger.debug("Decision 1 candidate scoring fallback (%s): %s", scope_key, exc.kind.value)
+                return {}, False, True
+            except Exception as exc:
+                logger.debug("Decision 1 candidate scoring error: %s", type(exc).__name__)
+                return {}, False, True
+
+        async def _run_rerank() -> Tuple[Dict[str, Tuple[float, str]], bool, bool]:
+            local_bonuses: Dict[str, Tuple[float, str]] = {}
+            try:
+                rec_cache = gw.make_cache_key(
+                    "gen_rec",
+                    {
+                        "scope": scope_key,
+                        "surface": req.surfaceKey,
+                        "pver": user_profile.profileVersion,
+                        "seedSig": seed_sig,
+                        "cands": [[c[0].mediaKey, compute_metadata_version(c[0])] for c in shortlist[:10]],
+                    },
+                )
+                gen_prompt = json.dumps({"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries[:10]}, ensure_ascii=False)
+                gen_res = await gw.generate_structured(
+                    options=GatewayRequestOptions(
+                        task="recommendation_reasoning",
+                        priority=TaskPriority.USER_FACING,
+                        cacheKey=rec_cache,
+                        cacheTtlSec=180.0,
+                    ),
+                    system_instruction=(
+                        "You are Laterbox's Recommendation Orchestrator. Score deeper narrative, tonal, and character fit "
+                        "beyond genre labels for the listed candidates (-1.5 to +2.5 bonus) with a short internal technical reason. "
+                        "Never boost disliked titles or fabricate metadata. Return JSON {adjustments: [{mediaKey, bonus, reason}]}."
+                    ),
+                    contents=[{"role": "user", "parts": [{"text": gen_prompt}]}],
+                    response_schema_model=_GenerativeRerankResponse,
+                    temperature=0.15,
+                    max_output_tokens=650,
+                )
+                if isinstance(gen_res.parsedJson, dict):
+                    parsed = _GenerativeRerankResponse.model_validate(gen_res.parsedJson)
+                    for adj in parsed.adjustments:
+                        local_bonuses[adj.mediaKey] = (float(adj.bonus), adj.reason)
+                    return local_bonuses, True, False
+                return local_bonuses, False, False
+            except GatewayError:
+                return {}, False, True
+            except Exception:
+                return {}, False, True
+
+        (d1_fit_by_key, used_d1, deg_d1), (gen_bonus_by_key, used_cloud, deg_gen) = await asyncio.gather(
+            _run_d1(),
+            _run_rerank(),
+        )
+        degraded = degraded or deg_d1 or deg_gen
 
     # Stage D: Orchestrate final scores reproducibly
     ranked_pairs: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]] = []
@@ -506,9 +567,9 @@ async def compute_recommendations_v2(
     anchor_pool: List[Tuple[str, str, MediaContentProfileV2]] = []
     candidates_by_key = {c.mediaKey: c for c in req.candidates}
     for fb in liked_feedback[:4]:
-        ap = repo.get_media_profile(fb.mediaKey)
+        ap = stored_profiles_map.get(fb.mediaKey) or profiles_by_key.get(fb.mediaKey)
         if ap is None and fb.mediaKey in candidates_by_key:
-            ap = profiles_by_key.get(fb.mediaKey) or analyze_media_deterministic(candidates_by_key[fb.mediaKey])
+            ap = analyze_media_deterministic(candidates_by_key[fb.mediaKey])
         elif ap is None:
             ap = analyze_media_deterministic(
                 MediaCatalogueItemInput(mediaKey=fb.mediaKey, title=fb.title or fb.mediaKey, genres=fb.genres)
@@ -520,7 +581,7 @@ async def compute_recommendations_v2(
             if wkey in disliked_keys or wkey in hidden_keys:
                 continue
             cand = candidates_by_key.get(wkey)
-            ap = repo.get_media_profile(wkey) or (analyze_media_deterministic(cand) if cand else None)
+            ap = stored_profiles_map.get(wkey) or profiles_by_key.get(wkey) or (analyze_media_deterministic(cand) if cand else None)
             if ap is not None:
                 anchor_pool.append((wkey, ap.title or wkey, ap))
 
