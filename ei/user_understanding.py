@@ -83,32 +83,46 @@ def _ensure_authoritative_explicit_facets(profile: CloudUserProfile) -> CloudUse
             feedback_by_key[fb.mediaKey] = fb
     profile.explicitTitleFeedback = list(feedback_by_key.values())
 
-    facets_by_key: Dict[str, UserFacetRecord] = {f.facetKey: f for f in profile.facets}
-    # Authoritatively synchronize disliked/liked title genres/keys without allowing model demotion
-    for fb in profile.explicitTitleFeedback:
+    facets_by_key: Dict[str, UserFacetRecord] = {
+        f.facetKey: f
+        for f in profile.facets
+        if not f.facetKey.startswith("explicit:title:")
+    }
+    explicit_facets: List[UserFacetRecord] = []
+    # Authoritatively synchronize disliked/liked title facets without allowing model demotion or >200 facet overflow
+    for fb in sorted(profile.explicitTitleFeedback, key=lambda f: f.updatedAtMs, reverse=True):
         key = f"explicit:title:{fb.mediaKey}"
         ftype: FacetType = "EXPLICIT_LIKE" if fb.reaction == "LIKE" else "EXPLICIT_DISLIKE"
         score = 1.0 if fb.reaction == "LIKE" else -1.0
-        facets_by_key[key] = UserFacetRecord(
-            facetKey=key,
-            facetType=ftype,
-            surfaceScope="MOVIES",
-            displayLabel=(fb.title or fb.mediaKey)[:120],
-            score=score,
-            confidence=1.0,
-            provenance="explicit_user_feedback",
-            evidenceSummary=f"Explicitly {'liked' if fb.reaction == 'LIKE' else 'disliked'} by user.",
-            evidenceCount=1,
-            evidenceTypes=[f"TITLE_{fb.reaction}"],
-            sourceEventIds=[],
-            firstObservedAtMs=fb.updatedAtMs,
-            lastObservedAtMs=fb.updatedAtMs,
-            hasBehavioralEvidence=True,
-            decayHalfLifeDays=365.0,
-            includeInAssistantContext=True,
-            isSuppressedByUser=False,
+        explicit_facets.append(
+            UserFacetRecord(
+                facetKey=key,
+                facetType=ftype,
+                surfaceScope="MOVIES",
+                displayLabel=(fb.title or fb.mediaKey)[:120],
+                score=score,
+                confidence=1.0,
+                provenance="explicit_user_feedback",
+                evidenceSummary=f"Explicitly {'liked' if fb.reaction == 'LIKE' else 'disliked'} by user.",
+                evidenceCount=1,
+                evidenceTypes=[f"TITLE_{fb.reaction}"],
+                sourceEventIds=[],
+                firstObservedAtMs=fb.updatedAtMs,
+                lastObservedAtMs=fb.updatedAtMs,
+                hasBehavioralEvidence=True,
+                decayHalfLifeDays=365.0,
+                includeInAssistantContext=True,
+                isSuppressedByUser=False,
+            )
         )
-    profile.facets = list(facets_by_key.values())
+    explicit_budget = min(len(explicit_facets), 180)
+    remaining_budget = max(0, 180 - explicit_budget)
+    inferred_sorted = sorted(
+        facets_by_key.values(),
+        key=lambda f: abs(f.score) * f.confidence,
+        reverse=True,
+    )[:remaining_budget]
+    profile.facets = (explicit_facets[:explicit_budget] + inferred_sorted)[:200]
     return profile
 
 
@@ -350,6 +364,24 @@ async def synthesize_user_understanding(
         saved = repo.save_profile(scope_key, updated)
         return saved, False
 
+    movies_signals = [
+        s for s in recent_signals
+        if s.surfaceScope in ("MOVIES", "ALL") or s.isMediaCue
+    ]
+    library_signals = [
+        s for s in recent_signals
+        if s.surfaceScope == "LIBRARY" and not s.isMediaCue
+    ]
+    signal_scope_by_id: Dict[str, str] = {
+        s.eventId: ("MOVIES" if s.isMediaCue and s.surfaceScope == "LIBRARY" else s.surfaceScope)
+        for s in recent_signals
+    }
+    has_movies_evidence = bool(
+        movies_signals
+        or updated.explicitTitleFeedback
+        or any(f.surfaceScope in ("MOVIES", "ALL") for f in updated.facets)
+    )
+
     digest_payload = {
         "explicitLikes": [
             {"title": fb.title, "genres": fb.genres[:6]}
@@ -359,8 +391,18 @@ async def synthesize_user_understanding(
             {"title": fb.title, "genres": fb.genres[:6]}
             for fb in updated.explicitTitleFeedback if fb.reaction == "DISLIKE"
         ][:15],
-        "genrePreferences": dict(list(updated.genrePreferences.items())[:15]),
-        "recentSignals": [
+        "moviesGenrePreferences": dict(list(updated.genrePreferences.items())[:15]),
+        "moviesSignals": [
+            {
+                "eventId": s.eventId,
+                "type": s.signalType,
+                "scope": "MOVIES" if s.isMediaCue else s.surfaceScope,
+                "topics": s.topics[:6],
+                "strength": s.strength,
+            }
+            for s in movies_signals[:30]
+        ],
+        "librarySignals": [
             {
                 "eventId": s.eventId,
                 "type": s.signalType,
@@ -368,14 +410,16 @@ async def synthesize_user_understanding(
                 "topics": s.topics[:6],
                 "strength": s.strength,
             }
-            for s in recent_signals[:40]
+            for s in library_signals[:20]
         ],
     }
     system_inst = (
         "You are Laterbox's User Understanding synthesis engine. Infer structured, evidence-grounded user taste dimensions "
-        "from the provided behavioral digest. Identify higher-level narrativePreferences (e.g. unreliable_narrator, moral_ambiguity, puzzle_box), "
-        "tonalPreferences (e.g. cerebral, tense_suspense, heartwarming), characterDynamics, pacingPreferences, settingPreferences, "
-        "regionalPreferences, avoidancePreferences, plus up to 10 inferredFacets ({facetKey, facetType, displayLabel, score, confidence, evidenceSummary, sourceEventIds}). "
+        "from the provided behavioral digest. Keep Movies/TV discovery signals strictly separated from Inbox/Library reading signals: "
+        "derive narrativePreferences, tonalPreferences, characterDynamics, pacingPreferences, settingPreferences, regionalPreferences, "
+        "and avoidancePreferences ONLY from moviesSignals and explicitLikes/explicitDislikes. For each inferredFacets item "
+        "({facetKey, facetType, surfaceScope, displayLabel, score, confidence, evidenceSummary, sourceEventIds}), set surfaceScope "
+        "to 'MOVIES' if supported by moviesSignals, 'LIBRARY' if supported solely by librarySignals, or 'ALL' only when both surfaces contribute. "
         "Rules: 1) Do NOT invent preferences unsupported by signals. 2) NEVER contradict or overturn explicitLikes/explicitDislikes. "
         "3) Distinguish enduring interests from short-term search intent; treat single searches or early exits cautiously. "
         "4) Write summaryNarrative as a concise 1-2 sentence plain-language taste summary with zero technical jargon. Output JSON only."
@@ -398,13 +442,14 @@ async def synthesize_user_understanding(
         )
         if isinstance(res.parsedJson, dict):
             parsed = _CloudProfileSynthesisOutput.model_validate(res.parsedJson)
-            updated.narrativePreferences = _sanitize_weight_map(parsed.narrativePreferences)
-            updated.tonalPreferences = _sanitize_weight_map(parsed.tonalPreferences)
-            updated.characterDynamics = _sanitize_weight_map(parsed.characterDynamics)
-            updated.pacingPreferences = _sanitize_weight_map(parsed.pacingPreferences)
-            updated.settingPreferences = _sanitize_weight_map(parsed.settingPreferences)
-            updated.regionalPreferences = _sanitize_weight_map(parsed.regionalPreferences)
-            updated.avoidancePreferences = _sanitize_weight_map(parsed.avoidancePreferences)
+            if has_movies_evidence:
+                updated.narrativePreferences = _sanitize_weight_map(parsed.narrativePreferences)
+                updated.tonalPreferences = _sanitize_weight_map(parsed.tonalPreferences)
+                updated.characterDynamics = _sanitize_weight_map(parsed.characterDynamics)
+                updated.pacingPreferences = _sanitize_weight_map(parsed.pacingPreferences)
+                updated.settingPreferences = _sanitize_weight_map(parsed.settingPreferences)
+                updated.regionalPreferences = _sanitize_weight_map(parsed.regionalPreferences)
+                updated.avoidancePreferences = _sanitize_weight_map(parsed.avoidancePreferences)
             if parsed.summaryNarrative.strip():
                 updated.summaryNarrative = parsed.summaryNarrative.strip()[:700]
 
@@ -430,10 +475,33 @@ async def synthesize_user_understanding(
                 fscore = _clamp(float(raw_f.get("score") or 0.5), -3.0, 4.0)
                 fconf = _clamp(float(raw_f.get("confidence") or 0.55), 0.1, 0.92)
                 src_ids = [str(x)[:120] for x in (raw_f.get("sourceEventIds") or []) if str(x).strip()][:12]
-                facets_map[f"cloud:{fkey}"] = UserFacetRecord(
-                    facetKey=f"cloud:{fkey}",
+                src_scopes = {signal_scope_by_id[eid] for eid in src_ids if eid in signal_scope_by_id}
+                declared_scope = str(raw_f.get("surfaceScope") or "").strip().upper()
+                if src_scopes == {"LIBRARY"}:
+                    inferred_scope = "LIBRARY"
+                elif src_scopes == {"MOVIES"}:
+                    inferred_scope = "MOVIES"
+                elif "MOVIES" in src_scopes and "LIBRARY" in src_scopes:
+                    inferred_scope = "ALL"
+                elif src_scopes == {"ALL"}:
+                    inferred_scope = "ALL"
+                elif declared_scope in ("LIBRARY", "MOVIES", "ALL"):
+                    if declared_scope == "LIBRARY":
+                        inferred_scope = "LIBRARY"
+                    elif not has_movies_evidence and library_signals:
+                        inferred_scope = "LIBRARY"
+                    elif declared_scope == "ALL" and not library_signals:
+                        inferred_scope = "MOVIES"
+                    else:
+                        inferred_scope = declared_scope
+                else:
+                    inferred_scope = "MOVIES" if has_movies_evidence else "LIBRARY"
+
+                scoped_key = f"cloud:{inferred_scope.lower()}:{fkey}"
+                facets_map[scoped_key] = UserFacetRecord(
+                    facetKey=scoped_key,
                     facetType=ftype,  # type: ignore[arg-type]
-                    surfaceScope="MOVIES",
+                    surfaceScope=inferred_scope,  # type: ignore[arg-type]
                     displayLabel=label,
                     score=round(fscore, 3),
                     confidence=round(fconf, 3),
@@ -501,26 +569,31 @@ def build_controlled_assistant_context(
             "profileVersion": 0,
         }
 
-    eligible = [
-        f for f in profile.facets
-        if not f.isSuppressedByUser
-        and (
-            f.facetType in ("EXPLICIT_LIKE", "EXPLICIT_DISLIKE")
-            or (f.includeInAssistantContext and f.hasBehavioralEvidence and f.confidence >= 0.40 and abs(f.score) >= 0.30)
-        )
-    ][:max_items]
+    interest_facets = sorted(
+        (
+            f for f in profile.facets
+            if not f.isSuppressedByUser
+            and f.facetType in ("ENDURING_INTEREST", "ACTIVE_GOAL", "SETTING_PREFERENCE", "REGIONAL_PREFERENCE")
+            and f.includeInAssistantContext
+            and f.hasBehavioralEvidence
+            and f.confidence >= 0.40
+            and f.score >= 0.30
+        ),
+        key=lambda f: f.score * f.confidence,
+        reverse=True,
+    )[:max_items]
+    interests = [f.displayLabel for f in interest_facets]
 
-    interests = [
-        f.displayLabel for f in eligible
-        if f.facetType in ("ENDURING_INTEREST", "ACTIVE_GOAL", "SETTING_PREFERENCE", "REGIONAL_PREFERENCE") and f.score > 0
+    weighted_cues: Dict[str, float] = {}
+    for pref_map in (profile.narrativePreferences, profile.tonalPreferences, profile.characterDynamics):
+        for k, v in pref_map.items():
+            if v > 0.3:
+                weighted_cues[k] = max(weighted_cues.get(k, 0.0), float(v))
+    cues = [
+        k for k, _ in sorted(weighted_cues.items(), key=lambda kv: (-kv[1], kv[0]))
     ][:max_items]
-    cues = list({
-        *[k for k, v in profile.narrativePreferences.items() if v > 0.3],
-        *[k for k, v in profile.tonalPreferences.items() if v > 0.3],
-        *[k for k, v in profile.characterDynamics.items() if v > 0.3],
-    })[:max_items]
-    likes = [fb.title for fb in profile.explicitTitleFeedback if fb.reaction == "LIKE" and fb.title][:8]
-    dislikes = [fb.title for fb in profile.explicitTitleFeedback if fb.reaction == "DISLIKE" and fb.title][:8]
+    likes = [fb.title for fb in sorted(profile.explicitTitleFeedback, key=lambda x: x.updatedAtMs, reverse=True) if fb.reaction == "LIKE" and fb.title][:8]
+    dislikes = [fb.title for fb in sorted(profile.explicitTitleFeedback, key=lambda x: x.updatedAtMs, reverse=True) if fb.reaction == "DISLIKE" and fb.title][:8]
 
     parts: List[str] = []
     if profile.summaryNarrative:

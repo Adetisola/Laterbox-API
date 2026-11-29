@@ -18,6 +18,7 @@ from ei.models import (
     RankedRecommendationItem,
     RecommendationRequestV2,
     RecommendationResponseV2,
+    SurfaceScope,
 )
 from ei.repository import get_ei_repository
 from gateway import (
@@ -76,6 +77,23 @@ def _compute_profile_similarity(a: MediaContentProfileV2, b: MediaContentProfile
     return min(1.0, score * (0.4 + 0.6 * min(a.metadataQuality, b.metadataQuality)))
 
 
+def _normalize_tag_slug(raw: str) -> str:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return ""
+    out_chars: List[str] = []
+    prev_us = False
+    for ch in cleaned:
+        if ch.isalnum():
+            out_chars.append(ch)
+            prev_us = False
+        else:
+            if not prev_us:
+                out_chars.append("_")
+                prev_us = True
+    return "".join(out_chars).strip("_")
+
+
 def _score_deterministic_candidate(
     candidate: MediaCatalogueItemInput,
     cprof: MediaContentProfileV2,
@@ -85,6 +103,7 @@ def _score_deterministic_candidate(
     hidden_keys: Set[str],
     muted_keys: Set[str],
     session_exposure_counts: Dict[str, int],
+    surface_scope: SurfaceScope = "MOVIES",
 ) -> Tuple[float, List[str], List[str]]:
     if cprof.mediaKey in disliked_keys or cprof.mediaKey in hidden_keys:
         return -50.0, ["excluded_by_explicit_feedback"], []
@@ -95,20 +114,40 @@ def _score_deterministic_candidate(
 
     if user_profile is None:
         base = (0.4 if candidate.isPopular else 0.0) + ((candidate.imdbRating or 6.5) - 6.0) * 0.25
+        if cprof.mediaKey in muted_keys:
+            base -= 1.2
+        exposures = int(session_exposure_counts.get(cprof.mediaKey, 0) or 0)
+        if exposures > 0:
+            base -= min(5, exposures) * 1.15
         return round(base, 4), ["popular_baseline"], []
 
-    # 1. Explicit facet & genre alignment
+    # 1. Explicit facet & genre alignment (strictly isolated by surfaceScope)
     facet_scores: Dict[str, float] = {}
     for f in user_profile.facets:
         if f.isSuppressedByUser:
             continue
-        label_norm = f.displayLabel.strip().lower().replace(" ", "_")
-        if label_norm:
-            facet_scores[label_norm] = max(facet_scores.get(label_norm, -10.0), f.score * f.confidence)
+        if f.facetType in ("EXPLICIT_LIKE", "EXPLICIT_DISLIKE") or f.facetKey.startswith("explicit:"):
+            continue
+        if f.surfaceScope not in (surface_scope, "ALL"):
+            continue
+        label_slug = _normalize_tag_slug(f.displayLabel)
+        key_tail = _normalize_tag_slug(f.facetKey.split(":")[-1]) if ":" in f.facetKey else ""
+        for cand_tag in {t for t in (label_slug, key_tail) if t}:
+            facet_scores[cand_tag] = max(facet_scores.get(cand_tag, -10.0), f.score * f.confidence)
+
+    normalized_genre_prefs: Dict[str, float] = {}
+    for gk, gv in user_profile.genrePreferences.items():
+        slug = _normalize_tag_slug(gk)
+        if slug:
+            normalized_genre_prefs[slug] = normalized_genre_prefs.get(slug, 0.0) + float(gv)
 
     for g in cprof.genres:
         g_norm = g.lower()
-        pref = float(user_profile.genrePreferences.get(g_norm, 0.0)) + float(facet_scores.get(g_norm, 0.0)) * 0.5
+        g_slug = _normalize_tag_slug(g)
+        gp = float(user_profile.genrePreferences.get(g_norm, 0.0))
+        if gp == 0.0 and g_slug:
+            gp = normalized_genre_prefs.get(g_slug, 0.0)
+        pref = gp + float(facet_scores.get(g_slug or g_norm, 0.0)) * 0.5
         if pref > 0.1:
             score += min(1.8, pref * 0.45)
             matched.append(f"genre:{g_norm}")
@@ -123,8 +162,10 @@ def _score_deterministic_candidate(
         ("setting", cprof.settings, user_profile.settingPreferences, 0.85),
     ]
     for dim_name, item_tags, pref_map, weight in dim_pairs:
+        norm_map = {_normalize_tag_slug(pk): float(pv) for pk, pv in pref_map.items()}
         for t in item_tags:
-            w = float(pref_map.get(t.lower(), 0.0))
+            t_slug = _normalize_tag_slug(t)
+            w = float(pref_map.get(t.lower(), norm_map.get(t_slug, 0.0)))
             if w > 0.15:
                 contrib = min(1.5, w * weight)
                 score += contrib
@@ -137,23 +178,44 @@ def _score_deterministic_candidate(
         if pw > 0.15:
             score += min(0.8, pw * 0.5)
             matched.append(f"pacing:{cprof.pacing.lower()}")
+        elif pw < -0.25:
+            score -= min(0.8, abs(pw) * 0.5)
 
     if cprof.regionalContext:
-        rw = float(user_profile.regionalPreferences.get(cprof.regionalContext.lower(), 0.0))
+        r_slug = _normalize_tag_slug(cprof.regionalContext)
+        rw = float(user_profile.regionalPreferences.get(cprof.regionalContext.lower(), user_profile.regionalPreferences.get(r_slug, 0.0)))
         if rw > 0.15:
             score += min(0.7, rw * 0.45)
             matched.append(f"region:{cprof.regionalContext}")
+        elif rw < -0.25:
+            score -= min(0.7, abs(rw) * 0.45)
 
-    # 3. Disliked genres/avoidance soft penalties
-    for tag in set(cprof.genres + cprof.narrativeThemes + cprof.emotionalTone):
-        avoid_w = float(user_profile.avoidancePreferences.get(tag.lower(), 0.0))
+    # 3. Disliked traits & avoidance soft penalties across all semantic dimensions
+    norm_avoid = {_normalize_tag_slug(ak): float(av) for ak, av in user_profile.avoidancePreferences.items()}
+    avoid_tags = set(
+        cprof.genres
+        + cprof.subgenres
+        + cprof.narrativeThemes
+        + cprof.emotionalTone
+        + cprof.settings
+        + cprof.storyStructure
+        + cprof.characterDynamics
+    )
+    if cprof.pacing != "UNKNOWN":
+        avoid_tags.add(cprof.pacing)
+    if cprof.regionalContext:
+        avoid_tags.add(cprof.regionalContext)
+    for tag in avoid_tags:
+        t_low = tag.lower()
+        t_slug = _normalize_tag_slug(tag)
+        avoid_w = float(user_profile.avoidancePreferences.get(t_low, norm_avoid.get(t_slug, 0.0)))
         if avoid_w > 0.1:
             score -= min(2.0, avoid_w * 0.8)
 
     # 4. Liked-title affinity bonus via cached media profiles
     for fb in user_profile.explicitTitleFeedback:
         if fb.reaction == "LIKE" and fb.genres:
-            overlap = len(set(g.lower() for g in fb.genres) & set(cprof.genres))
+            overlap = len(set(g.lower() for g in fb.genres) & set(g.lower() for g in cprof.genres))
             if overlap > 0:
                 score += min(1.1, overlap * 0.4)
                 if fb.title:
@@ -231,6 +293,7 @@ async def compute_recommendations_v2(
     hidden_keys = set(req.hiddenKeys)
     muted_keys = set(req.mutedKeys)
     watch_history_set = set(req.watchHistoryKeys)
+    surface_scope: SurfaceScope = "LIBRARY" if (req.surfaceKey or "").strip().lower().startswith("library") else "MOVIES"
 
     # Filter hard exclusions (disliked or hidden)
     eligible_candidates: List[MediaCatalogueItemInput] = [
@@ -264,6 +327,7 @@ async def compute_recommendations_v2(
             hidden_keys=hidden_keys,
             muted_keys=muted_keys,
             session_exposure_counts=req.sessionExposureCounts,
+            surface_scope=surface_scope,
         )
         det_scored.append((item, cprof, det_score, reasons, matched))
 
@@ -288,6 +352,7 @@ async def compute_recommendations_v2(
     if should_call_models and user_profile is not None:
         # Build compact shared context for single-pass Decision 1 scoring
         user_summary = {
+            "surfaceScope": surface_scope,
             "summary": user_profile.summaryNarrative[:300],
             "likes": [fb.title for fb in user_profile.explicitTitleFeedback if fb.reaction == "LIKE"][:8],
             "dislikes": [fb.title for fb in user_profile.explicitTitleFeedback if fb.reaction == "DISLIKE"][:8],
@@ -332,7 +397,12 @@ async def compute_recommendations_v2(
         try:
             d1_cache = gw.make_cache_key(
                 "d1_rec",
-                {"scope": scope_key, "pver": user_profile.profileVersion, "keys": [c[0].mediaKey for c in shortlist]},
+                {
+                    "scope": scope_key,
+                    "surface": req.surfaceKey,
+                    "pver": user_profile.profileVersion,
+                    "keys": [c[0].mediaKey for c in shortlist],
+                },
             )
             d1_resp = await gw.decide(
                 options=GatewayRequestOptions(
@@ -365,7 +435,12 @@ async def compute_recommendations_v2(
         try:
             rec_cache = gw.make_cache_key(
                 "gen_rec",
-                {"scope": scope_key, "pver": user_profile.profileVersion, "keys": [c[0].mediaKey for c in shortlist[:10]]},
+                {
+                    "scope": scope_key,
+                    "surface": req.surfaceKey,
+                    "pver": user_profile.profileVersion,
+                    "keys": [c[0].mediaKey for c in shortlist[:10]],
+                },
             )
             gen_prompt = json.dumps({"USER_PROFILE": user_summary, "CANDIDATES": cand_summaries[:10]}, ensure_ascii=False)
             gen_res = await gw.generate_structured(
