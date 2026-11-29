@@ -318,6 +318,7 @@ class AccountSyncPushRequest(BaseModel):
 
     deviceId: str = Field(default="", max_length=128)
     clientProfileVersion: int = Field(default=0, ge=0)
+    operationId: str = Field(default="", max_length=128)
     items: List[SyncEntityEnvelope] = Field(default_factory=list, max_length=500)
     events: List[EiSignalEvent] = Field(default_factory=list, max_length=200)
     localProfileSnapshot: Optional[CloudUserProfile] = None
@@ -328,6 +329,7 @@ class AccountSyncPullResponse(BaseModel):
 
     scopeKey: str
     serverCursorMs: int
+    nextCursorToken: Optional[str] = None
     profileVersion: int
     profile: CloudUserProfile
     items: List[SyncEntityEnvelope]

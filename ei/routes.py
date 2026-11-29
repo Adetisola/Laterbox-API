@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -26,11 +27,25 @@ from ei.models import (
     SignalBatchPushResponse,
     UnderstandingRefreshRequest,
 )
-from ei.repository import get_ei_repository
+from ei.repository import EiPersistenceError, get_ei_repository
 from gateway import get_model_gateway
 
 router = APIRouter(prefix="/ei/v2", tags=["experience-intelligence"])
 admin_router = APIRouter(prefix="/config/v1/admin/ei", tags=["remote-config-admin"])
+
+
+@contextmanager
+def _translate_persistence_errors() -> Iterator[None]:
+    try:
+        yield
+    except EiPersistenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ei_persistence_unavailable",
+                "message": "Experience Intelligence persistence is temporarily unavailable.",
+            },
+        ) from exc
 
 
 @router.post("/signals/batch", dependencies=[Depends(security.require_api_auth)])
@@ -40,24 +55,25 @@ async def post_signals_batch(
 ) -> SignalBatchPushResponse:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
-    accepted, deduped, newly_accepted = repo.ingest_signals(identity.scope_key, body.events)
+    with _translate_persistence_errors():
+        accepted, deduped, newly_accepted = repo.ingest_signals(identity.scope_key, body.events)
 
-    synthesized_cloud = False
-    if body.refreshProfile:
-        profile, synthesized_cloud = await user_understanding.synthesize_user_understanding(
-            identity.scope_key,
-            new_events=newly_accepted,
-            seed_profile=body.seedProfile,
-            use_cloud_model=True,
-        )
-    else:
-        existing = repo.get_profile(identity.scope_key)
-        profile, synthesized_cloud = await user_understanding.synthesize_user_understanding(
-            identity.scope_key,
-            new_events=newly_accepted,
-            seed_profile=existing or body.seedProfile,
-            use_cloud_model=False,
-        )
+        synthesized_cloud = False
+        if body.refreshProfile:
+            profile, synthesized_cloud = await user_understanding.synthesize_user_understanding(
+                identity.scope_key,
+                new_events=newly_accepted,
+                seed_profile=body.seedProfile,
+                use_cloud_model=True,
+            )
+        else:
+            existing = repo.get_profile(identity.scope_key)
+            profile, synthesized_cloud = await user_understanding.synthesize_user_understanding(
+                identity.scope_key,
+                new_events=newly_accepted,
+                seed_profile=existing or body.seedProfile,
+                use_cloud_model=False,
+            )
 
     return SignalBatchPushResponse(
         scopeKey=identity.scope_key,
@@ -73,7 +89,8 @@ async def post_signals_batch(
 def get_understanding_profile(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
-    profile = repo.get_profile(identity.scope_key)
+    with _translate_persistence_errors():
+        profile = repo.get_profile(identity.scope_key)
     return {
         "scopeKey": identity.scope_key,
         "authKind": identity.auth_kind,
@@ -88,12 +105,13 @@ async def post_understanding_refresh(
     body: UnderstandingRefreshRequest,
 ) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
-    profile, cloud_used = await user_understanding.synthesize_user_understanding(
-        identity.scope_key,
-        new_events=[],
-        seed_profile=body.seedProfile,
-        use_cloud_model=True,
-    )
+    with _translate_persistence_errors():
+        profile, cloud_used = await user_understanding.synthesize_user_understanding(
+            identity.scope_key,
+            new_events=[],
+            seed_profile=body.seedProfile,
+            use_cloud_model=True,
+        )
     return {
         "scopeKey": identity.scope_key,
         "synthesizedWithCloudModel": cloud_used,
@@ -103,11 +121,12 @@ async def post_understanding_refresh(
 
 @router.post("/media/analyze", dependencies=[Depends(security.require_api_auth)])
 async def post_media_analyze(body: MediaAnalyzeRequest) -> MediaAnalyzeResponse:
-    return await media_understanding.analyze_media_batch(
-        body.items,
-        force_refresh=body.forceRefresh,
-        use_cloud_enrichment=body.useCloudEnrichment,
-    )
+    with _translate_persistence_errors():
+        return await media_understanding.analyze_media_batch(
+            body.items,
+            force_refresh=body.forceRefresh,
+            use_cloud_enrichment=body.useCloudEnrichment,
+        )
 
 
 @router.get("/media/profile/{media_key}", dependencies=[Depends(security.require_api_auth)])
@@ -115,7 +134,8 @@ def get_media_profile_by_key(media_key: str) -> Dict[str, Any]:
     clean = (media_key or "").strip()
     if not clean or len(clean) > 160:
         raise HTTPException(status_code=400, detail="Invalid media_key")
-    prof = get_ei_repository().get_media_profile(clean)
+    with _translate_persistence_errors():
+        prof = get_ei_repository().get_media_profile(clean)
     return {
         "mediaKey": clean,
         "exists": prof is not None,
@@ -129,7 +149,8 @@ async def post_recommendations_v2(
     body: RecommendationRequestV2,
 ) -> RecommendationResponseV2:
     identity = security.resolve_ei_identity(request)
-    return await recommendations.compute_recommendations_v2(identity.scope_key, body)
+    with _translate_persistence_errors():
+        return await recommendations.compute_recommendations_v2(identity.scope_key, body)
 
 
 @router.post("/sync/push", dependencies=[Depends(security.require_api_auth)])
@@ -139,15 +160,26 @@ async def post_sync_push(
 ) -> AccountSyncPushResponse:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
-    applied_items, cursor_ms = repo.upsert_sync_items(identity.scope_key, body.items)
-    accepted_signals, _, newly = repo.ingest_signals(identity.scope_key, body.events)
+    with _translate_persistence_errors():
+        if body.operationId:
+            try:
+                applied_items, cursor_ms = repo.upsert_sync_items(
+                    identity.scope_key,
+                    body.items,
+                    operation_id=body.operationId,
+                )
+            except TypeError:
+                applied_items, cursor_ms = repo.upsert_sync_items(identity.scope_key, body.items)
+        else:
+            applied_items, cursor_ms = repo.upsert_sync_items(identity.scope_key, body.items)
+        accepted_signals, _, newly = repo.ingest_signals(identity.scope_key, body.events)
 
-    profile, _ = await user_understanding.synthesize_user_understanding(
-        identity.scope_key,
-        new_events=newly,
-        seed_profile=body.localProfileSnapshot,
-        use_cloud_model=len(newly) >= 3,
-    )
+        profile, _ = await user_understanding.synthesize_user_understanding(
+            identity.scope_key,
+            new_events=newly,
+            seed_profile=body.localProfileSnapshot,
+            use_cloud_model=len(newly) >= 3,
+        )
     return AccountSyncPushResponse(
         scopeKey=identity.scope_key,
         serverCursorMs=cursor_ms,
@@ -163,11 +195,26 @@ def get_sync_pull(
     request: Request,
     sinceMs: int = Query(default=0, ge=0),
     limit: int = Query(default=400, ge=1, le=500),
+    cursorToken: Optional[str] = Query(default=None),
 ) -> AccountSyncPullResponse:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
-    items, cursor_ms, has_more = repo.pull_sync_items(identity.scope_key, since_ms=sinceMs, limit=limit)
-    profile = repo.get_profile(identity.scope_key)
+    with _translate_persistence_errors():
+        if hasattr(repo, "pull_sync_items_paginated"):
+            items, cursor_ms, has_more, next_token = repo.pull_sync_items_paginated(
+                identity.scope_key,
+                since_ms=sinceMs,
+                limit=limit,
+                cursor_token=cursorToken,
+            )
+        else:
+            items, cursor_ms, has_more = repo.pull_sync_items(
+                identity.scope_key,
+                since_ms=sinceMs,
+                limit=limit,
+            )
+            next_token = None
+        profile = repo.get_profile(identity.scope_key)
     if profile is None:
         from ei.models import CloudUserProfile
 
@@ -175,6 +222,7 @@ def get_sync_pull(
     return AccountSyncPullResponse(
         scopeKey=identity.scope_key,
         serverCursorMs=cursor_ms,
+        nextCursorToken=next_token,
         profileVersion=profile.profileVersion,
         profile=profile,
         items=items,
@@ -200,14 +248,15 @@ async def post_sync_link_guest(
     guest_scope = f"guest:{guest_uid}"
 
     repo = get_ei_repository()
-    guest_prof = repo.get_profile(guest_scope)
-    move_stats = repo.link_guest_to_account(guest_scope, account_identity.scope_key)
-    merged_profile, _ = await user_understanding.synthesize_user_understanding(
-        account_identity.scope_key,
-        new_events=[],
-        seed_profile=guest_prof,
-        use_cloud_model=False,
-    )
+    with _translate_persistence_errors():
+        guest_prof = repo.get_profile(guest_scope)
+        move_stats = repo.link_guest_to_account(guest_scope, account_identity.scope_key)
+        merged_profile, _ = await user_understanding.synthesize_user_understanding(
+            account_identity.scope_key,
+            new_events=[],
+            seed_profile=guest_prof,
+            use_cloud_model=False,
+        )
     return {
         "linked": True,
         "guestScopeKey": guest_scope,
@@ -221,7 +270,8 @@ async def post_sync_link_guest(
 @router.delete("/account/data", dependencies=[Depends(security.require_api_auth)])
 def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
-    deleted = get_ei_repository().delete_scope_data(identity.scope_key)
+    with _translate_persistence_errors():
+        deleted = get_ei_repository().delete_scope_data(identity.scope_key)
     return {"deleted": deleted, "scopeKey": identity.scope_key}
 
 
@@ -231,12 +281,13 @@ def post_assistant_context(
     body: AssistantEiContextRequest,
 ) -> AssistantEiContextResponse:
     identity = security.resolve_ei_identity(request)
-    ctx = user_understanding.build_controlled_assistant_context(
-        identity.scope_key,
-        personal_context_enabled=body.personalContextEnabled,
-        remote_intelligence_enabled=body.remoteIntelligenceEnabled,
-        max_items=body.maxItems,
-    )
+    with _translate_persistence_errors():
+        ctx = user_understanding.build_controlled_assistant_context(
+            identity.scope_key,
+            personal_context_enabled=body.personalContextEnabled,
+            remote_intelligence_enabled=body.remoteIntelligenceEnabled,
+            max_items=body.maxItems,
+        )
     return AssistantEiContextResponse(**ctx)
 
 

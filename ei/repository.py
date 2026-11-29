@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import logging
 import os
 import re
@@ -21,7 +24,22 @@ logger = logging.getLogger("laterbox_ei.repository")
 
 _SDK_SENTINEL = object()
 _fb_firestore_mod: Any = _SDK_SENTINEL
+_v1_modules: Any = _SDK_SENTINEL
 _sdk_lock = threading.Lock()
+_FIRESTORE_RPC_TIMEOUT_SEC = 10.0
+
+
+class EiPersistenceError(RuntimeError):
+    """Raised when persistent Firestore storage is required or active and fails."""
+
+
+def _requires_persistent_storage() -> bool:
+    explicit = os.environ.get("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", "").strip().lower()
+    if explicit in {"1", "true", "yes"}:
+        return True
+    if explicit in {"0", "false", "no"}:
+        return False
+    return bool(os.environ.get("K_SERVICE", "").strip())
 
 
 def _get_fb_firestore() -> Any:
@@ -38,9 +56,49 @@ def _get_fb_firestore() -> Any:
     return _fb_firestore_mod
 
 
+def _get_firestore_v1_modules() -> Tuple[Any, Any, Any]:
+    global _v1_modules
+    if _v1_modules is not _SDK_SENTINEL:
+        return _v1_modules
+    with _sdk_lock:
+        if _v1_modules is _SDK_SENTINEL:
+            try:
+                from google.cloud import firestore_v1
+                from google.cloud.firestore_v1.services.firestore import client as gapic_client
+                from google.cloud.firestore_v1.services.firestore.transports import rest as fs_rest
+
+                _v1_modules = (firestore_v1, gapic_client, fs_rest)
+            except Exception:  # pragma: no cover
+                _v1_modules = (None, None, None)
+    return _v1_modules
+
+
 def _safe_doc_id(raw: str) -> str:
-    clean = re.sub(r"[^A-Za-z0-9._:-]+", "_", (raw or "").strip())
-    return (clean or "unknown")[:180]
+    source = raw or ""
+    clean = re.sub(r"[^A-Za-z0-9._:-]+", "_", source.strip()) or "unknown"
+    if len(clean) <= 150:
+        return clean
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
+    return f"{clean[:120]}_{digest}"
+
+
+def _encode_sync_cursor(updated_at_ms: int, entity_key: str) -> str:
+    payload = json.dumps({"ts": int(updated_at_ms), "k": entity_key}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_sync_cursor(token: Optional[str]) -> Optional[Tuple[int, str]]:
+    raw = (token or "").strip()
+    if not raw:
+        return None
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if isinstance(data, dict) and "ts" in data and "k" in data:
+            return int(data["ts"]), str(data["k"])
+    except Exception:
+        return None
+    return None
 
 
 def _utc_now_ms() -> int:
@@ -55,8 +113,9 @@ class EiRepositoryProtocol(Protocol):
     def get_media_profile(self, media_key: str) -> Optional[MediaContentProfileV2]: ...
     def get_media_profiles_batch(self, media_keys: Sequence[str]) -> Dict[str, MediaContentProfileV2]: ...
     def save_media_profile(self, profile: MediaContentProfileV2) -> MediaContentProfileV2: ...
-    def upsert_sync_items(self, scope_key: str, items: List[SyncEntityEnvelope]) -> Tuple[int, int]: ...
+    def upsert_sync_items(self, scope_key: str, items: List[SyncEntityEnvelope], operation_id: str = "") -> Tuple[int, int]: ...
     def pull_sync_items(self, scope_key: str, since_ms: int = 0, limit: int = 400) -> Tuple[List[SyncEntityEnvelope], int, bool]: ...
+    def pull_sync_items_paginated(self, scope_key: str, since_ms: int = 0, limit: int = 400, cursor_token: Optional[str] = None) -> Tuple[List[SyncEntityEnvelope], int, bool, Optional[str]]: ...
     def link_guest_to_account(self, guest_scope_key: str, account_scope_key: str) -> Dict[str, int]: ...
     def delete_scope_data(self, scope_key: str) -> bool: ...
     def get_operational_stats(self) -> Dict[str, Any]: ...
@@ -72,6 +131,7 @@ class InMemoryEiRepository:
         self._media_profiles: Dict[str, MediaContentProfileV2] = {}
         self._sync_items: Dict[str, Dict[str, SyncEntityEnvelope]] = {}
         self._sync_cursors: Dict[str, int] = {}
+        self._sync_operations: Dict[str, Dict[str, Tuple[int, int]]] = {}
 
     def get_profile(self, scope_key: str) -> Optional[CloudUserProfile]:
         with self._lock:
@@ -134,10 +194,20 @@ class InMemoryEiRepository:
             self._media_profiles[stored.mediaKey] = stored
             return stored.model_copy(deep=True)
 
-    def upsert_sync_items(self, scope_key: str, items: List[SyncEntityEnvelope]) -> Tuple[int, int]:
+    def upsert_sync_items(
+        self,
+        scope_key: str,
+        items: List[SyncEntityEnvelope],
+        operation_id: str = "",
+    ) -> Tuple[int, int]:
+        op_id = (operation_id or "").strip()
         applied = 0
         now_ms = _utc_now_ms()
         with self._lock:
+            if op_id:
+                op_bucket = self._sync_operations.setdefault(scope_key, {})
+                if op_id in op_bucket:
+                    return op_bucket[op_id]
             bucket = self._sync_items.setdefault(scope_key, {})
             max_ts = max(self._sync_cursors.get(scope_key, 0), now_ms)
             for item in items:
@@ -151,6 +221,12 @@ class InMemoryEiRepository:
                 if normalized.updatedAtMs > max_ts:
                     max_ts = normalized.updatedAtMs
             self._sync_cursors[scope_key] = max_ts
+            if op_id:
+                op_bucket = self._sync_operations.setdefault(scope_key, {})
+                op_bucket[op_id] = (applied, max_ts)
+                if len(op_bucket) > 250:
+                    oldest_key = next(iter(op_bucket))
+                    op_bucket.pop(oldest_key, None)
         return applied, max_ts
 
     def pull_sync_items(
@@ -159,18 +235,44 @@ class InMemoryEiRepository:
         since_ms: int = 0,
         limit: int = 400,
     ) -> Tuple[List[SyncEntityEnvelope], int, bool]:
+        sliced, cursor, has_more, _ = self.pull_sync_items_paginated(
+            scope_key=scope_key,
+            since_ms=since_ms,
+            limit=limit,
+            cursor_token=None,
+        )
+        return sliced, cursor, has_more
+
+    def pull_sync_items_paginated(
+        self,
+        scope_key: str,
+        since_ms: int = 0,
+        limit: int = 400,
+        cursor_token: Optional[str] = None,
+    ) -> Tuple[List[SyncEntityEnvelope], int, bool, Optional[str]]:
+        clean_limit = max(1, min(int(limit), 500))
+        decoded = _decode_sync_cursor(cursor_token)
         with self._lock:
             bucket = self._sync_items.get(scope_key, {})
-            matched = [
-                item.model_copy(deep=True)
-                for item in bucket.values()
-                if item.updatedAtMs > since_ms
-            ]
-            matched.sort(key=lambda i: i.updatedAtMs)
-            has_more = len(matched) > limit
-            sliced = matched[:limit]
-            cursor = max([since_ms, self._sync_cursors.get(scope_key, 0)] + [i.updatedAtMs for i in sliced])
-            return sliced, cursor, has_more
+            matched: List[Tuple[Tuple[int, str], SyncEntityEnvelope]] = []
+            for item in bucket.values():
+                key = f"{item.entityType}:{item.entityId}"
+                pos = (item.updatedAtMs, key)
+                if decoded is not None:
+                    if pos > decoded:
+                        matched.append((pos, item.model_copy(deep=True)))
+                elif item.updatedAtMs > since_ms:
+                    matched.append((pos, item.model_copy(deep=True)))
+            matched.sort(key=lambda pair: pair[0])
+            has_more = len(matched) > clean_limit
+            sliced = [pair[1] for pair in matched[:clean_limit]]
+            base_ts = max(since_ms, decoded[0]) if decoded is not None else since_ms
+            cursor = max([base_ts] + [i.updatedAtMs for i in sliced])
+            next_token: Optional[str] = None
+            if has_more and sliced:
+                last = sliced[-1]
+                next_token = _encode_sync_cursor(last.updatedAtMs, f"{last.entityType}:{last.entityId}")
+            return sliced, cursor, has_more, next_token
 
     def link_guest_to_account(self, guest_scope_key: str, account_scope_key: str) -> Dict[str, int]:
         with self._lock:
@@ -206,11 +308,13 @@ class InMemoryEiRepository:
                 scope_key in self._profiles
                 or scope_key in self._signals
                 or scope_key in self._sync_items
+                or scope_key in self._sync_operations
             )
             self._profiles.pop(scope_key, None)
             self._signals.pop(scope_key, None)
             self._sync_items.pop(scope_key, None)
             self._sync_cursors.pop(scope_key, None)
+            self._sync_operations.pop(scope_key, None)
             return had_any
 
     def get_operational_stats(self) -> Dict[str, Any]:
@@ -229,29 +333,95 @@ class InMemoryEiRepository:
 
 
 class FirestoreEiRepository:
-    """Firestore-backed EI 2.0 store with in-memory fallback when Firebase credentials are absent."""
+    """Firestore-backed EI 2.0 store with explicit fail-closed persistence when active or required."""
 
-    def __init__(self, collection_prefix: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        collection_prefix: Optional[str] = None,
+        db_override: Optional[Any] = None,
+    ) -> None:
         self._prefix = (
             collection_prefix
             or os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip()
             or "laterbox"
         )
         self._database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
+        self._db_override = db_override
         self._lock = threading.Lock()
         self._client: Any = None
+        self._last_error: Optional[str] = None
         self._fallback = InMemoryEiRepository()
 
+    @staticmethod
+    def _configure_rest_transport(client: Any) -> Any:
+        mode = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
+        if mode == "grpc":
+            return client
+        firestore_v1, gapic_client, fs_rest = _get_firestore_v1_modules()
+        if (
+            firestore_v1 is None
+            or gapic_client is None
+            or fs_rest is None
+            or not isinstance(client, firestore_v1.Client)
+        ):
+            return client
+        try:
+            credentials = getattr(client, "_credentials", None)
+            target = getattr(client, "_target", None)
+            if credentials is None or not target:
+                return client
+            transport = fs_rest.FirestoreRestTransport(
+                host=target,
+                credentials=credentials,
+            )
+            orig_request = transport._session.request
+
+            def _bounded_request(method: str, url: str, **kwargs: Any) -> Any:
+                req_timeout = kwargs.get("timeout")
+                try:
+                    numeric_timeout = float(req_timeout) if req_timeout is not None else None
+                except (TypeError, ValueError):
+                    numeric_timeout = None
+                if numeric_timeout is None or numeric_timeout > _FIRESTORE_RPC_TIMEOUT_SEC:
+                    kwargs["timeout"] = _FIRESTORE_RPC_TIMEOUT_SEC
+                return orig_request(method, url, **kwargs)
+
+            transport._session.request = _bounded_request
+            client._transport = transport
+            client._firestore_api_internal = gapic_client.FirestoreClient(  # type: ignore[attr-defined]
+                transport=transport,
+                client_options=getattr(client, "_client_options", None),
+            )
+        except Exception as exc:
+            logger.warning("Falling back to default Firestore transport: %s", type(exc).__name__)
+        return client
+
+    def _reset_client(self) -> None:
+        if self._db_override is not None:
+            return
+        with self._lock:
+            self._client = None
+
+    def _record_and_raise(self, op_name: str, exc: Exception) -> None:
+        self._last_error = f"{op_name}:{type(exc).__name__}"
+        logger.error("Firestore %s failed: %s", op_name, type(exc).__name__)
+        self._reset_client()
+        raise EiPersistenceError(f"Firestore {op_name} failed ({type(exc).__name__})") from exc
+
     def _get_client(self) -> Optional[Any]:
+        if self._db_override is not None:
+            return self._db_override
         with self._lock:
             if self._client is not None:
                 return self._client
             try:
                 app = get_firebase_app()
-            except Exception:
+            except Exception as exc:
+                self._last_error = f"firebase_app:{type(exc).__name__}"
                 return None
             fb_fs = _get_fb_firestore()
             if fb_fs is None or app is None:
+                self._last_error = "firestore_sdk_unavailable"
                 return None
             try:
                 transport = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
@@ -261,22 +431,29 @@ class FirestoreEiRepository:
                     else:
                         self._client = fb_fs.client(app=app)
                 else:
-                    from google.cloud import firestore_v1
-                    from google.cloud.firestore_v1.services.firestore import client as gapic_client
-                    from google.cloud.firestore_v1.services.firestore.transports import rest as fs_rest
-
+                    firestore_v1, _, _ = _get_firestore_v1_modules()
+                    if firestore_v1 is None:
+                        self._last_error = "firestore_v1_unavailable"
+                        return None
                     creds = app.credential.get_credential()
                     project = app.project_id
                     db = self._database_id or "(default)"
                     rest_client = firestore_v1.Client(project=project, credentials=creds, database=db)
-                    rest_client._firestore_api_internal = gapic_client.FirestoreClient(  # type: ignore[attr-defined]
-                        transport=fs_rest.FirestoreRestTransport(credentials=creds),
-                    )
-                    self._client = rest_client
+                    self._client = self._configure_rest_transport(rest_client)
+                self._last_error = None
             except Exception as exc:
-                logger.warning("Firestore EI client unavailable, using fallback: %s", type(exc).__name__)
+                self._last_error = f"client_init:{type(exc).__name__}"
+                logger.warning("Firestore EI client unavailable: %s", type(exc).__name__)
                 self._client = None
             return self._client
+
+    def _require_db_or_fallback(self) -> Optional[Any]:
+        db = self._get_client()
+        if db is not None:
+            return db
+        if _requires_persistent_storage():
+            raise EiPersistenceError("Persistent Firestore storage is required for EI 2.0 in this environment.")
+        return None
 
     def _profiles_col(self, db: Any):
         return db.collection(f"{self._prefix}_ei_profiles")
@@ -287,11 +464,57 @@ class FirestoreEiRepository:
     def _sync_items_col(self, db: Any, scope_key: str):
         return db.collection(f"{self._prefix}_ei_profiles").document(_safe_doc_id(scope_key)).collection("sync_items")
 
+    def _sync_ops_col(self, db: Any, scope_key: str):
+        return db.collection(f"{self._prefix}_ei_profiles").document(_safe_doc_id(scope_key)).collection("sync_ops")
+
     def _media_col(self, db: Any):
         return db.collection(f"{self._prefix}_ei_media_profiles")
 
+    @staticmethod
+    def _batch_get(db: Any, refs: List[Any]) -> List[Any]:
+        if not refs:
+            return []
+        snaps: List[Any] = []
+        for idx in range(0, len(refs), 200):
+            chunk = refs[idx : idx + 200]
+            if hasattr(db, "get_all"):
+                snaps.extend(list(db.get_all(chunk)))
+            else:
+                snaps.extend([r.get() for r in chunk])
+        return snaps
+
+    @staticmethod
+    def _batch_set(db: Any, writes: List[Tuple[Any, Dict[str, Any], bool]]) -> None:
+        if not writes:
+            return
+        for idx in range(0, len(writes), 400):
+            chunk = writes[idx : idx + 400]
+            if hasattr(db, "batch"):
+                batch = db.batch()
+                for ref, data, merge in chunk:
+                    batch.set(ref, data, merge=merge)
+                batch.commit()
+            else:
+                for ref, data, merge in chunk:
+                    ref.set(data, merge=merge)
+
+    @staticmethod
+    def _batch_delete_refs(db: Any, refs: List[Any]) -> None:
+        if not refs:
+            return
+        for idx in range(0, len(refs), 400):
+            chunk = refs[idx : idx + 400]
+            if hasattr(db, "batch"):
+                batch = db.batch()
+                for ref in chunk:
+                    batch.delete(ref)
+                batch.commit()
+            else:
+                for ref in chunk:
+                    ref.delete()
+
     def get_profile(self, scope_key: str) -> Optional[CloudUserProfile]:
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
             return self._fallback.get_profile(scope_key)
         try:
@@ -300,60 +523,82 @@ class FirestoreEiRepository:
                 return None
             data = snap.to_dict() or {}
             profile_dict = data.get("profile") if isinstance(data.get("profile"), dict) else data
-            return CloudUserProfile.model_validate(profile_dict)
+            prof = CloudUserProfile.model_validate(profile_dict)
+            self._fallback.save_profile(scope_key, prof)
+            self._last_error = None
+            return prof
         except Exception as exc:
-            logger.warning("Firestore get_profile fallback (%s): %s", scope_key, type(exc).__name__)
-            return self._fallback.get_profile(scope_key)
+            self._record_and_raise("get_profile", exc)
 
     def save_profile(self, scope_key: str, profile: CloudUserProfile) -> CloudUserProfile:
-        saved = self._fallback.save_profile(scope_key, profile)
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
-            return saved
+            return self._fallback.save_profile(scope_key, profile)
+        stored = profile.model_copy(deep=True)
+        stored.scopeKey = scope_key
         try:
             doc_ref = self._profiles_col(db).document(_safe_doc_id(scope_key))
             doc_ref.set(
                 {
                     "scopeKey": scope_key,
-                    "updatedAtMs": saved.updatedAtMs,
-                    "profileVersion": saved.profileVersion,
-                    "profile": saved.model_dump(mode="json"),
+                    "updatedAtMs": stored.updatedAtMs,
+                    "profileVersion": stored.profileVersion,
+                    "profile": stored.model_dump(mode="json"),
                 },
                 merge=True,
             )
+            self._last_error = None
         except Exception as exc:
-            logger.warning("Firestore save_profile error (%s): %s", scope_key, type(exc).__name__)
-        return saved
+            self._record_and_raise("save_profile", exc)
+        return self._fallback.save_profile(scope_key, stored)
 
     def ingest_signals(self, scope_key: str, events: List[EiSignalEvent]) -> Tuple[int, int, List[EiSignalEvent]]:
-        accepted, deduped, newly = self._fallback.ingest_signals(scope_key, events)
-        db = self._get_client()
-        if db is None or not events:
-            return accepted, deduped, newly
+        db = self._require_db_or_fallback()
+        if db is None:
+            return self._fallback.ingest_signals(scope_key, events)
+        if not events:
+            return 0, 0, []
 
-        fs_accepted = 0
-        fs_deduped = 0
-        fs_newly: List[EiSignalEvent] = []
-        col = self._signals_col(db, scope_key)
+        # Deduplicate duplicate eventIds within the same request batch cleanly.
+        unique_events: List[EiSignalEvent] = []
+        seen_ids: Set[str] = set()
+        batch_dupes = 0
         for ev in events:
-            try:
-                doc_ref = col.document(_safe_doc_id(ev.eventId))
-                snap = doc_ref.get()
-                if getattr(snap, "exists", False):
+            if ev.eventId in seen_ids:
+                batch_dupes += 1
+                continue
+            seen_ids.add(ev.eventId)
+            unique_events.append(ev)
+
+        col = self._signals_col(db, scope_key)
+        try:
+            refs = [col.document(_safe_doc_id(ev.eventId)) for ev in unique_events]
+            snaps = self._batch_get(db, refs)
+            existing_ids: Set[str] = {
+                getattr(snap, "id", "")
+                for snap in snaps
+                if getattr(snap, "exists", False)
+            }
+            writes: List[Tuple[Any, Dict[str, Any], bool]] = []
+            fs_newly: List[EiSignalEvent] = []
+            fs_deduped = batch_dupes
+            for ev, ref in zip(unique_events, refs):
+                doc_id = _safe_doc_id(ev.eventId)
+                if doc_id in existing_ids:
                     fs_deduped += 1
                     continue
-                doc_ref.set(ev.model_dump(mode="json"))
-                fs_accepted += 1
-                fs_newly.append(ev)
-            except Exception as exc:
-                logger.warning("Firestore ingest_signals item fallback: %s", type(exc).__name__)
-                if ev not in fs_newly:
-                    fs_accepted += 1
-                    fs_newly.append(ev)
-        return fs_accepted, fs_deduped, fs_newly
+                writes.append((ref, ev.model_dump(mode="json"), False))
+                fs_newly.append(ev.model_copy(deep=True))
+            self._batch_set(db, writes)
+            self._last_error = None
+        except Exception as exc:
+            self._record_and_raise("ingest_signals", exc)
+
+        self._fallback.ingest_signals(scope_key, unique_events)
+        return len(fs_newly), fs_deduped, fs_newly
 
     def list_recent_signals(self, scope_key: str, limit: int = 120) -> List[EiSignalEvent]:
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
             return self._fallback.list_recent_signals(scope_key, limit=limit)
         try:
@@ -366,16 +611,16 @@ class FirestoreEiRepository:
                 data = snap.to_dict()
                 if isinstance(data, dict):
                     out.append(EiSignalEvent.model_validate(data))
-            return out or self._fallback.list_recent_signals(scope_key, limit=limit)
+            self._last_error = None
+            return out
         except Exception as exc:
-            logger.warning("Firestore list_recent_signals fallback: %s", type(exc).__name__)
-            return self._fallback.list_recent_signals(scope_key, limit=limit)
+            self._record_and_raise("list_recent_signals", exc)
 
     def get_media_profile(self, media_key: str) -> Optional[MediaContentProfileV2]:
         cached = self._fallback.get_media_profile(media_key)
         if cached is not None:
             return cached
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
             return None
         try:
@@ -386,10 +631,12 @@ class FirestoreEiRepository:
             if isinstance(data, dict):
                 prof = MediaContentProfileV2.model_validate(data)
                 self._fallback.save_media_profile(prof)
+                self._last_error = None
                 return prof
+            return None
         except Exception as exc:
             logger.warning("Firestore get_media_profile error: %s", type(exc).__name__)
-        return None
+            return None
 
     def get_media_profiles_batch(self, media_keys: Sequence[str]) -> Dict[str, MediaContentProfileV2]:
         out: Dict[str, MediaContentProfileV2] = {}
@@ -409,67 +656,120 @@ class FirestoreEiRepository:
         if not missing_keys:
             return out
 
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
             return out
 
         media_col = self._media_col(db)
         try:
-            for idx in range(0, len(missing_keys), 200):
-                chunk = missing_keys[idx : idx + 200]
-                refs = [media_col.document(_safe_doc_id(k)) for k in chunk]
-                snaps = db.get_all(refs) if hasattr(db, "get_all") else [r.get() for r in refs]
-                id_to_key = {_safe_doc_id(k): k for k in chunk}
-                for snap in snaps:
-                    if not getattr(snap, "exists", False):
-                        continue
-                    data = snap.to_dict()
-                    if not isinstance(data, dict):
-                        continue
-                    prof = MediaContentProfileV2.model_validate(data)
-                    key = prof.mediaKey or id_to_key.get(getattr(snap, "id", ""), "")
-                    if key:
-                        out[key] = prof
-                    self._fallback.save_media_profile(prof)
+            refs = [media_col.document(_safe_doc_id(k)) for k in missing_keys]
+            id_to_key = {_safe_doc_id(k): k for k in missing_keys}
+            for snap in self._batch_get(db, refs):
+                if not getattr(snap, "exists", False):
+                    continue
+                data = snap.to_dict()
+                if not isinstance(data, dict):
+                    continue
+                prof = MediaContentProfileV2.model_validate(data)
+                key = prof.mediaKey or id_to_key.get(getattr(snap, "id", ""), "")
+                if key:
+                    out[key] = prof
+                self._fallback.save_media_profile(prof)
+            self._last_error = None
         except Exception as exc:
             logger.warning("Firestore get_media_profiles_batch error: %s", type(exc).__name__)
         return out
 
     def save_media_profile(self, profile: MediaContentProfileV2) -> MediaContentProfileV2:
-        saved = self._fallback.save_media_profile(profile)
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
-            return saved
+            return self._fallback.save_media_profile(profile)
+        stored = profile.model_copy(deep=True)
         try:
-            self._media_col(db).document(_safe_doc_id(saved.mediaKey)).set(saved.model_dump(mode="json"))
+            self._media_col(db).document(_safe_doc_id(stored.mediaKey)).set(stored.model_dump(mode="json"))
+            self._last_error = None
         except Exception as exc:
-            logger.warning("Firestore save_media_profile error: %s", type(exc).__name__)
-        return saved
+            self._record_and_raise("save_media_profile", exc)
+        return self._fallback.save_media_profile(stored)
 
-    def upsert_sync_items(self, scope_key: str, items: List[SyncEntityEnvelope]) -> Tuple[int, int]:
-        applied, cursor = self._fallback.upsert_sync_items(scope_key, items)
-        db = self._get_client()
-        if db is None or not items:
-            return applied, cursor
+    def upsert_sync_items(
+        self,
+        scope_key: str,
+        items: List[SyncEntityEnvelope],
+        operation_id: str = "",
+    ) -> Tuple[int, int]:
+        db = self._require_db_or_fallback()
+        if db is None:
+            return self._fallback.upsert_sync_items(scope_key, items, operation_id=operation_id)
+
+        op_id = (operation_id or "").strip()
         col = self._sync_items_col(db, scope_key)
-        fs_applied = 0
-        for item in items:
-            doc_id = _safe_doc_id(f"{item.entityType}:{item.entityId}")
-            try:
-                ref = col.document(doc_id)
-                snap = ref.get()
-                existing_ts = int((snap.to_dict() or {}).get("updatedAtMs") or 0) if getattr(snap, "exists", False) else 0
+        now_ms = _utc_now_ms()
+        try:
+            op_ref = self._sync_ops_col(db, scope_key).document(_safe_doc_id(op_id)) if op_id else None
+            if op_ref is not None:
+                op_snap = op_ref.get()
+                if getattr(op_snap, "exists", False):
+                    op_data = op_snap.to_dict() or {}
+                    cached_applied = int(op_data.get("applied") or 0)
+                    cached_cursor = int(op_data.get("cursorMs") or now_ms)
+                    self._last_error = None
+                    return cached_applied, cached_cursor
+
+            # Deduplicate identical entity keys within the incoming batch (keep highest timestamp).
+            deduped: Dict[str, SyncEntityEnvelope] = {}
+            for item in items:
+                ekey = f"{item.entityType}:{item.entityId}"
+                prev = deduped.get(ekey)
+                if prev is None or item.updatedAtMs >= prev.updatedAtMs:
+                    deduped[ekey] = item
+
+            ordered_items = list(deduped.items())
+            refs = [col.document(_safe_doc_id(ekey)) for ekey, _ in ordered_items]
+            existing_snaps = self._batch_get(db, refs)
+            existing_by_doc: Dict[str, int] = {}
+            for ref, snap in zip(refs, existing_snaps):
+                if getattr(snap, "exists", False):
+                    doc_data = snap.to_dict() or {}
+                    existing_by_doc[getattr(ref, "id", "")] = int(doc_data.get("updatedAtMs") or 0)
+
+            max_ts = now_ms
+            writes: List[Tuple[Any, Dict[str, Any], bool]] = []
+            for (ekey, item), ref in zip(ordered_items, refs):
+                doc_id = _safe_doc_id(ekey)
+                existing_ts = existing_by_doc.get(doc_id, 0)
                 if existing_ts > item.updatedAtMs:
                     continue
-                ref.set(item.model_dump(mode="json"))
-                fs_applied += 1
-            except Exception as exc:
-                logger.warning("Firestore upsert_sync_items error: %s", type(exc).__name__)
-        try:
-            self._profiles_col(db).document(_safe_doc_id(scope_key)).set({"syncCursorMs": cursor}, merge=True)
-        except Exception:
-            pass
-        return max(applied, fs_applied), cursor
+                payload = item.model_dump(mode="json")
+                payload["entityKey"] = ekey
+                writes.append((ref, payload, False))
+                if item.updatedAtMs > max_ts:
+                    max_ts = item.updatedAtMs
+
+            fs_applied = len(writes)
+            profile_ref = self._profiles_col(db).document(_safe_doc_id(scope_key))
+            writes.append((profile_ref, {"syncCursorMs": max_ts}, True))
+            if op_ref is not None:
+                writes.append(
+                    (
+                        op_ref,
+                        {
+                            "operationId": op_id,
+                            "applied": fs_applied,
+                            "cursorMs": max_ts,
+                            "recordedAtMs": now_ms,
+                        },
+                        False,
+                    )
+                )
+
+            self._batch_set(db, writes)
+            self._last_error = None
+        except Exception as exc:
+            self._record_and_raise("upsert_sync_items", exc)
+
+        self._fallback.upsert_sync_items(scope_key, items, operation_id=op_id)
+        return fs_applied, max_ts
 
     def pull_sync_items(
         self,
@@ -477,62 +777,218 @@ class FirestoreEiRepository:
         since_ms: int = 0,
         limit: int = 400,
     ) -> Tuple[List[SyncEntityEnvelope], int, bool]:
-        db = self._get_client()
+        sliced, cursor, has_more, _ = self.pull_sync_items_paginated(
+            scope_key=scope_key,
+            since_ms=since_ms,
+            limit=limit,
+            cursor_token=None,
+        )
+        return sliced, cursor, has_more
+
+    def pull_sync_items_paginated(
+        self,
+        scope_key: str,
+        since_ms: int = 0,
+        limit: int = 400,
+        cursor_token: Optional[str] = None,
+    ) -> Tuple[List[SyncEntityEnvelope], int, bool, Optional[str]]:
+        clean_limit = max(1, min(int(limit), 500))
+        decoded = _decode_sync_cursor(cursor_token)
+        db = self._require_db_or_fallback()
         if db is None:
-            return self._fallback.pull_sync_items(scope_key, since_ms=since_ms, limit=limit)
+            return self._fallback.pull_sync_items_paginated(
+                scope_key,
+                since_ms=since_ms,
+                limit=clean_limit,
+                cursor_token=cursor_token,
+            )
+
         try:
             col = self._sync_items_col(db, scope_key)
-            snaps = col.where("updatedAtMs", ">", since_ms).order_by("updatedAtMs").limit(limit + 1).stream()
-            items: List[SyncEntityEnvelope] = []
-            for snap in snaps:
-                data = snap.to_dict()
-                if isinstance(data, dict):
-                    items.append(SyncEntityEnvelope.model_validate(data))
-            has_more = len(items) > limit
-            sliced = items[:limit]
-            cursor = max([since_ms, _utc_now_ms()] + [i.updatedAtMs for i in sliced])
-            return sliced, cursor, has_more
+
+            def _parse_snaps(snaps_iter: Any) -> List[SyncEntityEnvelope]:
+                out: List[SyncEntityEnvelope] = []
+                for snap in snaps_iter:
+                    data = snap.to_dict()
+                    if isinstance(data, dict):
+                        out.append(SyncEntityEnvelope.model_validate(data))
+                return out
+
+            def _sort_key(item: SyncEntityEnvelope) -> Tuple[int, str]:
+                return (item.updatedAtMs, f"{item.entityType}:{item.entityId}")
+
+            if decoded is not None:
+                cursor_ts, cursor_key = decoded
+                tie_all = _parse_snaps(col.where("updatedAtMs", "==", cursor_ts).stream())
+                tie_items = [
+                    item for item in tie_all if f"{item.entityType}:{item.entityId}" > cursor_key
+                ]
+                tie_items.sort(key=_sort_key)
+                if len(tie_items) > clean_limit:
+                    combined = tie_items
+                else:
+                    needed = (clean_limit - len(tie_items)) + 1
+                    gt_items = _parse_snaps(
+                        col.where("updatedAtMs", ">", cursor_ts).order_by("updatedAtMs").limit(needed).stream()
+                    )
+                    gt_items.sort(key=_sort_key)
+                    remaining_cap = clean_limit - len(tie_items)
+                    if len(gt_items) > remaining_cap and remaining_cap > 0:
+                        boundary_ts = gt_items[remaining_cap - 1].updatedAtMs
+                        if gt_items[remaining_cap].updatedAtMs == boundary_ts:
+                            boundary_all = _parse_snaps(
+                                col.where("updatedAtMs", "==", boundary_ts).stream()
+                            )
+                            boundary_all.sort(key=_sort_key)
+                            gt_items = (
+                                [i for i in gt_items if i.updatedAtMs < boundary_ts]
+                                + boundary_all
+                                + [i for i in gt_items if i.updatedAtMs > boundary_ts]
+                            )
+                    combined = tie_items + gt_items
+            else:
+                raw_items = _parse_snaps(
+                    col.where("updatedAtMs", ">", since_ms).order_by("updatedAtMs").limit(clean_limit + 1).stream()
+                )
+                raw_items.sort(key=_sort_key)
+                if len(raw_items) > clean_limit and raw_items[clean_limit - 1].updatedAtMs == raw_items[clean_limit].updatedAtMs:
+                    boundary_ts = raw_items[clean_limit - 1].updatedAtMs
+                    boundary_all = _parse_snaps(col.where("updatedAtMs", "==", boundary_ts).stream())
+                    boundary_all.sort(key=_sort_key)
+                    combined = (
+                        [i for i in raw_items if i.updatedAtMs < boundary_ts]
+                        + boundary_all
+                        + [i for i in raw_items if i.updatedAtMs > boundary_ts]
+                    )
+                else:
+                    combined = raw_items
+
+            # Guard against duplicate entity keys across boundary stitching.
+            dedup_combined: List[SyncEntityEnvelope] = []
+            seen_keys: Set[str] = set()
+            for item in combined:
+                ekey = f"{item.entityType}:{item.entityId}"
+                if ekey in seen_keys:
+                    continue
+                seen_keys.add(ekey)
+                dedup_combined.append(item)
+
+            has_more = len(dedup_combined) > clean_limit
+            sliced = dedup_combined[:clean_limit]
+            base_ts = max(since_ms, decoded[0]) if decoded is not None else since_ms
+            cursor = max([base_ts] + [i.updatedAtMs for i in sliced])
+            next_token: Optional[str] = None
+            if has_more and sliced:
+                last = sliced[-1]
+                next_token = _encode_sync_cursor(last.updatedAtMs, f"{last.entityType}:{last.entityId}")
+            self._last_error = None
+            return sliced, cursor, has_more, next_token
         except Exception as exc:
-            logger.warning("Firestore pull_sync_items fallback: %s", type(exc).__name__)
-            return self._fallback.pull_sync_items(scope_key, since_ms=since_ms, limit=limit)
+            self._record_and_raise("pull_sync_items", exc)
 
     def link_guest_to_account(self, guest_scope_key: str, account_scope_key: str) -> Dict[str, int]:
-        stats = self._fallback.link_guest_to_account(guest_scope_key, account_scope_key)
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
-            return stats
+            return self._fallback.link_guest_to_account(guest_scope_key, account_scope_key)
+
         try:
-            sigs = self.list_recent_signals(guest_scope_key, limit=250)
-            if sigs:
-                acc, _, _ = self.ingest_signals(account_scope_key, sigs)
-                stats["movedSignals"] = max(stats["movedSignals"], acc)
-            items, _, _ = self.pull_sync_items(guest_scope_key, since_ms=0, limit=500)
-            if items:
-                app_cnt, _ = self.upsert_sync_items(account_scope_key, items)
-                stats["movedSyncItems"] = max(stats["movedSyncItems"], app_cnt)
+            moved_signals = 0
+            sig_col = self._signals_col(db, guest_scope_key)
+            all_sigs: List[EiSignalEvent] = []
+            last_snap: Any = None
+            page_guard = 0
+            while page_guard < 250:
+                page_guard += 1
+                query = sig_col.order_by("createdAtMs")
+                if last_snap is not None and hasattr(query, "start_after"):
+                    query = query.start_after(last_snap)
+                snaps = list(query.limit(400).stream())
+                if not snaps:
+                    break
+                for snap in snaps:
+                    data = snap.to_dict()
+                    if isinstance(data, dict):
+                        all_sigs.append(EiSignalEvent.model_validate(data))
+                if len(snaps) < 400 or not hasattr(query, "start_after"):
+                    break
+                last_snap = snaps[-1]
+
+            for idx in range(0, len(all_sigs), 200):
+                acc, _, _ = self.ingest_signals(account_scope_key, all_sigs[idx : idx + 200])
+                moved_signals += acc
+
+            moved_items = 0
+            token: Optional[str] = None
+            since_ms = 0
+            sync_page_guard = 0
+            while sync_page_guard < 250:
+                sync_page_guard += 1
+                items, next_since, has_more, next_token = self.pull_sync_items_paginated(
+                    guest_scope_key,
+                    since_ms=since_ms,
+                    limit=400,
+                    cursor_token=token,
+                )
+                if items:
+                    app_cnt, _ = self.upsert_sync_items(account_scope_key, items)
+                    moved_items += app_cnt
+                if not has_more:
+                    break
+                if next_token and next_token != token:
+                    token = next_token
+                elif next_since > since_ms:
+                    since_ms = next_since
+                    token = None
+                else:
+                    break
+
+            self._fallback.link_guest_to_account(guest_scope_key, account_scope_key)
+            self._last_error = None
+            return {"movedSignals": moved_signals, "movedSyncItems": moved_items}
+        except EiPersistenceError:
+            raise
         except Exception as exc:
-            logger.warning("Firestore link_guest_to_account partial fallback: %s", type(exc).__name__)
-        return stats
+            self._record_and_raise("link_guest_to_account", exc)
 
     def delete_scope_data(self, scope_key: str) -> bool:
         had_local = self._fallback.delete_scope_data(scope_key)
-        db = self._get_client()
+        db = self._require_db_or_fallback()
         if db is None:
             return had_local
         try:
             doc_ref = self._profiles_col(db).document(_safe_doc_id(scope_key))
-            for sub in ("signals", "sync_items"):
-                for snap in doc_ref.collection(sub).limit(500).stream():
-                    snap.reference.delete()
+            had_remote = False
+            for sub in ("signals", "sync_items", "sync_ops"):
+                sub_col = doc_ref.collection(sub)
+                loop_guard = 0
+                while loop_guard < 500:
+                    loop_guard += 1
+                    snaps = list(sub_col.limit(400).stream())
+                    if not snaps:
+                        break
+                    had_remote = True
+                    self._batch_delete_refs(db, [snap.reference for snap in snaps])
+                    if len(snaps) < 400:
+                        break
+            profile_snap = doc_ref.get()
+            if getattr(profile_snap, "exists", False):
+                had_remote = True
             doc_ref.delete()
-            return True
+            self._last_error = None
+            return had_remote or had_local
         except Exception as exc:
-            logger.warning("Firestore delete_scope_data error: %s", type(exc).__name__)
-            return had_local
+            self._record_and_raise("delete_scope_data", exc)
 
     def get_operational_stats(self) -> Dict[str, Any]:
         stats = self._fallback.get_operational_stats()
-        stats["storageBackend"] = "firestore" if self._get_client() is not None else "in_memory_fallback"
+        db = self._get_client()
+        is_firestore = db is not None
+        stats["storageBackend"] = "firestore" if is_firestore else "in_memory_fallback"
+        stats["firestoreConfigured"] = is_firestore
+        stats["persistentStorageRequired"] = _requires_persistent_storage()
+        stats["restTransportTimeoutSec"] = _FIRESTORE_RPC_TIMEOUT_SEC
+        if self._last_error:
+            stats["lastPersistenceError"] = self._last_error
         return stats
 
 
