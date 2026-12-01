@@ -122,6 +122,22 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
         safe_to_disable=True,
         fallback_behaviour="Plays episodes continuously without displaying skip overlay buttons.",
     ),
+    "segments_introdb_enabled": FeatureSpec(
+        key="segments_introdb_enabled",
+        default_enabled=True,
+        description="Enables read-only IntroDB segment timestamp lookups for intro, recap, outro, and post-credits.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Falls back to source-native markers or standard end-of-playback behavior.",
+    ),
+    "segments_skipdb_enabled": FeatureSpec(
+        key="segments_skipdb_enabled",
+        default_enabled=False,
+        description="Enables SkipDB duration-aware segment timestamp lookups (off by default pending commercial licensing review).",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Uses IntroDB and source-native markers without calling SkipDB.",
+    ),
     "ytdlp_auto_update_enabled": FeatureSpec(
         key="ytdlp_auto_update_enabled",
         default_enabled=True,
