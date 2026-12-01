@@ -145,12 +145,33 @@ def get_allowed_appcheck_app_ids() -> Set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
+DEFAULT_CORS_ORIGINS: List[str] = ["https://laterbox-website.vercel.app"]
+
+
+def _parse_origin_list(raw: str) -> List[str]:
+    """Parse comma-separated origins; drops wildcards/blank entries and trailing slashes."""
+    out: List[str] = []
+    for item in (raw or "").split(","):
+        origin = item.strip().rstrip("/")
+        if not origin or origin == "*" or "*" in origin:
+            continue
+        if origin not in out:
+            out.append(origin)
+    return out
+
+
 def get_cors_origins() -> List[str]:
-    raw = os.environ.get("MOVIEBOX_CORS_ORIGINS", "").strip()
-    if not raw:
-        return ["*"]
-    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
-    return origins or ["*"]
+    """
+    Explicit browser-origin allowlist (never a wildcard). Production origins come from
+    MOVIEBOX_CORS_ORIGINS (falls back to the official website origin). Development origins
+    (e.g. http://localhost:3000) are opt-in via MOVIEBOX_CORS_DEV_ORIGINS only.
+    Native Android requests are not subject to browser CORS.
+    """
+    origins = _parse_origin_list(os.environ.get("MOVIEBOX_CORS_ORIGINS", "")) or list(DEFAULT_CORS_ORIGINS)
+    for dev in _parse_origin_list(os.environ.get("MOVIEBOX_CORS_DEV_ORIGINS", "")):
+        if dev not in origins:
+            origins.append(dev)
+    return origins
 
 
 def reset_jwks_cache() -> None:

@@ -129,6 +129,8 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 app.add_middleware(
     CORSMiddleware,
     allow_origins=security.get_cors_origins(),
+    allow_credentials=False,
+    max_age=600,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=[
         "Authorization",

@@ -17,7 +17,7 @@ Hardened FastAPI backend powering Laterbox Movies, adapted from [walterwhite-69/
   - Optional API key enforcement via `MOVIEBOX_API_KEY` (`X-API-Key` or `Authorization: Bearer <token>`), plus fail-closed `MOVIEBOX_REQUIRE_AUTH=1` (returns `503` if key is missing).
   - `/health` remains public (`{"status": "ok"}`) without leaking configuration or proxy details.
   - `/diagnostics/egress` is disabled by default (`404`) and requires both `MOVIEBOX_ENABLE_DIAGNOSTICS=1` and `MOVIEBOX_ADMIN_TOKEN` (or `MOVIEBOX_API_KEY`).
-  - `subject_id` validation (`^[A-Za-z0-9_-]{1,64}$`), configurable CORS (`MOVIEBOX_CORS_ORIGINS`), `X-Content-Type-Options: nosniff`, and optional `MOVIEBOX_DISABLE_DOCS=1`.
+  - `subject_id` validation (`^[A-Za-z0-9_-]{1,64}$`), explicit-allowlist CORS (`MOVIEBOX_CORS_ORIGINS`), `X-Content-Type-Options: nosniff`, and optional `MOVIEBOX_DISABLE_DOCS=1`.
 - **Optional Outbound Proxy (`proxy_config.py`)**:
   - Routes **only** upstream MovieBox requests through `MOVIEBOX_PROXY_URL` (`http`, `https`, `socks4`, `socks5`, `socks5h`) without ever logging or returning credentials.
   - `requirements.txt` includes `httpx[socks]` (`socksio`) so SOCKS proxies also work if `curl_cffi` falls back to `httpx`.
@@ -43,7 +43,8 @@ Copy `.env.example` to `.env` for local runs (never commit `.env`):
 | `MOVIEBOX_ADMIN_TOKEN` | unset | Dedicated token for `/diagnostics/egress` (falls back to `MOVIEBOX_API_KEY`) |
 | `MOVIEBOX_PROXY_URL` | unset | Optional outbound proxy for MovieBox upstream calls (`http://`, `https://`, `socks5://`, `socks5h://`) |
 | `MOVIEBOX_DISABLE_DOCS` | `0` | Set `1` to disable `/docs`, `/redoc`, and `/openapi.json` |
-| `MOVIEBOX_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+| `MOVIEBOX_CORS_ORIGINS` | `https://laterbox-website.vercel.app` | Comma-separated allowed CORS origins (wildcards ignored) |
+| `MOVIEBOX_CORS_DEV_ORIGINS` | _(empty)_ | Optional dev-only origins, e.g. `http://localhost:3000` |
 | `MOVIEBOX_UPSTREAM_TIMEOUT` | `20` | Upstream HTTP request timeout in seconds (`3..45`) |
 | `MOVIEBOX_WEB_DOMAIN_TIMEOUT` | `5` | Per-domain timeout in seconds when probing fallback web stream hosts (`1..15`) |
 | `MOVIEBOX_WEB_STREAM_BUDGET_SEC` | `16` | Total wall-clock budget in seconds for probing `WEB_DOMAINS` in `/api/stream/{id}` (`2..45`) |
