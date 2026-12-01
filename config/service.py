@@ -212,6 +212,8 @@ def _trigger_policy_swr_refresh() -> None:
 
 
 def get_published_policy_cached() -> PublishedConfigRecord:
+    # Instance-local cache only (Vercel serverless workers do not share in-memory caches).
+    # Keep default TTLs tight (15s SWR / 30s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
     policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 15.0, 0.0, 60.0)
     if policy_ttl <= 0.0:
         record, _ = get_published_cached(ttl_override_sec=0.0)
@@ -367,7 +369,7 @@ def rollback_revision(
 
 def get_admin_overview() -> Dict[str, Any]:
     repo = get_config_repository()
-    published = repo.get_published()
+    published, _ = get_published_cached()
     draft = repo.get_draft()
     audit_events = repo.list_audit_events(limit=10)
     diff_pending = compute_config_diff(published.config, draft.config)

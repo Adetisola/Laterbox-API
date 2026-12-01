@@ -1089,6 +1089,13 @@ def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(mo
         assert quota_err.detail["code"] == "firestore_quota_exceeded"
         assert "daily write quota" in quota_err.detail["message"].lower()
 
+        read_quota_err = repo._translate_firestore_error(
+            "get_published", api_core_exceptions.ResourceExhausted("429 Quota exceeded.")
+        )
+        assert read_quota_err.status_code == 503
+        assert read_quota_err.detail["code"] == "firestore_quota_exceeded"
+        assert "daily read quota" in read_quota_err.detail["message"].lower()
+
         rate_err = repo._translate_firestore_error(
             "publish_draft", api_core_exceptions.TooManyRequests("Too much contention on these documents.")
         )

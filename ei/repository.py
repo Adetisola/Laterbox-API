@@ -336,7 +336,20 @@ class InMemoryEiRepository:
 
 
 class FirestoreEiRepository:
-    """Firestore-backed EI 2.0 store with explicit fail-closed persistence when active or required."""
+    """
+    Firestore-backed EI 2.0 store with explicit fail-closed persistence when active or required.
+
+    Note: In-memory TTL and negative caches below are strictly instance-local to the active Python
+    process/Vercel serverless worker and do not provide project-wide cross-instance deduplication.
+    """
+
+    _PROFILE_CACHE_TTL_SEC = 60.0
+    _SIGNALS_CACHE_TTL_SEC = 45.0
+    _MEDIA_HIT_TTL_SEC = 900.0
+    _MEDIA_MISS_TTL_SEC = 600.0
+    _MAX_PROFILE_CACHE_ENTRIES = 2048
+    _MAX_MEDIA_MISS_ENTRIES = 4096
+    _MAX_SEEN_SIGNALS_PER_SCOPE = 1024
 
     def __init__(
         self,
@@ -354,6 +367,27 @@ class FirestoreEiRepository:
         self._client: Any = None
         self._last_error: Optional[str] = None
         self._fallback = InMemoryEiRepository()
+        self._cache_lock = threading.Lock()
+        self._profile_cache: Dict[str, Tuple[Optional[CloudUserProfile], float]] = {}
+        self._recent_signals_cache: Dict[Tuple[str, int], Tuple[List[EiSignalEvent], float]] = {}
+        self._media_hit_until: Dict[str, float] = {}
+        self._media_miss_until: Dict[str, float] = {}
+        self._seen_signals_by_scope: Dict[str, Set[str]] = {}
+
+    def _invalidate_scope_caches(self, scope_key: str, *, clear_seen_signals: bool = False) -> None:
+        with self._cache_lock:
+            self._profile_cache.pop(scope_key, None)
+            stale_sig_keys = [k for k in self._recent_signals_cache if k[0] == scope_key]
+            for k in stale_sig_keys:
+                self._recent_signals_cache.pop(k, None)
+            if clear_seen_signals:
+                self._seen_signals_by_scope.pop(scope_key, None)
+
+    def _invalidate_signal_caches(self, scope_key: str) -> None:
+        with self._cache_lock:
+            stale_sig_keys = [k for k in self._recent_signals_cache if k[0] == scope_key]
+            for k in stale_sig_keys:
+                self._recent_signals_cache.pop(k, None)
 
     @staticmethod
     def _configure_rest_transport(client: Any) -> Any:
@@ -520,14 +554,31 @@ class FirestoreEiRepository:
         db = self._require_db_or_fallback()
         if db is None:
             return self._fallback.get_profile(scope_key)
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._profile_cache.get(scope_key)
+            if cached is not None:
+                cached_prof, exp = cached
+                if now < exp:
+                    return cached_prof.model_copy(deep=True) if cached_prof is not None else None
+                self._profile_cache.pop(scope_key, None)
         try:
             snap = self._profiles_col(db).document(_safe_doc_id(scope_key)).get()
             if not getattr(snap, "exists", False):
+                with self._cache_lock:
+                    if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
+                        self._profile_cache.clear()
+                    self._profile_cache[scope_key] = (None, time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
+                self._last_error = None
                 return None
             data = snap.to_dict() or {}
             profile_dict = data.get("profile") if isinstance(data.get("profile"), dict) else data
             prof = CloudUserProfile.model_validate(profile_dict)
             self._fallback.save_profile(scope_key, prof)
+            with self._cache_lock:
+                if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
+                    self._profile_cache.clear()
+                self._profile_cache[scope_key] = (prof.model_copy(deep=True), time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
             self._last_error = None
             return prof
         except Exception as exc:
@@ -550,6 +601,10 @@ class FirestoreEiRepository:
                 },
                 merge=True,
             )
+            with self._cache_lock:
+                if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
+                    self._profile_cache.clear()
+                self._profile_cache[scope_key] = (stored.model_copy(deep=True), time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
             self._last_error = None
         except Exception as exc:
             self._record_and_raise("save_profile", exc)
@@ -562,16 +617,22 @@ class FirestoreEiRepository:
         if not events:
             return 0, 0, []
 
-        # Deduplicate duplicate eventIds within the same request batch cleanly.
+        # Deduplicate duplicate eventIds within the incoming batch and against locally committed signals.
         unique_events: List[EiSignalEvent] = []
         seen_ids: Set[str] = set()
         batch_dupes = 0
+        with self._cache_lock:
+            seen_remote = set(self._seen_signals_by_scope.get(scope_key, ()))
         for ev in events:
-            if ev.eventId in seen_ids:
+            if ev.eventId in seen_ids or ev.eventId in seen_remote:
                 batch_dupes += 1
                 continue
             seen_ids.add(ev.eventId)
             unique_events.append(ev)
+
+        if not unique_events:
+            self._last_error = None
+            return 0, batch_dupes, []
 
         col = self._signals_col(db, scope_key)
         try:
@@ -593,6 +654,13 @@ class FirestoreEiRepository:
                 writes.append((ref, ev.model_dump(mode="json"), False))
                 fs_newly.append(ev.model_copy(deep=True))
             self._batch_set(db, writes)
+            with self._cache_lock:
+                bucket = self._seen_signals_by_scope.setdefault(scope_key, set())
+                for ev in unique_events:
+                    bucket.add(ev.eventId)
+                if len(bucket) > self._MAX_SEEN_SIGNALS_PER_SCOPE:
+                    self._seen_signals_by_scope[scope_key] = set(list(bucket)[-self._MAX_SEEN_SIGNALS_PER_SCOPE :])
+            self._invalidate_signal_caches(scope_key)
             self._last_error = None
         except Exception as exc:
             self._record_and_raise("ingest_signals", exc)
@@ -604,6 +672,15 @@ class FirestoreEiRepository:
         db = self._require_db_or_fallback()
         if db is None:
             return self._fallback.list_recent_signals(scope_key, limit=limit)
+        now = time.monotonic()
+        cache_key = (scope_key, int(limit))
+        with self._cache_lock:
+            cached = self._recent_signals_cache.get(cache_key)
+            if cached is not None:
+                items, exp = cached
+                if now < exp:
+                    return [e.model_copy(deep=True) for e in items]
+                self._recent_signals_cache.pop(cache_key, None)
         try:
             col = self._signals_col(db, scope_key)
             fb_fs = _get_fb_firestore()
@@ -614,26 +691,55 @@ class FirestoreEiRepository:
                 data = snap.to_dict()
                 if isinstance(data, dict):
                     out.append(EiSignalEvent.model_validate(data))
+            with self._cache_lock:
+                if len(self._recent_signals_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
+                    self._recent_signals_cache.clear()
+                self._recent_signals_cache[cache_key] = (
+                    [e.model_copy(deep=True) for e in out],
+                    time.monotonic() + self._SIGNALS_CACHE_TTL_SEC,
+                )
             self._last_error = None
             return out
         except Exception as exc:
             self._record_and_raise("list_recent_signals", exc)
 
     def get_media_profile(self, media_key: str) -> Optional[MediaContentProfileV2]:
-        cached = self._fallback.get_media_profile(media_key)
-        if cached is not None:
-            return cached
+        clean = (media_key or "").strip()
+        now = time.monotonic()
+        with self._cache_lock:
+            hit_exp = self._media_hit_until.get(clean)
+            miss_exp = self._media_miss_until.get(clean)
+        if hit_exp is not None and now < hit_exp:
+            cached = self._fallback.get_media_profile(clean or media_key)
+            if cached is not None:
+                return cached
+        if miss_exp is not None:
+            if now < miss_exp:
+                return None
+            with self._cache_lock:
+                self._media_miss_until.pop(clean, None)
         db = self._require_db_or_fallback()
         if db is None:
-            return None
+            return self._fallback.get_media_profile(media_key)
         try:
             snap = self._media_col(db).document(_safe_doc_id(media_key)).get()
             if not getattr(snap, "exists", False):
+                with self._cache_lock:
+                    if len(self._media_miss_until) >= self._MAX_MEDIA_MISS_ENTRIES:
+                        self._media_miss_until.clear()
+                    if clean:
+                        self._media_miss_until[clean] = time.monotonic() + self._MEDIA_MISS_TTL_SEC
+                        self._media_hit_until.pop(clean, None)
                 return None
             data = snap.to_dict()
             if isinstance(data, dict):
                 prof = MediaContentProfileV2.model_validate(data)
                 self._fallback.save_media_profile(prof)
+                with self._cache_lock:
+                    if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
+                        self._media_hit_until.clear()
+                    self._media_hit_until[prof.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
+                    self._media_miss_until.pop(prof.mediaKey, None)
                 self._last_error = None
                 return prof
             return None
@@ -647,15 +753,24 @@ class FirestoreEiRepository:
         out: Dict[str, MediaContentProfileV2] = {}
         missing_keys: List[str] = []
         seen: Set[str] = set()
+        now = time.monotonic()
         for mk in media_keys:
             clean = (mk or "").strip()
             if not clean or clean in seen:
                 continue
             seen.add(clean)
-            cached = self._fallback.get_media_profile(clean)
+            with self._cache_lock:
+                hit_exp = self._media_hit_until.get(clean)
+                miss_exp = self._media_miss_until.get(clean)
+            cached = self._fallback.get_media_profile(clean) if (hit_exp is not None and now < hit_exp) else None
             if cached is not None:
                 out[clean] = cached
             else:
+                if miss_exp is not None:
+                    if now < miss_exp:
+                        continue
+                    with self._cache_lock:
+                        self._media_miss_until.pop(clean, None)
                 missing_keys.append(clean)
 
         if not missing_keys:
@@ -663,12 +778,13 @@ class FirestoreEiRepository:
 
         db = self._require_db_or_fallback()
         if db is None:
-            return out
+            return self._fallback.get_media_profiles_batch(missing_keys) | out
 
         media_col = self._media_col(db)
         try:
             refs = [media_col.document(_safe_doc_id(k)) for k in missing_keys]
             id_to_key = {_safe_doc_id(k): k for k in missing_keys}
+            found_keys: Set[str] = set()
             for snap in self._batch_get(db, refs):
                 if not getattr(snap, "exists", False):
                     continue
@@ -679,7 +795,24 @@ class FirestoreEiRepository:
                 key = prof.mediaKey or id_to_key.get(getattr(snap, "id", ""), "")
                 if key:
                     out[key] = prof
+                    found_keys.add(key)
                 self._fallback.save_media_profile(prof)
+            missed = [k for k in missing_keys if k not in found_keys]
+            exp_hit = time.monotonic() + self._MEDIA_HIT_TTL_SEC
+            exp_miss = time.monotonic() + self._MEDIA_MISS_TTL_SEC
+            with self._cache_lock:
+                if found_keys:
+                    if len(self._media_hit_until) + len(found_keys) > self._MAX_MEDIA_MISS_ENTRIES:
+                        self._media_hit_until.clear()
+                    for fk in found_keys:
+                        self._media_hit_until[fk] = exp_hit
+                        self._media_miss_until.pop(fk, None)
+                if missed:
+                    if len(self._media_miss_until) + len(missed) > self._MAX_MEDIA_MISS_ENTRIES:
+                        self._media_miss_until.clear()
+                    for mk in missed:
+                        self._media_miss_until[mk] = exp_miss
+                        self._media_hit_until.pop(mk, None)
             self._last_error = None
         except Exception as exc:
             if _requires_persistent_storage():
@@ -694,6 +827,11 @@ class FirestoreEiRepository:
         stored = profile.model_copy(deep=True)
         try:
             self._media_col(db).document(_safe_doc_id(stored.mediaKey)).set(stored.model_dump(mode="json"))
+            with self._cache_lock:
+                if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
+                    self._media_hit_until.clear()
+                self._media_hit_until[stored.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
+                self._media_miss_until.pop(stored.mediaKey, None)
             self._last_error = None
         except Exception as exc:
             self._record_and_raise("save_media_profile", exc)
@@ -771,6 +909,7 @@ class FirestoreEiRepository:
                 )
 
             self._batch_set(db, writes)
+            self._invalidate_scope_caches(scope_key)
             self._last_error = None
         except Exception as exc:
             self._record_and_raise("upsert_sync_items", exc)
@@ -950,6 +1089,8 @@ class FirestoreEiRepository:
                     break
 
             self._fallback.link_guest_to_account(guest_scope_key, account_scope_key)
+            self._invalidate_scope_caches(guest_scope_key, clear_seen_signals=True)
+            self._invalidate_scope_caches(account_scope_key, clear_seen_signals=True)
             self._last_error = None
             return {"movedSignals": moved_signals, "movedSyncItems": moved_items}
         except EiPersistenceError:
@@ -981,6 +1122,7 @@ class FirestoreEiRepository:
             if getattr(profile_snap, "exists", False):
                 had_remote = True
             doc_ref.delete()
+            self._invalidate_scope_caches(scope_key, clear_seen_signals=True)
             self._last_error = None
             return had_remote or had_local
         except Exception as exc:

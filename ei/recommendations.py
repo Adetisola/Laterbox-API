@@ -7,7 +7,10 @@ import hashlib
 import json
 import logging
 import math
-from typing import Any, Dict, List, Optional, Set, Tuple
+import threading
+import time
+import weakref
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -247,6 +250,51 @@ def _score_deterministic_candidate(
     return round(score, 4), reasons, matched
 
 
+_ENRICH_COOLDOWN_SEC = 300.0
+_MAX_ENRICH_COOLDOWN_ENTRIES = 4096
+_ENRICH_COOLDOWN_LOCK = threading.Lock()
+_ENRICH_COOLDOWN_BY_REPO: Dict[int, Tuple[Any, Dict[Tuple[str, str], float]]] = {}
+
+
+def _is_enrichment_deferred(repo: Any, media_key: str, meta_ver: str, now: float) -> bool:
+    rid = id(repo)
+    with _ENRICH_COOLDOWN_LOCK:
+        entry = _ENRICH_COOLDOWN_BY_REPO.get(rid)
+        if entry is None or entry[0]() is not repo:
+            return False
+        exp = entry[1].get((media_key, meta_ver))
+        if exp is None:
+            return False
+        if now >= exp:
+            entry[1].pop((media_key, meta_ver), None)
+            return False
+        return True
+
+
+def _mark_enrichment_deferred(repo: Any, pairs: Sequence[Tuple[str, str]], now: float) -> None:
+    if not pairs:
+        return
+    rid = id(repo)
+    exp = now + _ENRICH_COOLDOWN_SEC
+    with _ENRICH_COOLDOWN_LOCK:
+        entry = _ENRICH_COOLDOWN_BY_REPO.get(rid)
+        if entry is None or entry[0]() is not repo:
+            def _cleanup(_ref: Any, key_id: int = rid) -> None:
+                with _ENRICH_COOLDOWN_LOCK:
+                    cur = _ENRICH_COOLDOWN_BY_REPO.get(key_id)
+                    if cur is not None and cur[0]() is None:
+                        _ENRICH_COOLDOWN_BY_REPO.pop(key_id, None)
+
+            cache: Dict[Tuple[str, str], float] = {}
+            _ENRICH_COOLDOWN_BY_REPO[rid] = (weakref.ref(repo, _cleanup), cache)
+        else:
+            cache = entry[1]
+        if len(cache) + len(pairs) > _MAX_ENRICH_COOLDOWN_ENTRIES:
+            cache.clear()
+        for pair in pairs:
+            cache[pair] = exp
+
+
 def _rerank_with_mmr(
     scored: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]],
     *,
@@ -336,14 +384,15 @@ async def compute_recommendations_v2(
         seen_candidate_keys.add(cand.mediaKey)
         eligible_candidates.append(cand)
 
-    # Batch-resolve all candidate and BYW anchor media profiles in a single repository batch call
+    # Batch-resolve anchor profiles (and candidate profiles when a personalized user profile exists).
     liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]]
     history_anchor_keys = [
         wk for wk in req.watchHistoryKeys[:6]
         if wk not in disliked_keys and wk not in hidden_keys
     ]
+    candidate_lookup_keys = [c.mediaKey for c in eligible_candidates] if user_profile is not None else []
     lookup_keys = list(
-        dict.fromkeys([c.mediaKey for c in eligible_candidates] + liked_anchor_keys + history_anchor_keys)
+        dict.fromkeys(candidate_lookup_keys + liked_anchor_keys + history_anchor_keys)
     )
     stored_profiles_map: Dict[str, MediaContentProfileV2] = (
         await asyncio.to_thread(repo.get_media_profiles_batch, lookup_keys)
@@ -351,19 +400,35 @@ async def compute_recommendations_v2(
         else {}
     )
 
+    gw = get_model_gateway()
     degraded = False
     profiles_by_key: Dict[str, MediaContentProfileV2] = {}
     items_to_enrich: List[MediaCatalogueItemInput] = []
-    cloud_enrichment_budget = 4 if req.useCloudModels else 0
+    cloud_enrichment_budget = (
+        4 if (req.useCloudModels and user_profile is not None and not gw.get_policy().globalPaused) else 0
+    )
 
+    enrich_now = time.monotonic()
+    deferred_pairs: List[Tuple[str, str]] = []
     for item in eligible_candidates:
         stored = stored_profiles_map.get(item.mediaKey)
         if stored is not None:
             profiles_by_key[item.mediaKey] = stored
-        elif len(items_to_enrich) < cloud_enrichment_budget and len(item.synopsis.strip()) >= 40:
-            items_to_enrich.append(item)
+        elif cloud_enrichment_budget > 0 and len(item.synopsis.strip()) >= 40:
+            meta_ver = compute_metadata_version(item)
+            if len(items_to_enrich) < cloud_enrichment_budget and not _is_enrichment_deferred(
+                repo, item.mediaKey, meta_ver, enrich_now
+            ):
+                items_to_enrich.append(item)
+                deferred_pairs.append((item.mediaKey, meta_ver))
+            else:
+                deferred_pairs.append((item.mediaKey, meta_ver))
+                profiles_by_key[item.mediaKey] = analyze_media_deterministic(item)
         else:
             profiles_by_key[item.mediaKey] = analyze_media_deterministic(item)
+
+    if deferred_pairs:
+        _mark_enrichment_deferred(repo, deferred_pairs, enrich_now)
 
     if items_to_enrich:
         enrich_sem = asyncio.Semaphore(4)
@@ -409,7 +474,6 @@ async def compute_recommendations_v2(
     d1_fit_by_key: Dict[str, Tuple[float, float, float]] = {}  # (fit_norm, mismatch_prob, conf)
     gen_bonus_by_key: Dict[str, Tuple[float, str]] = {}
 
-    gw = get_model_gateway()
     should_call_models = (
         req.useCloudModels
         and bool(shortlist)

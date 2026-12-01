@@ -523,3 +523,43 @@ def test_version_enforcement_check_does_not_block_when_firestore_write_stalls(mo
     doc = stored["testlb_analytics_daily"]["2026-11-23"]
     assert "enforcementChecks" in doc
     assert "12" in doc.get("hourly", {})
+
+
+def test_ingest_events_dedupes_within_single_batch_and_caches_overview(monkeypatch):
+    db = _FakeFirestoreDb()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+
+    now_ms = int(time.time() * 1000)
+    ev = _make_event("ev_same_batch_1", "screen_viewed", ts_ms=now_ms - 1_000, screen_id="inbox")
+    res = repo.ingest_events([ev, ev], now_ms=now_ms)
+    assert res == {"acceptedCount": 1, "skippedDuplicates": 1, "liveUpdated": 1}
+
+    # Verify now_ms=None overview call caches across consecutive reads until an accepted ingest invalidates it
+    query_calls = 0
+    orig_get_all = db.get_all
+
+    def _counting_get_all(refs):
+        nonlocal query_calls
+        query_calls += 1
+        return orig_get_all(refs)
+
+    monkeypatch.setattr(db, "get_all", _counting_get_all)
+    ov1 = repo.get_overview("4d")
+    ov2 = repo.get_overview("4d")
+    assert ov1["kpis"] == ov2["kpis"]
+    assert query_calls == 1
+
+    ev2 = _make_event("ev_same_batch_2", "feature_used", ts_ms=int(time.time() * 1000) - 500, feature_id="assistant_chat")
+    repo.ingest_events([ev2])
+    repo.get_overview("4d")
+    assert query_calls == 2
+
+    # Failure during transaction commit for an unpersisted event does not poison _seen_set; retry succeeds cleanly once
+    ev_fail = _make_event("ev_batch_rollback_1", "feature_used", ts_ms=now_ms - 400, feature_id="smart_reminders")
+    db.fail_on_commit_event_id = "ev_batch_rollback_1"
+    with pytest.raises(RuntimeError, match="Simulated commit failure"):
+        repo.ingest_events([ev_fail, ev_fail], now_ms=now_ms)
+    db.fail_on_commit_event_id = None
+    retry_res = repo.ingest_events([ev_fail, ev_fail], now_ms=now_ms)
+    assert retry_res == {"acceptedCount": 1, "skippedDuplicates": 1, "liveUpdated": 1}

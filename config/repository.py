@@ -538,14 +538,19 @@ class FirestoreConfigRepository:
             is_quota = "quota" in raw_msg.lower()
             logger.warning("Firestore operation %s hit 429/quota: %s", operation, raw_msg[:180])
             if is_quota:
+                is_write_op = operation in ("save_draft", "publish_draft", "rollback_to_revision", "save_hero_asset")
+                quota_msg = (
+                    "Firebase Firestore daily write quota is exhausted (Quota exceeded). "
+                    "Wait for the daily quota reset at midnight PT or upgrade the Firebase plan to Blaze; live configuration was not modified."
+                    if is_write_op
+                    else "Firebase Firestore daily read quota is exhausted (Quota exceeded). "
+                    "Wait for the daily quota reset at midnight PT or upgrade the Firebase plan to Blaze."
+                )
                 return HTTPException(
                     status_code=503,
                     detail={
                         "code": "firestore_quota_exceeded",
-                        "message": (
-                            "Firebase Firestore daily write quota is exhausted (Quota exceeded). "
-                            "Wait for the daily quota reset at midnight PT or upgrade the Firebase plan to Blaze; live configuration was not modified."
-                        ),
+                        "message": quota_msg,
                         "operation": operation,
                         "errorType": type(exc).__name__,
                     },

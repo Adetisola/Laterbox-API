@@ -353,14 +353,18 @@ async def synthesize_user_understanding(
     events = new_events or []
     updated = apply_deterministic_signals(base, events)
 
-    recent_signals = repo.list_recent_signals(scope_key, limit=80)
-    should_run_cloud = use_cloud_model and (len(recent_signals) >= 2 or len(updated.explicitTitleFeedback) >= 1)
-    if not should_run_cloud:
+    if not use_cloud_model:
         saved = repo.save_profile(scope_key, updated)
         return saved, False
 
     gw = get_model_gateway()
     if gw.get_policy().globalPaused:
+        saved = repo.save_profile(scope_key, updated)
+        return saved, False
+
+    recent_signals = repo.list_recent_signals(scope_key, limit=40)
+    should_run_cloud = len(recent_signals) >= 2 or len(updated.explicitTitleFeedback) >= 1
+    if not should_run_cloud:
         saved = repo.save_profile(scope_key, updated)
         return saved, False
 

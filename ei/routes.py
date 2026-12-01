@@ -67,11 +67,10 @@ async def post_signals_batch(
                 use_cloud_model=True,
             )
         else:
-            existing = repo.get_profile(identity.scope_key)
             profile, synthesized_cloud = await user_understanding.synthesize_user_understanding(
                 identity.scope_key,
                 new_events=newly_accepted,
-                seed_profile=existing or body.seedProfile,
+                seed_profile=body.seedProfile,
                 use_cloud_model=False,
             )
 

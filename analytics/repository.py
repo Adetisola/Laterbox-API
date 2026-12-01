@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import threading
@@ -865,6 +866,8 @@ class FirestoreAnalyticsRepository:
         self._enforcement_lock = threading.Lock()
         self._pending_enforcement: Dict[tuple[str, str, str], int] = {}
         self._enforcement_flush_inflight = False
+        self._overview_lock = threading.Lock()
+        self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
 
     def _db(self) -> Any:
         fb_firestore = _get_fb_firestore()
@@ -944,6 +947,9 @@ class FirestoreAnalyticsRepository:
                         doc_ref.set(payload, merge=True, timeout=3.0)
                     except TypeError:
                         doc_ref.set(payload, merge=True)
+                if by_day:
+                    with self._overview_lock:
+                        self._overview_cache.clear()
             except Exception as exc:
                 # Best-effort telemetry counter; never fail or block live API traffic.
                 self._reset_db_client()
@@ -1037,14 +1043,16 @@ class FirestoreAnalyticsRepository:
         accepted = 0
         duplicates = 0
         live_updated = 0
+        seen_in_batch: set[str] = set()
 
         for ev in events:
             effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
             if effective_ts is None:
                 continue
-            if self._is_event_id_seen_local(ev.eventId):
+            if ev.eventId in seen_in_batch or self._is_event_id_seen_local(ev.eventId):
                 duplicates += 1
                 continue
+            seen_in_batch.add(ev.eventId)
 
             day = _day_key(effective_ts)
             expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
@@ -1174,6 +1182,10 @@ class FirestoreAnalyticsRepository:
             if did_live_update:
                 live_updated += 1
 
+        if accepted > 0:
+            with self._overview_lock:
+                self._overview_cache.clear()
+
         return {
             "acceptedCount": accepted,
             "skippedDuplicates": duplicates,
@@ -1181,6 +1193,16 @@ class FirestoreAnalyticsRepository:
         }
 
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        cache_ttl = 30.0
+        if now_ms is None:
+            now_mono = time.monotonic()
+            with self._overview_lock:
+                cached = self._overview_cache.get(str(range_key))
+                if cached is not None:
+                    payload, exp = cached
+                    if now_mono < exp:
+                        return copy.deepcopy(payload)
+                    self._overview_cache.pop(str(range_key), None)
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
         db = self._db()
@@ -1368,7 +1390,7 @@ class FirestoreAnalyticsRepository:
             has_prior_session_before_range=has_prior_session,
         )
 
-        return _format_overview_response(
+        result = _format_overview_response(
             range_key=range_key,
             now_dt=now_dt,
             live_active_sessions=live_sessions,
@@ -1393,6 +1415,10 @@ class FirestoreAnalyticsRepository:
             missing_version_install_count=missing_version_install_count,
             trend=trend,
         )
+        if now_ms is None:
+            with self._overview_lock:
+                self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + cache_ttl)
+        return result
 
 
 _repo_lock = threading.Lock()
