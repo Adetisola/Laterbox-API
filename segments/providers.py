@@ -1,4 +1,4 @@
-"""Read-only segment timestamp provider clients (IntroDB and off-by-default SkipDB)."""
+"""Read-only segment timestamp provider clients (IntroDB and SkipDB)."""
 
 from __future__ import annotations
 
@@ -26,8 +26,20 @@ from segments.models import (
 logger = logging.getLogger("laterbox_segments_providers")
 
 INTRODB_BASE_URL = "https://api.introdb.app"
-SKIPDB_BASE_URL = "https://skipdb.tv"
+SKIPDB_BASE_URL = "https://api.skipdb.tv"
+
+INTRODB_PROVIDER_NAME = "IntroDB"
 INTRODB_ATTRIBUTION = "Contains data from IntroDB (introdb.app), available under the ODbL."
+INTRODB_LICENSE_ID = "ODbL-1.0"
+INTRODB_LICENSE_URL = "https://api.introdb.app/open-data/"
+INTRODB_SOURCE_URL = "https://introdb.app"
+
+SKIPDB_PROVIDER_NAME = "SkipDB"
+SKIPDB_ATTRIBUTION = "Contains data from SkipDB (skipdb.tv), available under ODbL 1.0."
+SKIPDB_LICENSE_ID = "ODbL-1.0"
+SKIPDB_LICENSE_URL = "https://skipdb.tv/license"
+SKIPDB_SOURCE_URL = "https://skipdb.tv"
+
 USER_AGENT = "Laterbox-Segments/1.0 (+https://laterbox.app)"
 
 
@@ -50,6 +62,10 @@ class ProviderFetchResult:
     markers: List[SegmentMarker] = field(default_factory=list)
     confirmed_absent: List[SegmentType] = field(default_factory=list)
     attribution: Optional[str] = None
+    provider_name: Optional[str] = None
+    license_id: Optional[str] = None
+    license_url: Optional[str] = None
+    source_url: Optional[str] = None
     hit: bool = False
 
 
@@ -251,6 +267,10 @@ def fetch_introdb_segments(
         markers=markers,
         confirmed_absent=confirmed_absent,
         attribution=INTRODB_ATTRIBUTION if markers else None,
+        provider_name=INTRODB_PROVIDER_NAME,
+        license_id=INTRODB_LICENSE_ID,
+        license_url=INTRODB_LICENSE_URL,
+        source_url=INTRODB_SOURCE_URL,
         hit=bool(markers or confirmed_absent),
     )
 
@@ -266,18 +286,20 @@ def fetch_skipdb_segments(
     http_client_factory: Optional[Callable[[], httpx.Client]] = None,
 ) -> ProviderFetchResult:
     """
-    Fetch read-only segment timestamps from SkipDB when explicitly enabled via feature toggle.
-    Uses conservative timestamp adjustment when stream duration is provided.
+    Fetch read-only segment timestamps from SkipDB (ODbL 1.0 + reciprocity).
+    Supports TV episodes and movies; uses conservative timestamp adjustment when stream duration is provided.
     """
-    if media_type != "tv" or season <= 0 or episode <= 0:
+    is_movie = media_type == "movie"
+    if not is_movie and (media_type != "tv" or season <= 0 or episode <= 0):
         return ProviderFetchResult(provider=SegmentProvider.SKIPDB, hit=False)
 
     params: Dict[str, Any] = {
         "imdb_id": imdb_id,
-        "season": int(season),
-        "episode": int(episode),
         "adjust": "conservative",
     }
+    if not is_movie:
+        params["season"] = int(season)
+        params["episode"] = int(episode)
     if stream_duration_ms and stream_duration_ms > 0:
         params["duration"] = int(round(stream_duration_ms / 1000.0))
 
@@ -324,6 +346,7 @@ def fetch_skipdb_segments(
     }
 
     markers: List[SegmentMarker] = []
+    confirmed_absent: List[SegmentType] = []
     for raw_key, seg_type in type_map:
         seg = raw_segments.get(raw_key)
         if not isinstance(seg, dict):
@@ -334,17 +357,21 @@ def fetch_skipdb_segments(
             continue
         start_ms = _coerce_int(seg.get("start_ms"))
         end_ms = _coerce_int(seg.get("end_ms"))
+        if start_ms == 0 and end_ms == 0:
+            confirmed_absent.append(seg_type)
+            continue
         if start_ms is None or end_ms is None or start_ms < 0 or end_ms <= start_ms:
             continue
         adjusted = bool(seg.get("adjusted", False))
         confidence = _coerce_confidence(seg.get("confidence"), default=0.70)
+        updated_at = seg.get("updated_at")
         markers.append(
             SegmentMarker(
                 canonicalContentId=canonical_content_id,
                 imdbId=imdb_id,
-                mediaType="tv",
-                seasonNumber=season,
-                episodeNumber=episode,
+                mediaType="movie" if is_movie else "tv",
+                seasonNumber=None if is_movie else season,
+                episodeNumber=None if is_movie else episode,
                 segmentType=seg_type,
                 startMs=start_ms,
                 endMs=end_ms,
@@ -353,7 +380,7 @@ def fetch_skipdb_segments(
                 matchType=match_type,
                 adjusted=adjusted,
                 streamDurationMs=stream_duration_ms,
-                updatedAt=None,
+                updatedAt=str(updated_at) if updated_at else None,
                 safeForAutoSeek=False,
             )
         )
@@ -361,7 +388,11 @@ def fetch_skipdb_segments(
     return ProviderFetchResult(
         provider=SegmentProvider.SKIPDB,
         markers=markers,
-        confirmed_absent=[],
-        attribution=None,
-        hit=bool(markers),
+        confirmed_absent=confirmed_absent,
+        attribution=SKIPDB_ATTRIBUTION if markers else None,
+        provider_name=SKIPDB_PROVIDER_NAME,
+        license_id=SKIPDB_LICENSE_ID,
+        license_url=SKIPDB_LICENSE_URL,
+        source_url=SKIPDB_SOURCE_URL,
+        hit=bool(markers or confirmed_absent),
     )

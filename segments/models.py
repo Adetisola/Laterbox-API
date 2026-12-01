@@ -48,6 +48,15 @@ class SegmentMarker(BaseModel):
     safeForAutoSeek: bool = False
 
 
+class ProviderAttribution(BaseModel):
+    provider: SegmentProvider
+    providerName: str
+    attributionText: str
+    licenseId: str
+    licenseUrl: Optional[str] = None
+    sourceUrl: Optional[str] = None
+
+
 class SegmentsResponse(BaseModel):
     subjectId: str
     canonicalContentId: Optional[str] = None
@@ -62,4 +71,5 @@ class SegmentsResponse(BaseModel):
     confirmedAbsent: List[SegmentType] = Field(default_factory=list)
     providersQueried: List[str] = Field(default_factory=list)
     attribution: List[str] = Field(default_factory=list)
+    providerAttributions: List[ProviderAttribution] = Field(default_factory=list)
     cached: bool = False

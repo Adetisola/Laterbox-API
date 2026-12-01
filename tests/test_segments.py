@@ -6,8 +6,9 @@ import httpx
 from fastapi.testclient import TestClient
 
 import api
+import security
 from config import service as config_service
-from config.models import ConfigPayload, PublishedConfigRecord
+from config.models import ALLOWLISTED_FEATURE_SPECS, ConfigPayload, PublishedConfigRecord
 from segments.models import (
     MatchClassification,
     SegmentMarker,
@@ -16,6 +17,9 @@ from segments.models import (
 )
 from segments.providers import (
     INTRODB_ATTRIBUTION,
+    INTRODB_LICENSE_ID,
+    SKIPDB_ATTRIBUTION,
+    SKIPDB_LICENSE_ID,
     ProviderFetchResult,
     ProviderRateLimitedError,
     ProviderTransientError,
@@ -23,6 +27,7 @@ from segments.providers import (
     fetch_skipdb_segments,
 )
 from segments.resolver import (
+    get_segment_provider_flags,
     reset_segment_resolver_state,
     resolve_segments_for_title,
 )
@@ -62,10 +67,13 @@ def test_introdb_normalization_and_absent_flags():
     assert res.markers[0].source == SegmentProvider.INTRODB
     assert res.markers[0].matchType == MatchClassification.VERIFIED
     assert res.attribution == INTRODB_ATTRIBUTION
+    assert res.provider_name == "IntroDB"
+    assert res.license_id == INTRODB_LICENSE_ID
 
 
-def test_skipdb_normalization_and_out_of_range_filtered():
+def test_skipdb_normalization_attribution_movie_support_and_out_of_range_filtered():
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.skipdb.tv"
         assert request.url.path == "/api/segments"
         assert request.url.params["adjust"] == "conservative"
         assert request.url.params["duration"] == "1440"
@@ -74,6 +82,7 @@ def test_skipdb_normalization_and_out_of_range_filtered():
             json={
                 "segments": {
                     "intro": {"start_ms": 85_000, "end_ms": 175_000, "match": "shifted", "adjusted": True, "confidence": 0.88},
+                    "recap": {"start_ms": 0, "end_ms": 0, "match": "exact", "adjusted": False, "confidence": 1.0},
                     "outro": {"start_ms": 1_320_000, "end_ms": 1_410_000, "match": "exact", "adjusted": False, "confidence": 0.91},
                     "preview": {"start_ms": 1_450_000, "end_ms": 1_490_000, "match": "out-of-range", "adjusted": False, "confidence": 0.95},
                 }
@@ -92,7 +101,41 @@ def test_skipdb_normalization_and_out_of_range_filtered():
     assert len(res.markers) == 2
     assert res.markers[0].matchType == MatchClassification.SHIFTED
     assert res.markers[0].adjusted is True
+    assert res.markers[0].source == SegmentProvider.SKIPDB
+    assert SegmentType.RECAP in res.confirmed_absent
     assert all(m.segmentType != SegmentType.PREVIEW for m in res.markers)
+    assert res.attribution == SKIPDB_ATTRIBUTION
+    assert res.provider_name == "SkipDB"
+    assert res.license_id == SKIPDB_LICENSE_ID
+    assert res.license_url == "https://skipdb.tv/license"
+
+    def movie_handler(request: httpx.Request) -> httpx.Response:
+        assert "season" not in request.url.params
+        assert "episode" not in request.url.params
+        assert request.url.params["imdb_id"] == "tt0371746"
+        return httpx.Response(
+            200,
+            json={
+                "segments": {
+                    "outro": {"start_ms": 7_000_000, "end_ms": 7_450_000, "match": "exact", "adjusted": False, "confidence": 0.90},
+                }
+            },
+        )
+
+    movie_res = fetch_skipdb_segments(
+        imdb_id="tt0371746",
+        media_type="movie",
+        season=0,
+        episode=0,
+        stream_duration_ms=7_500_000,
+        http_client_factory=_client_factory_from_transport(httpx.MockTransport(movie_handler)),
+    )
+    assert movie_res.hit is True
+    assert len(movie_res.markers) == 1
+    assert movie_res.markers[0].mediaType == "movie"
+    assert movie_res.markers[0].seasonNumber is None
+    assert movie_res.markers[0].episodeNumber is None
+    assert movie_res.attribution == SKIPDB_ATTRIBUTION
 
 
 def test_resolver_isolates_provider_failures_and_caches():
@@ -328,6 +371,8 @@ def test_api_segments_endpoint_lazy_route_and_attribution(monkeypatch):
         def get_published(self):
             return PublishedConfigRecord(
                 revision=1,
+                etag="etag-1",
+                publishedAt="2026-12-01T00:00:00Z",
                 config=ConfigPayload(
                     features={"segments_introdb_enabled": True, "segments_skipdb_enabled": False}
                 ),
@@ -388,8 +433,224 @@ def test_api_segments_endpoint_lazy_route_and_attribution(monkeypatch):
         assert body["mappingVerified"] is True
         assert body["providersQueried"] == ["introdb"]
         assert body["attribution"] == [INTRODB_ATTRIBUTION]
+        assert len(body["providerAttributions"]) == 1
+        assert body["providerAttributions"][0]["provider"] == "introdb"
+        assert body["providerAttributions"][0]["licenseId"] == INTRODB_LICENSE_ID
         assert len(body["segments"]) == 1
         assert body["segments"][0]["segmentType"] == "intro"
         assert body["segments"][0]["safeForAutoSeek"] is True
     finally:
         config_service.set_config_repository_for_testing(None)
+
+
+def test_provider_toggle_defaults_and_independent_configuration():
+    assert ALLOWLISTED_FEATURE_SPECS["segments_introdb_enabled"].default_enabled is True
+    assert ALLOWLISTED_FEATURE_SPECS["segments_skipdb_enabled"].default_enabled is True
+
+    config_service.set_config_repository_for_testing(None)
+    try:
+        assert get_segment_provider_flags() == (True, True)
+
+        class _FlagRepo:
+            def __init__(self, features):
+                self._features = features
+
+            def get_published(self):
+                return PublishedConfigRecord(
+                    revision=2,
+                    etag="etag-2",
+                    publishedAt="2026-12-01T00:00:00Z",
+                    config=ConfigPayload(features=self._features),
+                )
+
+        # Disabling SkipDB leaves IntroDB enabled
+        config_service.set_config_repository_for_testing(
+            _FlagRepo({"segments_introdb_enabled": True, "segments_skipdb_enabled": False})
+        )
+        config_service.reset_config_cache()
+        assert get_segment_provider_flags() == (True, False)
+
+        # Disabling IntroDB leaves SkipDB enabled
+        config_service.set_config_repository_for_testing(
+            _FlagRepo({"segments_introdb_enabled": False, "segments_skipdb_enabled": True})
+        )
+        config_service.reset_config_cache()
+        assert get_segment_provider_flags() == (False, True)
+
+        # Empty feature overrides still default both to True
+        config_service.set_config_repository_for_testing(_FlagRepo({}))
+        config_service.reset_config_cache()
+        assert get_segment_provider_flags() == (True, True)
+    finally:
+        config_service.set_config_repository_for_testing(None)
+        config_service.reset_config_cache()
+
+
+def test_resolver_exposes_skipdb_and_introdb_attribution_and_provider_metadata():
+    reset_segment_resolver_state()
+
+    def intro_fn(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.INTRODB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=10_000,
+                    endMs=90_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.92,
+                    matchType=MatchClassification.VERIFIED,
+                )
+            ],
+            attribution=INTRODB_ATTRIBUTION,
+            provider_name="IntroDB",
+            license_id=INTRODB_LICENSE_ID,
+            hit=True,
+        )
+
+    def skip_fn(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.OUTRO,
+                    startMs=2_200_000,
+                    endMs=2_350_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.88,
+                    matchType=MatchClassification.EXACT,
+                    adjusted=False,
+                )
+            ],
+            attribution=SKIPDB_ATTRIBUTION,
+            provider_name="SkipDB",
+            license_id=SKIPDB_LICENSE_ID,
+            hit=True,
+        )
+
+    resp = resolve_segments_for_title(
+        subject_id="both_1",
+        season=1,
+        episode=4,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt0944947",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 4}]},
+        introdb_fetcher=intro_fn,
+        skipdb_fetcher=skip_fn,
+        provider_flags_override=(True, True),
+    )
+    assert resp.providersQueried == ["introdb", "skipdb"]
+    assert {m.source for m in resp.segments} == {SegmentProvider.INTRODB, SegmentProvider.SKIPDB}
+    assert resp.attribution == [INTRODB_ATTRIBUTION, SKIPDB_ATTRIBUTION]
+    assert [pa.provider for pa in resp.providerAttributions] == [SegmentProvider.INTRODB, SegmentProvider.SKIPDB]
+    assert all(pa.licenseId == "ODbL-1.0" for pa in resp.providerAttributions)
+
+    # SkipDB-only (e.g. IntroDB disabled) still carries SkipDB attribution
+    skip_only = resolve_segments_for_title(
+        subject_id="skip_only_1",
+        season=1,
+        episode=4,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt0944947",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 4}]},
+        introdb_fetcher=intro_fn,
+        skipdb_fetcher=skip_fn,
+        provider_flags_override=(False, True),
+    )
+    assert skip_only.providersQueried == ["skipdb"]
+    assert skip_only.attribution == [SKIPDB_ATTRIBUTION]
+    assert len(skip_only.providerAttributions) == 1
+    assert skip_only.providerAttributions[0].providerName == "SkipDB"
+
+
+def test_safe_for_auto_seek_requires_reliable_duration_exact_unshifted_match_and_non_protected_type():
+    reset_segment_resolver_state()
+
+    def mixed_markers(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                # Shifted/adjusted intro: preserved for manual skip, NOT safeForAutoSeek
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=15_000,
+                    endMs=95_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.92,
+                    matchType=MatchClassification.SHIFTED,
+                    adjusted=True,
+                ),
+                # Protected post-credits: NEVER safeForAutoSeek even with high confidence
+                SegmentMarker(
+                    segmentType=SegmentType.POST_CREDITS,
+                    startMs=2_320_000,
+                    endMs=2_370_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.95,
+                    matchType=MatchClassification.VERIFIED,
+                    adjusted=False,
+                ),
+                # Protected preview: NEVER safeForAutoSeek
+                SegmentMarker(
+                    segmentType=SegmentType.PREVIEW,
+                    startMs=2_370_000,
+                    endMs=2_395_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.95,
+                    matchType=MatchClassification.EXACT,
+                    adjusted=False,
+                ),
+            ],
+            hit=True,
+        )
+
+    with_dur = resolve_segments_for_title(
+        subject_id="safe_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt1234567",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=lambda **kwargs: ProviderFetchResult(provider=SegmentProvider.INTRODB),
+        skipdb_fetcher=mixed_markers,
+        provider_flags_override=(True, True),
+    )
+    assert len(with_dur.segments) == 3
+    assert all(m.safeForAutoSeek is False for m in with_dur.segments)
+
+    # Missing or unreliable duration (None or 0) must NEVER produce safeForAutoSeek=True
+    def exact_intro(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.INTRODB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=10_000,
+                    endMs=85_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.95,
+                    matchType=MatchClassification.VERIFIED,
+                    adjusted=False,
+                )
+            ],
+            hit=True,
+        )
+
+    no_dur = resolve_segments_for_title(
+        subject_id="no_dur_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=None,
+        imdb_id_override="tt1234567",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=exact_intro,
+        skipdb_fetcher=lambda **kwargs: ProviderFetchResult(provider=SegmentProvider.SKIPDB),
+        provider_flags_override=(True, True),
+    )
+    assert len(no_dur.segments) == 1
+    assert no_dur.segments[0].safeForAutoSeek is False
+
+
+def test_segments_route_is_guest_allowlisted():
+    assert ("GET", "/api/segments/{subject_id}") in security.GUEST_ALLOWED_ROUTES
+

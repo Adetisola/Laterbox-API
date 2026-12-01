@@ -132,8 +132,8 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
     ),
     "segments_skipdb_enabled": FeatureSpec(
         key="segments_skipdb_enabled",
-        default_enabled=False,
-        description="Enables SkipDB duration-aware segment timestamp lookups (off by default pending commercial licensing review).",
+        default_enabled=True,
+        description="Enables read-only SkipDB duration-aware segment timestamp lookups for intro, recap, outro, and preview (ODbL 1.0 + reciprocity).",
         min_supported_version_code=84,
         safe_to_disable=True,
         fallback_behaviour="Uses IntroDB and source-native markers without calling SkipDB.",

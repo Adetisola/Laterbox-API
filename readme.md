@@ -43,7 +43,7 @@ Copy `.env.example` to `.env` for local runs (never commit `.env`):
 | `MOVIEBOX_ADMIN_TOKEN` | unset | Dedicated token for `/diagnostics/egress` (falls back to `MOVIEBOX_API_KEY`) |
 | `MOVIEBOX_PROXY_URL` | unset | Optional outbound proxy for MovieBox upstream calls (`http://`, `https://`, `socks5://`, `socks5h://`) |
 | `MOVIEBOX_DISABLE_DOCS` | `0` | Set `1` to disable `/docs`, `/redoc`, and `/openapi.json` |
-| `MOVIEBOX_CORS_ORIGINS` | `https://laterbox-website.vercel.app` | Comma-separated allowed CORS origins (wildcards ignored) |
+| `MOVIEBOX_CORS_ORIGINS` | `https://laterbox-website.vercel.app`, `https://laterbox-control-centre.vercel.app` | Comma-separated allowed CORS origins (wildcards ignored) |
 | `MOVIEBOX_CORS_DEV_ORIGINS` | _(empty)_ | Optional dev-only origins, e.g. `http://localhost:3000` |
 | `MOVIEBOX_UPSTREAM_TIMEOUT` | `20` | Upstream HTTP request timeout in seconds (`3..45`) |
 | `MOVIEBOX_WEB_DOMAIN_TIMEOUT` | `5` | Per-domain timeout in seconds when probing fallback web stream hosts (`1..15`) |

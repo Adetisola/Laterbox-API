@@ -139,6 +139,7 @@ app.add_middleware(
         "X-Laterbox-Api-Key",
         "X-Firebase-AppCheck",
         "X-Firebase-Auth",
+        "X-Firebase-Session",
         "X-Laterbox-User-Token",
         "X-Laterbox-Guest-Token",
         "X-Laterbox-Install-Id",

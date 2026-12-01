@@ -11,6 +11,7 @@ from config import service as config_service
 import metadata_enrichment
 from segments.models import (
     MatchClassification,
+    ProviderAttribution,
     SegmentMarker,
     SegmentProvider,
     SegmentType,
@@ -18,10 +19,19 @@ from segments.models import (
 )
 from segments.providers import (
     INTRODB_ATTRIBUTION,
+    INTRODB_LICENSE_ID,
+    INTRODB_LICENSE_URL,
+    INTRODB_PROVIDER_NAME,
+    INTRODB_SOURCE_URL,
     ProviderCircuitBreaker,
     ProviderFetchResult,
     ProviderRateLimitedError,
     ProviderTransientError,
+    SKIPDB_ATTRIBUTION,
+    SKIPDB_LICENSE_ID,
+    SKIPDB_LICENSE_URL,
+    SKIPDB_PROVIDER_NAME,
+    SKIPDB_SOURCE_URL,
     fetch_introdb_segments,
     fetch_skipdb_segments,
 )
@@ -100,13 +110,13 @@ def reset_segment_resolver_state() -> None:
 def get_segment_provider_flags() -> Tuple[bool, bool]:
     """Read `(introdb_enabled, skipdb_enabled)` from published Remote Config with safe defaults."""
     introdb_enabled = True
-    skipdb_enabled = False
+    skipdb_enabled = True
     try:
         if config_service._is_repo_configured_fast():
             record = config_service.get_published_policy_cached()
             features = getattr(record.config, "features", {}) or {}
             introdb_enabled = bool(features.get("segments_introdb_enabled", True))
-            skipdb_enabled = bool(features.get("segments_skipdb_enabled", False))
+            skipdb_enabled = bool(features.get("segments_skipdb_enabled", True))
     except Exception as exc:
         logger.debug("Falling back to default segment feature flags: %s", type(exc).__name__)
     return introdb_enabled, skipdb_enabled
@@ -189,7 +199,8 @@ def _validate_and_normalize_marker(
     if start_ms < 0 or end_ms <= start_ms:
         return None
 
-    if stream_duration_ms is not None and stream_duration_ms > 0:
+    has_reliable_duration = stream_duration_ms is not None and stream_duration_ms > 0
+    if has_reliable_duration and stream_duration_ms is not None:
         if start_ms >= stream_duration_ms:
             return None
         if end_ms > stream_duration_ms + DURATION_END_REJECT_TOLERANCE_MS:
@@ -209,14 +220,16 @@ def _validate_and_normalize_marker(
         return None
 
     safe_auto = (
-        marker.confidence >= AUTO_SEEK_MIN_CONFIDENCE
+        has_reliable_duration
+        and marker.segmentType not in (SegmentType.POST_CREDITS, SegmentType.PREVIEW)
+        and marker.confidence >= AUTO_SEEK_MIN_CONFIDENCE
         and marker.matchType in (MatchClassification.EXACT, MatchClassification.VERIFIED)
         and not marker.adjusted
     )
     return marker.model_copy(
         update={
             "endMs": end_ms,
-            "streamDurationMs": stream_duration_ms,
+            "streamDurationMs": stream_duration_ms if has_reliable_duration else None,
             "safeForAutoSeek": safe_auto,
         }
     )
@@ -454,6 +467,7 @@ def resolve_segments_for_title(
         providers_queried: List[str] = []
         raw_markers: List[SegmentMarker] = []
         confirmed_absent: List[SegmentType] = []
+        provider_results: Dict[SegmentProvider, ProviderFetchResult] = {}
 
         if mapping_verified and norm_imdb:
             if introdb_enabled and not _circuit_breaker.is_open("introdb"):
@@ -469,6 +483,7 @@ def resolve_segments_for_title(
                         stream_duration_ms=effective_duration_ms,
                     )
                     _circuit_breaker.record_success("introdb")
+                    provider_results[SegmentProvider.INTRODB] = res
                     raw_markers.extend(res.markers)
                     for ca in res.confirmed_absent:
                         if ca not in confirmed_absent:
@@ -483,7 +498,7 @@ def resolve_segments_for_title(
                     _circuit_breaker.record_failure("introdb")
                     logger.warning("IntroDB unexpected error: %s", type(exc).__name__)
 
-            if skipdb_enabled and media_type == "tv" and not _circuit_breaker.is_open("skipdb"):
+            if skipdb_enabled and not _circuit_breaker.is_open("skipdb"):
                 providers_queried.append("skipdb")
                 fn = skipdb_fetcher or fetch_skipdb_segments
                 try:
@@ -496,7 +511,11 @@ def resolve_segments_for_title(
                         stream_duration_ms=effective_duration_ms,
                     )
                     _circuit_breaker.record_success("skipdb")
+                    provider_results[SegmentProvider.SKIPDB] = res
                     raw_markers.extend(res.markers)
+                    for ca in res.confirmed_absent:
+                        if ca not in confirmed_absent:
+                            confirmed_absent.append(ca)
                 except ProviderRateLimitedError as exc:
                     _circuit_breaker.record_failure("skipdb", cooldown_sec=exc.retry_after_sec)
                     logger.warning("SkipDB rate limited: %s", exc)
@@ -535,9 +554,42 @@ def resolve_segments_for_title(
 
         accepted, contributors = _reconcile_provider_markers(validated)
 
+        provider_defaults = {
+            SegmentProvider.INTRODB: (
+                INTRODB_PROVIDER_NAME,
+                INTRODB_ATTRIBUTION,
+                INTRODB_LICENSE_ID,
+                INTRODB_LICENSE_URL,
+                INTRODB_SOURCE_URL,
+            ),
+            SegmentProvider.SKIPDB: (
+                SKIPDB_PROVIDER_NAME,
+                SKIPDB_ATTRIBUTION,
+                SKIPDB_LICENSE_ID,
+                SKIPDB_LICENSE_URL,
+                SKIPDB_SOURCE_URL,
+            ),
+        }
         attribution: List[str] = []
-        if SegmentProvider.INTRODB in contributors:
-            attribution.append(INTRODB_ATTRIBUTION)
+        provider_attributions: List[ProviderAttribution] = []
+        for provider_enum in (SegmentProvider.INTRODB, SegmentProvider.SKIPDB):
+            if provider_enum not in contributors:
+                continue
+            default_name, default_text, default_lic, default_lic_url, default_src_url = provider_defaults[provider_enum]
+            fetched = provider_results.get(provider_enum)
+            attr_text = (fetched.attribution if fetched and fetched.attribution else None) or default_text
+            if attr_text not in attribution:
+                attribution.append(attr_text)
+            provider_attributions.append(
+                ProviderAttribution(
+                    provider=provider_enum,
+                    providerName=(fetched.provider_name if fetched and fetched.provider_name else None) or default_name,
+                    attributionText=attr_text,
+                    licenseId=(fetched.license_id if fetched and fetched.license_id else None) or default_lic,
+                    licenseUrl=(fetched.license_url if fetched and fetched.license_url else None) or default_lic_url,
+                    sourceUrl=(fetched.source_url if fetched and fetched.source_url else None) or default_src_url,
+                )
+            )
 
         response_obj = SegmentsResponse(
             subjectId=clean_id,
@@ -553,6 +605,7 @@ def resolve_segments_for_title(
             confirmedAbsent=confirmed_absent,
             providersQueried=providers_queried,
             attribution=attribution,
+            providerAttributions=provider_attributions,
             cached=False,
         )
 

@@ -67,6 +67,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/staff/{staff_id}/titles"): "catalogue",
     ("GET", "/api/stream/{subject_id}"): "stream",
     ("GET", "/api/stream/{subject_id}/captions"): "stream",
+    ("GET", "/api/segments/{subject_id}"): "catalogue",
     ("POST", "/api/inbox/resolve/twitter"): "inbox",
     ("POST", "/api/inbox/resolve/instagram"): "inbox",
     ("POST", "/api/inbox/resolve/spotify"): "inbox",
@@ -145,7 +146,10 @@ def get_allowed_appcheck_app_ids() -> Set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
-DEFAULT_CORS_ORIGINS: List[str] = ["https://laterbox-website.vercel.app"]
+DEFAULT_CORS_ORIGINS: List[str] = [
+    "https://laterbox-website.vercel.app",
+    "https://laterbox-control-centre.vercel.app",
+]
 
 
 def _parse_origin_list(raw: str) -> List[str]:
@@ -163,8 +167,8 @@ def _parse_origin_list(raw: str) -> List[str]:
 def get_cors_origins() -> List[str]:
     """
     Explicit browser-origin allowlist (never a wildcard). Production origins come from
-    MOVIEBOX_CORS_ORIGINS (falls back to the official website origin). Development origins
-    (e.g. http://localhost:3000) are opt-in via MOVIEBOX_CORS_DEV_ORIGINS only.
+    MOVIEBOX_CORS_ORIGINS (falls back to the official website and Control Centre origins).
+    Development origins (e.g. http://localhost:3000) are opt-in via MOVIEBOX_CORS_DEV_ORIGINS only.
     Native Android requests are not subject to browser CORS.
     """
     origins = _parse_origin_list(os.environ.get("MOVIEBOX_CORS_ORIGINS", "")) or list(DEFAULT_CORS_ORIGINS)
