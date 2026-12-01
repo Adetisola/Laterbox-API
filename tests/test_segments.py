@@ -1,0 +1,395 @@
+"""Tests for lazy playback segment resolution, provider isolation, bounds validation, and feature toggles."""
+
+from __future__ import annotations
+
+import httpx
+from fastapi.testclient import TestClient
+
+import api
+from config import service as config_service
+from config.models import ConfigPayload, PublishedConfigRecord
+from segments.models import (
+    MatchClassification,
+    SegmentMarker,
+    SegmentProvider,
+    SegmentType,
+)
+from segments.providers import (
+    INTRODB_ATTRIBUTION,
+    ProviderFetchResult,
+    ProviderRateLimitedError,
+    ProviderTransientError,
+    fetch_introdb_segments,
+    fetch_skipdb_segments,
+)
+from segments.resolver import (
+    reset_segment_resolver_state,
+    resolve_segments_for_title,
+)
+
+
+def _client_factory_from_transport(transport: httpx.MockTransport):
+    return lambda: httpx.Client(transport=transport)
+
+
+def test_introdb_normalization_and_absent_flags():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/segments"
+        assert request.url.params["imdb_id"] == "tt0944947"
+        assert request.url.params["season"] == "1"
+        assert request.url.params["episode"] == "2"
+        return httpx.Response(
+            200,
+            json={
+                "intro": {"start_ms": 12_000, "end_ms": 96_000, "confidence": 0.92, "submission_count": 5},
+                "outro": {"start_ms": 3_100_000, "end_ms": 3_250_000, "confidence": 0.81},
+                "no_recap": True,
+            },
+        )
+
+    res = fetch_introdb_segments(
+        imdb_id="tt0944947",
+        media_type="tv",
+        season=1,
+        episode=2,
+        canonical_content_id="mb:123:s01e02",
+        stream_duration_ms=3_300_000,
+        http_client_factory=_client_factory_from_transport(httpx.MockTransport(handler)),
+    )
+    assert res.hit is True
+    assert SegmentType.RECAP in res.confirmed_absent
+    assert len(res.markers) == 2
+    assert res.markers[0].source == SegmentProvider.INTRODB
+    assert res.markers[0].matchType == MatchClassification.VERIFIED
+    assert res.attribution == INTRODB_ATTRIBUTION
+
+
+def test_skipdb_normalization_and_out_of_range_filtered():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/segments"
+        assert request.url.params["adjust"] == "conservative"
+        assert request.url.params["duration"] == "1440"
+        return httpx.Response(
+            200,
+            json={
+                "segments": {
+                    "intro": {"start_ms": 85_000, "end_ms": 175_000, "match": "shifted", "adjusted": True, "confidence": 0.88},
+                    "outro": {"start_ms": 1_320_000, "end_ms": 1_410_000, "match": "exact", "adjusted": False, "confidence": 0.91},
+                    "preview": {"start_ms": 1_450_000, "end_ms": 1_490_000, "match": "out-of-range", "adjusted": False, "confidence": 0.95},
+                }
+            },
+        )
+
+    res = fetch_skipdb_segments(
+        imdb_id="tt0409591",
+        media_type="tv",
+        season=2,
+        episode=3,
+        stream_duration_ms=1_440_000,
+        http_client_factory=_client_factory_from_transport(httpx.MockTransport(handler)),
+    )
+    assert res.hit is True
+    assert len(res.markers) == 2
+    assert res.markers[0].matchType == MatchClassification.SHIFTED
+    assert res.markers[0].adjusted is True
+    assert all(m.segmentType != SegmentType.PREVIEW for m in res.markers)
+
+
+def test_resolver_isolates_provider_failures_and_caches():
+    reset_segment_resolver_state()
+    calls = {"intro": 0, "skip": 0}
+
+    def failing_introdb(**kwargs):
+        calls["intro"] += 1
+        raise ProviderTransientError("introdb", "HTTP 503")
+
+    def working_skipdb(**kwargs):
+        calls["skip"] += 1
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    canonicalContentId=kwargs["canonical_content_id"],
+                    imdbId=kwargs["imdb_id"],
+                    mediaType="tv",
+                    seasonNumber=1,
+                    episodeNumber=1,
+                    segmentType=SegmentType.INTRO,
+                    startMs=10_000,
+                    endMs=95_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.90,
+                    matchType=MatchClassification.EXACT,
+                    adjusted=False,
+                )
+            ],
+            hit=True,
+        )
+
+    resp1 = resolve_segments_for_title(
+        subject_id="sub_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt1234567",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=failing_introdb,
+        skipdb_fetcher=working_skipdb,
+        provider_flags_override=(True, True),
+    )
+    assert resp1.mappingVerified is True
+    assert resp1.cached is False
+    assert len(resp1.segments) == 1
+    assert resp1.segments[0].source == SegmentProvider.SKIPDB
+    assert resp1.segments[0].safeForAutoSeek is True
+    assert calls == {"intro": 1, "skip": 1}
+
+    resp2 = resolve_segments_for_title(
+        subject_id="sub_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt1234567",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=failing_introdb,
+        skipdb_fetcher=working_skipdb,
+        provider_flags_override=(True, True),
+    )
+    assert resp2.cached is True
+    assert calls == {"intro": 1, "skip": 1}
+
+
+def test_resolver_skips_off_by_default_skipdb_and_respects_rate_limit():
+    reset_segment_resolver_state()
+    skip_calls = {"count": 0}
+
+    def ratelimited_introdb(**kwargs):
+        raise ProviderRateLimitedError("introdb", retry_after_sec=60.0)
+
+    def should_not_call_skipdb(**kwargs):
+        skip_calls["count"] += 1
+        return ProviderFetchResult(provider=SegmentProvider.SKIPDB)
+
+    resp = resolve_segments_for_title(
+        subject_id="sub_rl",
+        season=1,
+        episode=2,
+        stream_duration_ms=1_800_000,
+        imdb_id_override="tt7654321",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 2}]},
+        introdb_fetcher=ratelimited_introdb,
+        skipdb_fetcher=should_not_call_skipdb,
+        provider_flags_override=(True, False),
+        use_cache=False,
+    )
+    assert resp.providersQueried == ["introdb"]
+    assert skip_calls["count"] == 0
+    assert resp.segments == []
+
+    # Circuit breaker cooldown prevents hammering IntroDB immediately on next uncached request.
+    intro_calls = {"count": 0}
+
+    def counted_introdb(**kwargs):
+        intro_calls["count"] += 1
+        return ProviderFetchResult(provider=SegmentProvider.INTRODB)
+
+    resp2 = resolve_segments_for_title(
+        subject_id="sub_rl_2",
+        season=1,
+        episode=3,
+        stream_duration_ms=1_800_000,
+        imdb_id_override="tt7654321",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 3}]},
+        introdb_fetcher=counted_introdb,
+        provider_flags_override=(True, False),
+        use_cache=False,
+    )
+    assert intro_calls["count"] == 0
+    assert resp2.providersQueried == []
+
+
+def test_resolver_blocks_aired_episode_mismatch_and_out_of_bounds_segments():
+    reset_segment_resolver_state()
+    provider_calls = {"count": 0}
+
+    def tracked_intro(**kwargs):
+        provider_calls["count"] += 1
+        return ProviderFetchResult(provider=SegmentProvider.INTRODB)
+
+    # Mismatched episode number vs aired season count
+    mismatch = resolve_segments_for_title(
+        subject_id="anime_1",
+        season=1,
+        episode=1050,
+        stream_duration_ms=1_400_000,
+        imdb_id_override="tt0388629",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}, {"episode": 2}]},
+        introdb_fetcher=tracked_intro,
+        provider_flags_override=(True, False),
+    )
+    assert mismatch.mappingVerified is False
+    assert mismatch.mappingReason == "episode_not_in_aired_season"
+    assert provider_calls["count"] == 0
+
+    # Valid episode with invalid / out-of-bounds timestamps gets filtered
+    def noisy_intro(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.INTRODB,
+            markers=[
+                # Out of range beyond duration
+                SegmentMarker(
+                    segmentType=SegmentType.OUTRO,
+                    startMs=1_420_000,
+                    endMs=1_500_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.9,
+                    matchType=MatchClassification.EXACT,
+                ),
+                # Low confidence
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=10_000,
+                    endMs=80_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.30,
+                    matchType=MatchClassification.EXACT,
+                ),
+            ],
+            hit=True,
+        )
+
+    filtered = resolve_segments_for_title(
+        subject_id="show_2",
+        season=1,
+        episode=1,
+        stream_duration_ms=1_400_000,
+        imdb_id_override="tt1111111",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=noisy_intro,
+        provider_flags_override=(True, False),
+    )
+    assert filtered.segments == []
+
+
+def test_resolver_does_not_blindly_merge_conflicting_providers():
+    reset_segment_resolver_state()
+
+    def intro_provider(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.INTRODB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=15_000,
+                    endMs=95_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.80,
+                    matchType=MatchClassification.EXACT,
+                )
+            ],
+            hit=True,
+        )
+
+    def skip_provider(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=120_000,
+                    endMs=210_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.82,
+                    matchType=MatchClassification.EXACT,
+                )
+            ],
+            hit=True,
+        )
+
+    resp = resolve_segments_for_title(
+        subject_id="conflict_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=2_500_000,
+        imdb_id_override="tt2222222",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=intro_provider,
+        skipdb_fetcher=skip_provider,
+        provider_flags_override=(True, True),
+    )
+    assert resp.segments == []
+
+
+def test_api_segments_endpoint_lazy_route_and_attribution(monkeypatch):
+    reset_segment_resolver_state()
+    config_service.set_config_repository_for_testing(None)
+
+    class _FakeRepo:
+        def get_published(self):
+            return PublishedConfigRecord(
+                revision=1,
+                config=ConfigPayload(
+                    features={"segments_introdb_enabled": True, "segments_skipdb_enabled": False}
+                ),
+            )
+
+    config_service.set_config_repository_for_testing(_FakeRepo())
+    try:
+        class _FakeEngine:
+            def get_details(self, subject_id: str):
+                return {
+                    "subject_id": subject_id,
+                    "subject_type": 2,
+                    "imdb_id": "tt0944947",
+                    "duration_sec": 3000,
+                    "seasons": [{"se": 1, "maxEp": 10}],
+                }
+
+            def get_cached_playback_markers(self, subject_id: str, season: int, episode: int):
+                return {}
+
+        monkeypatch.setattr(api, "_get_engine", lambda: _FakeEngine())
+        monkeypatch.setattr(
+            "segments.resolver.fetch_introdb_segments",
+            lambda **kwargs: ProviderFetchResult(
+                provider=SegmentProvider.INTRODB,
+                markers=[
+                    SegmentMarker(
+                        canonicalContentId=kwargs["canonical_content_id"],
+                        imdbId=kwargs["imdb_id"],
+                        mediaType="tv",
+                        seasonNumber=1,
+                        episodeNumber=1,
+                        segmentType=SegmentType.INTRO,
+                        startMs=5_000,
+                        endMs=90_000,
+                        source=SegmentProvider.INTRODB,
+                        confidence=0.92,
+                        matchType=MatchClassification.VERIFIED,
+                    )
+                ],
+                attribution=INTRODB_ATTRIBUTION,
+                hit=True,
+            ),
+        )
+        monkeypatch.setattr(
+            "metadata_enrichment.resolve_season_episode_metadata",
+            lambda sid, se, imdb_id=None: {"episodes": [{"episode": 1}]},
+        )
+
+        # Verify security auth is active (or override for unit test if auth disabled)
+        monkeypatch.setenv("LATERBOX_ALLOW_UNVERIFIED_DEV", "true")
+        with TestClient(api.app) as client:
+            resp = client.get("/api/segments/12345?se=1&ep=1&duration_ms=3000000")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["subjectId"] == "12345"
+        assert body["imdbId"] == "tt0944947"
+        assert body["mappingVerified"] is True
+        assert body["providersQueried"] == ["introdb"]
+        assert body["attribution"] == [INTRODB_ATTRIBUTION]
+        assert len(body["segments"]) == 1
+        assert body["segments"][0]["segmentType"] == "intro"
+        assert body["segments"][0]["safeForAutoSeek"] is True
+    finally:
+        config_service.set_config_repository_for_testing(None)

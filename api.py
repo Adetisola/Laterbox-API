@@ -210,6 +210,8 @@ app.include_router(analytics_routes.admin_router)
 app.include_router(ei_routes.router)
 app.include_router(ei_routes.admin_router)
 app.include_router(inbox_resolver.router)
+from segments import routes as segments_routes  # noqa: E402
+app.include_router(segments_routes.router)
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
