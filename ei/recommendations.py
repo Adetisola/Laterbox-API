@@ -64,6 +64,11 @@ def _jaccard(a: Set[str], b: Set[str]) -> float:
 def _compute_profile_similarity(a: MediaContentProfileV2, b: MediaContentProfileV2) -> float:
     if {a.audienceClass, b.audienceClass} == {"KIDS_FAMILY", "MATURE"}:
         return 0.0
+    same_franchise = bool(a.franchiseStem and a.franchiseStem == b.franchiseStem)
+    a_anime = any((t or "").strip().lower() == "anime" for t in (a.genres + a.subgenres))
+    b_anime = any((t or "").strip().lower() == "anime" for t in (b.genres + b.subgenres))
+    if not same_franchise and a_anime != b_anime and (a.visualStyle == "LIVE_ACTION" or b.visualStyle == "LIVE_ACTION"):
+        return 0.0
     score = (
         0.26 * _jaccard(set(a.narrativeThemes), set(b.narrativeThemes))
         + 0.20 * _jaccard(set(a.subgenres), set(b.subgenres))
@@ -73,10 +78,12 @@ def _compute_profile_similarity(a: MediaContentProfileV2, b: MediaContentProfile
         + 0.08 * _jaccard(set(a.synopsisTokens), set(b.synopsisTokens))
         + 0.06 * _jaccard(set(a.storyStructure), set(b.storyStructure))
     )
-    if a.franchiseStem and a.franchiseStem == b.franchiseStem:
+    if same_franchise:
         score += 0.18
     if a.pacing != "UNKNOWN" and a.pacing == b.pacing:
         score += 0.05
+    if not same_franchise and a.visualStyle != "UNKNOWN" and b.visualStyle != "UNKNOWN" and a.visualStyle != b.visualStyle:
+        score *= 0.35
     return min(1.0, score * (0.4 + 0.6 * min(a.metadataQuality, b.metadataQuality)))
 
 
@@ -282,21 +289,40 @@ async def compute_recommendations_v2(
     repo = get_ei_repository()
     stored_user_profile = await asyncio.to_thread(repo.get_profile, scope_key)
     user_profile = stored_user_profile or req.seedProfile
+    if stored_user_profile is not None and req.seedProfile is not None:
+        merged_fb: Dict[str, Any] = {fb.mediaKey: fb for fb in stored_user_profile.explicitTitleFeedback}
+        for seed_fb in req.seedProfile.explicitTitleFeedback:
+            prev_fb = merged_fb.get(seed_fb.mediaKey)
+            if prev_fb is None or seed_fb.updatedAtMs >= prev_fb.updatedAtMs:
+                merged_fb[seed_fb.mediaKey] = seed_fb
+        # If client seed explicitly omitted items after removing a reaction more recently, honor seed when fresher overall
+        if req.seedProfile.updatedAtMs > stored_user_profile.updatedAtMs:
+            user_profile = stored_user_profile.model_copy(
+                update={
+                    "explicitTitleFeedback": list(req.seedProfile.explicitTitleFeedback),
+                    "facets": req.seedProfile.facets or stored_user_profile.facets,
+                    "updatedAtMs": req.seedProfile.updatedAtMs,
+                }
+            )
+        else:
+            user_profile = stored_user_profile.model_copy(
+                update={"explicitTitleFeedback": list(merged_fb.values())}
+            )
     if user_profile is not None and not user_profile.scopeKey:
         user_profile.scopeKey = scope_key
-
-    disliked_keys: Set[str] = set()
-    liked_feedback = []
-    if user_profile is not None:
-        for fb in user_profile.explicitTitleFeedback:
-            if fb.reaction == "DISLIKE":
-                disliked_keys.add(fb.mediaKey)
-            elif fb.reaction == "LIKE":
-                liked_feedback.append(fb)
 
     hidden_keys = set(req.hiddenKeys)
     muted_keys = set(req.mutedKeys)
     watch_history_set = set(req.watchHistoryKeys)
+    disliked_keys: Set[str] = set()
+    liked_feedback = []
+    if user_profile is not None:
+        for fb in sorted(user_profile.explicitTitleFeedback, key=lambda x: x.updatedAtMs, reverse=True):
+            if fb.reaction == "DISLIKE":
+                disliked_keys.add(fb.mediaKey)
+            elif fb.reaction == "LIKE" and fb.mediaKey not in hidden_keys and fb.mediaKey not in disliked_keys:
+                liked_feedback.append(fb)
+
     surface_scope: SurfaceScope = "LIBRARY" if (req.surfaceKey or "").strip().lower().startswith("library") else "MOVIES"
 
     # Filter hard exclusions and deduplicate candidate mediaKeys (first occurrence wins)
@@ -313,7 +339,7 @@ async def compute_recommendations_v2(
     # Batch-resolve all candidate and BYW anchor media profiles in a single repository batch call
     liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]]
     history_anchor_keys = [
-        wk for wk in req.watchHistoryKeys[:4]
+        wk for wk in req.watchHistoryKeys[:6]
         if wk not in disliked_keys and wk not in hidden_keys
     ]
     lookup_keys = list(
@@ -560,39 +586,68 @@ async def compute_recommendations_v2(
         )
         ranked_pairs.append((ranked_item, cprof))
 
-    # 1. Picked For You (MMR diversified, high relevance)
-    picked_for_you = _rerank_with_mmr(ranked_pairs, lam=0.66, limit=14)
+    # 1. Picked For You (MMR diversified, high relevance, prefer unwatched when sufficient candidates exist)
+    unwatched_pairs = [(r, p) for r, p in ranked_pairs if r.mediaKey not in watch_history_set]
+    picked_source = unwatched_pairs if len(unwatched_pairs) >= 4 else ranked_pairs
+    picked_for_you = _rerank_with_mmr(picked_source, lam=0.66, limit=14)
 
-    # 2. Because You Watched groups anchored on liked or watched titles present in candidates or feedback
+    # 2. Because You Watched groups anchored on validated current watch history (prioritizing liked watched titles)
+    # and falling back to non-hidden/non-disliked explicit likes with meaningful metadata.
     anchor_pool: List[Tuple[str, str, MediaContentProfileV2]] = []
+    seen_anchor_keys: Set[str] = set()
     candidates_by_key = {c.mediaKey: c for c in req.candidates}
-    for fb in liked_feedback[:4]:
-        ap = stored_profiles_map.get(fb.mediaKey) or profiles_by_key.get(fb.mediaKey)
-        if ap is None and fb.mediaKey in candidates_by_key:
-            ap = analyze_media_deterministic(candidates_by_key[fb.mediaKey])
-        elif ap is None:
-            ap = analyze_media_deterministic(
-                MediaCatalogueItemInput(mediaKey=fb.mediaKey, title=fb.title or fb.mediaKey, genres=fb.genres)
-            )
-        anchor_pool.append((fb.mediaKey, fb.title or fb.mediaKey, ap))
+    liked_by_key = {fb.mediaKey: fb for fb in liked_feedback}
 
-    if not anchor_pool:
-        for wkey in req.watchHistoryKeys[:4]:
-            if wkey in disliked_keys or wkey in hidden_keys:
+    validated_history_keys = [
+        wk for wk in req.watchHistoryKeys
+        if wk not in disliked_keys and wk not in hidden_keys
+    ]
+    prioritized_history_keys = [wk for wk in validated_history_keys if wk in liked_by_key] + [
+        wk for wk in validated_history_keys if wk not in liked_by_key
+    ]
+    for wkey in prioritized_history_keys[:6]:
+        if wkey in seen_anchor_keys:
+            continue
+        cand = candidates_by_key.get(wkey)
+        ap = stored_profiles_map.get(wkey) or profiles_by_key.get(wkey) or (analyze_media_deterministic(cand) if cand else None)
+        if ap is not None:
+            seen_anchor_keys.add(wkey)
+            anchor_pool.append((wkey, liked_by_key.get(wkey).title if wkey in liked_by_key and liked_by_key[wkey].title else (ap.title or wkey), ap))
+
+    if len(anchor_pool) < 2:
+        for fb in liked_feedback[:6]:
+            if fb.mediaKey in seen_anchor_keys or fb.mediaKey in disliked_keys or fb.mediaKey in hidden_keys:
                 continue
-            cand = candidates_by_key.get(wkey)
-            ap = stored_profiles_map.get(wkey) or profiles_by_key.get(wkey) or (analyze_media_deterministic(cand) if cand else None)
+            ap = stored_profiles_map.get(fb.mediaKey) or profiles_by_key.get(fb.mediaKey)
+            if ap is None and fb.mediaKey in candidates_by_key:
+                ap = analyze_media_deterministic(candidates_by_key[fb.mediaKey])
+            if ap is None and fb.genres:
+                ap = analyze_media_deterministic(
+                    MediaCatalogueItemInput(mediaKey=fb.mediaKey, title=fb.title or fb.mediaKey, genres=fb.genres)
+                )
             if ap is not None:
-                anchor_pool.append((wkey, ap.title or wkey, ap))
+                seen_anchor_keys.add(fb.mediaKey)
+                anchor_pool.append((fb.mediaKey, fb.title or ap.title or fb.mediaKey, ap))
 
     byw_groups: List[BecauseYouWatchedGroupResponse] = []
-    for ak, atitle, aprof in anchor_pool[:2]:
+    used_byw_keys: Set[str] = set()
+    for ak, atitle, aprof in anchor_pool:
+        if len(byw_groups) >= 2:
+            break
         sim_scored: List[Tuple[RankedRecommendationItem, MediaContentProfileV2]] = []
         for ranked_item, cprof in ranked_pairs:
-            if ranked_item.mediaKey == ak or ranked_item.mediaKey in disliked_keys:
+            if (
+                ranked_item.mediaKey == ak
+                or ranked_item.mediaKey in disliked_keys
+                or ranked_item.mediaKey in hidden_keys
+                or ranked_item.mediaKey in watch_history_set
+                or ranked_item.mediaKey in used_byw_keys
+            ):
                 continue
             sim = _compute_profile_similarity(aprof, cprof)
-            if sim < 0.14:
+            same_franchise = bool(aprof.franchiseStem and aprof.franchiseStem == cprof.franchiseStem)
+            min_sim = 0.14 if same_franchise else 0.18
+            if sim < min_sim:
                 continue
             combined = sim * 5.0 + max(0.0, ranked_item.score) * 0.25
             item_copy = ranked_item.model_copy(
@@ -604,6 +659,7 @@ async def compute_recommendations_v2(
             sim_scored.append((item_copy, cprof))
         if sim_scored:
             byw_items = _rerank_with_mmr(sim_scored, lam=0.72, limit=10)
+            used_byw_keys.update(item.mediaKey for item in byw_items)
             byw_groups.append(
                 BecauseYouWatchedGroupResponse(
                     anchorMediaKey=ak,

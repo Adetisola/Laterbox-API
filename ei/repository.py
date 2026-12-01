@@ -39,7 +39,10 @@ def _requires_persistent_storage() -> bool:
         return True
     if explicit in {"0", "false", "no"}:
         return False
-    return bool(os.environ.get("K_SERVICE", "").strip())
+    return bool(
+        os.environ.get("K_SERVICE", "").strip()
+        or os.environ.get("VERCEL_ENV", "").strip().lower() == "production"
+    )
 
 
 def _get_fb_firestore() -> Any:
@@ -635,6 +638,8 @@ class FirestoreEiRepository:
                 return prof
             return None
         except Exception as exc:
+            if _requires_persistent_storage():
+                self._record_and_raise("get_media_profile", exc)
             logger.warning("Firestore get_media_profile error: %s", type(exc).__name__)
             return None
 
@@ -677,6 +682,8 @@ class FirestoreEiRepository:
                 self._fallback.save_media_profile(prof)
             self._last_error = None
         except Exception as exc:
+            if _requires_persistent_storage():
+                self._record_and_raise("get_media_profiles_batch", exc)
             logger.warning("Firestore get_media_profiles_batch error: %s", type(exc).__name__)
         return out
 

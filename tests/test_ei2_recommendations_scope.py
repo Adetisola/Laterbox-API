@@ -302,3 +302,102 @@ def test_facet_budget_never_exceeds_200_and_assistant_context_deterministic_with
         assert ctx1 == ctx2
     finally:
         set_ei_repository_for_testing(None)
+
+
+def test_byw_isolates_anime_from_live_action_and_validates_anchors_with_fresh_seed() -> None:
+    now = int(time.time() * 1000)
+    repo = InMemoryEiRepository()
+    set_ei_repository_for_testing(repo)
+    try:
+        # Stale stored profile had an old LIKE on a hidden/unwatched title
+        repo.save_profile(
+            "acct:byw_guard",
+            CloudUserProfile(
+                scopeKey="acct:byw_guard",
+                explicitTitleFeedback=[
+                    ExplicitTitleFeedbackRecord(
+                        mediaKey="moviebox:old_liked",
+                        title="Old Hidden Like",
+                        reaction="LIKE",
+                        genres=["Action"],
+                        updatedAtMs=now - 10_000,
+                    )
+                ],
+                updatedAtMs=now - 10_000,
+            ),
+        )
+        # Pre-populate Chainsaw Man (anime), Jujutsu Kaisen (anime), and The Boys (live action dark action)
+        csm = MediaContentProfileV2(
+            mediaKey="moviebox:csm",
+            title="Chainsaw Man",
+            kind="tv_series",
+            metadataVersion="v1000",
+            genres=["Anime", "Action"],
+            subgenres=["anime", "dark_fantasy"],
+            narrativeThemes=["survival", "action_combat"],
+            emotionalTone=["visceral", "gritty"],
+            visualStyle="ANIMATED",
+            audienceClass="MATURE",
+            metadataQuality=0.95,
+        )
+        jjk = MediaContentProfileV2(
+            mediaKey="moviebox:jjk",
+            title="Jujutsu Kaisen",
+            kind="tv_series",
+            metadataVersion="v1000",
+            genres=["Anime", "Action"],
+            subgenres=["anime", "dark_fantasy"],
+            narrativeThemes=["survival", "action_combat"],
+            emotionalTone=["visceral", "gritty"],
+            visualStyle="ANIMATED",
+            audienceClass="MATURE",
+            metadataQuality=0.95,
+        )
+        the_boys = MediaContentProfileV2(
+            mediaKey="moviebox:boys",
+            title="The Boys",
+            kind="tv_series",
+            metadataVersion="v1000",
+            genres=["Action", "Drama", "Sci-Fi"],
+            subgenres=["antihero", "satire"],
+            narrativeThemes=["survival", "action_combat"],
+            emotionalTone=["visceral", "gritty"],
+            visualStyle="LIVE_ACTION",
+            audienceClass="MATURE",
+            metadataQuality=0.95,
+        )
+        for p in (csm, jjk, the_boys):
+            repo.save_media_profile(p)
+
+        async def _run() -> None:
+            resp = await compute_recommendations_v2(
+                "acct:byw_guard",
+                RecommendationRequestV2(
+                    candidates=[
+                        MediaCatalogueItemInput(mediaKey="moviebox:csm", title="Chainsaw Man", kind="tv_series", genres=["Anime", "Action"]),
+                        MediaCatalogueItemInput(mediaKey="moviebox:jjk", title="Jujutsu Kaisen", kind="tv_series", genres=["Anime", "Action"]),
+                        MediaCatalogueItemInput(mediaKey="moviebox:boys", title="The Boys", kind="tv_series", genres=["Action", "Drama", "Sci-Fi"]),
+                    ],
+                    watchHistoryKeys=["moviebox:csm"],
+                    hiddenKeys=["moviebox:old_liked"],
+                    seedProfile=CloudUserProfile(
+                        scopeKey="acct:byw_guard",
+                        explicitTitleFeedback=[],
+                        updatedAtMs=now,
+                    ),
+                    surfaceKey="movies_home",
+                    useCloudModels=False,
+                ),
+            )
+            assert len(resp.becauseYouWatchedGroups) == 1
+            group = resp.becauseYouWatchedGroups[0]
+            assert group.anchorMediaKey == "moviebox:csm"
+            item_keys = [it.mediaKey for it in group.items]
+            assert "moviebox:jjk" in item_keys
+            assert "moviebox:boys" not in item_keys
+            assert "moviebox:csm" not in item_keys
+
+        asyncio.run(_run())
+    finally:
+        set_ei_repository_for_testing(None)
+

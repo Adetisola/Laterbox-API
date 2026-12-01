@@ -230,13 +230,13 @@ def _setup_api_env(monkeypatch, repo) -> TestClient:
     return TestClient(api.app)
 
 
-def _sync_envelope(entity_type: str, entity_id: str, updated_at_ms: int) -> SyncEntityEnvelope:
+def _sync_envelope(entity_type: str, entity_id: str, updated_at_ms: int, deleted: bool = False) -> SyncEntityEnvelope:
     return SyncEntityEnvelope(
         entityType=entity_type,
         entityId=entity_id,
         updatedAtMs=updated_at_ms,
-        deleted=False,
-        payload={"title": f"Title {entity_id}", "updatedAt": updated_at_ms},
+        deleted=deleted,
+        payload={} if deleted else {"title": f"Title {entity_id}", "updatedAt": updated_at_ms},
     )
 
 
@@ -588,3 +588,83 @@ def test_fail_closed_503_on_firestore_errors_and_required_persistent_storage(mon
     assert stats["firestoreConfigured"] is False
     assert stats["persistentStorageRequired"] is True
     assert "lastPersistenceError" in stats
+
+
+def test_vercel_production_requires_persistent_storage_and_media_profile_fails_closed(monkeypatch) -> None:
+    monkeypatch.delenv("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("VERCEL_ENV", "production")
+
+    fake_db = _FakeFirestoreDb()
+    repo = FirestoreEiRepository(collection_prefix="test")
+    repo._client = fake_db
+    fake_db.fail_on_op = "get"
+    with pytest.raises(EiPersistenceError):
+        repo.get_media_profile("moviebox:10")
+
+    repo._client = fake_db
+    fake_db.fail_on_op = "get_all"
+    with pytest.raises(EiPersistenceError):
+        repo.get_media_profiles_batch(["moviebox:10"])
+
+    monkeypatch.setattr(repo, "_get_client", lambda: None)
+    stats = repo.get_operational_stats()
+    assert stats["persistentStorageRequired"] is True
+
+
+def test_sync_tombstone_propagation_prevents_resurrection_across_devices(monkeypatch) -> None:
+    fake_db = _FakeFirestoreDb()
+    repo = FirestoreEiRepository(collection_prefix="test", db_override=fake_db)
+    client = _setup_api_env(monkeypatch, repo)
+    monkeypatch.setattr(
+        security,
+        "resolve_ei_identity",
+        lambda _req, require_account=False: SimpleNamespace(
+            scope_key="user:acct_tombstone",
+            auth_kind="account",
+            uid="acct_tombstone",
+        ),
+    )
+
+    # Device A pushes active saved link
+    res1 = client.post(
+        "/ei/v2/sync/push",
+        json={
+            "deviceId": "dev-a",
+            "operationId": "op-create",
+            "items": [_sync_envelope("saved_link", "link:42", 1000).model_dump(mode="json")],
+        },
+    )
+    assert res1.status_code == 200
+
+    # Device A pushes durable tombstone for same item with newer timestamp
+    res2 = client.post(
+        "/ei/v2/sync/push",
+        json={
+            "deviceId": "dev-a",
+            "operationId": "op-delete",
+            "items": [_sync_envelope("saved_link", "link:42", 2000, deleted=True).model_dump(mode="json")],
+        },
+    )
+    assert res2.status_code == 200
+
+    # Stale retry / older write from Device B cannot resurrect deleted item
+    res3 = client.post(
+        "/ei/v2/sync/push",
+        json={
+            "deviceId": "dev-b",
+            "operationId": "op-stale",
+            "items": [_sync_envelope("saved_link", "link:42", 1500, deleted=False).model_dump(mode="json")],
+        },
+    )
+    assert res3.status_code == 200
+
+    # Device B pulls and receives deleted tombstone
+    pull = client.get("/ei/v2/sync/pull", params={"sinceMs": 0})
+    assert pull.status_code == 200
+    items = pull.json()["items"]
+    link_entries = [it for it in items if it["entityType"] == "saved_link" and it["entityId"] == "link:42"]
+    assert len(link_entries) == 1
+    assert link_entries[0]["deleted"] is True
+    assert link_entries[0]["updatedAtMs"] == 2000
+
