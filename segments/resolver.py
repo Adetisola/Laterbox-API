@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import service as config_service
@@ -506,61 +507,67 @@ def resolve_segments_for_title(
         provider_results: Dict[SegmentProvider, ProviderFetchResult] = {}
 
         if mapping_verified and norm_imdb:
+            provider_tasks: List[Tuple[SegmentProvider, str, Callable[..., ProviderFetchResult]]] = []
             if introdb_enabled and not _circuit_breaker.is_open("introdb"):
                 providers_queried.append("introdb")
-                fn = introdb_fetcher or fetch_introdb_segments
-                try:
-                    res = fn(
-                        imdb_id=norm_imdb,
-                        media_type=media_type,
-                        season=norm_season,
-                        episode=norm_episode,
-                        canonical_content_id=canonical_content_id,
-                        stream_duration_ms=effective_duration_ms,
-                    )
-                    _circuit_breaker.record_success("introdb")
-                    provider_results[SegmentProvider.INTRODB] = res
-                    raw_markers.extend(res.markers)
-                    for ca in res.confirmed_absent:
-                        if ca not in confirmed_absent:
-                            confirmed_absent.append(ca)
-                except ProviderRateLimitedError as exc:
-                    _circuit_breaker.record_failure("introdb", cooldown_sec=exc.retry_after_sec)
-                    logger.warning("IntroDB rate limited: %s", exc)
-                except ProviderTransientError as exc:
-                    _circuit_breaker.record_failure("introdb")
-                    logger.warning("IntroDB transient failure: %s", exc)
-                except Exception as exc:
-                    _circuit_breaker.record_failure("introdb")
-                    logger.warning("IntroDB unexpected error: %s", type(exc).__name__)
-
+                provider_tasks.append((SegmentProvider.INTRODB, "introdb", introdb_fetcher or fetch_introdb_segments))
             if skipdb_enabled and not _circuit_breaker.is_open("skipdb"):
                 providers_queried.append("skipdb")
-                fn = skipdb_fetcher or fetch_skipdb_segments
+                provider_tasks.append((SegmentProvider.SKIPDB, "skipdb", skipdb_fetcher or fetch_skipdb_segments))
+
+            def _run_provider_fetch(fn: Callable[..., ProviderFetchResult]) -> ProviderFetchResult:
+                return fn(
+                    imdb_id=norm_imdb,
+                    media_type=media_type,
+                    season=norm_season,
+                    episode=norm_episode,
+                    canonical_content_id=canonical_content_id,
+                    stream_duration_ms=effective_duration_ms,
+                )
+
+            if len(provider_tasks) == 1:
+                prov_enum, prov_name, fn = provider_tasks[0]
                 try:
-                    res = fn(
-                        imdb_id=norm_imdb,
-                        media_type=media_type,
-                        season=norm_season,
-                        episode=norm_episode,
-                        canonical_content_id=canonical_content_id,
-                        stream_duration_ms=effective_duration_ms,
-                    )
-                    _circuit_breaker.record_success("skipdb")
-                    provider_results[SegmentProvider.SKIPDB] = res
+                    res = _run_provider_fetch(fn)
+                    _circuit_breaker.record_success(prov_name)
+                    provider_results[prov_enum] = res
                     raw_markers.extend(res.markers)
                     for ca in res.confirmed_absent:
                         if ca not in confirmed_absent:
                             confirmed_absent.append(ca)
                 except ProviderRateLimitedError as exc:
-                    _circuit_breaker.record_failure("skipdb", cooldown_sec=exc.retry_after_sec)
-                    logger.warning("SkipDB rate limited: %s", exc)
+                    _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
+                    logger.warning("%s rate limited: %s", prov_enum.value, exc)
                 except ProviderTransientError as exc:
-                    _circuit_breaker.record_failure("skipdb")
-                    logger.warning("SkipDB transient failure: %s", exc)
+                    _circuit_breaker.record_failure(prov_name)
+                    logger.warning("%s transient failure: %s", prov_enum.value, exc)
                 except Exception as exc:
-                    _circuit_breaker.record_failure("skipdb")
-                    logger.warning("SkipDB unexpected error: %s", type(exc).__name__)
+                    _circuit_breaker.record_failure(prov_name)
+                    logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
+            elif len(provider_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=len(provider_tasks)) as pool:
+                    futures = [
+                        (prov_enum, prov_name, pool.submit(_run_provider_fetch, fn))
+                        for prov_enum, prov_name, fn in provider_tasks
+                    ]
+                    for prov_enum, prov_name, fut in futures:
+                        try:
+                            res = fut.result()
+                            _circuit_breaker.record_success(prov_name)
+                            provider_results[prov_enum] = res
+                            raw_markers.extend(res.markers)
+                            for ca in res.confirmed_absent:
+                                if ca not in confirmed_absent:
+                                    confirmed_absent.append(ca)
+                        except ProviderRateLimitedError as exc:
+                            _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
+                            logger.warning("%s rate limited: %s", prov_enum.value, exc)
+                        except ProviderTransientError as exc:
+                            _circuit_breaker.record_failure(prov_name)
+                            logger.warning("%s transient failure: %s", prov_enum.value, exc)
+                        except Exception as exc:
+                            _circuit_breaker.record_failure(prov_name)
+                            logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
 
         # Add cached MovieBox markers as low-priority fallback only when no external marker exists for that type.
         cached_stream_markers: Optional[Dict[str, Optional[int]]] = None

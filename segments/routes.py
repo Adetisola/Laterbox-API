@@ -42,7 +42,7 @@ def get_playback_segments(
         stream_duration_ms=duration_ms,
         imdb_id_override=imdb_id,
         details_fetcher=engine.get_details,
-        stream_marker_fetcher=engine.get_cached_playback_markers,
+        stream_marker_fetcher=engine.get_playback_markers,
     )
     response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
     return result

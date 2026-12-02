@@ -390,7 +390,7 @@ def test_api_segments_endpoint_lazy_route_and_attribution(monkeypatch):
                     "seasons": [{"se": 1, "maxEp": 10}],
                 }
 
-            def get_cached_playback_markers(self, subject_id: str, season: int, episode: int):
+            def get_playback_markers(self, subject_id: str, season: int, episode: int):
                 return {}
 
         monkeypatch.setattr(api, "_get_engine", lambda: _FakeEngine())
@@ -757,5 +757,187 @@ def test_introdb_sec_fallback_post_credits_and_missing_imdb_resolution():
     intro = next(m for m in resolved.segments if m.segmentType == SegmentType.INTRO)
     assert intro.source == SegmentProvider.INTRODB
     assert intro.safeForAutoSeek is False
+
+
+def test_segments_route_calls_get_playback_markers_and_agnostic_is_manual_only(monkeypatch):
+    reset_segment_resolver_state()
+    marker_calls = []
+
+    class _FakeEngine:
+        def get_details(self, sid: str):
+            return {
+                "subject_id": sid,
+                "title": "Severance",
+                "subject_type": 2,
+                "imdb_id": "tt11280740",
+                "seasons": [{"se": 2, "maxEp": 10}],
+            }
+
+        def get_playback_markers(self, sid: str, season: int, episode: int):
+            marker_calls.append((sid, season, episode))
+            return {"intro_start_ms": 5_000, "intro_end_ms": 65_000}
+
+    monkeypatch.setattr(api, "_get_engine", lambda: _FakeEngine())
+    monkeypatch.setattr(security, "require_api_auth", lambda: None)
+
+    def _agnostic_skip(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    canonicalContentId=kwargs["canonical_content_id"],
+                    imdbId=kwargs["imdb_id"],
+                    mediaType="tv",
+                    seasonNumber=2,
+                    episodeNumber=1,
+                    segmentType=SegmentType.OUTRO,
+                    startMs=2_700_000,
+                    endMs=2_850_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.88,
+                    matchType=MatchClassification.AGNOSTIC,
+                    adjusted=False,
+                )
+            ],
+            hit=True,
+        )
+
+    import segments.resolver as seg_resolver
+
+    monkeypatch.setattr(
+        seg_resolver,
+        "fetch_introdb_segments",
+        lambda **kwargs: ProviderFetchResult(provider=SegmentProvider.INTRODB),
+    )
+    monkeypatch.setattr(seg_resolver, "fetch_skipdb_segments", _agnostic_skip)
+    monkeypatch.setattr(seg_resolver, "get_segment_provider_flags", lambda: (True, True))
+
+    client = TestClient(api.app)
+    resp = client.get(
+        "/api/segments/sub_sev?se=2&ep=1&duration_ms=2900000",
+        headers={"X-Laterbox-Guest": "test-guest"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert marker_calls == [("sub_sev", 2, 1)]
+    outro = next(m for m in body["segments"] if m["segmentType"] == "outro")
+    assert outro["matchType"] == "agnostic"
+    assert outro["confidence"] >= 0.75
+    assert outro["safeForAutoSeek"] is False
+    intro = next(m for m in body["segments"] if m["segmentType"] == "intro")
+    assert intro["source"] == "moviebox"
+
+
+def test_imdb_title_resolution_strips_season_suffixes_and_clear_caches_resets():
+    import metadata_enrichment
+
+    metadata_enrichment.clear_caches()
+    seen_queries = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_queries.append(request.url.params.get("q"))
+        return httpx.Response(
+            200,
+            json={
+                "name": "Severance",
+                "premiered": "2022-02-18",
+                "externals": {"imdb": "tt11280740"},
+            },
+        )
+
+    factory = _client_factory_from_transport(httpx.MockTransport(handler))
+    imdb = metadata_enrichment.resolve_imdb_id_for_title(
+        subject_id="mb_sev_s2",
+        title="Severance S2",
+        release_year=2022,
+        media_type="tv",
+        http_client_factory=factory,
+    )
+    assert imdb == "tt11280740"
+    assert any(q == "Severance" for q in seen_queries)
+
+    imdb_range = metadata_enrichment.resolve_imdb_id_for_title(
+        subject_id="mb_op",
+        title="One Piece S1-S5",
+        release_year=2023,
+        media_type="tv",
+        http_client_factory=_client_factory_from_transport(
+            httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200,
+                    json={"name": "One Piece", "premiered": "2023-08-31", "externals": {"imdb": "tt11737520"}},
+                )
+            )
+        ),
+    )
+    assert imdb_range == "tt11737520"
+
+    # clear_caches() must evict _imdb_title_resolve_cache too
+    metadata_enrichment.clear_caches()
+    assert len(metadata_enrichment._imdb_title_resolve_cache) == 0
+
+
+def test_resolver_queries_introdb_and_skipdb_in_parallel():
+    import threading
+    import time
+
+    reset_segment_resolver_state()
+    barrier = threading.Barrier(2, timeout=2.0)
+    entered = []
+
+    def intro_sync(**kwargs):
+        entered.append("introdb")
+        barrier.wait()
+        return ProviderFetchResult(
+            provider=SegmentProvider.INTRODB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=15_000,
+                    endMs=80_000,
+                    source=SegmentProvider.INTRODB,
+                    confidence=0.90,
+                    matchType=MatchClassification.VERIFIED,
+                )
+            ],
+            hit=True,
+        )
+
+    def skip_sync(**kwargs):
+        entered.append("skipdb")
+        barrier.wait()
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.OUTRO,
+                    startMs=2_200_000,
+                    endMs=2_350_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.88,
+                    matchType=MatchClassification.EXACT,
+                )
+            ],
+            hit=True,
+        )
+
+    start = time.monotonic()
+    resp = resolve_segments_for_title(
+        subject_id="parallel_sub",
+        season=1,
+        episode=1,
+        stream_duration_ms=2_400_000,
+        imdb_id_override="tt0944947",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=intro_sync,
+        skipdb_fetcher=skip_sync,
+        provider_flags_override=(True, True),
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.8
+    assert set(entered) == {"introdb", "skipdb"}
+    assert resp.providersQueried == ["introdb", "skipdb"]
+    assert {m.segmentType for m in resp.segments} == {SegmentType.INTRO, SegmentType.OUTRO}
+
 
 

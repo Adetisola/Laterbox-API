@@ -62,10 +62,34 @@ def normalize_imdb_id(raw: Optional[str]) -> Optional[str]:
     return None
 
 
+_PAREN_SUFFIX_RE = re.compile(
+    r"\s*\(\s*(?:seasons?\s+\d+(?:\s*[-–]\s*\d+)?|s\d{1,2}(?:\s*[-–]\s*s?\d{1,2})?|\d{4})\s*\)\s*$",
+    re.IGNORECASE,
+)
+_SEASON_SUFFIX_RE = re.compile(
+    r"\s*(?:[-:|]\s*)?(?:\bseasons?\s+\d+(?:\s*[-–]\s*\d+)?|\bs\d{1,2}\s*[-–]\s*s?\d{1,2}|\bs\d{1,2})\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_title_suffixes(raw: Optional[str]) -> str:
+    if not raw or not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    while cleaned:
+        updated = _PAREN_SUFFIX_RE.sub("", cleaned).strip()
+        updated = _SEASON_SUFFIX_RE.sub("", updated).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned or raw.strip()
+
+
 def _normalize_match_title(raw: Optional[str]) -> str:
     if not raw or not isinstance(raw, str):
         return ""
-    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = _strip_title_suffixes(raw)
+    decomposed = unicodedata.normalize("NFKD", stripped)
     ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return _NON_ALNUM_RE.sub(" ", ascii_only.lower()).strip()
 
@@ -97,6 +121,7 @@ def clear_caches() -> None:
         _movie_runtime_cache.clear()
         _in_flight_runtime_events.clear()
         _origin_cache.clear()
+        _imdb_title_resolve_cache.clear()
 
 
 def _cache_get(cache: Dict[str, tuple[float, Any]], key: str) -> Optional[Any]:
@@ -702,7 +727,8 @@ def resolve_imdb_id_for_title(
         except Exception:
             pass
 
-    norm_title = _normalize_match_title(title)
+    search_title = _strip_title_suffixes(title) or str(title or "").strip()
+    norm_title = _normalize_match_title(search_title)
     if not norm_title:
         return None
 
@@ -716,7 +742,7 @@ def resolve_imdb_id_for_title(
     resolved_imdb: Optional[str] = None
     try:
         origin = resolve_tmdb_origin_metadata(
-            title=title,
+            title=search_title,
             release_year=valid_year,
             kind="series" if mtype == "tv" else "movie",
             http_client_factory=http_client_factory,
@@ -732,9 +758,9 @@ def resolve_imdb_id_for_title(
 
             factory = http_client_factory or _default_client
             with factory() as client:
-                resp = client.get(f"{_TVMAZE_API_BASE}/shows", params=None) if False else client.get(
+                resp = client.get(
                     f"{_TVMAZE_API_BASE}/singlesearch/shows",
-                    params={"q": str(title).strip()},
+                    params={"q": search_title},
                 )
                 if resp.status_code == 200 and resp.content:
                     data = resp.json()
