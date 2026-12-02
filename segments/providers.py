@@ -165,6 +165,16 @@ def default_http_client_factory() -> httpx.Client:
     )
 
 
+def _coerce_ms(seg: Dict[str, Any], ms_key: str, sec_key: str) -> Optional[int]:
+    val = _coerce_int(seg.get(ms_key))
+    if val is not None:
+        return val
+    raw_sec = seg.get(sec_key)
+    if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool):
+        return int(round(float(raw_sec) * 1000.0))
+    return None
+
+
 def fetch_introdb_segments(
     *,
     imdb_id: str,
@@ -217,23 +227,30 @@ def fetch_introdb_segments(
         confirmed_absent.append(SegmentType.RECAP)
     if payload.get("no_outro") is True:
         confirmed_absent.append(SegmentType.OUTRO)
+    if payload.get("no_post_credits") is True:
+        confirmed_absent.append(SegmentType.POST_CREDITS)
 
     mapping = (
         ("intro", SegmentType.INTRO),
         ("recap", SegmentType.RECAP),
         ("outro", SegmentType.OUTRO),
         ("post_credits", SegmentType.POST_CREDITS),
+        ("post-credits", SegmentType.POST_CREDITS),
     )
 
     markers: List[SegmentMarker] = []
+    seen_types: set[SegmentType] = set()
     for raw_key, seg_type in mapping:
+        if seg_type in seen_types:
+            continue
         seg = payload.get(raw_key)
         if not isinstance(seg, dict):
             continue
-        start_ms = _coerce_int(seg.get("start_ms"))
-        end_ms = _coerce_int(seg.get("end_ms"))
+        start_ms = _coerce_ms(seg, "start_ms", "start_sec")
+        end_ms = _coerce_ms(seg, "end_ms", "end_sec")
         if start_ms is None or end_ms is None or start_ms < 0 or end_ms <= start_ms:
             continue
+        seen_types.add(seg_type)
         confidence = _coerce_confidence(seg.get("confidence"), default=0.80)
         submissions = _coerce_int(seg.get("submission_count")) or 0
         match_type = (
@@ -355,11 +372,20 @@ def fetch_skipdb_segments(
         match_type = match_map.get(raw_match, MatchClassification.AGNOSTIC)
         if match_type == MatchClassification.OUT_OF_RANGE:
             continue
-        start_ms = _coerce_int(seg.get("start_ms"))
-        end_ms = _coerce_int(seg.get("end_ms"))
+        start_ms = _coerce_ms(seg, "start_ms", "start_sec")
+        end_ms = _coerce_ms(seg, "end_ms", "end_sec")
         if start_ms == 0 and end_ms == 0:
             confirmed_absent.append(seg_type)
             continue
+        # SkipDB docs allow outro.end_ms to be omitted when credits run to stream duration_ms.
+        if (
+            seg_type == SegmentType.OUTRO
+            and end_ms is None
+            and start_ms is not None
+            and stream_duration_ms is not None
+            and stream_duration_ms > start_ms
+        ):
+            end_ms = int(stream_duration_ms)
         if start_ms is None or end_ms is None or start_ms < 0 or end_ms <= start_ms:
             continue
         adjusted = bool(seg.get("adjusted", False))

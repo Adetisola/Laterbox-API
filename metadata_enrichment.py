@@ -669,3 +669,90 @@ def resolve_tmdb_origin_metadata(
     return out
 
 
+_imdb_title_resolve_cache: Dict[str, tuple[float, Optional[str]]] = {}
+
+
+def resolve_imdb_id_for_title(
+    *,
+    subject_id: str,
+    title: Optional[str],
+    release_year: Optional[int] = None,
+    media_type: str = "tv",
+    imdb_id: Optional[str] = None,
+    http_client_factory: Optional[Callable[[], httpx.Client]] = None,
+) -> Optional[str]:
+    """
+    Resolve a verified IMDb ID (`tt...`) when upstream MovieBox details omit `imdbId`.
+    Uses (1) supplied imdb_id, (2) EI 3.0 catalog record, (3) TMDB exact-title/year search,
+    and (4) keyless TVMaze exact-title lookup for TV shows.
+    """
+    existing = normalize_imdb_id(imdb_id)
+    if existing:
+        return existing
+
+    clean_sid = str(subject_id or "").strip()
+    if clean_sid:
+        try:
+            from ei.v3_repository import get_ei_v3_repository
+            rec = get_ei_v3_repository().get_catalog_record(f"moviebox:{clean_sid}")
+            if rec and rec.imdbId:
+                cat_imdb = normalize_imdb_id(rec.imdbId)
+                if cat_imdb:
+                    return cat_imdb
+        except Exception:
+            pass
+
+    norm_title = _normalize_match_title(title)
+    if not norm_title:
+        return None
+
+    mtype = "tv" if str(media_type or "").strip().lower() in ("tv", "series", "tv_series", "show") else "movie"
+    valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
+    cache_key = f"imdb_title:{mtype}:{norm_title}:{valid_year or ''}"
+    cached = _cache_get(_imdb_title_resolve_cache, cache_key)
+    if cached is not None:
+        return cached or None
+
+    resolved_imdb: Optional[str] = None
+    try:
+        origin = resolve_tmdb_origin_metadata(
+            title=title,
+            release_year=valid_year,
+            kind="series" if mtype == "tv" else "movie",
+            http_client_factory=http_client_factory,
+        )
+        resolved_imdb = normalize_imdb_id(origin.get("imdb_id")) if isinstance(origin, dict) else None
+    except Exception:
+        resolved_imdb = None
+
+    if not resolved_imdb and mtype == "tv":
+        try:
+            def _default_client() -> httpx.Client:
+                return _get_httpx().Client(timeout=5.0, follow_redirects=True)
+
+            factory = http_client_factory or _default_client
+            with factory() as client:
+                resp = client.get(f"{_TVMAZE_API_BASE}/shows", params=None) if False else client.get(
+                    f"{_TVMAZE_API_BASE}/singlesearch/shows",
+                    params={"q": str(title).strip()},
+                )
+                if resp.status_code == 200 and resp.content:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        cand_title = _normalize_match_title(data.get("name"))
+                        cand_year = _extract_year(data.get("premiered"))
+                        title_ok = cand_title == norm_title
+                        year_ok = valid_year is None or cand_year is None or abs(cand_year - valid_year) <= 2
+                        ext = data.get("externals") if isinstance(data.get("externals"), dict) else {}
+                        if title_ok and year_ok:
+                            resolved_imdb = normalize_imdb_id(ext.get("imdb"))
+        except Exception:
+            resolved_imdb = None
+
+    _cache_set(
+        _imdb_title_resolve_cache,
+        cache_key,
+        resolved_imdb or "",
+        _CACHE_HIT_TTL_SEC if resolved_imdb else _CACHE_MISS_TTL_SEC,
+    )
+    return resolved_imdb

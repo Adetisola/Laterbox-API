@@ -42,6 +42,7 @@ MIN_CONFIDENCE = 0.50
 AUTO_SEEK_MIN_CONFIDENCE = 0.75
 MIN_SEGMENT_DURATION_MS = 3_000
 MAX_SEGMENT_DURATION_MS = 600_000
+MAX_OUTRO_SEGMENT_DURATION_MS = 960_000
 DURATION_END_CLAMP_TOLERANCE_MS = 2_000
 DURATION_END_REJECT_TOLERANCE_MS = 15_000
 CONFLICT_TOLERANCE_MS = 3_000
@@ -216,7 +217,12 @@ def _validate_and_normalize_marker(
                 return None
 
     seg_len = end_ms - start_ms
-    if seg_len < MIN_SEGMENT_DURATION_MS or seg_len > MAX_SEGMENT_DURATION_MS:
+    max_len = (
+        MAX_OUTRO_SEGMENT_DURATION_MS
+        if marker.segmentType in (SegmentType.OUTRO, SegmentType.POST_CREDITS, SegmentType.PREVIEW)
+        else MAX_SEGMENT_DURATION_MS
+    )
+    if seg_len < MIN_SEGMENT_DURATION_MS or seg_len > max_len:
         return None
 
     safe_auto = (
@@ -297,15 +303,25 @@ def _reconcile_provider_markers(
             continue
 
         # Irreconcilable difference (> 3s apart). Do not blindly average/merge.
-        # Only choose top if it is clearly higher authority (exact/verified >= 0.85 while other is shifted/agnostic or < 0.75).
+        # Keep top (with safeForAutoSeek=False for manual skip pill) when it is clearly higher authority
+        # (unadjusted exact/verified vs adjusted/shifted/agnostic/moviebox or low confidence).
         top_is_authoritative = (
             top.matchType in (MatchClassification.EXACT, MatchClassification.VERIFIED)
             and not top.adjusted
-            and top.confidence >= 0.85
             and (
-                second.adjusted
-                or second.matchType not in (MatchClassification.EXACT, MatchClassification.VERIFIED)
-                or second.confidence < 0.75
+                (top.confidence >= 0.85 and (
+                    second.adjusted
+                    or second.matchType not in (MatchClassification.EXACT, MatchClassification.VERIFIED)
+                    or second.confidence < 0.75
+                ))
+                or (
+                    top.confidence >= 0.70
+                    and (
+                        second.adjusted
+                        or second.source == SegmentProvider.MOVIEBOX
+                        or second.matchType not in (MatchClassification.EXACT, MatchClassification.VERIFIED)
+                    )
+                )
             )
         )
         if top_is_authoritative:
@@ -383,6 +399,7 @@ def resolve_segments_for_title(
     details_fetcher: Optional[Callable[[str], Dict[str, Any]]] = None,
     stream_marker_fetcher: Optional[Callable[[str, int, int], Dict[str, Optional[int]]]] = None,
     season_metadata_resolver: Optional[Callable[[str, int, Optional[str]], Dict[str, Any]]] = None,
+    imdb_resolver: Optional[Callable[..., Optional[str]]] = None,
     introdb_fetcher: Optional[Callable[..., ProviderFetchResult]] = None,
     skipdb_fetcher: Optional[Callable[..., ProviderFetchResult]] = None,
     provider_flags_override: Optional[Tuple[bool, bool]] = None,
@@ -440,6 +457,25 @@ def resolve_segments_for_title(
             media_type = "tv"
         else:
             media_type = "movie"
+
+        # Resolve missing IMDb ID deterministically via catalog/TMDB/TVMaze before giving up.
+        if not norm_imdb and isinstance(details, dict) and details.get("title"):
+            resolve_fn = imdb_resolver or metadata_enrichment.resolve_imdb_id_for_title
+            rel_year = metadata_enrichment._extract_year(
+                str(details.get("release_date") or details.get("releaseDate") or "")
+            )
+            try:
+                norm_imdb = metadata_enrichment.normalize_imdb_id(
+                    resolve_fn(
+                        subject_id=clean_id,
+                        title=details.get("title"),
+                        release_year=rel_year,
+                        media_type=media_type,
+                        imdb_id=None,
+                    )
+                )
+            except Exception:
+                norm_imdb = None
 
         effective_duration_ms = stream_duration_ms
         if (effective_duration_ms is None or effective_duration_ms <= 0) and isinstance(details, dict):

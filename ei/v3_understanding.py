@@ -308,6 +308,7 @@ def apply_events_deterministic_v3(
         ).strip()
         if audio_track_raw and stype in (
             "PLAYBACK_START",
+            "PLAYBACK_RESUMED",
             "WATCH_PROGRESS",
             "WATCH_COMPLETED",
             "EPISODE_COMPLETED",
@@ -331,6 +332,7 @@ def apply_events_deterministic_v3(
         ).strip()
         if sub_track_raw and stype in (
             "PLAYBACK_START",
+            "PLAYBACK_RESUMED",
             "WATCH_PROGRESS",
             "WATCH_COMPLETED",
             "EPISODE_COMPLETED",

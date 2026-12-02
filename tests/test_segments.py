@@ -654,3 +654,108 @@ def test_safe_for_auto_seek_requires_reliable_duration_exact_unshifted_match_and
 def test_segments_route_is_guest_allowlisted():
     assert ("GET", "/api/segments/{subject_id}") in security.GUEST_ALLOWED_ROUTES
 
+
+def test_skipdb_omitted_outro_end_ms_defaults_to_duration_and_allows_12_min_outro():
+    reset_segment_resolver_state()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "segments": {
+                    "intro": None,
+                    "recap": None,
+                    "outro": {"start_ms": 6_480_000, "match": "exact", "adjusted": False, "confidence": 0.90},
+                    "preview": None,
+                }
+            },
+        )
+
+    res = fetch_skipdb_segments(
+        imdb_id="tt4154796",
+        media_type="movie",
+        season=0,
+        episode=0,
+        stream_duration_ms=7_200_000,  # 120m movie, 12m outro
+        http_client_factory=_client_factory_from_transport(httpx.MockTransport(handler)),
+    )
+    assert res.hit is True
+    assert len(res.markers) == 1
+    assert res.markers[0].segmentType == SegmentType.OUTRO
+    assert res.markers[0].startMs == 6_480_000
+    assert res.markers[0].endMs == 7_200_000
+
+    resolved = resolve_segments_for_title(
+        subject_id="epic_movie_1",
+        stream_duration_ms=7_200_000,
+        imdb_id_override="tt4154796",
+        introdb_fetcher=lambda **kwargs: ProviderFetchResult(provider=SegmentProvider.INTRODB),
+        skipdb_fetcher=lambda **kwargs: res,
+        provider_flags_override=(True, True),
+    )
+    assert len(resolved.segments) == 1
+    assert resolved.segments[0].segmentType == SegmentType.OUTRO
+    assert resolved.segments[0].safeForAutoSeek is True
+
+
+def test_introdb_sec_fallback_post_credits_and_missing_imdb_resolution():
+    reset_segment_resolver_state()
+
+    def intro_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "intro": {"start_sec": 10.5, "end_sec": 85.0, "confidence": 0.80, "submission_count": 2},
+                "post-credits": {"start_ms": 5_300_000, "end_ms": 5_350_000, "confidence": 0.90},
+                "no_recap": True,
+            },
+        )
+
+    fetched = fetch_introdb_segments(
+        imdb_id="tt0903747",
+        media_type="tv",
+        season=1,
+        episode=1,
+        stream_duration_ms=5_400_000,
+        http_client_factory=_client_factory_from_transport(httpx.MockTransport(intro_handler)),
+    )
+    assert any(m.segmentType == SegmentType.INTRO and m.startMs == 10_500 and m.endMs == 85_000 for m in fetched.markers)
+    assert any(m.segmentType == SegmentType.POST_CREDITS for m in fetched.markers)
+
+    # Details lack imdb_id; imdb_resolver supplies tt0903747 and SkipDB shifted disagreement still keeps IntroDB for manual pill
+    def skip_shifted(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=25_000,
+                    endMs=99_000,
+                    source=SegmentProvider.SKIPDB,
+                    confidence=0.82,
+                    matchType=MatchClassification.SHIFTED,
+                    adjusted=True,
+                )
+            ],
+            hit=True,
+        )
+
+    resolved = resolve_segments_for_title(
+        subject_id="no_imdb_title_1",
+        season=1,
+        episode=1,
+        stream_duration_ms=5_400_000,
+        details_fetcher=lambda sid: {"subject_id": sid, "title": "Breaking Bad", "subject_type": 2, "release_date": "2008-01-20"},
+        imdb_resolver=lambda **kwargs: "tt0903747",
+        season_metadata_resolver=lambda sid, se, imdb: {"episodes": [{"episode": 1}]},
+        introdb_fetcher=lambda **kwargs: fetched,
+        skipdb_fetcher=skip_shifted,
+        provider_flags_override=(True, True),
+    )
+    assert resolved.mappingVerified is True
+    assert resolved.imdbId == "tt0903747"
+    intro = next(m for m in resolved.segments if m.segmentType == SegmentType.INTRO)
+    assert intro.source == SegmentProvider.INTRODB
+    assert intro.safeForAutoSeek is False
+
+
