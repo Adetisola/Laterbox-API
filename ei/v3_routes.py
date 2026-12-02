@@ -17,6 +17,8 @@ from ei.v3_models import (
     AccountDataDeletionStatusV3,
     AdminCatalogSyncRequestV3,
     AdminCatalogSyncResponseV3,
+    CatalogBatchResolveRequestV3,
+    CatalogBatchResolveResponseV3,
     ComposeRequestV3,
     ComposeResponseV3,
     ConsentStateV3,
@@ -24,6 +26,7 @@ from ei.v3_models import (
     ConsentResponseV3,
     FeedbackBatchRequestV3,
     FeedbackBatchResponseV3,
+    HomepageRailItemV3,
     IngestBatchRequestV3,
     IngestBatchResponseV3,
     UnderstandingRefreshRequestV3,
@@ -169,6 +172,25 @@ async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeRe
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
         return await v3_composer.compose_homepage_v3(identity.scope_key, body)
+
+
+@router.post("/catalog/resolve", dependencies=[Depends(security.require_api_auth)])
+def post_catalog_resolve_v3(request: Request, body: CatalogBatchResolveRequestV3) -> CatalogBatchResolveResponseV3:
+    _ = security.resolve_ei_identity(request)
+    clean_keys = [k.strip() for k in body.keys[:40] if k and k.strip()]
+    if not clean_keys:
+        return CatalogBatchResolveResponseV3()
+    with _translate_v3_persistence_errors():
+        resolved_recs = get_ei_v3_repository().resolve_catalog_records_batch(clean_keys)
+    items: Dict[str, HomepageRailItemV3] = {}
+    missing: list[str] = []
+    for k in clean_keys:
+        rec = resolved_recs.get(k)
+        if rec is None:
+            missing.append(k)
+        else:
+            items[k] = v3_composer._to_rail_item(rec, recommendation_id="")
+    return CatalogBatchResolveResponseV3(items=items, missingKeys=missing)
 
 
 @router.post("/feedback", dependencies=[Depends(security.require_api_auth)])

@@ -312,7 +312,36 @@ def get_admin_ei_overview(_: AdminPrincipal = Depends(config_auth.require_admin_
 
     gateway_metrics = get_model_gateway().get_metrics_snapshot()
     ei_stats = get_ei_repository().get_operational_stats()
-    ei_v3_stats = get_ei_v3_repository().get_operational_stats()
+    repo_v3 = get_ei_v3_repository()
+    ei_v3_stats = repo_v3.get_operational_stats()
+    all_recs = repo_v3.list_all_catalog_records(include_unavailable=True)
+    if all_recs:
+        orig_known = sum(1 for r in all_recs if bool(r.originalLanguageCode))
+        country_known = sum(1 for r in all_recs if bool(r.productionCountries))
+        cluster_known = sum(1 for r in all_recs if bool(r.cinemaIndustryClusters))
+        ei_v3_stats["regionalCoverage"] = {
+            "totalCatalogRecords": len(all_recs),
+            "originalLanguageKnown": orig_known,
+            "productionCountriesKnown": country_known,
+            "cinemaClusterKnown": cluster_known,
+            "coveragePct": round((orig_known / len(all_recs)) * 100.0, 1),
+        }
+    with repo_v3._lock:
+        metrics_vals = list(repo_v3._metrics_by_scope.values())
+    if metrics_vals:
+        imp = sum(m.impressions for m in metrics_vals)
+        opn = sum(m.opens for m in metrics_vals)
+        dis = sum(m.dismissals for m in metrics_vals)
+        cmp_ = sum(m.completions for m in metrics_vals)
+        ei_v3_stats["aggregateQuality"] = {
+            "activeScopesSampled": len(metrics_vals),
+            "impressions": imp,
+            "opens": opn,
+            "dismissals": dis,
+            "completions": cmp_,
+            "openRate": round(opn / max(1, imp), 4),
+            "completionRate": round(cmp_ / max(1, imp), 4),
+        }
     return {
         "gateway": gateway_metrics,
         "experienceIntelligence": ei_stats,

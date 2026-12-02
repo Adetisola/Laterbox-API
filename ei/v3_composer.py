@@ -74,27 +74,86 @@ class _GeminiHomepagePlan(BaseModel):
     surpriseReason: str = Field(default="", max_length=220)
 
 
+def _matched_dimensions_for_record(
+    rec: CatalogRecordV3,
+    profile: Optional[Any],
+) -> List[str]:
+    if profile is None:
+        return []
+    dims: List[str] = []
+    pos_keys = {
+        *(k.lower() for k, v in (getattr(profile, "longTermInterests", None) or {}).items() if v > 0.2),
+        *(k.lower() for k, v in (getattr(profile, "recentInterests", None) or {}).items() if v > 0.2),
+        *(k.lower() for k, v in (getattr(profile, "explicitPreferences", None) or {}).items() if v > 0.2),
+    }
+    for g in rec.genres:
+        if g.lower() in pos_keys:
+            dims.append(f"genre:{g}")
+    for t in rec.themes:
+        if t.lower().replace(" ", "_") in pos_keys or t.lower() in pos_keys:
+            dims.append(f"theme:{t}")
+    orig_prefs = getattr(profile, "originalLanguagePreferences", None) or {}
+    if rec.originalLanguageCode and rec.originalLanguageCode.lower() in orig_prefs:
+        entry = orig_prefs[rec.originalLanguageCode.lower()]
+        if getattr(entry, "weight", 0.0) > 0.2:
+            dims.append(f"original_language:{rec.originalLanguageName or rec.originalLanguageCode}")
+    ind_prefs = getattr(profile, "cinemaIndustryPreferences", None) or {}
+    for cl in rec.cinemaIndustryClusters:
+        entry = ind_prefs.get(cl.upper())
+        if entry is not None and getattr(entry, "weight", 0.0) > 0.2:
+            dims.append(f"industry:{cl}")
+    creator_prefs = getattr(profile, "creatorAffinities", None) or {}
+    for cr in (*rec.directors[:2], *rec.creators[:2]):
+        ck = cr.lower().replace(" ", "_")
+        if ck in creator_prefs and creator_prefs[ck] > 0.2:
+            dims.append(f"creator:{cr}")
+    return list(dict.fromkeys(dims))[:10]
+
+
 def _to_rail_item(
     rec: CatalogRecordV3,
     *,
     recommendation_id: str,
     confidence: float = 0.72,
     reason: str = "",
+    matched_dimensions: Optional[List[str]] = None,
 ) -> HomepageRailItemV3:
+    primary_pres = rec.providers.get(rec.providerId) or (next(iter(rec.providers.values()), None) if rec.providers else None)
+    best_stream_status = "UNKNOWN"
+    if any(p.streamStatus == "PLAYABLE" for p in rec.providers.values()):
+        best_stream_status = "PLAYABLE"
+    elif rec.providers and all(p.streamStatus == "UNAVAILABLE" for p in rec.providers.values()):
+        best_stream_status = "UNAVAILABLE"
+
     return HomepageRailItemV3(
         mediaKey=rec.mediaKey,
         canonicalId=rec.canonicalId or rec.mediaKey,
-        titleId=rec.titleId,
+        titleId=rec.titleId or (primary_pres.providerItemId if primary_pres else ""),
+        providerId=rec.providerId or (primary_pres.providerId if primary_pres else "moviebox"),
+        providerItemId=(primary_pres.providerItemId if primary_pres else rec.titleId),
+        detailPath=(primary_pres.detailPath if primary_pres else ""),
         kind=rec.format,
         title=rec.title,
         posterUrl=rec.posterUrl,
+        backdropUrl=rec.backdropUrl,
         releaseDate=rec.releaseDate,
+        releaseYear=rec.releaseYear,
+        runtimeMinutes=rec.runtimeMinutes,
+        overview=rec.synopsis[:600],
         genres=rec.genres[:6],
+        originalLanguageCode=rec.originalLanguageCode,
+        originalLanguageName=rec.originalLanguageName,
+        productionCountries=rec.productionCountries[:8],
+        cinemaIndustryClusters=rec.cinemaIndustryClusters[:6],
         imdbRating=rec.imdbRating,
         confidence=round(max(0.0, min(1.0, confidence)), 3),
         recommendationId=recommendation_id,
         reason=reason[:240],
         matchedThemes=rec.themes[:5],
+        matchedDimensions=list(matched_dimensions or [])[:12],
+        available=rec.available,
+        streamStatus=best_stream_status,  # type: ignore[arg-type]
+        providers={k: v.model_copy(deep=True) for k, v in rec.providers.items()},
     )
 
 
@@ -177,6 +236,10 @@ def _build_non_personalized_composition(
     )
 
 
+def _hash_list(values: List[str]) -> str:
+    return hashlib.sha256("|".join(values).encode("utf-8")).hexdigest()[:12]
+
+
 async def compose_homepage_v3(
     scope_key: str,
     req: ComposeRequestV3,
@@ -188,13 +251,12 @@ async def compose_homepage_v3(
     now_ms = int(time.time() * 1000)
 
     consent = repo.get_consent(scope_key)
-    all_catalog = repo.list_all_catalog_records()
-
     excluded_keys: Set[str] = set(req.hiddenKeys) | set(req.mutedKeys)
     completed_keys: Set[str] = set(req.completedKeys)
 
     # Hard consent gate: opted-out users NEVER trigger Gemini personalization or receive personalized snapshots
     if not consent.cloudPersonalizationConsent or not policy.eiV3Enabled:
+        all_catalog = repo.list_all_catalog_records()
         non_pers = _build_non_personalized_composition(
             scope_key,
             all_catalog,
@@ -211,6 +273,7 @@ async def compose_homepage_v3(
             if nk.startswith("title:") and nv >= 0.8:
                 excluded_keys.add(nk.removeprefix("title:"))
 
+    # Check persisted snapshot fast-path BEFORE loading catalog shards/records
     cached_snapshot = repo.get_snapshot(scope_key)
     prof_ver = existing_profile.profileVersion if existing_profile else 0
     is_dirty = bool(existing_profile and existing_profile.dirty)
@@ -245,6 +308,7 @@ async def compose_homepage_v3(
                 refreshTriggered=False,
                 leaseActive=(lease_reason == "lease_held"),
             )
+        all_catalog = repo.list_all_catalog_records()
         fallback_np = _build_non_personalized_composition(
             scope_key,
             all_catalog,
@@ -340,6 +404,18 @@ async def compose_homepage_v3(
         d1_rejected: Set[str] = set()
 
         if not policy.globalPaused:
+            orig_lang_summary = {
+                k: round(v.weight, 2)
+                for k, v in sorted(profile.originalLanguagePreferences.items(), key=lambda kv: -kv[1].weight)[:8]
+            }
+            country_summary = {
+                k: round(v.weight, 2)
+                for k, v in sorted(profile.productionCountryPreferences.items(), key=lambda kv: -kv[1].weight)[:8]
+            }
+            industry_summary = {
+                k: round(v.weight, 2)
+                for k, v in sorted(profile.cinemaIndustryPreferences.items(), key=lambda kv: -kv[1].weight)[:8]
+            }
             compact_profile = {
                 "summary": profile.summaryNarrative[:360],
                 "explorationAppetite": profile.explorationAppetite,
@@ -349,6 +425,10 @@ async def compose_homepage_v3(
                 "negative": dict(sorted(profile.negativePreferences.items(), key=lambda kv: -kv[1])[:8]),
                 "mood": dict(list(profile.moodPreferences.items())[:6]),
                 "pacing": dict(list(profile.pacingPreferences.items())[:5]),
+                "originalLanguages": orig_lang_summary,
+                "productionCountries": country_summary,
+                "cinemaIndustries": industry_summary,
+                "audioTrackPreferences": dict(list(profile.audioTrackPreferences.items())[:6]),
                 "session": {
                     "label": profile.sessionIntent.intentLabel,
                     "classification": profile.sessionIntent.classification,
@@ -364,8 +444,12 @@ async def compose_homepage_v3(
                     "mediaKey": c.mediaKey,
                     "title": c.title[:80],
                     "format": c.format,
+                    "year": c.releaseYear,
                     "genres": c.genres[:4],
                     "themes": c.themes[:4],
+                    "originalLanguage": c.originalLanguageCode,
+                    "productionCountries": c.productionCountries[:3],
+                    "cinemaIndustries": c.cinemaIndustryClusters[:3],
                     "franchise": c.franchiseStem,
                     "rating": c.imdbRating,
                     "watchedBefore": c.mediaKey in completed_keys or c.canonicalId in completed_keys,
@@ -375,6 +459,7 @@ async def compose_homepage_v3(
             ]
             prompt_payload = json.dumps(
                 {
+                    "SURFACE": req.surfaceKey,
                     "USER_UNDERSTANDING": compact_profile,
                     "RECENT_WATCH_HISTORY_KEYS": req.watchHistoryKeys[:20],
                     "RECENT_EVENTS": [
@@ -389,18 +474,29 @@ async def compose_homepage_v3(
                 "You are Laterbox's Cloud Homepage Composer. Design a personalized discovery layout using ONLY the provided "
                 "AVAILABLE_CATALOG mediaKeys. Choose 3 to 6 relevant rails from strategies: picked_for_you, because_you_enjoyed, "
                 "discover_something_new, similar_themes, hidden_gems, trending_in_interests, explore_different_genre, "
-                "franchise_discovery, session_recommendations. Avoid repeating identical titles across adjacent rails, avoid "
-                "heavy single-genre concentration, avoid items in negative/completed lists unless strong rewatch fit, and pick "
-                "one unexpected surpriseMediaKey. Return valid JSON matching _GeminiHomepagePlan."
+                "franchise_discovery, session_recommendations. Respect verified originalLanguage, productionCountries, and "
+                "cinemaIndustries (do not treat English-dubbed anime/K-drama as English-original cinema). Avoid repeating identical "
+                "titles across adjacent rails, avoid heavy single-genre or single-region monotony unless session intent clearly focuses on it, "
+                "avoid items in negative/completed lists unless strong rewatch fit, ground every reasoning sentence strictly in actual plot, "
+                "theme, genre, or verified regional attributes (never fabricate watch history or unsupported facts), and pick one unexpected "
+                "surpriseMediaKey. Return valid JSON matching _GeminiHomepagePlan."
             )
             try:
                 comp_cache_key = gw.make_cache_key(
                     "compose_v3",
                     {
                         "scope": scope_key,
+                        "surface": req.surfaceKey,
                         "pver": profile.profileVersion,
                         "sess": profile.sessionIntent.classification,
-                        "hist": len(req.watchHistoryKeys),
+                        "histHash": _hash_list(req.watchHistoryKeys[:50]),
+                        "exclHash": _hash_list(sorted(excluded_keys)[:50]),
+                        "compHash": _hash_list(sorted(completed_keys)[:50]),
+                        "searchHash": _hash_list(req.recentSearchHints[:8]),
+                        "regHash": _hash_list(
+                            sorted([*orig_lang_summary.keys(), *industry_summary.keys()])
+                        ),
+                        "refresh": req.refresh,
                         "cands": [c.mediaKey for c in candidates[:20]],
                     },
                 )
@@ -441,7 +537,13 @@ async def compose_homepage_v3(
                     if cand is None or mk in excluded_keys or mk in used_item_keys:
                         continue
                     valid_items.append(
-                        _to_rail_item(cand, recommendation_id=rec_id, confidence=0.82, reason=rplan.reasoning)
+                        _to_rail_item(
+                            cand,
+                            recommendation_id=rec_id,
+                            confidence=0.82,
+                            reason=rplan.reasoning,
+                            matched_dimensions=_matched_dimensions_for_record(cand, profile),
+                        )
                     )
                     used_item_keys.add(mk)
                     if len(top_keys_for_validation) < 8:
@@ -485,11 +587,20 @@ async def compose_homepage_v3(
                     },
                     ensure_ascii=False,
                 )
+                d1_cache_key = gw.make_cache_key(
+                    "d1_v3",
+                    {
+                        "s": scope_key,
+                        "pver": profile.profileVersion,
+                        "negHash": _hash_list(sorted(profile.negativePreferences.keys())[:20]),
+                        "k": top_keys_for_validation,
+                    },
+                )
                 d1_res = await gw.decide(
                     options=GatewayRequestOptions(
                         task="decision_validation",
                         priority=TaskPriority.USER_FACING,
-                        cacheKey=gw.make_cache_key("d1_v3", {"s": scope_key, "k": top_keys_for_validation}),
+                        cacheKey=d1_cache_key,
                         cacheTtlSec=180.0,
                     ),
                     shared_input=d1_input,
