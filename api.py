@@ -3672,25 +3672,122 @@ def get_detail(subject_id: str, response: Response, background_tasks: Background
 
 
 @app.get("/share/v1/title/{subject_id}", dependencies=[Depends(security.require_website_metadata_auth)])
-def get_share_title_metadata(subject_id: str):
+def get_share_title_metadata(
+    subject_id: str,
+    provider: Optional[str] = Query(None, max_length=32),
+    kind: Optional[str] = Query(None, max_length=16),
+):
     """Returns strictly non-streamable social metadata for Laterbox Website OG/Twitter rendering."""
     clean_id = security.validate_subject_id(subject_id)
-    details = _get_engine().get_details(clean_id)
-    if not isinstance(details, dict):
-        raise HTTPException(status_code=404, detail="Title not found")
-    subject = details.get("subject") if isinstance(details.get("subject"), dict) else details
-    return {
-        "subject_id": clean_id,
-        "subject_type": subject.get("subject_type"),
-        "title": subject.get("title"),
-        "description": subject.get("description"),
-        "cover": subject.get("cover"),
-        "cover_width": subject.get("cover_width"),
-        "cover_height": subject.get("cover_height"),
-        "release_date": subject.get("release_date"),
-        "imdb_rating": subject.get("imdb_rating"),
-        "genre": subject.get("genre"),
-    }
+    clean_provider = (provider or "").strip().lower()
+    clean_kind = (kind or "").strip().lower()
+
+    if clean_provider in ("", "moviebox", "catalogue"):
+        try:
+            details = _get_engine().get_details(clean_id)
+        except Exception:
+            details = None
+        if isinstance(details, dict):
+            subject = details.get("subject") if isinstance(details.get("subject"), dict) else details
+            if subject.get("title"):
+                return {
+                    "subject_id": clean_id,
+                    "subject_type": subject.get("subject_type"),
+                    "title": subject.get("title"),
+                    "description": subject.get("description"),
+                    "cover": subject.get("cover"),
+                    "cover_width": subject.get("cover_width"),
+                    "cover_height": subject.get("cover_height"),
+                    "stills": subject.get("stills"),
+                    "release_date": subject.get("release_date"),
+                    "imdb_rating": subject.get("imdb_rating"),
+                    "genre": subject.get("genre"),
+                }
+
+    # Catalog fallback for canonical, moviebox, or tmdb IDs
+    try:
+        from ei.v3_repository import get_ei_v3_repository
+
+        repo = get_ei_v3_repository()
+        lookup_keys = []
+        if clean_provider == "tmdb":
+            lookup_keys.append(f"tmdb:{clean_id}")
+        elif clean_provider == "canonical":
+            lookup_keys.append(clean_id)
+            lookup_keys.append(f"canonical:{clean_id}")
+        else:
+            lookup_keys.extend([f"moviebox:{clean_id}", clean_id, f"canonical:{clean_id}", f"tmdb:{clean_id}"])
+        rec = None
+        for lk in lookup_keys:
+            rec = repo.resolve_catalog_record(lk)
+            if rec is not None:
+                break
+        if rec is not None and rec.title:
+            is_series = (rec.contentType or "").lower() in ("series", "tv", "tv_series", "anime") or bool(rec.seasons)
+            return {
+                "subject_id": clean_id,
+                "subject_type": 2 if is_series else 1,
+                "title": rec.title,
+                "description": rec.synopsis or None,
+                "cover": rec.posterUrl or None,
+                "cover_width": rec.posterWidth,
+                "cover_height": rec.posterHeight,
+                "stills": {"url": rec.backdropUrl} if rec.backdropUrl else None,
+                "release_date": rec.releaseDate or (str(rec.releaseYear) if rec.releaseYear else None),
+                "imdb_rating": f"{rec.imdbRating:.1f}" if rec.imdbRating is not None else None,
+                "genre": ", ".join(rec.genres[:4]) if rec.genres else None,
+            }
+    except Exception:
+        pass
+
+    # TMDB detail fallback when provider=tmdb and TMDB_API_KEY is configured
+    if clean_provider == "tmdb" and clean_id.isdigit():
+        tmdb_key = (os.getenv("TMDB_API_KEY") or "").strip()
+        if tmdb_key:
+            try:
+                import httpx
+                import metadata_enrichment
+
+                headers, params = metadata_enrichment._tmdb_request_args(tmdb_key)
+                endpoint_kind = "tv" if clean_kind in ("series", "tv") else "movie"
+                with httpx.Client(timeout=4.5, follow_redirects=True) as client:
+                    resp = client.get(
+                        f"https://api.themoviedb.org/3/{endpoint_kind}/{clean_id}",
+                        headers=headers,
+                        params=params,
+                    )
+                    if resp.status_code == 200 and resp.content:
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            title_val = (payload.get("title") or payload.get("name") or "").strip()
+                            if title_val:
+                                poster_path = payload.get("poster_path")
+                                backdrop_path = payload.get("backdrop_path")
+                                cover_url = f"https://image.tmdb.org/t/p/w780{poster_path}" if poster_path else None
+                                still_url = f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None
+                                raw_genres = [
+                                    g.get("name", "").strip()
+                                    for g in (payload.get("genres") or [])
+                                    if isinstance(g, dict) and g.get("name")
+                                ]
+                                vote = payload.get("vote_average")
+                                return {
+                                    "subject_id": clean_id,
+                                    "subject_type": 2 if endpoint_kind == "tv" else 1,
+                                    "title": title_val,
+                                    "description": payload.get("overview") or None,
+                                    "cover": cover_url,
+                                    "cover_width": 780 if cover_url else None,
+                                    "cover_height": 1170 if cover_url else None,
+                                    "stills": {"url": still_url} if still_url else None,
+                                    "release_date": payload.get("release_date") or payload.get("first_air_date") or None,
+                                    "imdb_rating": f"{float(vote):.1f}" if isinstance(vote, (int, float)) and vote > 0 else None,
+                                    "genre": ", ".join(raw_genres[:4]) if raw_genres else None,
+                                }
+            except Exception:
+                pass
+
+    raise HTTPException(status_code=404, detail="Title not found")
 
 
 @app.post("/movies/metadata/runtimes", dependencies=[Depends(security.require_api_auth)])

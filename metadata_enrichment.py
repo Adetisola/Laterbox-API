@@ -719,7 +719,7 @@ def resolve_imdb_id_for_title(
     if clean_sid:
         try:
             from ei.v3_repository import get_ei_v3_repository
-            rec = get_ei_v3_repository().get_catalog_record(f"moviebox:{clean_sid}")
+            rec = get_ei_v3_repository().resolve_catalog_record(f"moviebox:{clean_sid}")
             if rec and rec.imdbId:
                 cat_imdb = normalize_imdb_id(rec.imdbId)
                 if cat_imdb:
