@@ -471,7 +471,7 @@ class CatalogSyncCursorV3(BaseModel):
 class CatalogIngestionStatusV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Literal["IDLE", "RUNNING", "RATE_LIMITED", "COMPLETED", "FAILED"] = "IDLE"
+    status: Literal["IDLE", "RUNNING", "PARTIAL", "RATE_LIMITED", "COMPLETED", "FAILED"] = "IDLE"
     lastSuccessfulSyncAtMs: int = 0
     lastAttemptAtMs: int = 0
     lastError: str = ""

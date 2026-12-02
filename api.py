@@ -160,6 +160,7 @@ _MAINTENANCE_EXEMPT_EXACT = {
     "/ai/v1/health",
     "/ai/v1/capabilities/manifest",
     "/ai/v1/capabilities/evaluate",
+    "/ei/v3/internal/cron",
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -168,6 +169,7 @@ _MAINTENANCE_EXEMPT_PREFIXES = (
     "/config/v1",
     "/analytics/v1",
     "/updates",
+    "/ei/v3/admin",
 )
 
 

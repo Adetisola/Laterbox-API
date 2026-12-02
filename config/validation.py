@@ -451,9 +451,22 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
             f"analytics.collectionEnabled: {previous.analytics.collectionEnabled}->{candidate.analytics.collectionEnabled}"
         )
     if previous.intelligence != candidate.intelligence:
-        changes.append(
-            f"intelligence.globalPaused: {previous.intelligence.globalPaused}->{candidate.intelligence.globalPaused}"
-        )
+        prev_intel = previous.intelligence.model_dump(mode="json")
+        cand_intel = candidate.intelligence.model_dump(mode="json")
+        changed_intel = [
+            k for k in sorted(cand_intel.keys()) if prev_intel.get(k) != cand_intel.get(k)
+        ]
+        if changed_intel:
+            preview_keys = ", ".join(changed_intel[:5])
+            suffix = f" (+{len(changed_intel) - 5} more)" if len(changed_intel) > 5 else ""
+            changes.append(
+                f"intelligence: updated {preview_keys}{suffix} "
+                f"(globalPaused={candidate.intelligence.globalPaused}, eiV3Enabled={candidate.intelligence.eiV3Enabled})"
+            )
+        else:
+            changes.append(
+                f"intelligence.globalPaused: {previous.intelligence.globalPaused}->{candidate.intelligence.globalPaused}"
+            )
     if previous.maintenance != candidate.maintenance:
         if (
             previous.maintenance.mode == candidate.maintenance.mode

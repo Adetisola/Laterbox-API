@@ -256,6 +256,16 @@ async def post_sync_link_guest(
             seed_profile=guest_prof,
             use_cloud_model=False,
         )
+        v3_stats: Dict[str, Any] = {}
+        try:
+            from ei.v3_repository import get_ei_v3_repository
+
+            v3_stats = get_ei_v3_repository().link_guest_to_account_v3(
+                guest_scope,
+                account_identity.scope_key,
+            )
+        except Exception:
+            v3_stats = {}
     return {
         "linked": True,
         "guestScopeKey": guest_scope,
@@ -263,6 +273,7 @@ async def post_sync_link_guest(
         "movedSignals": move_stats.get("movedSignals", 0),
         "movedSyncItems": move_stats.get("movedSyncItems", 0),
         "profileVersion": merged_profile.profileVersion,
+        "v3Linked": v3_stats,
     }
 
 

@@ -91,8 +91,9 @@ class EiV3Repository:
         self._deletion_records: Dict[str, AccountDataDeletionStatusV3] = {}
         self._refresh_timestamps_by_scope: Dict[str, List[int]] = {}
 
-        # Bounded caches with TTL
+        # Bounded caches with TTL (profile/consent doc vs snapshot doc tracked separately)
         self._user_cache_exp: Dict[str, float] = {}
+        self._snapshot_cache_exp: Dict[str, float] = {}
         self._catalog_cache_exp: float = 0.0
 
         # Observable counters for quota governance
@@ -132,6 +133,12 @@ class EiV3Repository:
 
     def _catalog_col(self, db: Any):
         return db.collection(f"{self._prefix}_ei_v3_catalog")
+
+    def _catalog_records_col(self, db: Any, shard_id: str):
+        return self._catalog_col(db).document(shard_id).collection("records")
+
+    def _catalog_record_doc(self, db: Any, shard_id: str, canonical_id: str):
+        return self._catalog_records_col(db, shard_id).document(_safe_doc_id(canonical_id))
 
     @staticmethod
     def _batch_get(db: Any, refs: List[Any]) -> List[Any]:
@@ -183,13 +190,39 @@ class EiV3Repository:
         return count
 
     def _evict_if_needed_locked(self) -> None:
-        if len(self._user_cache_exp) > MAX_IN_MEMORY_USER_ENTRIES:
-            oldest = sorted(self._user_cache_exp.items(), key=lambda kv: kv[1])[: MAX_IN_MEMORY_USER_ENTRIES // 4]
-            for sk, _ in oldest:
+        all_scopes = (
+            set(self._user_cache_exp.keys())
+            | set(self._snapshot_cache_exp.keys())
+            | set(self._events_by_scope.keys())
+            | set(self._feedback_by_scope.keys())
+            | set(self._metrics_by_scope.keys())
+            | set(self._leases_by_scope.keys())
+            | set(self._refresh_timestamps_by_scope.keys())
+        )
+        if len(all_scopes) > MAX_IN_MEMORY_USER_ENTRIES:
+            overflow = max(1, len(all_scopes) - MAX_IN_MEMORY_USER_ENTRIES + MAX_IN_MEMORY_USER_ENTRIES // 4)
+            ranked = sorted(
+                all_scopes,
+                key=lambda sk: max(self._user_cache_exp.get(sk, 0.0), self._snapshot_cache_exp.get(sk, 0.0)),
+            )
+            for sk in ranked[:overflow]:
                 self._user_cache_exp.pop(sk, None)
+                self._snapshot_cache_exp.pop(sk, None)
                 self._consent_by_scope.pop(sk, None)
                 self._profiles_by_scope.pop(sk, None)
                 self._snapshots_by_scope.pop(sk, None)
+                self._events_by_scope.pop(sk, None)
+                self._feedback_by_scope.pop(sk, None)
+                self._metrics_by_scope.pop(sk, None)
+                self._leases_by_scope.pop(sk, None)
+                self._refresh_timestamps_by_scope.pop(sk, None)
+        if len(self._deletion_records) > MAX_IN_MEMORY_USER_ENTRIES:
+            old_del = sorted(
+                self._deletion_records.keys(),
+                key=lambda k: self._deletion_records[k].completedAtMs,
+            )[: len(self._deletion_records) - MAX_IN_MEMORY_USER_ENTRIES]
+            for dk in old_del:
+                self._deletion_records.pop(dk, None)
 
     # ------------------------------------------------------------------
     # Consent & User State Doc (1 Firestore read for consent + profile + lease)
@@ -274,6 +307,7 @@ class EiV3Repository:
             self._consent_by_scope[scope_key] = updated.model_copy(deep=True)
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
             if not updated.cloudPersonalizationConsent and req.invalidateSnapshot:
+                self._snapshot_cache_exp.pop(scope_key, None)
                 if self._snapshots_by_scope.pop(scope_key, None) is not None:
                     snapshot_invalidated = True
                 if scope_key in self._profiles_by_scope:
@@ -447,10 +481,57 @@ class EiV3Repository:
         ttl_sec: float = 45.0,
         max_per_hour: int = 12,
     ) -> Tuple[bool, str]:
-        """Acquires a Firestore-backed single-flight refresh lease and checks hourly rate limit."""
+        """Acquires a Firestore-backed single-flight refresh lease atomically when transactions are available."""
         now_ms = _utc_now_ms()
         hour_ago = now_ms - 3_600_000
         db = self._require_db()
+        fb_fs = _get_fb_firestore()
+
+        if db is not None and hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+            user_ref = self._user_doc(db, scope_key)
+
+            @fb_fs.transactional
+            def _txn_acquire(transaction: Any) -> Tuple[bool, str, Optional[Dict[str, Any]], List[int]]:
+                snap = user_ref.get(transaction=transaction)
+                data = snap.to_dict() or {} if getattr(snap, "exists", False) else {}
+                remote_ts = data.get("refreshTimestamps")
+                recent_reqs = sorted(
+                    {int(ts) for ts in remote_ts if isinstance(ts, (int, float)) and int(ts) >= hour_ago}
+                ) if isinstance(remote_ts, list) else []
+                if len(recent_reqs) >= max_per_hour:
+                    return False, "hourly_rate_limited", data.get("lease"), recent_reqs
+                cur_lease = data.get("lease")
+                if isinstance(cur_lease, dict) and int(cur_lease.get("expiresAtMs") or 0) > now_ms:
+                    if cur_lease.get("ownerId") != owner_id:
+                        return False, "lease_held", cur_lease, recent_reqs
+                lease_doc = {
+                    "ownerId": owner_id,
+                    "acquiredAtMs": now_ms,
+                    "expiresAtMs": now_ms + int(ttl_sec * 1000),
+                }
+                recent_reqs.append(now_ms)
+                persisted_ts = recent_reqs[-max(max_per_hour, 24) :]
+                transaction.set(
+                    user_ref,
+                    {"scopeKey": scope_key, "lease": lease_doc, "refreshTimestamps": persisted_ts},
+                    merge=True,
+                )
+                return True, owner_id, lease_doc, persisted_ts
+
+            try:
+                ok, reason, lease_doc, persisted_ts = _txn_acquire(db.transaction())
+                with self._lock:
+                    self._fs_reads += 1
+                    if ok:
+                        self._fs_writes += 1
+                    if isinstance(lease_doc, dict):
+                        self._leases_by_scope[scope_key] = dict(lease_doc)
+                    self._refresh_timestamps_by_scope[scope_key] = list(persisted_ts)
+                    self._evict_if_needed_locked()
+                return ok, reason
+            except Exception as exc:
+                logger.warning("Transactional refresh lease fallback (%s): %s", scope_key, type(exc).__name__)
+
         if db is not None:
             try:
                 snap = self._user_doc(db, scope_key).get()
@@ -489,6 +570,7 @@ class EiV3Repository:
             recent_reqs.append(now_ms)
             persisted_ts = recent_reqs[-max(max_per_hour, 24) :]
             self._refresh_timestamps_by_scope[scope_key] = persisted_ts
+            self._evict_if_needed_locked()
 
         if db is not None:
             try:
@@ -519,7 +601,7 @@ class EiV3Repository:
 
     def get_snapshot(self, scope_key: str) -> Optional[HomepageCompositionV3]:
         with self._lock:
-            exp = self._user_cache_exp.get(scope_key, 0.0)
+            exp = self._snapshot_cache_exp.get(scope_key, 0.0)
             if time.monotonic() < exp and scope_key in self._snapshots_by_scope:
                 self._cache_hits += 1
                 return self._snapshots_by_scope[scope_key].model_copy(deep=True)
@@ -535,7 +617,8 @@ class EiV3Repository:
                         comp = HomepageCompositionV3.model_validate(data)
                         with self._lock:
                             self._snapshots_by_scope[scope_key] = comp.model_copy(deep=True)
-                            self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                            self._snapshot_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                            self._evict_if_needed_locked()
                         return comp
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore get_snapshot failed ({type(exc).__name__})") from exc
@@ -556,7 +639,8 @@ class EiV3Repository:
                 raise EiPersistenceError(f"Firestore save_snapshot failed ({type(exc).__name__})") from exc
         with self._lock:
             self._snapshots_by_scope[scope_key] = stored.model_copy(deep=True)
-            self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+            self._snapshot_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+            self._evict_if_needed_locked()
         return stored.model_copy(deep=True)
 
     # ------------------------------------------------------------------
@@ -604,6 +688,8 @@ class EiV3Repository:
                     self._fs_writes += self._batch_set(db, writes)
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore ingest_feedback failed ({type(exc).__name__})") from exc
+            if scope_key not in self._metrics_by_scope:
+                self.get_evaluation_metrics(scope_key)
         else:
             with self._lock:
                 bucket = self._feedback_by_scope.setdefault(scope_key, {})
@@ -619,7 +705,7 @@ class EiV3Repository:
                     for ok in old:
                         bucket.pop(ok, None)
 
-        metrics = self._apply_feedback_to_metrics(scope_key, new_items)
+        metrics = self._apply_feedback_to_metrics(scope_key, new_items, mirror_to_bucket=(db is not None))
         if db is not None and new_items:
             try:
                 self._meta_doc(db, scope_key, "metrics").set(metrics.model_dump(mode="json"))
@@ -629,22 +715,33 @@ class EiV3Repository:
                 pass
         return accepted_ids, deduped_ids, metrics
 
-    def _apply_feedback_to_metrics(self, scope_key: str, events: List[FeedbackEventV3]) -> EvaluationMetricsV3:
+    def _apply_feedback_to_metrics(
+        self,
+        scope_key: str,
+        events: List[FeedbackEventV3],
+        *,
+        mirror_to_bucket: bool = False,
+    ) -> EvaluationMetricsV3:
         with self._lock:
             m = self._metrics_by_scope.setdefault(scope_key, EvaluationMetricsV3()).model_copy(deep=True)
             strat_map = {k: dict(v) for k, v in m.strategyBreakdown.items()}
-            rec_keys: Set[str] = {ev.mediaKey for ev in self._feedback_by_scope.get(scope_key, {}).values()}
-            rec_genres: Set[str] = {
-                g.lower()
-                for ev in self._feedback_by_scope.get(scope_key, {}).values()
-                for g in ev.genres
-                if g.strip()
+            fb_bucket = self._feedback_by_scope.setdefault(scope_key, {})
+            existing_mem_keys: Set[str] = {ev.mediaKey for ev in fb_bucket.values() if ev.mediaKey}
+            existing_mem_genres: Set[str] = {
+                g.lower() for ev in fb_bucket.values() for g in ev.genres if g.strip()
             }
+            new_keys_seen: Set[str] = set()
+            new_genres_seen: Set[str] = set()
+
             for ev in events:
-                rec_keys.add(ev.mediaKey)
+                if ev.mediaKey and ev.mediaKey not in existing_mem_keys:
+                    new_keys_seen.add(ev.mediaKey)
                 for g in ev.genres:
-                    if g.strip():
-                        rec_genres.add(g.lower())
+                    gl = g.strip().lower()
+                    if gl and gl not in existing_mem_genres:
+                        new_genres_seen.add(gl)
+                if mirror_to_bucket:
+                    fb_bucket[ev.feedbackId] = ev.model_copy(deep=True)
                 strat = (ev.strategy or "unknown")[:48]
                 sb = strat_map.setdefault(strat, {"impressions": 0, "opens": 0, "dismissals": 0, "completions": 0})
                 if ev.action == "impression":
@@ -666,16 +763,28 @@ class EiV3Repository:
                 if ev.watchDurationMs:
                     m.totalWatchDurationMs += int(ev.watchDurationMs)
 
+            if mirror_to_bucket and len(fb_bucket) > MAX_FEEDBACK_PER_USER:
+                old = sorted(fb_bucket.keys(), key=lambda k: fb_bucket[k].createdAtMs)[:-MAX_FEEDBACK_PER_USER]
+                for ok in old:
+                    fb_bucket.pop(ok, None)
+
             denom = max(1, m.impressions)
             m.openRate = round(m.opens / denom, 4)
             m.playbackConversionRate = round(m.playbackStarts / denom, 4)
             m.completionContributionRate = round(m.completions / denom, 4)
             m.watchlistConversionRate = round(m.watchlistAdds / denom, 4)
             m.dismissalRate = round(m.dismissals / denom, 4)
-            m.uniqueRecommendedCount = len(rec_keys)
-            m.uniqueGenresExploredCount = len(rec_genres)
+            m.uniqueRecommendedCount = max(
+                len(existing_mem_keys | new_keys_seen),
+                m.uniqueRecommendedCount + len(new_keys_seen),
+            )
+            m.uniqueGenresExploredCount = max(
+                len(existing_mem_genres | new_genres_seen),
+                m.uniqueGenresExploredCount + len(new_genres_seen),
+            )
             m.strategyBreakdown = strat_map
             self._metrics_by_scope[scope_key] = m
+            self._evict_if_needed_locked()
             return m.model_copy(deep=True)
 
     def get_evaluation_metrics(self, scope_key: str) -> EvaluationMetricsV3:
@@ -752,14 +861,39 @@ class EiV3Repository:
         refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
         try:
             snaps = self._batch_get(db, refs)
+            loaded_shards: Dict[str, CatalogShardV3] = {}
+            extra_reads = 0
+            for i, snap in enumerate(snaps):
+                sid = f"shard_{i:02d}"
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    shard_obj = CatalogShardV3.model_validate(snap.to_dict())
+                else:
+                    shard_obj = CatalogShardV3(shardId=sid)
+                # Load scalable per-title subcollection documents if present
+                try:
+                    sub_col = self._catalog_records_col(db, sid)
+                    if hasattr(sub_col, "stream"):
+                        rec_snaps = list(sub_col.stream())
+                        extra_reads += len(rec_snaps)
+                        for rsnap in rec_snaps:
+                            rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
+                            if isinstance(rdata, dict):
+                                rec_obj = CatalogRecordV3.model_validate(rdata)
+                                cid = rec_obj.canonicalId or rec_obj.mediaKey
+                                if cid:
+                                    shard_obj.records[cid] = rec_obj
+                        if rec_snaps:
+                            shard_obj.migratedToPerRecordDocs = True
+                except Exception:
+                    pass
+                shard_obj.recordCount = len(shard_obj.records)
+                if not shard_obj.canonicalIds and shard_obj.records:
+                    shard_obj.canonicalIds = list(shard_obj.records.keys())
+                loaded_shards[sid] = shard_obj
+
             with self._lock:
-                self._fs_reads += len(refs)
-                for i, snap in enumerate(snaps):
-                    sid = f"shard_{i:02d}"
-                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                        self._catalog_shards[sid] = CatalogShardV3.model_validate(snap.to_dict())
-                    elif sid not in self._catalog_shards:
-                        self._catalog_shards[sid] = CatalogShardV3(shardId=sid)
+                self._fs_reads += len(refs) + extra_reads
+                self._catalog_shards = loaded_shards
                 self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
@@ -1027,18 +1161,34 @@ class EiV3Repository:
         merged.updatedAtMs = now_ms
         return merged
 
+    @staticmethod
+    def _shard_manifest_dict(shard: CatalogShardV3) -> Dict[str, Any]:
+        return {
+            "shardId": shard.shardId,
+            "schemaVersion": shard.schemaVersion,
+            "version": shard.version,
+            "updatedAtMs": shard.updatedAtMs,
+            "migratedToPerRecordDocs": True,
+            "recordCount": len(shard.records),
+            "canonicalIds": list(shard.records.keys())[:2000],
+            "records": {},
+        }
+
     def upsert_catalog_records(self, records: Sequence[CatalogRecordV3]) -> int:
-        """Upserts deduplicated canonical catalog items grouped deterministically by canonicalId across 8 shards."""
+        """Upserts deduplicated canonical catalog items using per-title docs and lightweight shard manifests without holding lock across DB I/O."""
         if not records:
             return 0
-        with self._lock:
-            shards = self._load_catalog_shards()
-            dirty_shards: Set[str] = set()
-            now_ms = _utc_now_ms()
-            upserted = 0
+        shards = self._load_catalog_shards()
+        changed_records: Dict[Tuple[str, str], CatalogRecordV3] = {}
+        removed_records: Set[Tuple[str, str]] = set()
+        dirty_shards: Set[str] = set()
+        now_ms = _utc_now_ms()
+        upserted = 0
 
+        with self._lock:
+            shards = {k: v.model_copy(deep=True) for k, v in (self._catalog_shards or shards).items()}
             for rec in records:
-                # Resolve canonical identity deterministically
+                # Resolve existing canonical identity deterministically
                 target_cid: Optional[str] = None
                 if rec.canonicalId:
                     for s in shards.values():
@@ -1063,7 +1213,21 @@ class EiV3Repository:
                     if norm:
                         target_cid = self._title_year_to_canonical.get(f"{ctype}:{norm}:{rec.releaseYear}")
 
-                canonical_id = (target_cid or rec.canonicalId or rec.mediaKey).strip()
+                preferred_cid = (rec.canonicalId or "").strip()
+                # Canonical ID upgrade when imdb:/tmdb: arrives later for a weaker moviebox:/title: key
+                canonical_id = (target_cid or preferred_cid or rec.mediaKey).strip()
+                if (
+                    target_cid
+                    and preferred_cid
+                    and preferred_cid != target_cid
+                    and (
+                        preferred_cid.startswith("imdb:")
+                        or (preferred_cid.startswith("tmdb:") and not target_cid.startswith("imdb:"))
+                    )
+                    and not target_cid.startswith("imdb:")
+                ):
+                    canonical_id = preferred_cid
+
                 if not canonical_id:
                     continue
 
@@ -1071,13 +1235,21 @@ class EiV3Repository:
                 shard = shards.get(sid) or CatalogShardV3(shardId=sid)
                 existing = shard.records.get(canonical_id)
 
-                # Clean up any legacy non-canonical duplicate keyed by raw mediaKey (e.g. "moviebox:123")
-                for old_sid, old_shard in shards.items():
-                    if rec.mediaKey and rec.mediaKey != canonical_id and rec.mediaKey in old_shard.records:
-                        legacy = old_shard.records.pop(rec.mediaKey)
-                        if existing is None:
-                            existing = legacy
-                        dirty_shards.add(old_sid)
+                # Clean up upgraded weak ID or legacy non-canonical duplicate keyed by raw mediaKey
+                for weak_key in {k for k in (target_cid, rec.mediaKey) if k and k != canonical_id}:
+                    for old_sid, old_shard in shards.items():
+                        if weak_key in old_shard.records:
+                            legacy = old_shard.records.pop(weak_key)
+                            if existing is None:
+                                existing = legacy
+                            else:
+                                existing = self._merge_catalog_records(existing, legacy, canonical_id, now_ms)
+                            old_shard.version += 1
+                            old_shard.updatedAtMs = now_ms
+                            old_shard.recordCount = len(old_shard.records)
+                            dirty_shards.add(old_sid)
+                            removed_records.add((old_sid, weak_key))
+                            changed_records.pop((old_sid, weak_key), None)
 
                 merged = self._merge_catalog_records(existing, rec, canonical_id, now_ms)
                 if (
@@ -1095,31 +1267,105 @@ class EiV3Repository:
                 shard.records[canonical_id] = merged
                 shard.version += 1
                 shard.updatedAtMs = now_ms
+                shard.migratedToPerRecordDocs = True
+                shard.recordCount = len(shard.records)
                 shards[sid] = shard
                 dirty_shards.add(sid)
+                changed_records[(sid, canonical_id)] = merged.model_copy(deep=True)
+                removed_records.discard((sid, canonical_id))
                 upserted += 1
                 self._catalog_shards = shards
                 self._rebuild_catalog_indexes_locked()
 
             if not dirty_shards:
                 return 0
+            shards_snapshot = {k: v.model_copy(deep=True) for k, v in shards.items()}
 
-            db = self._require_db()
-            if db is not None:
-                try:
-                    writes = [
-                        (self._catalog_col(db).document(sid), shards[sid].model_dump(mode="json"), False)
-                        for sid in dirty_shards
-                    ]
-                    wcount = self._batch_set(db, writes)
-                    self._fs_writes += wcount
-                except Exception as exc:
-                    raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
+        # Perform Firestore network I/O OUTSIDE self._lock
+        db = self._require_db()
+        writes_done = 0
+        if db is not None:
+            try:
+                sample_doc = self._catalog_col(db).document("shard_00")
+                supports_subcol = hasattr(sample_doc, "collection")
+                writes: List[Tuple[Any, Dict[str, Any], bool]] = []
+                deletes: List[Any] = []
+                if supports_subcol:
+                    for (sid, cid), mrec in changed_records.items():
+                        writes.append((self._catalog_record_doc(db, sid, cid), mrec.model_dump(mode="json"), False))
+                    for old_sid, old_cid in removed_records:
+                        deletes.append(self._catalog_record_doc(db, old_sid, old_cid))
+                    for sid in dirty_shards:
+                        writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
+                else:
+                    for sid in dirty_shards:
+                        writes.append((self._catalog_col(db).document(sid), shards_snapshot[sid].model_dump(mode="json"), False))
 
-            self._catalog_shards = shards
+                if deletes:
+                    writes_done += self._batch_delete(db, deletes)
+                if writes:
+                    writes_done += self._batch_set(db, writes)
+            except Exception as exc:
+                raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
+
+        with self._lock:
+            self._fs_writes += writes_done
+            self._catalog_shards = shards_snapshot
             self._rebuild_catalog_indexes_locked()
             self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
-            return upserted
+        return upserted
+
+    def migrate_legacy_catalog_shards(self, *, max_shards: int = CATALOG_SHARD_COUNT) -> Dict[str, Any]:
+        """Idempotently migrates legacy monolithic shard docs with inline records into per-title Firestore docs."""
+        db = self._require_db()
+        if db is None:
+            return {"migratedShards": 0, "migratedRecords": 0, "perRecordStorageActive": True}
+
+        migrated_shards = 0
+        migrated_records = 0
+        sample_doc = self._catalog_col(db).document("shard_00")
+        if not hasattr(sample_doc, "collection"):
+            return {"migratedShards": 0, "migratedRecords": 0, "perRecordStorageActive": False}
+
+        refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
+        snaps = self._batch_get(db, refs)
+        with self._lock:
+            self._fs_reads += len(refs)
+
+        now_ms = _utc_now_ms()
+        for i, snap in enumerate(snaps):
+            if migrated_shards >= max_shards:
+                break
+            if not getattr(snap, "exists", False):
+                continue
+            raw = snap.to_dict() if hasattr(snap, "to_dict") else None
+            if not isinstance(raw, dict):
+                continue
+            sid = f"shard_{i:02d}"
+            inline_records = raw.get("records") if isinstance(raw.get("records"), dict) else {}
+            if not inline_records and raw.get("migratedToPerRecordDocs"):
+                continue
+
+            shard_obj = CatalogShardV3.model_validate(raw)
+            writes: List[Tuple[Any, Dict[str, Any], bool]] = []
+            for cid, rec in shard_obj.records.items():
+                writes.append((self._catalog_record_doc(db, sid, cid), rec.model_dump(mode="json"), False))
+                migrated_records += 1
+            shard_obj.version += 1
+            shard_obj.updatedAtMs = now_ms
+            writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shard_obj), False))
+            wcount = self._batch_set(db, writes)
+            with self._lock:
+                self._fs_writes += wcount
+            migrated_shards += 1
+
+        if migrated_shards > 0:
+            self.invalidate_catalog_cache()
+        return {
+            "migratedShards": migrated_shards,
+            "migratedRecords": migrated_records,
+            "perRecordStorageActive": True,
+        }
 
     def record_provider_stream_outcome(
         self,
@@ -1130,14 +1376,15 @@ class EiV3Repository:
         failure_category: str = "",
         transient: bool = False,
     ) -> Optional[CatalogRecordV3]:
-        """Records playback/stream verification outcome on a provider presence without mutating unrelated providers."""
+        """Records playback/stream verification outcome on a provider presence without holding lock across Firestore I/O."""
         now_ms = _utc_now_ms()
         pkey = f"{provider_id}:{provider_item_id}"
         cid = self.resolve_canonical_id(pkey)
         if not cid:
             return None
+        shards = self._load_catalog_shards()
         with self._lock:
-            shards = self._load_catalog_shards()
+            shards = {k: v.model_copy(deep=True) for k, v in (self._catalog_shards or shards).items()}
             sid = _shard_id_for_media_key(cid)
             shard = shards.get(sid)
             if shard is None or cid not in shard.records:
@@ -1175,22 +1422,39 @@ class EiV3Repository:
             shard.records[cid] = rec
             shard.version += 1
             shard.updatedAtMs = now_ms
+            shard.migratedToPerRecordDocs = True
+            shard.recordCount = len(shard.records)
             shards[sid] = shard
+            rec_copy = rec.model_copy(deep=True)
+            shard_copy = shard.model_copy(deep=True)
 
-            db = self._require_db()
-            if db is not None:
-                try:
-                    self._catalog_col(db).document(sid).set(shard.model_dump(mode="json"), merge=False)
-                    self._fs_writes += 1
-                except Exception as exc:
-                    raise EiPersistenceError(
-                        f"Firestore record_provider_stream_outcome failed ({type(exc).__name__})"
-                    ) from exc
+        db = self._require_db()
+        writes_done = 0
+        if db is not None:
+            try:
+                shard_doc = self._catalog_col(db).document(sid)
+                if hasattr(shard_doc, "collection"):
+                    writes_done = self._batch_set(
+                        db,
+                        [
+                            (self._catalog_record_doc(db, sid, cid), rec_copy.model_dump(mode="json"), False),
+                            (shard_doc, self._shard_manifest_dict(shard_copy), False),
+                        ],
+                    )
+                else:
+                    shard_doc.set(shard_copy.model_dump(mode="json"), merge=False)
+                    writes_done = 1
+            except Exception as exc:
+                raise EiPersistenceError(
+                    f"Firestore record_provider_stream_outcome failed ({type(exc).__name__})"
+                ) from exc
 
+        with self._lock:
+            self._fs_writes += writes_done
             self._catalog_shards = shards
             self._rebuild_catalog_indexes_locked()
             self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
-            return rec.model_copy(deep=True)
+            return rec_copy
 
     def list_all_catalog_records(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
         shards = self._load_catalog_shards()
@@ -1200,6 +1464,23 @@ class EiV3Repository:
                 if include_unavailable or rec.available:
                     out.append(rec)
         return out
+
+    def list_catalog_records_paginated(
+        self,
+        *,
+        include_unavailable: bool = False,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Tuple[List[CatalogRecordV3], int, Optional[int]]:
+        """Deterministic bounded page slice over canonical catalog records."""
+        all_recs = self.list_all_catalog_records(include_unavailable=include_unavailable)
+        all_recs.sort(key=lambda r: (r.popularityScore, r.imdbRating or 0.0, r.canonicalId), reverse=True)
+        total = len(all_recs)
+        safe_offset = max(0, offset)
+        safe_limit = max(1, min(500, limit))
+        page = all_recs[safe_offset : safe_offset + safe_limit]
+        next_offset = safe_offset + safe_limit if (safe_offset + safe_limit) < total else None
+        return page, total, next_offset
 
     # ------------------------------------------------------------------
     # Catalog Sync State & Concurrency Lock
@@ -1235,6 +1516,39 @@ class EiV3Repository:
 
     def try_acquire_catalog_sync_lock(self, owner_id: str, ttl_sec: float = 55.0) -> Tuple[bool, CatalogIngestionStatusV3]:
         now_ms = _utc_now_ms()
+        db = self._require_db()
+        fb_fs = _get_fb_firestore()
+
+        if db is not None and hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+            sync_ref = self._catalog_col(db).document("sync_state")
+
+            @fb_fs.transactional
+            def _txn_sync_lock(transaction: Any) -> Tuple[bool, CatalogIngestionStatusV3]:
+                snap = sync_ref.get(transaction=transaction)
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    cur = CatalogIngestionStatusV3.model_validate(snap.to_dict())
+                else:
+                    cur = CatalogIngestionStatusV3()
+                if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
+                    return False, cur
+                cur.lockOwner = owner_id
+                cur.lockExpiresAtMs = now_ms + int(ttl_sec * 1000)
+                cur.status = "RUNNING"
+                cur.lastAttemptAtMs = now_ms
+                transaction.set(sync_ref, cur.model_dump(mode="json"), merge=False)
+                return True, cur
+
+            try:
+                ok, result_state = _txn_sync_lock(db.transaction())
+                with self._lock:
+                    self._fs_reads += 1
+                    if ok:
+                        self._fs_writes += 1
+                    self._catalog_sync_status = result_state.model_copy(deep=True)
+                return ok, result_state.model_copy(deep=True)
+            except Exception as exc:
+                logger.warning("Transactional catalog sync lock fallback: %s", type(exc).__name__)
+
         cur = self.get_catalog_sync_state()
         if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
             return False, cur
@@ -1253,7 +1567,7 @@ class EiV3Repository:
         return self.save_catalog_sync_state(state)
 
     def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
-        shards = self._catalog_shards if self._catalog_shards else {}
+        shards = self._catalog_shards if self._catalog_shards else self._load_catalog_shards()
         all_recs = [r for s in shards.values() for r in s.records.values()]
         total_records = len(all_recs)
         total_prov = sum(max(1, len(r.providers)) for r in all_recs)
@@ -1262,6 +1576,14 @@ class EiV3Repository:
         embedded = sum(1 for r in all_recs if r.embedding256 is not None)
         playable = sum(1 for r in all_recs if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()))
         unavail = sum(1 for r in all_recs if not r.available)
+        unknown_stream = sum(
+            1
+            for r in all_recs
+            if r.available and not any(p.streamStatus == "PLAYABLE" for p in r.providers.values())
+        )
+        hyd_failures = sum(1 for r in all_recs if bool(r.lastHydrationError))
+        emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
+        migrated_cnt = sum(1 for s in shards.values() if s.migratedToPerRecordDocs)
         with self._lock:
             return CatalogIndexStatsV3(
                 shardCount=len(shards),
@@ -1272,6 +1594,11 @@ class EiV3Repository:
                 embeddedRecords=embedded,
                 playableVerifiedRecords=playable,
                 unavailableRecords=unavail,
+                unknownStreamRecords=unknown_stream,
+                hydrationFailures=hyd_failures,
+                embeddingFailures=emb_failures,
+                migratedShardCount=migrated_cnt,
+                perRecordStorageActive=(migrated_cnt > 0 or total_records == 0),
                 firestoreReads=self._fs_reads,
                 firestoreWrites=self._fs_writes,
                 inMemoryCacheHits=self._cache_hits,
@@ -1279,8 +1606,68 @@ class EiV3Repository:
             )
 
     # ------------------------------------------------------------------
-    # Full Idempotent Cascade Deletion (DELETE /ei/v3/account/data)
+    # Guest-to-Account Linking + Cascade Deletion
     # ------------------------------------------------------------------
+
+    def link_guest_to_account_v3(self, guest_scope: str, account_scope: str) -> Dict[str, int]:
+        """Migrates guest EI 3.0 consent, events, feedback, and profile context into the linked account cleanly."""
+        if not guest_scope or not account_scope or guest_scope == account_scope:
+            return {"movedEvents": 0, "movedFeedback": 0, "profileMerged": 0}
+
+        guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
+        moved_events = 0
+        if guest_events:
+            acc, _, _, _, _ = self.ingest_events(account_scope, guest_events)
+            moved_events = len(acc)
+
+        moved_feedback = 0
+        db = self._require_db()
+        guest_fb: List[FeedbackEventV3] = []
+        if db is not None:
+            try:
+                fb_snaps = list(self._feedback_col(db, guest_scope).stream())
+                with self._lock:
+                    self._fs_reads += max(1, len(fb_snaps))
+                for s in fb_snaps:
+                    d = s.to_dict() if hasattr(s, "to_dict") else None
+                    if isinstance(d, dict):
+                        guest_fb.append(FeedbackEventV3.model_validate(d))
+            except Exception:
+                guest_fb = []
+        else:
+            with self._lock:
+                guest_fb = [v.model_copy(deep=True) for v in self._feedback_by_scope.get(guest_scope, {}).values()]
+        if guest_fb:
+            fb_acc, _, _ = self.ingest_feedback(account_scope, guest_fb)
+            moved_feedback = len(fb_acc)
+
+        profile_merged = 0
+        guest_prof = self.get_profile(guest_scope)
+        acc_prof = self.get_profile(account_scope)
+        if guest_prof is not None:
+            if acc_prof is None:
+                migrated = guest_prof.model_copy(deep=True)
+                migrated.scopeKey = account_scope
+                migrated.dirty = True
+                self.save_profile(account_scope, migrated)
+                profile_merged = 1
+            else:
+                acc_prof.dirty = True
+                acc_prof.dirtySignalCount = max(acc_prof.dirtySignalCount, moved_events)
+                self.save_profile(account_scope, acc_prof)
+                profile_merged = 1
+
+        # Invalidate any stale snapshot on the account so next compose picks up merged guest signals
+        with self._lock:
+            self._snapshots_by_scope.pop(account_scope, None)
+            self._snapshot_cache_exp.pop(account_scope, None)
+
+        self.delete_account_data(guest_scope)
+        return {
+            "movedEvents": moved_events,
+            "movedFeedback": moved_feedback,
+            "profileMerged": profile_merged,
+        }
 
     def delete_account_data(self, scope_key: str) -> AccountDataDeletionStatusV3:
         deletion_id = f"del_{uuid.uuid4().hex[:12]}"
@@ -1348,6 +1735,7 @@ class EiV3Repository:
             self._leases_by_scope.pop(scope_key, None)
             self._metrics_by_scope.pop(scope_key, None)
             self._user_cache_exp.pop(scope_key, None)
+            self._snapshot_cache_exp.pop(scope_key, None)
             self._refresh_timestamps_by_scope.pop(scope_key, None)
 
         status = AccountDataDeletionStatusV3(
@@ -1365,12 +1753,14 @@ class EiV3Repository:
         )
         with self._lock:
             self._deletion_records[scope_key] = status
+            self._evict_if_needed_locked()
         return status
 
     def get_operational_stats(self) -> Dict[str, Any]:
         cat_stats = self.get_catalog_index_stats()
+        sync_stat_obj = self.get_catalog_sync_state()
         with self._lock:
-            sync_stat = self._catalog_sync_status.model_dump(mode="json")
+            sync_stat = sync_stat_obj.model_dump(mode="json")
             return {
                 "catalog": cat_stats.model_dump(mode="json"),
                 "catalogSync": sync_stat,

@@ -88,6 +88,16 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/ei/v2/sync/push"): "ei_sync",
     ("GET", "/ei/v2/sync/pull"): "ei_sync",
     ("DELETE", "/ei/v2/account/data"): "ei_sync",
+    ("GET", "/ei/v3/consent"): "ei_understanding",
+    ("POST", "/ei/v3/consent"): "ei_understanding",
+    ("POST", "/ei/v3/ingest"): "ei_signals",
+    ("GET", "/ei/v3/understanding"): "ei_understanding",
+    ("POST", "/ei/v3/understanding/refresh"): "ei_understanding",
+    ("POST", "/ei/v3/compose"): "ei_recommendations",
+    ("POST", "/ei/v3/catalog/resolve"): "ei_recommendations",
+    ("POST", "/ei/v3/feedback"): "ei_signals",
+    ("GET", "/ei/v3/metrics"): "ei_understanding",
+    ("DELETE", "/ei/v3/account/data"): "ei_sync",
 }
 
 # (max_requests_per_uid, max_requests_per_ip, window_seconds)

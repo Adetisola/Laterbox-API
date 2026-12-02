@@ -212,11 +212,13 @@ def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
 @router.post("/internal/cron")
 async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
     """Protected bounded cron sweep for catalog ingestion, hydration, enrichment, embeddings, and stream checks."""
+    import secrets
+
     cron_secret = os.environ.get("CRON_SECRET", "").strip()
     admin_tok = os.environ.get("MOVIEBOX_ADMIN_TOKEN", "").strip()
     auth_hdr = request.headers.get("authorization", "").strip()
-    expected_tokens = {f"Bearer {tok}" for tok in (cron_secret, admin_tok) if tok}
-    if not expected_tokens or auth_hdr not in expected_tokens:
+    expected_tokens = [f"Bearer {tok}" for tok in (cron_secret, admin_tok) if tok]
+    if not expected_tokens or not any(secrets.compare_digest(auth_hdr, exp) for exp in expected_tokens):
         raise HTTPException(status_code=403, detail="Forbidden")
 
     with _translate_v3_persistence_errors():
@@ -250,3 +252,13 @@ def get_admin_catalog_status_v3(
             "status": repo.get_catalog_sync_state().model_dump(mode="json"),
             "indexStats": repo.get_catalog_index_stats().model_dump(mode="json"),
         }
+
+
+@router.post("/admin/catalog/migrate")
+def post_admin_catalog_migrate_v3(
+    maxShards: int = 8,
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+) -> Dict[str, Any]:
+    """Idempotently migrates legacy inline catalog shards to scalable per-title Firestore documents."""
+    with _translate_v3_persistence_errors():
+        return get_ei_v3_repository().migrate_legacy_catalog_shards(max_shards=max(1, min(8, maxShards)))

@@ -604,25 +604,15 @@ class ModelGateway:
                 raise err
 
             models = self._candidate_models(options.task, policy) or ["gemini-decision-1"]
-            model = models[0]
-            if model in (policy.disabledModels or []):
+            if not models:
                 err = GatewayError(
                     GatewayErrorKind.MODEL_DISABLED,
-                    f"Model '{model}' is disabled by administrator policy.",
+                    f"No enabled models configured for task '{options.task}'.",
                     retryable=False,
-                    model=model,
                     provider=provider_id,
                 )
-                self._record_failure(model, err, policy)
+                self._record_failure(None, err, policy)
                 raise err
-
-            if self._is_circuit_open(model):
-                raise GatewayError(
-                    GatewayErrorKind.CIRCUIT_OPEN,
-                    f"Circuit breaker open for model '{model}'.",
-                    model=model,
-                    provider=provider_id,
-                )
 
             route = self._resolve_route(options.task, policy)
             sem = self._get_semaphore(f"task:{options.task}", route.maxConcurrency)
@@ -635,50 +625,77 @@ class ModelGateway:
                 "questions": serialized_questions,
             }
 
+            last_err: Optional[GatewayError] = None
             attempts = 1 + max(0, policy.maxRetriesPerModel)
             async with sem:
-                for attempt in range(attempts):
-                    started = time.monotonic()
-                    try:
-                        raw = await adapter.decide(
+                for idx, model in enumerate(models):
+                    if model in (policy.disabledModels or []):
+                        last_err = GatewayError(
+                            GatewayErrorKind.MODEL_DISABLED,
+                            f"Model '{model}' is disabled by administrator policy.",
+                            retryable=False,
                             model=model,
-                            payload=req_payload,
-                            timeout_sec=route.timeoutSec,
+                            provider=provider_id,
                         )
-                        latency_ms = int((time.monotonic() - started) * 1000)
-                        validated = validate_decisions_response(raw, questions, model=model)
-                        in_tok, out_tok, cached_tok = _extract_decision_usage(raw)
-                        self._record_success(
-                            task=options.task,
+                        continue
+                    if self._is_circuit_open(model):
+                        last_err = GatewayError(
+                            GatewayErrorKind.CIRCUIT_OPEN,
+                            f"Circuit breaker open for model '{model}'.",
                             model=model,
-                            latency_ms=latency_ms,
-                            input_tokens=in_tok,
-                            output_tokens=out_tok,
-                            cached_tokens=cached_tok,
+                            provider=provider_id,
                         )
-                        final = validated.model_copy(update={"latencyMs": latency_ms, "cached": False})
-                        self._cache_put(options.cacheKey, options.cacheTtlSec, final)
-                        return final
-                    except asyncio.CancelledError:
-                        raise
-                    except GatewayError as exc:
-                        self._record_failure(model, exc, policy)
-                        if exc.kind in (
-                            GatewayErrorKind.INVALID_REQUEST,
-                            GatewayErrorKind.AUTH_FAILED,
-                            GatewayErrorKind.SAFETY_BLOCKED,
-                            GatewayErrorKind.SCHEMA_MISMATCH,
-                            GatewayErrorKind.NOT_CONFIGURED,
-                            GatewayErrorKind.QUOTA_EXHAUSTED,
-                        ):
-                            raise exc
-                        if exc.retryable and attempt + 1 < attempts:
-                            base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
-                            await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
-                            continue
-                        raise
+                        continue
 
-            raise GatewayError(GatewayErrorKind.UNKNOWN, "Decision request failed.", model=model)
+                    for attempt in range(attempts):
+                        started = time.monotonic()
+                        try:
+                            raw = await adapter.decide(
+                                model=model,
+                                payload=req_payload,
+                                timeout_sec=route.timeoutSec,
+                            )
+                            latency_ms = int((time.monotonic() - started) * 1000)
+                            validated = validate_decisions_response(raw, questions, model=model)
+                            in_tok, out_tok, cached_tok = _extract_decision_usage(raw)
+                            if idx > 0:
+                                with self._lock:
+                                    self._fallback_counts[options.task] = self._fallback_counts.get(options.task, 0) + 1
+                            self._record_success(
+                                task=options.task,
+                                model=model,
+                                latency_ms=latency_ms,
+                                input_tokens=in_tok,
+                                output_tokens=out_tok,
+                                cached_tokens=cached_tok,
+                            )
+                            final = validated.model_copy(update={"latencyMs": latency_ms, "cached": False})
+                            self._cache_put(options.cacheKey, options.cacheTtlSec, final)
+                            return final
+                        except asyncio.CancelledError:
+                            raise
+                        except GatewayError as exc:
+                            self._record_failure(model, exc, policy)
+                            last_err = exc
+                            if exc.kind in (
+                                GatewayErrorKind.INVALID_REQUEST,
+                                GatewayErrorKind.AUTH_FAILED,
+                                GatewayErrorKind.SAFETY_BLOCKED,
+                                GatewayErrorKind.SCHEMA_MISMATCH,
+                                GatewayErrorKind.NOT_CONFIGURED,
+                            ):
+                                raise exc
+                            if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+                                break
+                            if exc.retryable and attempt + 1 < attempts:
+                                base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
+                                await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
+                                continue
+                            break
+
+            if last_err is not None:
+                raise last_err
+            raise GatewayError(GatewayErrorKind.UNKNOWN, "Decision request failed.")
 
         return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
 
@@ -937,6 +954,23 @@ class ModelGateway:
                     "maxComposeRefreshesPerUserPerHour": policy.maxComposeRefreshesPerUserPerHour,
                     "refreshLeaseTtlSec": policy.refreshLeaseTtlSec,
                     "refreshMaxConcurrency": policy.refreshMaxConcurrency,
+                    "catalogSweepPagesPerInvocation": policy.catalogSweepPagesPerInvocation,
+                    "catalogRefreshIntervalSec": policy.catalogRefreshIntervalSec,
+                    "metadataFreshnessTtlSec": policy.metadataFreshnessTtlSec,
+                    "hydrationMaxItemsPerInvocation": policy.hydrationMaxItemsPerInvocation,
+                    "hydrationCooldownSec": policy.hydrationCooldownSec,
+                    "geminiCatalogEnrichmentEnabled": policy.geminiCatalogEnrichmentEnabled,
+                    "catalogEnrichmentMaxPerInvocation": policy.catalogEnrichmentMaxPerInvocation,
+                    "catalogEnrichmentMinPopularity": policy.catalogEnrichmentMinPopularity,
+                    "catalogEnrichmentRefreshSec": policy.catalogEnrichmentRefreshSec,
+                    "catalogWebSearchGroundingEnabled": policy.catalogWebSearchGroundingEnabled,
+                    "embeddingMaxPerInvocation": policy.embeddingMaxPerInvocation,
+                    "streamVerificationEnabled": policy.streamVerificationEnabled,
+                    "streamVerificationTtlSec": policy.streamVerificationTtlSec,
+                    "streamVerificationMaxChecksPerCompose": policy.streamVerificationMaxChecksPerCompose,
+                    "streamVerificationCronBudget": policy.streamVerificationCronBudget,
+                    "allowUnknownStreamStatusInRecommendations": policy.allowUnknownStreamStatusInRecommendations,
+                    "catalogProviders": policy.catalogProviders,
                 },
             }
 
