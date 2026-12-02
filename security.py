@@ -299,6 +299,8 @@ _VERSION_POLICY_EXEMPT_EXACT = {
 _VERSION_POLICY_EXEMPT_PREFIXES = (
     "/config/v1/assets/",
     "/config/v1/admin/",
+    "/ei/v3/admin/",
+    "/ei/v3/internal/",
     "/updates/",
     "/analytics/v1/",
 )

@@ -1,0 +1,759 @@
+"""Unified Catalog Ingestion, Selective Detail Hydration, Async Gemini Enrichment & Stream Availability Service."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import random
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+from ei import v3_catalog
+from ei.v3_models import (
+    AdminCatalogSyncRequestV3,
+    AdminCatalogSyncResponseV3,
+    CatalogRecordV3,
+    CatalogSyncCursorV3,
+)
+from ei.v3_repository import get_ei_v3_repository
+from gateway import GatewayRequestOptions, get_model_gateway
+
+logger = logging.getLogger("moviebox.ei.v3_ingestion")
+
+
+class _CatalogEnrichmentOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    themes: List[str] = Field(default_factory=list, max_length=10)
+    narrativeCharacteristics: List[str] = Field(default_factory=list, max_length=10)
+    keywords: List[str] = Field(default_factory=list, max_length=14)
+    franchiseStem: str = Field(default="", max_length=96)
+    briefSummary: str = Field(default="", max_length=600)
+    confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+
+
+CATALOG_SWEEP_SLICES: Tuple[Dict[str, Any], ...] = (
+    {"label": "home", "channelId": 0, "sort": "ForYou", "genre": None, "maxPages": 1},
+    {"label": "movies_popular", "channelId": 1, "sort": "ForYou", "genre": None, "maxPages": 4},
+    {"label": "movies_top_rated", "channelId": 1, "sort": "TopRated", "genre": None, "maxPages": 3},
+    {"label": "movies_newest", "channelId": 1, "sort": "Newest", "genre": None, "maxPages": 3},
+    {"label": "series_popular", "channelId": 2, "sort": "ForYou", "genre": None, "maxPages": 4},
+    {"label": "series_top_rated", "channelId": 2, "sort": "TopRated", "genre": None, "maxPages": 3},
+    {"label": "series_newest", "channelId": 2, "sort": "Newest", "genre": None, "maxPages": 3},
+    {"label": "movies_action", "channelId": 1, "sort": "ForYou", "genre": "Action", "maxPages": 2},
+    {"label": "movies_thriller", "channelId": 1, "sort": "ForYou", "genre": "Thriller", "maxPages": 2},
+    {"label": "movies_scifi", "channelId": 1, "sort": "ForYou", "genre": "Sci-Fi", "maxPages": 2},
+    {"label": "movies_drama", "channelId": 1, "sort": "ForYou", "genre": "Drama", "maxPages": 2},
+    {"label": "series_drama", "channelId": 2, "sort": "ForYou", "genre": "Drama", "maxPages": 2},
+    {"label": "series_crime", "channelId": 2, "sort": "ForYou", "genre": "Crime", "maxPages": 2},
+    {"label": "movies_animation", "channelId": 1, "sort": "ForYou", "genre": "Animation", "maxPages": 2},
+)
+
+
+class _ProviderCircuitState:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.consecutive_failures: int = 0
+        self.cooldown_until_mono: float = 0.0
+        self.last_request_mono: float = 0.0
+        self.rate_limited_count: int = 0
+        self.server_error_count: int = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self.consecutive_failures = 0
+            self.cooldown_until_mono = 0.0
+            self.last_request_mono = 0.0
+            self.rate_limited_count = 0
+            self.server_error_count = 0
+
+    def is_circuit_open(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self.cooldown_until_mono
+
+    def cooldown_remaining_sec(self) -> float:
+        with self._lock:
+            return max(0.0, self.cooldown_until_mono - time.monotonic())
+
+    def record_success(self) -> None:
+        with self._lock:
+            self.consecutive_failures = 0
+
+    def record_failure(self, *, status_code: Optional[int], retry_after_sec: Optional[float] = None, max_failures: int = 4) -> None:
+        with self._lock:
+            self.consecutive_failures += 1
+            if status_code == 429:
+                self.rate_limited_count += 1
+            elif status_code is not None and status_code >= 500:
+                self.server_error_count += 1
+            if retry_after_sec and retry_after_sec > 0:
+                self.cooldown_until_mono = max(self.cooldown_until_mono, time.monotonic() + min(120.0, retry_after_sec))
+            elif self.consecutive_failures >= max_failures:
+                backoff = min(90.0, 5.0 * (2 ** min(4, self.consecutive_failures - max_failures)))
+                self.cooldown_until_mono = max(
+                    self.cooldown_until_mono,
+                    time.monotonic() + backoff + random.uniform(0.2, 1.2),
+                )
+
+    async def pace_async(self, min_interval_sec: float = 0.15) -> None:
+        if min_interval_sec <= 0:
+            return
+        delay = 0.0
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self.last_request_mono
+            if elapsed < min_interval_sec:
+                delay = (min_interval_sec - elapsed) + random.uniform(0.0, 0.05)
+                self.last_request_mono = now + delay
+            else:
+                self.last_request_mono = now
+        if delay > 0:
+            await asyncio.sleep(min(delay, 2.0))
+
+
+_circuit_lock = threading.Lock()
+_circuit_by_provider: Dict[str, _ProviderCircuitState] = {}
+_inflight_stream_checks: Set[str] = set()
+_inflight_stream_lock = threading.Lock()
+
+
+def get_provider_circuit(provider_id: str = "moviebox") -> _ProviderCircuitState:
+    with _circuit_lock:
+        key = provider_id.strip().lower() or "moviebox"
+        st = _circuit_by_provider.get(key)
+        if st is None:
+            st = _ProviderCircuitState()
+            _circuit_by_provider[key] = st
+        return st
+
+
+def reset_ingestion_state_for_testing() -> None:
+    with _circuit_lock:
+        _circuit_by_provider.clear()
+    with _inflight_stream_lock:
+        _inflight_stream_checks.clear()
+
+
+def _classify_exception(exc: Exception) -> Tuple[Optional[int], bool, str, Optional[float]]:
+    """Returns (status_code, is_transient, category, retry_after_sec)."""
+    if isinstance(exc, HTTPException):
+        code = int(exc.status_code)
+        ra_raw = None
+        err_headers = getattr(exc, "headers", None)
+        if isinstance(err_headers, dict):
+            ra_raw = err_headers.get("Retry-After")
+        ra_val: Optional[float] = None
+        if ra_raw:
+            try:
+                ra_val = float(ra_raw)
+            except ValueError:
+                ra_val = None
+        detail_low = str(exc.detail or "").lower()
+        if code == 429:
+            return code, True, "rate_limited", ra_val or 15.0
+        if code in (404, 410):
+            return code, False, "not_found", None
+        if code in (401, 403, 451) or "region blocked" in detail_low:
+            return code, True, "auth_or_region", None
+        if code >= 500:
+            return code, True, f"upstream_{code}", ra_val
+        return code, True, f"http_{code}", None
+    return None, True, type(exc).__name__[:48], None
+
+
+def observe_stream_outcome_safely(
+    subject_id: str,
+    *,
+    playable: Optional[bool],
+    failure_category: str = "",
+    transient: bool = False,
+    fallback_dub_subject_id: Optional[str] = None,
+    provider_id: str = "moviebox",
+) -> None:
+    """Non-blocking background helper hooked into /api/stream/{subject_id}."""
+    try:
+        repo = get_ei_v3_repository()
+        repo.record_provider_stream_outcome(
+            provider_id,
+            subject_id,
+            playable=playable,
+            failure_category=failure_category,
+            transient=transient,
+        )
+        if playable is True and fallback_dub_subject_id and fallback_dub_subject_id != subject_id:
+            repo.record_provider_stream_outcome(
+                provider_id,
+                fallback_dub_subject_id,
+                playable=True,
+                failure_category="",
+                transient=False,
+            )
+    except Exception as exc:
+        logger.debug("Stream outcome observation skipped: %s", type(exc).__name__)
+
+
+async def _default_fetch_home() -> Any:
+    import api
+
+    return await asyncio.to_thread(api._get_home_payload_cached)
+
+
+async def _default_fetch_filter(channel_id: int, page: int, per_page: int, sort: str, genre: Optional[str]) -> Any:
+    import api
+
+    return await asyncio.to_thread(
+        api._fetch_filter_catalogue,
+        channel_id=channel_id,
+        page=page,
+        per_page=per_page,
+        sort=sort,
+        genre=genre,
+    )
+
+
+async def _default_fetch_detail(subject_id: str) -> Any:
+    import api
+
+    return await asyncio.to_thread(api._get_engine().get_details, subject_id)
+
+
+async def _default_check_stream(
+    subject_id: str,
+    *,
+    season: int = 0,
+    episode: int = 0,
+    detail_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    import api
+
+    return await asyncio.to_thread(
+        api._get_engine().resolve_streams_with_dub_fallback,
+        subject_id,
+        season=season,
+        episode=episode,
+        detail_path=detail_path,
+    )
+
+
+async def spot_verify_catalog_streams(
+    candidates: Sequence[CatalogRecordV3],
+    *,
+    max_checks: int = 3,
+    provider_id: str = "moviebox",
+    stream_checker: Optional[Callable[..., Any]] = None,
+) -> Dict[str, int]:
+    """Bounded, lock-deduplicated stream verification for top UNKNOWN/expired candidates."""
+    stats = {"checked": 0, "playable": 0, "unavailable": 0, "transientErrors": 0}
+    if max_checks <= 0 or not candidates:
+        return stats
+
+    policy = get_model_gateway().get_policy()
+    if not policy.streamVerificationEnabled:
+        return stats
+
+    circuit = get_provider_circuit(provider_id)
+    if circuit.is_circuit_open():
+        return stats
+
+    if stream_checker is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        import api
+
+        eng = api._get_engine()
+        res_fn = getattr(eng, "resolve_streams_with_dub_fallback", None)
+        http_fn = getattr(eng, "_http_get", None)
+        if (
+            getattr(res_fn, "__func__", None) is api.MovieBoxEngine.resolve_streams_with_dub_fallback
+            and getattr(http_fn, "__func__", None) is api.MovieBoxEngine._http_get
+        ):
+            return stats
+
+    repo = get_ei_v3_repository()
+    checker = stream_checker or _default_check_stream
+    now_ms = int(time.time() * 1000)
+    ttl_ms = int(max(60, policy.streamVerificationTtlSec) * 1000)
+
+    to_check: List[Tuple[CatalogRecordV3, str, Optional[str]]] = []
+    for rec in candidates:
+        pres = rec.providers.get(provider_id)
+        if pres is None or not (pres.catalogAvailable and pres.providerAvailable):
+            continue
+        is_fresh = pres.streamVerifiedAtMs > 0 and (now_ms - pres.streamVerifiedAtMs) < ttl_ms
+        if is_fresh and pres.streamStatus != "UNKNOWN":
+            continue
+        to_check.append((rec, pres.providerItemId, pres.detailPath or None))
+        if len(to_check) >= max_checks:
+            break
+
+    for rec, item_id, detail_path in to_check:
+        if circuit.is_circuit_open():
+            break
+        inflight_key = f"{provider_id}:{item_id}"
+        with _inflight_stream_lock:
+            if inflight_key in _inflight_stream_checks:
+                continue
+            _inflight_stream_checks.add(inflight_key)
+
+        try:
+            await circuit.pace_async(0.12)
+            se = 1 if (rec.contentType == "series" and rec.seasons) else 0
+            ep = 1 if se == 1 else 0
+            res = await checker(item_id, season=se, episode=ep, detail_path=detail_path)
+            streams = res.get("streams") if isinstance(res, dict) else []
+            stats["checked"] += 1
+            if isinstance(streams, list) and len(streams) > 0:
+                circuit.record_success()
+                repo.record_provider_stream_outcome(provider_id, item_id, playable=True)
+                stats["playable"] += 1
+            else:
+                # Only mark UNAVAILABLE if explicit confirmed_empty or zero streams returned cleanly
+                confirmed_unavail = bool(isinstance(res, dict) and res.get("confirmed_unavailable", False))
+                repo.record_provider_stream_outcome(
+                    provider_id,
+                    item_id,
+                    playable=False if confirmed_unavail else None,
+                    failure_category="no_streams" if confirmed_unavail else "empty_probe",
+                    transient=not confirmed_unavail,
+                )
+                if confirmed_unavail:
+                    stats["unavailable"] += 1
+        except Exception as exc:
+            code, transient, category, ra = _classify_exception(exc)
+            circuit.record_failure(status_code=code, retry_after_sec=ra)
+            stats["checked"] += 1
+            if transient:
+                stats["transientErrors"] += 1
+            else:
+                stats["unavailable"] += 1
+            repo.record_provider_stream_outcome(
+                provider_id,
+                item_id,
+                playable=False if not transient else None,
+                failure_category=category,
+                transient=transient,
+            )
+        finally:
+            with _inflight_stream_lock:
+                _inflight_stream_checks.discard(inflight_key)
+
+    return stats
+
+
+def _extract_grounding_sources(raw_payload: Optional[Dict[str, Any]], model_name: str) -> List[str]:
+    sources: List[str] = [f"gemini:{model_name}"] if model_name else []
+    if not isinstance(raw_payload, dict):
+        return sources
+    cands = raw_payload.get("candidates")
+    if not isinstance(cands, list) or not cands or not isinstance(cands[0], dict):
+        return sources
+    meta = cands[0].get("groundingMetadata")
+    if not isinstance(meta, dict):
+        return sources
+    chunks = meta.get("groundingChunks")
+    if not isinstance(chunks, list):
+        return sources
+    for ch in chunks[:6]:
+        if isinstance(ch, dict):
+            web = ch.get("web")
+            if isinstance(web, dict) and web.get("uri"):
+                sources.append(str(web["uri"])[:200])
+    return list(dict.fromkeys(sources))[:12]
+
+
+async def enrich_catalog_records_selective(
+    *,
+    max_items: int = 4,
+    deadline_mono: Optional[float] = None,
+) -> Dict[str, int]:
+    """Selectively enriches high-value/incomplete catalog titles using Gemini Flash Lite."""
+    stats = {"enriched": 0, "failed": 0}
+    if max_items <= 0:
+        return stats
+
+    gateway = get_model_gateway()
+    policy = gateway.get_policy()
+    adapter = gateway._adapters.get("google_gemini")
+    if not policy.geminiCatalogEnrichmentEnabled or adapter is None or not adapter.is_configured():
+        return stats
+
+    repo = get_ei_v3_repository()
+    all_recs = repo.list_all_catalog_records(include_unavailable=False)
+    candidates = [
+        r
+        for r in all_recs
+        if r.enrichmentStatus != "COMPLETED" and (r.enrichmentStatus != "FAILED" or r.enrichmentAttempts < 3)
+    ]
+    if not candidates:
+        return stats
+
+    # Prioritize records with synopsis/details or high popularity and missing/pending enrichment
+    candidates.sort(
+        key=lambda r: (
+            1 if r.hydrationStatus == "COMPLETE" else 0,
+            1 if not r.themes else 0,
+            r.popularityScore,
+            r.imdbRating or 0.0,
+        ),
+        reverse=True,
+    )
+    selected = candidates[:max_items]
+    updated_batch: List[CatalogRecordV3] = []
+    use_grounding = bool(policy.catalogWebSearchGroundingEnabled)
+
+    for rec in selected:
+        if deadline_mono is not None and time.monotonic() > deadline_mono - 2.0:
+            break
+        prompt = (
+            "Enrich this catalog item with structured thematic, narrative, tone, and franchise metadata "
+            "using the provided metadata fields only (plus grounding only if enabled). "
+            "Do NOT fabricate stream availability or provider links.\n"
+            f"Title: {rec.title}\n"
+            f"Type: {rec.contentType} | Year: {rec.releaseYear or 'unknown'} | "
+            f"Genres: {', '.join(rec.genres) or 'none'}\n"
+            f"Cast/Creators: {', '.join([*rec.directors, *rec.creators, *rec.cast][:6]) or 'unknown'}\n"
+            f"Synopsis: {rec.synopsis[:600] or 'unavailable'}\n"
+        )
+        try:
+            gw_res = await gateway.generate_structured(
+                options=GatewayRequestOptions(
+                    task="catalogue_enrichment",
+                    cacheKey=f"cat_enrich:{rec.canonicalId}:{rec.metadataVersion or '1'}",
+                    cacheTtlSec=3600,
+                    useGoogleSearchGrounding=use_grounding,
+                ),
+                contents=[{"role": "user", "parts": [{"text": prompt}]}],
+                system_instruction="You are a concise structured film and TV metadata analyst.",
+                response_schema_model=_CatalogEnrichmentOutput,
+                temperature=0.15,
+                max_output_tokens=420,
+            )
+            if not isinstance(gw_res.parsedJson, dict):
+                continue
+            parsed = _CatalogEnrichmentOutput.model_validate(gw_res.parsedJson)
+            copy = rec.model_copy(deep=True)
+            if parsed.themes:
+                copy.themes = list(dict.fromkeys([*copy.themes, *[t.strip() for t in parsed.themes if t.strip()]]))[:16]
+            if parsed.narrativeCharacteristics:
+                copy.narrativeCharacteristics = list(
+                    dict.fromkeys(
+                        [*copy.narrativeCharacteristics, *[n.strip() for n in parsed.narrativeCharacteristics if n.strip()]]
+                    )
+                )[:16]
+            if parsed.keywords:
+                copy.keywords = list(
+                    dict.fromkeys([*copy.keywords, *[k.strip() for k in parsed.keywords if k.strip()]])
+                )[:24]
+            if parsed.franchiseStem.strip() and not copy.franchiseStem:
+                copy.franchiseStem = parsed.franchiseStem.strip().lower()[:96]
+            if not copy.synopsis and parsed.briefSummary.strip():
+                copy.synopsis = parsed.briefSummary.strip()[:600]
+
+            copy.metadataConfidence = max(copy.metadataConfidence, float(parsed.confidence))
+            copy.enrichmentStatus = "COMPLETED"
+            copy.enrichmentAttempts += 1
+            copy.enrichedAtMs = int(time.time() * 1000)
+            copy.enrichmentModel = gw_res.model
+            copy.enrichmentError = ""
+            copy.enrichmentSources = _extract_grounding_sources(gw_res.rawPayload, gw_res.model)
+            # Recompute metadataVersion so embeddings refresh incrementally
+            copy.metadataVersion = v3_catalog._compute_metadata_version(
+                title=copy.title,
+                synopsis=copy.synopsis,
+                genres=copy.genres,
+                themes=copy.themes,
+                narrative_characteristics=copy.narrativeCharacteristics,
+                keywords=copy.keywords,
+                cast=copy.cast,
+                directors=copy.directors,
+                creators=copy.creators,
+                content_type=copy.contentType,
+                release_year=copy.releaseYear,
+                country=copy.country,
+                language=copy.language,
+                imdb_rating=copy.imdbRating,
+                episode_count=copy.episodeCount,
+            )
+            updated_batch.append(copy)
+            stats["enriched"] += 1
+        except Exception as exc:
+            copy = rec.model_copy(deep=True)
+            copy.enrichmentStatus = "FAILED"
+            copy.enrichmentAttempts += 1
+            copy.enrichmentError = type(exc).__name__[:120]
+            updated_batch.append(copy)
+            stats["failed"] += 1
+
+    if updated_batch:
+        repo.upsert_catalog_records(updated_batch)
+    return stats
+
+
+async def run_catalog_sync_cycle(
+    request: Optional[AdminCatalogSyncRequestV3] = None,
+    *,
+    fetch_home: Optional[Callable[[], Any]] = None,
+    fetch_filter: Optional[Callable[[int, int, int, str, Optional[str]], Any]] = None,
+    fetch_detail: Optional[Callable[[str], Any]] = None,
+    check_stream: Optional[Callable[..., Any]] = None,
+    time_budget_sec: Optional[float] = None,
+) -> AdminCatalogSyncResponseV3:
+    """Runs one bounded, resumable MovieBox catalog sweep + selective hydration + enrichment + embedding cycle."""
+    req = request or AdminCatalogSyncRequestV3()
+    repo = get_ei_v3_repository()
+    policy = get_model_gateway().get_policy()
+    if not policy.catalogIndexingEnabled:
+        return AdminCatalogSyncResponseV3(
+            ok=True,
+            stoppedEarlyReason="catalog_indexing_disabled",
+            status=repo.get_catalog_sync_state(),
+            indexStats=repo.get_catalog_index_stats(),
+        )
+
+    owner_id = f"sync_{uuid.uuid4().hex[:10]}"
+    acquired, current_state = repo.try_acquire_catalog_sync_lock(owner_id, ttl_sec=55.0)
+    if not acquired:
+        return AdminCatalogSyncResponseV3(
+            ok=True,
+            alreadyRunning=True,
+            stoppedEarlyReason="lock_held",
+            status=current_state,
+            indexStats=repo.get_catalog_index_stats(),
+        )
+
+    t_start = time.monotonic()
+    budget = min(24.0, float(time_budget_sec if time_budget_sec is not None else 20.0))
+    deadline = t_start + max(3.0, budget)
+    circuit = get_provider_circuit("moviebox")
+
+    home_fn = fetch_home or _default_fetch_home
+    filter_fn = fetch_filter or _default_fetch_filter
+    detail_fn = fetch_detail or _default_fetch_detail
+
+    state = current_state.model_copy(deep=True)
+    if req.resetCursor:
+        state.cursor = CatalogSyncCursorV3()
+
+    pages_processed = 0
+    titles_discovered = 0
+    titles_updated = 0
+    details_hydrated = 0
+    enriched_count = 0
+    embedded_count = 0
+    streams_checked = 0
+    stopped_reason = ""
+
+    max_pages = req.maxPages if req.maxPages is not None else policy.catalogSweepPagesPerInvocation
+    max_hydrate = req.maxHydrateItems if req.maxHydrateItems is not None else policy.hydrationMaxItemsPerInvocation
+    max_enrich = req.maxEnrichItems if req.maxEnrichItems is not None else policy.catalogEnrichmentMaxPerInvocation
+    max_embed = req.maxEmbedItems if req.maxEmbedItems is not None else policy.embeddingMaxPerInvocation
+    max_streams = req.maxVerifyStreams if req.maxVerifyStreams is not None else policy.streamVerificationCronBudget
+
+    slices = list(CATALOG_SWEEP_SLICES)
+    if req.categories:
+        wanted = {c.strip().lower() for c in req.categories if c.strip()}
+        filtered_slices = [s for s in slices if str(s["label"]).lower() in wanted]
+        if filtered_slices:
+            slices = filtered_slices
+            state.cursor.sliceIndex = 0
+            state.cursor.page = 1
+
+    try:
+        # 1. Bounded Resumable Catalog Discovery Sweep
+        while pages_processed < max_pages:
+            if time.monotonic() > deadline - 3.5:
+                stopped_reason = "time_budget"
+                break
+            if circuit.is_circuit_open():
+                stopped_reason = "provider_rate_limited"
+                state.status = "RATE_LIMITED"
+                break
+
+            idx = state.cursor.sliceIndex % len(slices)
+            sl = slices[idx]
+            label = str(sl["label"])
+            channel_id = int(sl["channelId"])
+            sort = str(sl["sort"])
+            genre = sl["genre"]
+            slice_max_pages = int(sl["maxPages"])
+
+            state.cursor.categoryLabel = label
+            state.cursor.channelId = channel_id
+            state.cursor.sort = sort
+            state.cursor.genre = genre
+
+            try:
+                await circuit.pace_async(0.18)
+                if channel_id == 0:
+                    payload = await home_fn()
+                    has_more = False
+                else:
+                    payload = await filter_fn(channel_id, state.cursor.page, 24, sort, genre)
+                    has_more = bool(isinstance(payload, dict) and payload.get("has_more", True))
+                circuit.record_success()
+            except Exception as exc:
+                code, _, _, ra = _classify_exception(exc)
+                circuit.record_failure(status_code=code, retry_after_sec=ra)
+                state.retryCount += 1
+                if code == 429:
+                    state.upstream429Count += 1
+                    stopped_reason = "upstream_429"
+                    state.status = "RATE_LIMITED"
+                elif code is not None and code >= 500:
+                    state.upstream5xxCount += 1
+                    stopped_reason = f"upstream_{code}"
+                else:
+                    state.failedJobsCount += 1
+                    stopped_reason = f"sweep_error:{type(exc).__name__}"
+                state.lastError = stopped_reason
+                break
+
+            records = v3_catalog.extract_catalog_records_from_payload(payload)
+            sig = hashlib.sha256(
+                "|".join(sorted(r.mediaKey for r in records)).encode("utf-8")
+            ).hexdigest()[:16] if records else ""
+
+            if records and sig != state.cursor.lastPageSignature:
+                up = repo.upsert_catalog_records(records)
+                titles_discovered += len(records)
+                titles_updated += up
+                state.titlesDiscoveredTotal += len(records)
+                state.titlesUpdatedTotal += up
+
+            pages_processed += 1
+            state.pagesProcessedTotal += 1
+            advance_slice = (
+                channel_id == 0
+                or not records
+                or not has_more
+                or sig == state.cursor.lastPageSignature
+                or state.cursor.page >= slice_max_pages
+            )
+            state.cursor.lastPageSignature = sig
+            if advance_slice:
+                next_idx = idx + 1
+                if next_idx >= len(slices):
+                    next_idx = 0
+                    state.cursor.completedFullCycleCount += 1
+                state.cursor.sliceIndex = next_idx
+                state.cursor.page = 1
+                state.cursor.lastPageSignature = ""
+            else:
+                state.cursor.page += 1
+
+            repo.save_catalog_sync_state(state)
+
+        # 2. Selective Detail Hydration (incomplete high-priority titles)
+        if req.hydrateDetails and max_hydrate > 0 and not circuit.is_circuit_open():
+            all_recs = repo.list_all_catalog_records(include_unavailable=False)
+            now_ms = int(time.time() * 1000)
+            to_hydrate = [
+                r
+                for r in all_recs
+                if "moviebox" in r.providers
+                and (
+                    r.hydrationStatus == "BASIC"
+                    or (r.contentType == "series" and not r.seasons)
+                    or not r.synopsis
+                )
+                and (r.hydrationAttempts < 3 or (now_ms - r.lastHydrationAttemptAtMs) > 3600_000)
+            ]
+            to_hydrate.sort(
+                key=lambda r: (1 if r.hydrationStatus == "BASIC" else 0, r.popularityScore, r.imdbRating or 0.0),
+                reverse=True,
+            )
+            for rec in to_hydrate[:max_hydrate]:
+                if time.monotonic() > deadline - 3.0 or circuit.is_circuit_open():
+                    if not stopped_reason:
+                        stopped_reason = "time_budget" if time.monotonic() > deadline - 3.0 else "provider_rate_limited"
+                    break
+                pres = rec.providers["moviebox"]
+                try:
+                    await circuit.pace_async(0.18)
+                    detail_payload = await detail_fn(pres.providerItemId)
+                    circuit.record_success()
+                    extracted = v3_catalog.extract_catalog_records_from_payload(detail_payload)
+                    if extracted:
+                        for item in extracted:
+                            if item.titleId == pres.providerItemId:
+                                item.hydrationAttempts = rec.hydrationAttempts + 1
+                                item.lastHydrationAttemptAtMs = int(time.time() * 1000)
+                                item.lastHydrationError = ""
+                        repo.upsert_catalog_records(extracted)
+                        details_hydrated += 1
+                        state.detailsHydratedTotal += 1
+                except Exception as exc:
+                    code, _, cat, ra = _classify_exception(exc)
+                    circuit.record_failure(status_code=code, retry_after_sec=ra)
+                    if code == 429:
+                        state.upstream429Count += 1
+                    elif code is not None and code >= 500:
+                        state.upstream5xxCount += 1
+                    else:
+                        state.failedJobsCount += 1
+                    failed_copy = rec.model_copy(deep=True)
+                    failed_copy.hydrationAttempts += 1
+                    failed_copy.lastHydrationAttemptAtMs = int(time.time() * 1000)
+                    failed_copy.lastHydrationError = cat[:120]
+                    repo.upsert_catalog_records([failed_copy])
+
+        # 3. Async Selective Gemini Catalog Enrichment
+        if req.runEnrichment and max_enrich > 0 and time.monotonic() < deadline - 2.5:
+            enr_res = await enrich_catalog_records_selective(max_items=max_enrich, deadline_mono=deadline)
+            enriched_count = enr_res["enriched"]
+
+        # 4. Incremental Embeddings Backfill
+        if req.runEmbeddings and max_embed > 0 and time.monotonic() < deadline - 2.0:
+            embedded_count = await v3_catalog.backfill_catalog_embeddings(
+                max_items=max_embed,
+                include_outdated=True,
+            )
+
+        # 5. Bounded Stream Availability Spot-Verification
+        if req.verifyStreams and max_streams > 0 and time.monotonic() < deadline - 1.5 and not circuit.is_circuit_open():
+            pool = sorted(
+                repo.list_all_catalog_records(include_unavailable=False),
+                key=lambda r: (r.popularityScore, r.imdbRating or 0.0),
+                reverse=True,
+            )
+            sv = await spot_verify_catalog_streams(
+                pool[: max_streams * 3],
+                max_checks=max_streams,
+                stream_checker=check_stream,
+            )
+            streams_checked = sv["checked"]
+
+        all_now = repo.list_all_catalog_records(include_unavailable=True)
+        state.pendingHydrationCount = sum(1 for r in all_now if r.hydrationStatus == "BASIC")
+        state.enrichedCompletedCount = sum(1 for r in all_now if r.enrichmentStatus == "COMPLETED")
+        state.enrichedPendingCount = sum(1 for r in all_now if r.enrichmentStatus == "PENDING")
+        state.enrichedFailedCount = sum(1 for r in all_now if r.enrichmentStatus == "FAILED")
+        state.embeddedCount = sum(1 for r in all_now if r.embedding256 is not None)
+        state.lastRunLatencyMs = int((time.monotonic() - t_start) * 1000)
+        if state.status != "RATE_LIMITED":
+            state.status = "COMPLETED"
+            state.lastSuccessfulSyncAtMs = int(time.time() * 1000)
+            state.lastError = ""
+    finally:
+        saved_state = repo.release_catalog_sync_lock(owner_id, final_state=state)
+
+    return AdminCatalogSyncResponseV3(
+        ok=True,
+        alreadyRunning=False,
+        stoppedEarlyReason=stopped_reason,
+        pagesProcessed=pages_processed,
+        titlesDiscovered=titles_discovered,
+        titlesUpdated=titles_updated,
+        detailsHydrated=details_hydrated,
+        enrichedCount=enriched_count,
+        embeddedCount=embedded_count,
+        streamsVerified=streams_checked,
+        latencyMs=int((time.monotonic() - t_start) * 1000),
+        status=saved_state,
+        indexStats=repo.get_catalog_index_stats(),
+    )

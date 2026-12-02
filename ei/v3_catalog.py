@@ -1,424 +1,1084 @@
-"""Cloud Catalog Understanding Engine: sharded indexing, hybrid retrieval, and optional 256-dim Gemini embeddings."""
+"""Canonical unified catalog understanding & vector index for Laterbox EI 3.0."""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ei.media_understanding import _infer_franchise_stem, _THEME_CUES, _TONE_CUES
-from ei.v3_models import CatalogRecordV3, UserUnderstandingProfileV3
+from ei.v3_models import (
+    CatalogRecordV3,
+    ProviderPresenceV3,
+    SeasonSummaryV3,
+    UserUnderstandingProfileV3,
+)
 from ei.v3_repository import get_ei_v3_repository
-from gateway import GatewayError, GatewayRequestOptions, TaskPriority, get_model_gateway
+from gateway import GatewayRequestOptions, get_model_gateway
 
-logger = logging.getLogger("laterbox_ei.v3_catalog")
+logger = logging.getLogger("moviebox.ei.v3_catalog")
 
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_FRANCHISE_SUFFIX_RE = re.compile(
+    r"(?:\s*[:\-–]\s*.+$|\s+(?:part|chapter|vol|volume|episode)\s+[ivxlcdm0-9]+$|\s+(?:ii|iii|iv|v|vi|vii|viii|\d+)$)",
+    re.IGNORECASE,
+)
+
+# Deterministic theme & narrative characteristic keyword extractors (work without Gemini)
+_THEME_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Revenge", ("revenge", "vengeance", "retribution", "payback", "avenge")),
+    ("Survival", ("survive", "survival", "stranded", "wilderness", "apocalypse", "outlast")),
+    ("Heist", ("heist", "robbery", "vault", "caper", "con artist", "steal")),
+    ("Conspiracy", ("conspiracy", "cover-up", "corruption", "espionage", "whistleblower", "syndicate")),
+    ("Coming of Age", ("coming of age", "teenage", "high school", "growing up", "adolescence")),
+    ("Found Family", ("found family", "unlikely bond", "outcasts", "misfits")),
+    ("Psychological", ("psychological", "paranoia", "obsession", "amnesia", "delusion", "mind games")),
+    ("Time & Alternate Reality", ("time travel", "time loop", "multiverse", "parallel universe", "timeline")),
+    ("Cyberpunk & AI", ("artificial intelligence", "cyberpunk", "hacker", "android", "virtual reality", "robot")),
+    ("Supernatural", ("ghost", "haunted", "demon", "curse", "supernatural", "occult", "witch")),
+    ("Crime & Underworld", ("cartel", "mafia", "gangster", "detective", "serial killer", "forensic", "murder")),
+    ("Space & Exploration", ("astronaut", "spacecraft", "galaxy", "alien", "interstellar", "colony", "orbit")),
+    ("Historical & Period", ("kingdom", "empire", "dynasty", "medieval", "world war", "19th century")),
+    ("Music & Performance", ("musician", "band", "concert", "singer", "orchestra", "dancer")),
+)
+
+_NARRATIVE_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Slow Burn", ("slow burn", "slow-burn", "atmospheric", "methodical", "character study")),
+    ("Fast Paced", ("relentless", "high-stakes", "race against time", "non-stop", "chase", "explosive")),
+    ("Twist Driven", ("plot twist", "deception", "double cross", "mystery", "secret")),
+    ("Anthology", ("anthology", "standalone episodes", "different stories")),
+    ("Dark & Gritty", ("gritty", "bleak", "brutal", "noir", "dark comedy", "underbelly")),
+    ("Heartwarming", ("heartwarming", "uplifting", "redemption", "feel-good", "inspiring")),
+    ("Ensemble Cast", ("ensemble", "intertwined", "multiple perspectives")),
+    ("Investigative", ("investigation", "uncover", "clues", "cold case", "journalist")),
+)
 
 
-def _slug(raw: str) -> str:
-    return _NON_ALNUM_RE.sub("_", (raw or "").strip().lower()).strip("_")
+def _norm_title(title: str) -> str:
+    return " ".join("".join(ch.lower() if ch.isalnum() else " " for ch in (title or "")).split())
 
 
-def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+def _safe_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        text = str(val).strip()
+        if not text:
+            return None
+        return int(float(text))
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_year(raw_date: Any, explicit_year: Any = None) -> Optional[int]:
+    yr = _safe_int(explicit_year)
+    if yr is not None and 1880 <= yr <= 2100:
+        return yr
+    text = str(raw_date or "").strip()
+    m = re.search(r"\b(18\d{2}|19\d{2}|20\d{2})\b", text)
+    if m:
+        parsed = int(m.group(1))
+        if 1880 <= parsed <= 2100:
+            return parsed
+    return None
+
+
+def _normalize_content_type(raw_fmt: Any, subject_type: Any = None) -> str:
+    st = _safe_int(subject_type)
+    if st == 2:
+        return "series"
+    if st == 1:
+        return "movie"
+    txt = str(raw_fmt or "").strip().lower()
+    if txt in ("2", "tv", "tv_series", "tv-series", "series", "show", "drama", "anime_series"):
+        return "series"
+    return "movie"
+
+
+def _derive_franchise_stem(title: str, explicit_franchise: str = "") -> str:
+    if explicit_franchise.strip():
+        return _norm_title(explicit_franchise)[:96]
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return ""
+    stripped = _FRANCHISE_SUFFIX_RE.sub("", cleaned).strip()
+    norm_full = _norm_title(cleaned)
+    norm_stripped = _norm_title(stripped)
+    if norm_stripped and norm_stripped != norm_full and len(norm_stripped) >= 3:
+        return norm_stripped[:96]
+    return ""
+
+
+def _clean_str_list(raw: Any, *, max_items: int = 24, item_max_len: int = 96) -> List[str]:
+    if raw is None:
+        return []
+    items: List[str] = []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,|;/]", raw) if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = []
+        for entry in raw:
+            if isinstance(entry, str):
+                s = entry.strip()
+                if s:
+                    parts.append(s)
+            elif isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("title") or entry.get("label") or "").strip()
+                if name:
+                    parts.append(name)
+    else:
+        return []
+
+    seen: Set[str] = set()
+    for p in parts:
+        clipped = p[:item_max_len].strip()
+        if not clipped:
+            continue
+        low = clipped.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        items.append(clipped)
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def _extract_image_url(val: Any) -> str:
+    if isinstance(val, str):
+        s = val.strip()
+        return s[:500] if s.startswith(("http://", "https://", "/")) else ""
+    if isinstance(val, dict):
+        for k in ("url", "src", "image", "cover", "poster"):
+            u = val.get(k)
+            if isinstance(u, str) and u.strip():
+                return u.strip()[:500]
+    return ""
+
+
+def _extract_staff_roles(raw: Dict[str, Any]) -> Tuple[List[str], List[str], List[str], List[str]]:
+    cast: List[str] = []
+    directors: List[str] = []
+    creators: List[str] = []
+    writers: List[str] = []
+
+    cast.extend(_clean_str_list(raw.get("cast"), max_items=16))
+    directors.extend(_clean_str_list(raw.get("directors") or raw.get("director"), max_items=8))
+    creators.extend(_clean_str_list(raw.get("creators") or raw.get("creator"), max_items=8))
+    writers.extend(_clean_str_list(raw.get("writers") or raw.get("writer"), max_items=8))
+
+    for list_key in ("stars", "staffList", "staff", "credits", "crew"):
+        entries = raw.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, str):
+                if entry.strip() and entry.strip() not in cast and len(cast) < 16:
+                    cast.append(entry.strip()[:96])
+                continue
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("staffName") or "").strip()[:96]
+            if not name:
+                continue
+            role = str(
+                entry.get("role")
+                or entry.get("job")
+                or entry.get("department")
+                or entry.get("position")
+                or entry.get("character")
+                or ""
+            ).lower()
+            staff_type = _safe_int(entry.get("staffType"))
+            if "director" in role or staff_type == 2:
+                if name not in directors and len(directors) < 8:
+                    directors.append(name)
+            elif "creator" in role or "showrunner" in role:
+                if name not in creators and len(creators) < 8:
+                    creators.append(name)
+            elif "writer" in role or "screenplay" in role or "script" in role:
+                if name not in writers and len(writers) < 8:
+                    writers.append(name)
+            else:
+                if name not in cast and len(cast) < 16:
+                    cast.append(name)
+
+    return cast[:16], directors[:8], creators[:8], writers[:8]
+
+
+def _extract_seasons(raw: Dict[str, Any]) -> Tuple[List[SeasonSummaryV3], Optional[int]]:
+    raw_seasons = raw.get("seasons") or raw.get("seasonList")
+    if not isinstance(raw_seasons, list):
+        res_block = raw.get("resource")
+        if isinstance(res_block, dict) and isinstance(res_block.get("seasons"), list):
+            raw_seasons = res_block.get("seasons")
+    if not isinstance(raw_seasons, list) or not raw_seasons:
+        ep_count = _safe_int(raw.get("episodeCount") or raw.get("episode_count"))
+        return [], ep_count if (ep_count is not None and ep_count >= 0) else None
+
+    out: List[SeasonSummaryV3] = []
+    seen_se: Set[int] = set()
+    total_eps = 0
+    for s in raw_seasons:
+        if not isinstance(s, dict):
+            continue
+        se_num = _safe_int(s.get("seasonNumber") or s.get("season") or s.get("se"))
+        if se_num is None or se_num < 1 or se_num in seen_se:
+            continue
+        seen_se.add(se_num)
+        raw_all_ep = s.get("allEpisodes") or s.get("all_ep") or s.get("allEp") or []
+        all_eps: List[int] = []
+        if isinstance(raw_all_ep, list):
+            for ep in raw_all_ep:
+                ep_i = _safe_int(ep)
+                if ep_i is not None and ep_i > 0:
+                    all_eps.append(ep_i)
+        elif isinstance(raw_all_ep, str):
+            for part in raw_all_ep.split(","):
+                ep_i = _safe_int(part)
+                if ep_i is not None and ep_i > 0:
+                    all_eps.append(ep_i)
+        ep_cnt = _safe_int(s.get("episodeCount") or s.get("episode_count") or s.get("maxEp"))
+        if ep_cnt is None or ep_cnt <= 0:
+            ep_cnt = len(all_eps)
+        total_eps += max(0, ep_cnt)
+        out.append(
+            SeasonSummaryV3(
+                seasonNumber=se_num,
+                episodeCount=max(0, ep_cnt),
+                allEpisodes=sorted(set(all_eps))[:2000],
+            )
+        )
+    out.sort(key=lambda x: x.seasonNumber)
+    explicit_total = _safe_int(raw.get("episodeCount") or raw.get("episode_count"))
+    return out[:100], explicit_total if explicit_total is not None else (total_eps if out else None)
+
+
+def _extract_deterministic_themes_and_narrative(
+    *,
+    title: str,
+    synopsis: str,
+    genres: Sequence[str],
+    content_type: str,
+) -> Tuple[List[str], List[str]]:
+    text = f"{title} {synopsis} {' '.join(genres)}".lower()
+    themes: List[str] = []
+    narratives: List[str] = []
+    for label, cues in _THEME_PATTERNS:
+        if any(cue in text for cue in cues):
+            themes.append(label)
+    for label, cues in _NARRATIVE_PATTERNS:
+        if any(cue in text for cue in cues):
+            narratives.append(label)
+    if content_type == "series" and "Serialized" not in narratives and "Anthology" not in narratives:
+        narratives.append("Serialized")
+    elif content_type == "movie" and "Feature Film" not in narratives:
+        narratives.append("Feature Film")
+    return themes[:12], narratives[:12]
+
+
+def _compute_metadata_version(
+    *,
+    title: str,
+    synopsis: str,
+    genres: Sequence[str],
+    themes: Sequence[str],
+    narrative_characteristics: Sequence[str],
+    keywords: Sequence[str],
+    cast: Sequence[str],
+    directors: Sequence[str],
+    creators: Sequence[str],
+    content_type: str,
+    release_year: Optional[int],
+    country: str,
+    language: str,
+    imdb_rating: Optional[float],
+    episode_count: Optional[int],
+) -> str:
+    payload = "|".join(
+        [
+            title.strip().lower(),
+            synopsis.strip()[:500].lower(),
+            ",".join(sorted(g.lower() for g in genres)),
+            ",".join(sorted(t.lower() for t in themes)),
+            ",".join(sorted(n.lower() for n in narrative_characteristics)),
+            ",".join(sorted(k.lower() for k in keywords)),
+            ",".join(sorted(c.lower() for c in cast[:8])),
+            ",".join(sorted(d.lower() for d in directors)),
+            ",".join(sorted(cr.lower() for cr in creators)),
+            content_type,
+            str(release_year or ""),
+            country.strip().lower(),
+            language.strip().lower(),
+            f"{imdb_rating:.1f}" if imdb_rating is not None else "",
+            str(episode_count or ""),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_canonical_id(
+    *,
+    imdb_id: str = "",
+    tmdb_id: str = "",
+    title: str = "",
+    content_type: str = "movie",
+    release_year: Optional[int] = None,
+    provider_id: str = "moviebox",
+    provider_item_id: str = "",
+) -> str:
+    """Computes a stable, provider-independent canonical ID without unsafely colliding remakes."""
+    clean_imdb = re.sub(r"[^a-z0-9]", "", (imdb_id or "").strip().lower())
+    if clean_imdb:
+        if clean_imdb.isdigit():
+            clean_imdb = f"tt{clean_imdb}"
+        return f"imdb:{clean_imdb}"[:160]
+
+    clean_tmdb = re.sub(r"[^0-9]", "", (tmdb_id or "").strip())
+    if clean_tmdb:
+        return f"tmdb:{clean_tmdb}"[:160]
+
+    norm_t = _norm_title(title)
+    ctype = _normalize_content_type(content_type)
+    if norm_t and release_year is not None and 1880 <= release_year <= 2100:
+        return f"title:{ctype}:{norm_t[:100]}:{release_year}"[:160]
+
+    clean_pid = (provider_id or "moviebox").strip().lower()
+    clean_item = (provider_item_id or "").strip()
+    if clean_item:
+        return f"{clean_pid}:{clean_item}"[:160]
+    return ""
+
+
+def normalize_subject_to_catalog_record(
+    raw: Dict[str, Any],
+    *,
+    popularity_hint: float = 0.0,
+    provider_id: str = "moviebox",
+    is_detail_payload: bool = False,
+) -> Optional[CatalogRecordV3]:
+    """Normalizes MovieBox (upstream or projected) dict into a canonical CatalogRecordV3."""
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("error") or (raw.get("detail") and not raw.get("title") and not raw.get("name")):
+        return None
+
+    item_id = str(
+        raw.get("providerItemId")
+        or raw.get("subjectId")
+        or raw.get("subject_id")
+        or raw.get("titleId")
+        or raw.get("id")
+        or ""
+    ).strip()
+    title = str(raw.get("title") or raw.get("name") or raw.get("subjectName") or "").strip()
+    if not item_id or not title:
+        return None
+
+    pid = str(raw.get("providerId") or provider_id or "moviebox").strip().lower()
+    media_key = str(raw.get("mediaKey") or f"{pid}:{item_id}").strip()[:160]
+
+    imdb_id = str(raw.get("imdbId") or raw.get("imdb_id") or "").strip()[:32]
+    tmdb_id = str(raw.get("tmdbId") or raw.get("tmdb_id") or "").strip()[:32]
+    release_date = str(raw.get("releaseDate") or raw.get("release_date") or "").strip()[:32]
+    release_year = _extract_year(release_date, raw.get("releaseYear") or raw.get("year"))
+    content_type = _normalize_content_type(
+        raw.get("contentType") or raw.get("format") or raw.get("type"),
+        raw.get("subjectType") if raw.get("subjectType") is not None else raw.get("subject_type"),
+    )
+
+    canonical_id = str(raw.get("canonicalId") or "").strip()
+    if not canonical_id:
+        canonical_id = compute_canonical_id(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            title=title,
+            content_type=content_type,
+            release_year=release_year,
+            provider_id=pid,
+            provider_item_id=item_id,
+        )
+    if not canonical_id:
+        return None
+
+    original_title = str(raw.get("originalTitle") or raw.get("original_title") or "").strip()[:240]
+    alt_titles = _clean_str_list(
+        raw.get("alternativeTitles") or raw.get("altTitles") or raw.get("aka"),
+        max_items=16,
+        item_max_len=160,
+    )
+    if original_title and original_title.lower() != title.lower() and original_title not in alt_titles:
+        alt_titles.insert(0, original_title[:160])
+
+    synopsis = str(
+        raw.get("synopsis")
+        or raw.get("description")
+        or raw.get("plot")
+        or raw.get("intro")
+        or raw.get("summary")
+        or ""
+    ).strip()[:2000]
+    genres = _clean_str_list(raw.get("genres") or raw.get("genre"), max_items=16, item_max_len=48)
+    keywords = _clean_str_list(raw.get("keywords") or raw.get("tags"), max_items=24, item_max_len=48)
+
+    cast, directors, creators, writers = _extract_staff_roles(raw)
+    seasons, episode_count = _extract_seasons(raw)
+    if content_type == "movie" and seasons:
+        content_type = "series"
+
+    det_themes, det_narr = _extract_deterministic_themes_and_narrative(
+        title=title,
+        synopsis=synopsis,
+        genres=genres,
+        content_type=content_type,
+    )
+    themes = _clean_str_list(raw.get("themes"), max_items=16, item_max_len=48) or det_themes
+    narratives = (
+        _clean_str_list(raw.get("narrativeCharacteristics"), max_items=16, item_max_len=48) or det_narr
+    )
+
+    country = str(raw.get("country") or raw.get("countryName") or "").strip()[:64]
+    language = str(
+        raw.get("language") or raw.get("lang") or raw.get("audioLanguage") or ""
+    ).strip()[:48]
+
+    runtime_min = _safe_int(raw.get("runtimeMinutes") or raw.get("runtime_minutes"))
+    if runtime_min is None:
+        dur_sec = _safe_int(raw.get("duration") or raw.get("duration_sec"))
+        if dur_sec is not None and dur_sec > 0:
+            runtime_min = max(1, round(dur_sec / 60.0)) if dur_sec > 180 else dur_sec
+    if runtime_min is not None and (runtime_min < 0 or runtime_min > 2000):
+        runtime_min = None
+
+    imdb_rating = _safe_float(
+        raw.get("imdbRating")
+        if raw.get("imdbRating") is not None
+        else (
+            raw.get("imdb_rating")
+            if raw.get("imdb_rating") is not None
+            else (raw.get("imdbRatingValue") if raw.get("imdbRatingValue") is not None else raw.get("rating"))
+        )
+    )
+    if imdb_rating is not None and (imdb_rating < 0.0 or imdb_rating > 10.0):
+        imdb_rating = None
+
+    pop_raw = _safe_float(raw.get("popularityScore") or raw.get("hotScore") or raw.get("score"))
+    popularity = max(0.0, float(pop_raw if pop_raw is not None else popularity_hint))
+
+    poster_url = (
+        _extract_image_url(raw.get("posterUrl"))
+        or _extract_image_url(raw.get("cover"))
+        or _extract_image_url(raw.get("poster"))
+    )
+    backdrop_url = (
+        _extract_image_url(raw.get("backdropUrl"))
+        or _extract_image_url(raw.get("stills"))
+        or _extract_image_url(raw.get("banner"))
+    )
+    artwork_refs: Dict[str, str] = {}
+    if poster_url:
+        artwork_refs["poster"] = poster_url
+    if backdrop_url:
+        artwork_refs["backdrop"] = backdrop_url
+
+    related_keys: List[str] = []
+    for rk in _clean_str_list(raw.get("relatedKeys"), max_items=16, item_max_len=128):
+        related_keys.append(rk if ":" in rk else f"{pid}:{rk}")
+    if isinstance(raw.get("related"), list):
+        for rel in raw["related"][:16]:
+            if isinstance(rel, dict):
+                rid = str(rel.get("subjectId") or rel.get("subject_id") or rel.get("id") or "").strip()
+                if rid:
+                    key = f"{pid}:{rid}"
+                    if key not in related_keys:
+                        related_keys.append(key)
+
+    detail_path = str(raw.get("detailPath") or raw.get("detail_path") or "").strip()[:256]
+    dubs_clean: List[Dict[str, str]] = []
+    if isinstance(raw.get("dubs"), list):
+        for d in raw["dubs"][:16]:
+            if not isinstance(d, dict):
+                continue
+            dsid = str(d.get("subject_id") or d.get("subjectId") or "").strip()
+            if not dsid:
+                continue
+            dubs_clean.append(
+                {
+                    "subjectId": dsid[:64],
+                    "lang": str(d.get("lang_name") or d.get("lanName") or d.get("language") or "")[:48],
+                    "detailPath": str(d.get("detail_path") or d.get("detailPath") or "")[:200],
+                }
+            )
+
+    has_rich_detail = bool(synopsis) and (
+        bool(cast or directors or creators or seasons) or (is_detail_payload and bool(genres or release_year))
+    )
+    if has_rich_detail or is_detail_payload and bool(synopsis or genres or seasons):
+        hydration_status = "COMPLETE"
+    elif synopsis or (genres and release_year is not None):
+        hydration_status = "PARTIAL"
+    else:
+        hydration_status = "BASIC"
+
+    conf = 0.35
+    if synopsis:
+        conf += 0.15
+    if genres:
+        conf += 0.10
+    if release_year is not None:
+        conf += 0.10
+    if cast or directors or creators:
+        conf += 0.10
+    if imdb_id or tmdb_id or imdb_rating is not None:
+        conf += 0.10
+    if seasons or runtime_min is not None:
+        conf += 0.05
+    if hydration_status == "COMPLETE":
+        conf += 0.05
+    conf = round(min(1.0, conf), 3)
+
+    meta_ver = _compute_metadata_version(
+        title=title,
+        synopsis=synopsis,
+        genres=genres,
+        themes=themes,
+        narrative_characteristics=narratives,
+        keywords=keywords,
+        cast=cast,
+        directors=directors,
+        creators=creators,
+        content_type=content_type,
+        release_year=release_year,
+        country=country,
+        language=language,
+        imdb_rating=imdb_rating,
+        episode_count=episode_count,
+    )
+
+    now_ms = int(time.time() * 1000)
+    presence = ProviderPresenceV3(
+        providerId=pid,
+        providerItemId=item_id,
+        mediaKey=media_key,
+        detailPath=detail_path,
+        catalogAvailable=True,
+        providerAvailable=True,
+        streamStatus="UNKNOWN",
+        metadataVersion=meta_ver,
+        lastVerifiedAtMs=now_ms,
+        dubs=dubs_clean,
+    )
+
+    return CatalogRecordV3(
+        canonicalId=canonical_id,
+        mediaKey=media_key,
+        imdbId=imdb_id,
+        tmdbId=tmdb_id,
+        providerId=pid,
+        titleId=item_id,
+        title=title[:240],
+        normalizedTitle=_norm_title(title)[:240],
+        originalTitle=original_title,
+        alternativeTitles=alt_titles,
+        synopsis=synopsis,
+        genres=genres,
+        themes=themes,
+        narrativeCharacteristics=narratives,
+        keywords=keywords,
+        cast=cast,
+        directors=directors,
+        creators=creators,
+        writers=writers,
+        seasons=seasons,
+        episodeCount=episode_count,
+        releaseDate=release_date,
+        releaseYear=release_year,
+        country=country,
+        language=language,
+        runtimeMinutes=runtime_min,
+        format=content_type,
+        contentType=content_type,
+        franchiseStem=_derive_franchise_stem(title, str(raw.get("franchise") or "")),
+        relatedKeys=related_keys[:16],
+        posterUrl=poster_url,
+        backdropUrl=backdrop_url,
+        artworkRefs=artwork_refs,
+        imdbRating=imdb_rating,
+        popularityScore=popularity,
+        providers={pid: presence},
+        available=True,
+        metadataConfidence=conf,
+        metadataVersion=meta_ver,
+        hydrationStatus=hydration_status,  # type: ignore[arg-type]
+        hydratedAtMs=now_ms if is_detail_payload or hydration_status == "COMPLETE" else 0,
+        lastIndexedAtMs=now_ms,
+        updatedAtMs=now_ms,
+    )
+
+
+def extract_catalog_records_from_payload(
+    payload: Any,
+    *,
+    provider_id: str = "moviebox",
+) -> List[CatalogRecordV3]:
+    """Recursively extracts normalized canonical records from MovieBox home/filter/search/detail payloads."""
+    if not isinstance(payload, (dict, list)):
+        return []
+    if isinstance(payload, dict) and payload.get("error"):
+        return []
+
+    by_media_key: Dict[str, CatalogRecordV3] = {}
+    hyd_rank = {"BASIC": 0, "PARTIAL": 1, "COMPLETE": 2}
+
+    def _absorb(rec: Optional[CatalogRecordV3]) -> None:
+        if rec is None:
+            return
+        prev = by_media_key.get(rec.mediaKey)
+        if prev is None or hyd_rank.get(rec.hydrationStatus, 0) >= hyd_rank.get(prev.hydrationStatus, 0):
+            by_media_key[rec.mediaKey] = rec
+
+    def _visit(node: Any, rank_hint: float = 0.0, is_root: bool = False) -> None:
+        if isinstance(node, list):
+            total = len(node)
+            for i, entry in enumerate(node):
+                score = float(max(1, total - i)) if rank_hint <= 0 else rank_hint
+                _visit(entry, score, is_root=False)
+            return
+        if not isinstance(node, dict):
+            return
+
+        has_identity = any(
+            node.get(k) is not None for k in ("subjectId", "subject_id", "titleId", "id", "providerItemId")
+        )
+        has_title = bool(node.get("title") or node.get("name") or node.get("subjectName"))
+        if has_identity and has_title:
+            is_detail = is_root and (
+                "stars" in node
+                or "staffList" in node
+                or "seasons" in node
+                or "related" in node
+                or bool(node.get("description") or node.get("synopsis"))
+            )
+            _absorb(
+                normalize_subject_to_catalog_record(
+                    node,
+                    popularity_hint=rank_hint,
+                    provider_id=provider_id,
+                    is_detail_payload=is_detail,
+                )
+            )
+
+        for child_key in (
+            "subject",
+            "items",
+            "subjectList",
+            "subjects",
+            "operatingList",
+            "banners",
+            "sections",
+            "results",
+            "data",
+            "recommendList",
+            "related",
+            "customData",
+        ):
+            child = node.get(child_key)
+            if child is not None:
+                _visit(child, rank_hint, is_root=False)
+
+    _visit(payload, 0.0, is_root=True)
+    return list(by_media_key.values())
+
+
+def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
+    """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
+    try:
+        records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
+        if not records:
+            return 0
+        return get_ei_v3_repository().upsert_catalog_records(records)
+    except Exception as exc:
+        logger.debug("Catalog passive index skipped: %s", type(exc).__name__)
+        return 0
+
+
+def build_catalog_embedding_text(record: CatalogRecordV3) -> str:
+    parts = [record.title]
+    if record.originalTitle and record.originalTitle.lower() != record.title.lower():
+        parts.append(f"Original title: {record.originalTitle}")
+    parts.append(f"Type: {record.contentType}")
+    if record.releaseYear:
+        parts.append(f"Year: {record.releaseYear}")
+    if record.genres:
+        parts.append(f"Genres: {', '.join(record.genres)}")
+    if record.themes:
+        parts.append(f"Themes: {', '.join(record.themes)}")
+    if record.narrativeCharacteristics:
+        parts.append(f"Tone/Narrative: {', '.join(record.narrativeCharacteristics)}")
+    if record.keywords:
+        parts.append(f"Keywords: {', '.join(record.keywords)}")
+    if record.directors or record.creators:
+        parts.append(f"Creators/Directors: {', '.join([*record.directors, *record.creators][:6])}")
+    if record.cast:
+        parts.append(f"Cast: {', '.join(record.cast[:6])}")
+    if record.language:
+        parts.append(f"Language: {record.language}")
+    if record.country:
+        parts.append(f"Country: {record.country}")
+    if record.synopsis:
+        parts.append(f"Synopsis: {record.synopsis[:600]}")
+    return "\n".join(parts)
+
+
+async def backfill_catalog_embeddings(
+    *,
+    max_items: int = 8,
+    include_outdated: bool = True,
+) -> int:
+    """Generates or incrementally refreshes 256-dim embeddings only when missing or metadata/model changed."""
+    if max_items <= 0:
+        return 0
+
+    gateway = get_model_gateway()
+    policy = gateway.get_policy()
+    if not policy.catalogIndexingEnabled:
+        return 0
+    adapter = gateway._adapters.get("google_gemini")
+    if adapter is None or not adapter.is_configured():
+        return 0
+
+    route = policy.taskRoutes.get("semantic_embedding")
+    target_model = route.primaryModel if route else "gemini-embedding-001"
+    target_dims = policy.embeddingDimensionality
+
+    repo = get_ei_v3_repository()
+    all_records = repo.list_all_catalog_records(include_unavailable=False)
+
+    candidates: List[CatalogRecordV3] = []
+    for rec in all_records:
+        missing = rec.embedding256 is None or len(rec.embedding256) != target_dims
+        stale_version = (
+            include_outdated
+            and bool(rec.metadataVersion)
+            and (
+                rec.embeddingSourceMetadataVersion != rec.metadataVersion
+                or (bool(target_model) and bool(rec.embeddingModel) and rec.embeddingModel != target_model)
+            )
+        )
+        if missing or stale_version:
+            candidates.append(rec)
+
+    if not candidates:
+        return 0
+
+    # Prioritize missing embeddings, then rich hydrated & popular records
+    candidates.sort(
+        key=lambda r: (
+            1 if r.embedding256 is None else 0,
+            1 if r.hydrationStatus == "COMPLETE" else 0,
+            r.popularityScore,
+            r.imdbRating or 0.0,
+        ),
+        reverse=True,
+    )
+    pending = candidates[:max_items]
+
+    updated: List[CatalogRecordV3] = []
+    now_ms = int(time.time() * 1000)
+    for rec in pending:
+        try:
+            text = build_catalog_embedding_text(rec)
+            gw_res = await gateway.embed_text(
+                text=text,
+                options=GatewayRequestOptions(
+                    task="semantic_embedding",
+                    cacheKey=f"emb:{rec.canonicalId}:{rec.metadataVersion or 'v1'}",
+                    cacheTtlSec=3600,
+                ),
+                output_dimensionality=target_dims,
+            )
+            vec = list(gw_res.embeddingValues or [])
+            if len(vec) == target_dims and any(abs(v) > 1e-9 for v in vec):
+                copy = rec.model_copy(deep=True)
+                copy.embedding256 = vec
+                copy.embeddingModel = gw_res.model or target_model
+                copy.embeddingDimensionality = target_dims
+                copy.embeddingSourceMetadataVersion = rec.metadataVersion
+                copy.embeddingGeneratedAtMs = now_ms
+                updated.append(copy)
+        except Exception as exc:
+            # Preserve existing valid embedding on failure
+            logger.debug("Catalog embedding skipped for %s: %s", rec.canonicalId, type(exc).__name__)
+            continue
+
+    if updated:
+        repo.upsert_catalog_records(updated)
+    return len(updated)
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
     dot = 0.0
     na = 0.0
     nb = 0.0
-    for va, vb in zip(a, b):
-        dot += va * vb
-        na += va * va
-        nb += vb * vb
-    denom = math.sqrt(na) * math.sqrt(nb)
-    return (dot / denom) if denom > 1e-9 else 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (math.sqrt(na) * math.sqrt(nb))))
 
 
-def _compute_record_version(rec: CatalogRecordV3) -> str:
-    payload = {
-        "title": rec.title.strip().lower(),
-        "format": rec.format.strip().lower(),
-        "synopsis": rec.synopsis[:600].strip(),
-        "genres": sorted(g.lower() for g in rec.genres),
-        "themes": sorted(t.lower() for t in rec.themes),
-        "cast": sorted(c.lower() for c in rec.cast[:8]),
-        "directors": sorted(d.lower() for d in rec.directors[:4]),
-        "releaseDate": rec.releaseDate,
-        "country": rec.country.lower(),
-        "language": rec.language.lower(),
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+def is_record_eligible_for_recommendation(
+    rec: CatalogRecordV3,
+    *,
+    allow_unknown_stream_status: bool = True,
+) -> Tuple[bool, int]:
+    """Validates provider-aware playability eligibility. Returns (eligible, priority_tier)."""
+    if not rec.available:
+        return False, 0
+    if not rec.providers:
+        return (True, 1) if allow_unknown_stream_status else (False, 0)
 
-
-def normalize_subject_to_catalog_record(raw: Dict[str, Any], *, popularity_hint: float = 0.0) -> Optional[CatalogRecordV3]:
-    """Converts an upstream MovieBox subject/detail dict into a normalized CatalogRecordV3."""
-    if not isinstance(raw, dict):
-        return None
-    subject_id = str(raw.get("subjectId") or raw.get("id") or "").strip()
-    title = str(raw.get("title") or raw.get("name") or "").strip()
-    if not subject_id or not title:
-        return None
-
-    media_key = f"moviebox:{subject_id}"
-    subject_type = raw.get("subjectType")
-    raw_kind = str(raw.get("kind") or raw.get("mediaType") or "").strip().lower()
-    if raw_kind in {"tv", "tv_series", "series"} or subject_type == 2:
-        fmt = "tv_series"
-    elif raw_kind in {"short_drama", "short"} or subject_type == 7:
-        fmt = "short_drama"
-    else:
-        fmt = "movie"
-
-    raw_genres = raw.get("genre") or raw.get("genres") or []
-    if isinstance(raw_genres, str):
-        genres = [g.strip() for g in raw_genres.split(",") if g.strip()][:12]
-    elif isinstance(raw_genres, list):
-        genres = [str(g).strip() for g in raw_genres if str(g).strip()][:12]
-    else:
-        genres = []
-
-    synopsis = str(raw.get("description") or raw.get("synopsis") or "").strip()[:1600]
-    blob = f"{title} {synopsis} {' '.join(genres)}".lower()
-    themes = [t for t, cues in _THEME_CUES.items() if any(c in blob for c in cues)]
-    tones = [t for t, cues in _TONE_CUES.items() if any(c in blob for c in cues)]
-    keywords = list(dict.fromkeys([*themes, *tones, *[_slug(g) for g in genres]]))[:20]
-
-    raw_cover = raw.get("cover")
-    cover: Dict[str, Any] = raw_cover if isinstance(raw_cover, dict) else {}
-    poster = str(
-        cover.get("url")
-        or raw.get("posterUrl")
-        or raw.get("coverUrl")
-        or raw.get("thumbnail")
-        or ""
-    ).strip()[:512]
-
-    rating_raw = raw.get("imdbRatingValue") or raw.get("imdbRating") or raw.get("rating")
-    imdb_rating: Optional[float] = None
-    if rating_raw not in (None, ""):
-        try:
-            rval = float(rating_raw)
-            if 0.0 <= rval <= 10.0:
-                imdb_rating = rval
-        except (TypeError, ValueError):
-            pass
-
-    raw_staff = raw.get("staffList")
-    staff_list = raw_staff if isinstance(raw_staff, list) else []
-    cast: List[str] = []
-    directors: List[str] = []
-    writers: List[str] = []
-    for st in staff_list[:20]:
-        if not isinstance(st, dict):
+    has_playable = False
+    has_unknown = False
+    for p in rec.providers.values():
+        if not (p.catalogAvailable and p.providerAvailable):
             continue
-        name = str(st.get("name") or "").strip()
-        if not name:
-            continue
-        role = str(st.get("staffType") or st.get("role") or "").strip().lower()
-        if "director" in role and len(directors) < 6:
-            directors.append(name[:80])
-        elif "writer" in role and len(writers) < 6:
-            writers.append(name[:80])
-        elif len(cast) < 12:
-            cast.append(name[:80])
+        if p.streamStatus == "PLAYABLE":
+            has_playable = True
+        elif p.streamStatus == "UNKNOWN":
+            has_unknown = True
 
-    raw_cast = raw.get("cast")
-    if not cast and isinstance(raw_cast, list):
-        cast = [str(c).strip()[:80] for c in raw_cast if str(c).strip()][:12]
-
-    runtime_min: Optional[int] = None
-    dur_val = raw.get("duration") or raw.get("runtimeMinutes")
-    if isinstance(dur_val, (int, float)) and dur_val > 0:
-        # MovieBox duration is often seconds if > 600
-        runtime_min = int(dur_val // 60) if dur_val > 600 else int(dur_val)
-
-    rec = CatalogRecordV3(
-        mediaKey=media_key,
-        canonicalId=str(raw.get("canonicalId") or media_key)[:160],
-        imdbId=str(raw.get("imdbId") or "").strip()[:32],
-        tmdbId=str(raw.get("tmdbId") or "").strip()[:32],
-        providerId="moviebox",
-        titleId=subject_id,
-        title=title[:240],
-        originalTitle=str(raw.get("originalTitle") or "")[:240],
-        synopsis=synopsis,
-        genres=genres,
-        themes=themes[:12],
-        keywords=keywords,
-        cast=cast,
-        directors=directors,
-        writers=writers,
-        releaseDate=str(raw.get("releaseDate") or "")[:32],
-        country=str(raw.get("countryName") or raw.get("country") or "")[:64],
-        language=str(raw.get("language") or "")[:48],
-        runtimeMinutes=runtime_min if runtime_min and runtime_min <= 2000 else None,
-        format=fmt,
-        franchiseStem=_infer_franchise_stem(title),
-        posterUrl=poster,
-        imdbRating=imdb_rating,
-        popularityScore=float(raw.get("viewCount") or popularity_hint or (imdb_rating or 6.0)),
-        available=True,
-        updatedAtMs=int(time.time() * 1000),
-    )
-    rec.metadataVersion = _compute_record_version(rec)
-    return rec
+    if has_playable:
+        return True, 2
+    if has_unknown and allow_unknown_stream_status:
+        return True, 1
+    return False, 0
 
 
-def extract_catalog_records_from_payload(payload: Any) -> List[CatalogRecordV3]:
-    """Recursively extracts subject items from MovieBox /home, /movies, /tv-series, /search, or /detail payloads."""
-    if not isinstance(payload, dict):
-        return []
-    found: Dict[str, CatalogRecordV3] = {}
+def _tokenize_profile_keywords(
+    profile: Optional[UserUnderstandingProfileV3],
+    recent_searches: Sequence[str],
+) -> Dict[str, float]:
+    weights: Dict[str, float] = {}
 
-    def _visit(node: Any, boost: float = 0.0) -> None:
-        if isinstance(node, dict):
-            if ("subjectId" in node or "id" in node) and ("title" in node or "name" in node):
-                rec = normalize_subject_to_catalog_record(node, popularity_hint=boost)
-                if rec is not None and rec.mediaKey not in found:
-                    found[rec.mediaKey] = rec
-            for key in ("items", "subjectList", "subjects", "operatingList", "banners", "sections", "results", "data", "recommendList"):
-                child = node.get(key)
-                if isinstance(child, (list, dict)):
-                    _visit(child, boost=1.5 if key in ("banners", "operatingList") else boost)
-        elif isinstance(node, list):
-            for idx, item in enumerate(node[:120]):
-                _visit(item, boost=max(0.0, boost - idx * 0.02))
+    def _add(text: str, w: float) -> None:
+        for tok in _TOKEN_RE.findall(text.lower()):
+            weights[tok] = max(weights.get(tok, 0.0), w)
 
-    _visit(payload)
-    return list(found.values())
-
-
-def index_upstream_payload_safely(payload: Any, *, max_records: int = 80) -> int:
-    """Non-blocking best-effort passive indexing helper; never raises on user-facing routes."""
-    try:
-        gw = get_model_gateway()
-        policy = gw.get_policy()
-        if not policy.eiV3Enabled or not policy.catalogIndexingEnabled:
-            return 0
-        records = extract_catalog_records_from_payload(payload)[:max_records]
-        if not records:
-            return 0
-        return get_ei_v3_repository().upsert_catalog_records(records)
-    except Exception as exc:
-        logger.debug("Passive catalog indexing skipped: %s", type(exc).__name__)
-        return 0
-
-
-def build_catalog_embedding_text(rec: CatalogRecordV3) -> str:
-    parts = [
-        f"Title: {rec.title}",
-        f"Format: {rec.format}",
-        f"Genres: {', '.join(rec.genres)}" if rec.genres else "",
-        f"Themes: {', '.join(rec.themes)}" if rec.themes else "",
-        f"Country: {rec.country}" if rec.country else "",
-        f"Cast: {', '.join(rec.cast[:6])}" if rec.cast else "",
-        f"Directors: {', '.join(rec.directors[:3])}" if rec.directors else "",
-        f"Synopsis: {rec.synopsis[:600]}" if rec.synopsis else "",
-    ]
-    return "\n".join(p for p in parts if p)
-
-
-async def backfill_catalog_embeddings(*, max_items: int = 8) -> int:
-    """Generates and caches 256-dim Gemini embeddings for unembedded catalog items within budget limits."""
-    gw = get_model_gateway()
-    policy = gw.get_policy()
-    if policy.globalPaused or not policy.catalogIndexingEnabled or not policy.semanticRetrievalEnabled:
-        return 0
-
-    repo = get_ei_v3_repository()
-    records = repo.list_all_catalog_records()
-    need_emb = [
-        r for r in records
-        if r.embedding256 is None and (r.synopsis or r.genres or r.themes)
-    ]
-    need_emb.sort(key=lambda r: (r.popularityScore, len(r.synopsis)), reverse=True)
-    batch = need_emb[:max_items]
-    if not batch:
-        return 0
-
-    updated_records: List[CatalogRecordV3] = []
-    for rec in batch:
-        try:
-            cache_key = gw.make_cache_key("cat_emb", {"k": rec.mediaKey, "v": rec.metadataVersion, "d": policy.embeddingDimensionality})
-            res = await gw.embed_text(
-                options=GatewayRequestOptions(
-                    task="semantic_embedding",
-                    priority=TaskPriority.CATALOGUE_BACKGROUND,
-                    cacheKey=cache_key,
-                    cacheTtlSec=3600.0,
-                ),
-                text=build_catalog_embedding_text(rec),
-                output_dimensionality=policy.embeddingDimensionality,
-            )
-            if res.embeddingValues:
-                copy_rec = rec.model_copy(deep=True)
-                copy_rec.embedding256 = list(res.embeddingValues)
-                copy_rec.embeddingModel = res.model
-                copy_rec.updatedAtMs = int(time.time() * 1000)
-                updated_records.append(copy_rec)
-        except GatewayError as exc:
-            logger.debug("Catalog embedding skipped (%s): %s", rec.mediaKey, exc.kind.value)
-            break
-        except Exception as exc:
-            logger.debug("Catalog embedding error (%s): %s", rec.mediaKey, type(exc).__name__)
-    if updated_records:
-        repo.upsert_catalog_records(updated_records)
-    return len(updated_records)
+    if profile is not None:
+        for k, v in profile.longTermInterests.items():
+            _add(k, float(v))
+        for k, v in profile.recentInterests.items():
+            _add(k, float(v) * 1.15)
+        for k, v in profile.explicitPreferences.items():
+            _add(k, float(v) * 1.25)
+        for k, v in profile.inferredPreferences.items():
+            _add(k, float(v))
+        for k, v in profile.storytellingStyles.items():
+            _add(k, float(v) * 1.05)
+        for k, v in profile.moodPreferences.items():
+            _add(k, float(v))
+        for k, v in profile.creatorAffinities.items():
+            _add(k, float(v) * 1.2)
+        for k, v in profile.franchiseAffinities.items():
+            _add(k, float(v) * 1.2)
+        for k, v in profile.languagePreferences.items():
+            _add(k, float(v) * 0.9)
+        for q in profile.sessionIntent.recentQueries:
+            _add(q, 1.35)
+    for q in recent_searches:
+        _add(q, 1.35)
+    return weights
 
 
 async def retrieve_candidates_for_user(
     profile: Optional[UserUnderstandingProfileV3],
     *,
-    excluded_keys: Set[str],
-    completed_keys: Set[str],
+    records: Optional[Sequence[CatalogRecordV3]] = None,
+    excluded_keys: Optional[Iterable[str]] = None,
+    completed_keys: Optional[Iterable[str]] = None,
     query_hints: Sequence[str] = (),
-    limit: int = 36,
+    recent_searches: Sequence[str] = (),
+    query_embedding: Optional[Sequence[float]] = None,
+    limit: int = 40,
     use_semantic_embeddings: bool = True,
+    allow_unknown_stream_status: Optional[bool] = None,
+    format_filter: Optional[str] = None,
 ) -> Tuple[List[CatalogRecordV3], bool]:
-    """
-    Retrieves relevant + exploratory catalog candidates from the sharded cloud index.
-    Works reliably without embeddings via hybrid facet/keyword retrieval, and blends
-    256-dim cosine similarity when embeddings and Gemini are available.
-    Returns (candidates, used_embeddings).
-    """
+    """Retrieves diverse, availability-verified canonical catalog candidates for cloud composition."""
     repo = get_ei_v3_repository()
-    all_records = repo.list_all_catalog_records()
-    eligible = [
-        r for r in all_records
-        if r.mediaKey not in excluded_keys and r.canonicalId not in excluded_keys
-    ]
-    if not eligible:
+    source_records = list(records) if records is not None else repo.list_all_catalog_records(include_unavailable=False)
+    if not source_records:
         return [], False
 
-    # Build positive/negative term maps from user profile and recent search queries
-    pos_weights: Dict[str, float] = {}
-    neg_weights: Dict[str, float] = {}
+    gateway = get_model_gateway()
+    policy = gateway.get_policy()
+    if allow_unknown_stream_status is None:
+        allow_unknown = policy.allowUnknownStreamStatusInRecommendations
+    else:
+        allow_unknown = allow_unknown_stream_status
+
+    excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
+    excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
+    for k in list(excl):
+        resolved = repo.resolve_canonical_id(k)
+        if resolved:
+            excl.add(resolved)
+
+    merged_searches = list(dict.fromkeys([*query_hints, *recent_searches]))
+    pos_weights = _tokenize_profile_keywords(profile, merged_searches)
+    neg_tokens: Dict[str, float] = {}
     if profile is not None:
-        for src_map, mult in (
-            (profile.longTermInterests, 1.0),
-            (profile.recentInterests, 1.15),
-            (profile.explicitPreferences, 1.35),
-            (profile.inferredPreferences, 0.85),
-            (profile.storytellingStyles, 0.9),
-            (profile.moodPreferences, 0.85),
-            (profile.franchiseAffinities, 0.8),
-            (profile.creatorAffinities, 0.8),
-            (profile.languagePreferences, 0.7),
-        ):
-            for k, v in src_map.items():
-                sk = _slug(k)
-                if sk:
-                    pos_weights[sk] = pos_weights.get(sk, 0.0) + float(v) * mult
         for k, v in profile.negativePreferences.items():
-            sk = _slug(k)
-            if sk:
-                neg_weights[sk] = neg_weights.get(sk, 0.0) + abs(float(v))
+            for tok in _TOKEN_RE.findall(k.lower()):
+                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
 
-    query_tokens: Set[str] = set()
-    for q in query_hints:
-        for tok in _NON_ALNUM_RE.split((q or "").lower()):
-            if len(tok) >= 3:
-                query_tokens.add(tok)
-    if profile is not None:
-        for q in profile.sessionIntent.recentQueries[:6]:
-            for tok in _NON_ALNUM_RE.split((q or "").lower()):
-                if len(tok) >= 3:
-                    query_tokens.add(tok)
-
-    # Optional query/taste embedding vector
-    user_vector: Optional[List[float]] = None
-    gw = get_model_gateway()
-    policy = gw.get_policy()
-    has_embedded_items = any(r.embedding256 for r in eligible)
+    q_vec: Optional[List[float]] = list(query_embedding) if query_embedding else None
+    used_embeddings = bool(q_vec)
+    has_catalog_embeddings = any(r.embedding256 is not None for r in source_records)
     if (
-        use_semantic_embeddings
-        and has_embedded_items
+        q_vec is None
+        and use_semantic_embeddings
         and policy.semanticRetrievalEnabled
-        and not policy.globalPaused
-        and (pos_weights or query_tokens)
+        and has_catalog_embeddings
     ):
-        top_pos = [k.replace("_", " ") for k, _ in sorted(pos_weights.items(), key=lambda kv: -kv[1])[:12]]
-        emb_prompt = f"Preferred interests: {', '.join(top_pos)}. Queries: {', '.join(sorted(query_tokens)[:10])}."
-        if profile and profile.summaryNarrative:
-            emb_prompt = f"{profile.summaryNarrative[:280]}\n{emb_prompt}"
-        try:
-            cache_key = gw.make_cache_key("user_emb", {"p": emb_prompt[:300], "d": policy.embeddingDimensionality})
-            emb_res = await gw.embed_text(
-                options=GatewayRequestOptions(
-                    task="semantic_embedding",
-                    priority=TaskPriority.USER_FACING,
-                    cacheKey=cache_key,
-                    cacheTtlSec=600.0,
-                ),
-                text=emb_prompt,
-                output_dimensionality=policy.embeddingDimensionality,
-            )
-            user_vector = emb_res.embeddingValues
-        except Exception as exc:
-            logger.debug("User query embedding fallback to lexical retrieval: %s", type(exc).__name__)
+        adapter = gateway._adapters.get("google_gemini")
+        if adapter is not None and adapter.is_configured():
+            q_parts: List[str] = []
+            if profile is not None:
+                if profile.summaryNarrative:
+                    q_parts.append(profile.summaryNarrative[:300])
+                top_interests = sorted(
+                    {**profile.longTermInterests, **profile.recentInterests}.items(),
+                    key=lambda kv: -kv[1],
+                )[:12]
+                if top_interests:
+                    q_parts.append("Interests: " + ", ".join(k for k, _ in top_interests))
+                if profile.sessionIntent.intentLabel:
+                    q_parts.append(f"Session intent: {profile.sessionIntent.intentLabel}")
+            if merged_searches:
+                q_parts.append("Recent searches: " + ", ".join(merged_searches[:6]))
+            q_text = "\n".join(q_parts).strip()
+            if q_text:
+                try:
+                    sig = hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:12]
+                    gw_res = await gateway.embed_text(
+                        text=q_text,
+                        options=GatewayRequestOptions(
+                            task="semantic_embedding",
+                            cacheKey=f"qemb:{sig}",
+                            cacheTtlSec=900,
+                        ),
+                        output_dimensionality=policy.embeddingDimensionality,
+                    )
+                    if gw_res.embeddingValues:
+                        q_vec = list(gw_res.embeddingValues)
+                        used_embeddings = True
+                except Exception as exc:
+                    logger.debug("Query semantic embedding fallback to lexical: %s", type(exc).__name__)
 
     scored: List[Tuple[float, CatalogRecordV3]] = []
-    for rec in eligible:
-        lexical = 0.0
-        tags = {
-            *(_slug(g) for g in rec.genres),
-            *(_slug(t) for t in rec.themes),
-            *(_slug(k) for k in rec.keywords),
-            *(_slug(c) for c in rec.cast[:5]),
-            *(_slug(d) for d in rec.directors[:3]),
-            _slug(rec.franchiseStem),
-            _slug(rec.language),
-        }
-        tags.discard("")
-        for tag in tags:
-            if tag in pos_weights:
-                lexical += min(2.5, max(0.0, pos_weights[tag]))
-            if tag in neg_weights:
-                lexical -= min(3.0, neg_weights[tag])
+    for rec in source_records:
+        if rec.canonicalId in excl or rec.mediaKey in excl:
+            continue
+        if any(p.mediaKey in excl for p in rec.providers.values()):
+            continue
+        if format_filter and rec.contentType != format_filter:
+            continue
 
-        if query_tokens:
-            text_blob = f"{rec.title} {rec.synopsis} {' '.join(rec.genres)} {' '.join(rec.themes)}".lower()
-            matches = sum(1 for tok in query_tokens if tok in text_blob)
-            lexical += min(3.0, matches * 0.9)
+        eligible, avail_tier = is_record_eligible_for_recommendation(
+            rec,
+            allow_unknown_stream_status=allow_unknown,
+        )
+        if not eligible:
+            continue
 
-        rating_prior = ((rec.imdbRating or 6.5) - 6.0) * 0.25 + min(1.0, rec.popularityScore * 0.05)
-        if rec.mediaKey in completed_keys or rec.canonicalId in completed_keys:
-            # Demote already completed items while keeping non-completed candidates prioritized
-            lexical -= 4.0
+        rec_tokens: Set[str] = set()
+        for field_text in (
+            rec.title,
+            rec.synopsis,
+            " ".join(rec.genres),
+            " ".join(rec.themes),
+            " ".join(rec.narrativeCharacteristics),
+            " ".join(rec.keywords),
+            " ".join(rec.directors),
+            " ".join(rec.creators),
+            " ".join(rec.cast),
+            rec.franchiseStem,
+            rec.language,
+            rec.country,
+        ):
+            if field_text:
+                rec_tokens.update(_TOKEN_RE.findall(field_text.lower()))
 
-        sem_sim = 0.0
-        if user_vector is not None and rec.embedding256 is not None:
-            sem_sim = max(0.0, _cosine_similarity(user_vector, rec.embedding256))
+        lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights)
+        negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens)
+        semantic_sim = (
+            cosine_similarity(q_vec, rec.embedding256)
+            if (q_vec and rec.embedding256)
+            else 0.0
+        )
+        pop_norm = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
+        rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
+        avail_bonus = 0.65 if avail_tier == 2 else 0.0
+        hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
 
-        combined = (0.55 * lexical + 0.45 * (sem_sim * 5.0) + rating_prior) if user_vector is not None else (lexical + rating_prior)
-        scored.append((combined, rec))
+        total = (
+            lexical_score * 1.4
+            + semantic_sim * 3.0
+            + pop_norm
+            + rating_norm
+            + avail_bonus
+            + hyd_bonus
+            + rec.metadataConfidence * 0.3
+            - negative_penalty * 1.8
+        )
+        scored.append((total, rec))
 
-    scored.sort(key=lambda pair: pair[0], reverse=True)
+    scored.sort(
+        key=lambda pair: (
+            pair[0],
+            pair[1].popularityScore,
+            pair[1].imdbRating or 0.0,
+        ),
+        reverse=True,
+    )
 
-    # Keep majority top-relevant + small diversity/exploration slice for Gemini reasoning
-    primary_count = max(1, int(limit * 0.8))
-    primary = [r for _, r in scored[:primary_count]]
-    primary_keys = {r.mediaKey for r in primary}
-    rest = [r for _, r in scored[primary_count:] if r.mediaKey not in primary_keys]
-    explore: List[CatalogRecordV3] = []
-    seen_genres: Set[str] = {g.lower() for r in primary[:5] for g in r.genres[:1]}
-    for r in rest:
-        g0 = r.genres[0].lower() if r.genres else ""
-        if g0 and g0 not in seen_genres:
-            explore.append(r)
-            seen_genres.add(g0)
-        if len(explore) >= (limit - len(primary)):
+    selected: List[CatalogRecordV3] = []
+    franchise_counts: Dict[str, int] = {}
+    deferred: List[CatalogRecordV3] = []
+    for _, rec in scored:
+        fstem = rec.franchiseStem.strip().lower()
+        if fstem:
+            cnt = franchise_counts.get(fstem, 0)
+            if cnt >= 2:
+                deferred.append(rec)
+                continue
+            franchise_counts[fstem] = cnt + 1
+        selected.append(rec)
+        if len(selected) >= limit:
             break
-    if len(primary) + len(explore) < limit:
-        for r in rest:
-            if r not in explore:
-                explore.append(r)
-            if len(primary) + len(explore) >= limit:
+    if len(selected) < limit and deferred:
+        for rec in deferred:
+            selected.append(rec)
+            if len(selected) >= limit:
                 break
-
-    return (primary + explore)[:limit], user_vector is not None
+    return selected, used_embeddings

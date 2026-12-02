@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 import security
-from ei import v3_catalog, v3_composer, v3_understanding
+from config import auth as config_auth
+from config.models import AdminPrincipal
+from ei import v3_composer, v3_ingestion, v3_understanding
 from ei.repository import EiPersistenceError
 from ei.v3_models import (
     AccountDataDeletionStatusV3,
+    AdminCatalogSyncRequestV3,
+    AdminCatalogSyncResponseV3,
     ComposeRequestV3,
     ComposeResponseV3,
     ConsentStateV3,
@@ -207,7 +211,7 @@ def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
 
 @router.post("/internal/cron")
 async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
-    """Protected bounded cron sweep for catalog embeddings backfill (Vercel Cron / Admin)."""
+    """Protected bounded cron sweep for catalog ingestion, hydration, enrichment, embeddings, and stream checks."""
     cron_secret = os.environ.get("CRON_SECRET", "").strip()
     admin_tok = os.environ.get("MOVIEBOX_ADMIN_TOKEN", "").strip()
     auth_hdr = request.headers.get("authorization", "").strip()
@@ -216,9 +220,33 @@ async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
         raise HTTPException(status_code=403, detail="Forbidden")
 
     with _translate_v3_persistence_errors():
-        embedded = await v3_catalog.backfill_catalog_embeddings(max_items=8)
+        sync_res = await v3_ingestion.run_catalog_sync_cycle(AdminCatalogSyncRequestV3())
     return {
         "ok": True,
-        "embeddedRecords": embedded,
+        "embeddedRecords": sync_res.embeddedCount,
+        "sync": sync_res.model_dump(mode="json"),
         "stats": get_ei_v3_repository().get_operational_stats(),
     }
+
+
+@router.post("/admin/catalog/sync")
+async def post_admin_catalog_sync_v3(
+    body: Optional[AdminCatalogSyncRequestV3] = None,
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+) -> AdminCatalogSyncResponseV3:
+    """Admin-triggered bounded resumable MovieBox catalog sweep, hydration, enrichment, embedding & stream verification."""
+    with _translate_v3_persistence_errors():
+        return await v3_ingestion.run_catalog_sync_cycle(body or AdminCatalogSyncRequestV3())
+
+
+@router.get("/admin/catalog/status")
+def get_admin_catalog_status_v3(
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+) -> Dict[str, Any]:
+    """Returns unified canonical catalog coverage, cursor progress, provider availability, and error metrics."""
+    with _translate_v3_persistence_errors():
+        repo = get_ei_v3_repository()
+        return {
+            "status": repo.get_catalog_sync_state().model_dump(mode="json"),
+            "indexStats": repo.get_catalog_index_stats().model_dump(mode="json"),
+        }

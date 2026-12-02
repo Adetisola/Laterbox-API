@@ -34,6 +34,7 @@ from config import routes as config_routes
 from config import service as config_service
 from ei import routes as ei_routes
 from ei import v3_catalog as ei_v3_catalog
+from ei import v3_ingestion as ei_v3_ingestion
 from ei import v3_routes as ei_v3_routes
 
 logger = logging.getLogger("moviebox_api")
@@ -3769,20 +3770,49 @@ def get_staff_titles(
 def get_streams(
     subject_id: str,
     response: Response,
+    background_tasks: BackgroundTasks,
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
     detail_path: Optional[str] = Query(None, max_length=256),
 ):
     clean_id = security.validate_subject_id(subject_id)
     current_engine = _get_engine()
-    resolved = current_engine.resolve_streams_with_dub_fallback(
-        clean_id,
-        season=se,
-        episode=ep,
-        detail_path=detail_path,
-    )
+    try:
+        resolved = current_engine.resolve_streams_with_dub_fallback(
+            clean_id,
+            season=se,
+            episode=ep,
+            detail_path=detail_path,
+        )
+    except HTTPException as exc:
+        code, transient, category, _ = ei_v3_ingestion._classify_exception(exc)
+        ei_v3_ingestion.observe_stream_outcome_safely(
+            clean_id,
+            playable=(False if not transient and code in (404, 410) else None),
+            failure_category=category,
+            transient=transient,
+        )
+        raise
+
     streams = resolved["streams"]
     markers = resolved["markers"]
+    fallback_dub_sid = resolved.get("fallback_dub_subject_id")
+    if streams:
+        background_tasks.add_task(
+            ei_v3_ingestion.observe_stream_outcome_safely,
+            clean_id,
+            playable=True,
+            fallback_dub_subject_id=fallback_dub_sid,
+        )
+    else:
+        background_tasks.add_task(
+            ei_v3_ingestion.observe_stream_outcome_safely,
+            clean_id,
+            playable=None,
+            failure_category="empty_streams",
+            transient=True,
+        )
+
     response.headers["Cache-Control"] = "no-store"
     payload: Dict[str, Any] = {
         "subject_id": clean_id,
@@ -3794,8 +3824,8 @@ def get_streams(
     }
     if resolved.get("fallback_dub"):
         payload["fallback_dub"] = resolved["fallback_dub"]
-    if resolved.get("fallback_dub_subject_id"):
-        payload["fallback_dub_subject_id"] = resolved["fallback_dub_subject_id"]
+    if fallback_dub_sid:
+        payload["fallback_dub_subject_id"] = fallback_dub_sid
     return payload
 
 
@@ -4392,54 +4422,43 @@ def get_tv_series(
     return payload
 
 
-@app.get("/home", dependencies=[Depends(security.require_api_auth)])
-def get_home(response: Response, background_tasks: BackgroundTasks, kind: Optional[str] = Query(None, max_length=16)):
-    normalized_kind: Optional[str] = None
-    if kind is not None and kind.strip():
-        clean_kind = kind.strip().lower()
-        if clean_kind not in ("movie", "tv"):
-            raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
-        normalized_kind = clean_kind
-
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    current_engine = _get_engine()
+def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:
+    eng = current_engine or _get_engine()
     now_mono = time.monotonic()
-    with current_engine._catalogue_cache_lock:
-        cached_home = current_engine._home_cache
+    with eng._catalogue_cache_lock:
+        cached_home = eng._home_cache
         if cached_home is not None and cached_home[0] > now_mono:
-            filtered = _filter_home_payload(cached_home[1], kind=normalized_kind)
-            background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
-            return filtered
+            return cached_home[1]
 
     def _fetch_home_raw() -> Dict[str, Any]:
         inner_now = time.monotonic()
-        with current_engine._catalogue_cache_lock:
-            cached_inner = current_engine._home_cache
+        with eng._catalogue_cache_lock:
+            cached_inner = eng._home_cache
             if cached_inner is not None and cached_inner[0] > inner_now:
                 return cached_inner[1]
 
         last_status: Optional[int] = None
         saw_429 = False
         max_retry_after: Optional[float] = None
-        for url in current_engine._h5_bff_candidate_urls("/home?host=moviebox.ph"):
-            if current_engine._host_cooldown_remaining(url) > 0:
+        for url in eng._h5_bff_candidate_urls("/home?host=moviebox.ph"):
+            if eng._host_cooldown_remaining(url) > 0:
                 saw_429 = True
                 continue
             try:
-                resp = current_engine._http_get(
+                resp = eng._http_get(
                     url,
                     headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
                     timeout=_upstream_timeout(),
                 )
                 if resp.status_code == 200:
                     raw_json = resp.json()
-                    with current_engine._catalogue_cache_lock:
-                        current_engine._home_cache = (time.monotonic() + 90.0, raw_json)
+                    with eng._catalogue_cache_lock:
+                        eng._home_cache = (time.monotonic() + 90.0, raw_json)
                     return raw_json
                 if resp.status_code == 429:
                     saw_429 = True
-                    ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None))
-                    cd = current_engine._record_host_rate_limit(url, ra)
+                    ra = eng._parse_retry_after_sec(getattr(resp, "headers", None))
+                    cd = eng._record_host_rate_limit(url, ra)
                     max_retry_after = max(max_retry_after or 0.0, ra or cd)
                 last_status = resp.status_code
             except HTTPException:
@@ -4457,7 +4476,21 @@ def get_home(response: Response, background_tasks: BackgroundTasks, kind: Option
             raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {last_status}")
         raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
 
-    raw_home, _ = current_engine._home_sf.run("home", _fetch_home_raw)
+    raw_home, _ = eng._home_sf.run("home", _fetch_home_raw)
+    return raw_home
+
+
+@app.get("/home", dependencies=[Depends(security.require_api_auth)])
+def get_home(response: Response, background_tasks: BackgroundTasks, kind: Optional[str] = Query(None, max_length=16)):
+    normalized_kind: Optional[str] = None
+    if kind is not None and kind.strip():
+        clean_kind = kind.strip().lower()
+        if clean_kind not in ("movie", "tv"):
+            raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
+        normalized_kind = clean_kind
+
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
+    raw_home = _get_home_payload_cached(_get_engine())
     filtered = _filter_home_payload(raw_home, kind=normalized_kind)
     background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
     return filtered

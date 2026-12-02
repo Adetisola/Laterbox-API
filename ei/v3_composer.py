@@ -277,6 +277,32 @@ async def compose_homepage_v3(
             limit=36,
             use_semantic_embeddings=policy.semanticRetrievalEnabled,
         )
+        if (
+            candidates
+            and policy.streamVerificationEnabled
+            and policy.streamVerificationMaxChecksPerCompose > 0
+        ):
+            try:
+                from ei.v3_catalog import is_record_eligible_for_recommendation
+                from ei.v3_ingestion import spot_verify_catalog_streams
+
+                sv_res = await spot_verify_catalog_streams(
+                    candidates[: max(6, policy.streamVerificationMaxChecksPerCompose * 2)],
+                    max_checks=policy.streamVerificationMaxChecksPerCompose,
+                )
+                if sv_res.get("checked", 0) > 0:
+                    refreshed: List[CatalogRecordV3] = []
+                    for c in candidates:
+                        latest = repo.resolve_catalog_record(c.canonicalId) or c
+                        ok_elig, _ = is_record_eligible_for_recommendation(
+                            latest,
+                            allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                        )
+                        if ok_elig:
+                            refreshed.append(latest)
+                    candidates = refreshed
+            except Exception:
+                pass
         if not candidates:
             if cached_snapshot is not None:
                 return ComposeResponseV3(
@@ -295,7 +321,13 @@ async def compose_homepage_v3(
             )
             return ComposeResponseV3(composition=empty_comp, servedFromCache=False, refreshTriggered=False)
 
-        candidates_by_key = {c.mediaKey: c for c in candidates}
+        candidates_by_key: Dict[str, CatalogRecordV3] = {}
+        for c in candidates:
+            candidates_by_key[c.mediaKey] = c
+            candidates_by_key.setdefault(c.canonicalId, c)
+            for pval in c.providers.values():
+                if pval.mediaKey:
+                    candidates_by_key.setdefault(pval.mediaKey, c)
         recent_events = repo.list_recent_events(scope_key, limit=25)
         eval_metrics = repo.get_evaluation_metrics(scope_key)
 
