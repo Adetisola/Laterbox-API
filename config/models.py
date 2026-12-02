@@ -397,8 +397,8 @@ class NotificationIntelligenceControlConfig(BaseModel):
     timingPersonalizationEnabled: bool = True
     moviesTvNotificationsEnabled: bool = True
     defaultDailyTier3Cap: int = Field(default=2, ge=0, le=10)
-    minTier3SpacingSeconds: int = Field(default=14400, ge=300, le=604800)
-    moviesNudgeCooldownSeconds: int = Field(default=86400, ge=3600, le=2592000)
+    minTier3SpacingSeconds: int = Field(default=21600, ge=300, le=604800)
+    moviesNudgeCooldownSeconds: int = Field(default=64800, ge=3600, le=2592000)
     fatigueCooldownMultiplier: float = Field(default=1.5, ge=1.0, le=5.0)
     minRelevanceThreshold: float = Field(default=0.45, ge=0.0, le=1.0)
     maxPendingDeferredPerCategory: int = Field(default=2, ge=1, le=10)
