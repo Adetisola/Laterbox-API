@@ -230,3 +230,215 @@ def test_batch_catalog_resolve_and_admin_overview_regional_quality_metrics(monke
         assert v3_stats["aggregateQuality"]["opens"] == 1
     finally:
         api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+
+
+def _make_catalog_rec(
+    idx: int,
+    *,
+    lang: str = "Korean",
+    country: str = "South Korea",
+    backdrop_w: int = 1920,
+    backdrop_h: int = 1080,
+    poster_w: int = 600,
+    poster_h: int = 900,
+):
+    return v3_catalog.normalize_subject_to_catalog_record(
+        {
+            "subject_id": f"item_{idx}",
+            "title": f"Test Title {idx}",
+            "subject_type": 1,
+            "original_language": lang,
+            "country": country,
+            "genres": ["Drama", "Thriller"],
+            "description": f"Synopsis for test title {idx}.",
+            "detail_path": f"test-title-{idx}",
+            "duration": 6600,
+            "release_date": "2023-05-01",
+            "cover": {"url": f"https://img.example.com/p_{idx}.jpg", "width": poster_w, "height": poster_h},
+            "stills": {"url": f"https://img.example.com/b_{idx}.jpg", "width": backdrop_w, "height": backdrop_h},
+            "popularityScore": float(100 - idx),
+        }
+    )
+
+
+def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_picks(monkeypatch):
+    async def run_all():
+        # Case 1: 0 eligible candidates -> empty non-personalized degraded composition
+        adapter = _MockAdapter()
+        repo, _, _ = _setup(monkeypatch, adapter=adapter)
+        scope = "install:inst-bounds-0"
+        res0 = await v3_composer.compose_homepage_v3(scope, ComposeRequestV3(refresh=True))
+        assert res0.composition.rails == []
+        assert res0.composition.eiHeroPicks == []
+
+        # Case 2: 12 eligible candidates; Gemini returns only 2 items in rail 1, 13 items (>10) in rail 2,
+        # D1 rejects item_1, watchHistoryKeys contains item_10 -> backfills rail 1 cleanly to 8 without dups,
+        # trims rail 2 to 10, propagates dimensions, and picks verified landscape eiHeroPicks distinct from rails.
+        adapter2 = _MockAdapter()
+
+        async def gen_handler(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            plan = {
+                "rails": [
+                    {
+                        "id": "picked_rail",
+                        "title": "Picked for You",
+                        "strategy": "picked_for_you",
+                        "reasoning": "Matches your thriller taste.",
+                        "mediaKeys": ["moviebox:item_1", "moviebox:item_2"],
+                    },
+                    {
+                        "id": "overfull_rail",
+                        "title": "Because You Watched",
+                        "strategy": "because_you_enjoyed",
+                        "reasoning": "Follow-up stories.",
+                        "mediaKeys": [f"moviebox:item_{i}" for i in range(15, 29)],
+                    },
+                ]
+            }
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(plan)}]}}]}
+
+        async def decide_handler(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            answers = {}
+            for qkey, qobj in (payload.get("questions") or {}).items():
+                if qkey.startswith("fit_"):
+                    answers[qkey] = {
+                        "type": "score",
+                        "score": 4.0,
+                        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.0, "4": 1.0},
+                        "confidence": 1.0,
+                    }
+                else:
+                    noul_val = 0.95 if qkey == "avoid_0" else 0.05
+                    answers[qkey] = {
+                        "type": "noul",
+                        "noul": noul_val,
+                        "confidence": max(noul_val, 1.0 - noul_val),
+                    }
+            return {"answers": answers}
+
+        adapter2.gen_handler = gen_handler
+        adapter2.decide_handler = decide_handler
+        repo2, _, headers2 = _setup(monkeypatch, adapter=adapter2)
+
+        recs = []
+        for idx in range(1, 32):
+            # item_11 has portrait stills (must NEVER become an eiHeroPick)
+            bw, bh = (600, 900) if idx == 11 else (1920, 1080)
+            rec = _make_catalog_rec(idx, backdrop_w=bw, backdrop_h=bh)
+            assert rec is not None
+            recs.append(rec)
+        repo2.upsert_catalog_records(recs)
+        for idx in range(1, 32):
+            repo2.record_provider_stream_outcome(
+                "moviebox", f"item_{idx}", playable=(idx != 9), transient=False
+            )
+            if idx == 9:
+                repo2.record_provider_stream_outcome(
+                    "moviebox", f"item_{idx}", playable=False, transient=False
+                )
+
+        scope2 = "install:inst-bounds-main"
+        res = await v3_composer.compose_homepage_v3(
+            scope2,
+            ComposeRequestV3(
+                refresh=True,
+                watchHistoryKeys=["moviebox:item_10"],
+            ),
+        )
+        rails = res.composition.rails
+        assert len(rails) == 2
+        rail1, rail2 = rails[0], rails[1]
+        # Rail 1 backfilled to 8; item_1 rejected by D1; item_9 unplayable; item_10 in watchHistoryKeys
+        assert 8 <= len(rail1.items) <= 10
+        assert rail1.maxItems == 10
+        rail1_keys = [it.mediaKey for it in rail1.items]
+        assert "moviebox:item_1" not in rail1_keys
+        assert "moviebox:item_9" not in rail1_keys
+        assert "moviebox:item_10" not in rail1_keys
+        assert "moviebox:item_2" in rail1_keys
+
+        # Rail 2 trimmed from Gemini's 14 items down to max 10
+        assert len(rail2.items) == 10
+        assert rail2.maxItems == 10
+        rail2_keys = [it.mediaKey for it in rail2.items]
+        assert len(set(rail1_keys) & set(rail2_keys)) == 0
+        assert len(set(rail1_keys)) == len(rail1_keys)
+        assert len(set(rail2_keys)) == len(rail2_keys)
+
+        # Image dimensions propagate to rail items
+        assert rail1.items[0].posterWidth == 600
+        assert rail1.items[0].posterHeight == 900
+        assert rail1.items[0].backdropWidth == 1920
+        assert rail1.items[0].backdropHeight == 1080
+
+        # eiHeroPicks: up to 2, distinct from rails & watch history, strictly landscape (>= 1.4)
+        hero_picks = res.composition.eiHeroPicks
+        assert 1 <= len(hero_picks) <= 2
+        all_rail_keys = set(rail1_keys) | set(rail2_keys)
+        for hp in hero_picks:
+            assert hp.mediaKey not in all_rail_keys
+            assert hp.mediaKey != "moviebox:item_10"
+            assert hp.mediaKey != "moviebox:item_11"  # portrait backdrop rejected
+            assert hp.backdropWidth and hp.backdropHeight
+            assert (hp.backdropWidth / hp.backdropHeight) >= 1.4
+
+        # Batch resolve propagates dimensions too
+        client = TestClient(api.app)
+        r_res = client.post(
+            "/ei/v3/catalog/resolve",
+            headers=headers2,
+            json={"keys": ["moviebox:item_2"]},
+        )
+        assert r_res.status_code == 200
+        resolved_2 = r_res.json()["items"]["moviebox:item_2"]
+        assert resolved_2["backdropWidth"] == 1920
+        assert resolved_2["backdropHeight"] == 1080
+
+        # Case 3: Fewer than 8 eligible candidates (5 total) -> stops at 5, no duplication or fabrication
+        adapter3 = _MockAdapter()
+
+        async def gen_small(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            plan = {
+                "rails": [
+                    {
+                        "id": "small_picked",
+                        "title": "Picked for You",
+                        "strategy": "picked_for_you",
+                        "reasoning": "Matches your taste.",
+                        "mediaKeys": ["moviebox:item_1"],
+                    }
+                ]
+            }
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(plan)}]}}]}
+
+        adapter3.gen_handler = gen_small
+        repo3, _, _ = _setup(monkeypatch, adapter=adapter3)
+        small_recs = [_make_catalog_rec(i) for i in range(1, 6)]
+        repo3.upsert_catalog_records(small_recs)
+        for i in range(1, 6):
+            repo3.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
+        res_small = await v3_composer.compose_homepage_v3("install:inst-bounds-5", ComposeRequestV3(refresh=True))
+        assert len(res_small.composition.rails) == 1
+        assert len(res_small.composition.rails[0].items) == 5
+        assert len({it.mediaKey for it in res_small.composition.rails[0].items}) == 5
+        assert res_small.composition.eiHeroPicks == []  # none left unused by rails
+
+        # Case 4: Exact 7 and 8 boundary check
+        adapter4 = _MockAdapter()
+        adapter4.gen_handler = gen_small
+        repo4, _, _ = _setup(monkeypatch, adapter=adapter4)
+        seven_recs = [_make_catalog_rec(i) for i in range(1, 8)]
+        repo4.upsert_catalog_records(seven_recs)
+        for i in range(1, 8):
+            repo4.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
+        res_7 = await v3_composer.compose_homepage_v3("install:inst-bounds-7", ComposeRequestV3(refresh=True))
+        assert len(res_7.composition.rails[0].items) == 7
+
+        eight_recs = [_make_catalog_rec(i) for i in range(1, 9)]
+        repo4.upsert_catalog_records(eight_recs)
+        repo4.record_provider_stream_outcome("moviebox", "item_8", playable=True)
+        res_8 = await v3_composer.compose_homepage_v3("install:inst-bounds-8", ComposeRequestV3(refresh=True))
+        assert len(res_8.composition.rails[0].items) == 8
+
+    asyncio.run(run_all())
+

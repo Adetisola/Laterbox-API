@@ -536,6 +536,32 @@ def normalize_subject_to_catalog_record(
     pop_raw = _safe_float(raw.get("popularityScore") or raw.get("hotScore") or raw.get("score"))
     popularity = max(0.0, float(pop_raw if pop_raw is not None else popularity_hint))
 
+    def _coerce_dim(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        try:
+            num = int(float(value))
+            return num if num > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _img_dims(payload: Any, explicit_w: Any = None, explicit_h: Any = None) -> tuple[Optional[int], Optional[int]]:
+        ew, eh = _coerce_dim(explicit_w), _coerce_dim(explicit_h)
+        if ew and eh:
+            return ew, eh
+        if isinstance(payload, list):
+            for entry in payload:
+                w, h = _img_dims(entry)
+                if w and h:
+                    return w, h
+            return ew, eh
+        if isinstance(payload, dict):
+            w = _coerce_dim(payload.get("width") or payload.get("w"))
+            h = _coerce_dim(payload.get("height") or payload.get("h"))
+            if w and h:
+                return w, h
+        return ew, eh
+
     poster_url = (
         _extract_image_url(raw.get("posterUrl"))
         or _extract_image_url(raw.get("cover"))
@@ -545,6 +571,16 @@ def normalize_subject_to_catalog_record(
         _extract_image_url(raw.get("backdropUrl"))
         or _extract_image_url(raw.get("stills"))
         or _extract_image_url(raw.get("banner"))
+    )
+    pw, ph = _img_dims(
+        raw.get("cover") or raw.get("poster") or raw.get("posterUrl"),
+        raw.get("posterWidth"),
+        raw.get("posterHeight"),
+    )
+    bw, bh = _img_dims(
+        raw.get("stills") or raw.get("banner") or raw.get("backdropUrl"),
+        raw.get("backdropWidth"),
+        raw.get("backdropHeight"),
     )
     artwork_refs: Dict[str, str] = {}
     if poster_url:
@@ -669,6 +705,10 @@ def normalize_subject_to_catalog_record(
         relatedKeys=related_keys[:16],
         posterUrl=poster_url,
         backdropUrl=backdrop_url,
+        posterWidth=pw,
+        posterHeight=ph,
+        backdropWidth=bw,
+        backdropHeight=bh,
         artworkRefs=artwork_refs,
         imdbRating=imdb_rating,
         popularityScore=popularity,

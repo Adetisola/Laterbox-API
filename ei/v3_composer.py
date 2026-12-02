@@ -136,6 +136,10 @@ def _to_rail_item(
         title=rec.title,
         posterUrl=rec.posterUrl,
         backdropUrl=rec.backdropUrl,
+        posterWidth=rec.posterWidth,
+        posterHeight=rec.posterHeight,
+        backdropWidth=rec.backdropWidth,
+        backdropHeight=rec.backdropHeight,
         releaseDate=rec.releaseDate,
         releaseYear=rec.releaseYear,
         runtimeMinutes=rec.runtimeMinutes,
@@ -185,9 +189,9 @@ def _build_non_personalized_composition(
                 title="Popular on Laterbox",
                 strategy="catalogue_popular",
                 priority=10,
-                maxItems=14,
+                maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_popular[:14]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_popular[:10]],
             )
         )
     if by_recent:
@@ -198,9 +202,9 @@ def _build_non_personalized_composition(
                 title="Recently Added",
                 strategy="catalogue_recent",
                 priority=20,
-                maxItems=14,
+                maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_recent[:14]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_recent[:10]],
             )
         )
     if by_top:
@@ -211,9 +215,9 @@ def _build_non_personalized_composition(
                 title="Top Rated",
                 strategy="catalogue_top_rated",
                 priority=30,
-                maxItems=14,
+                maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_top[:14]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_top[:10]],
             )
         )
 
@@ -338,7 +342,7 @@ async def compose_homepage_v3(
             excluded_keys=excluded_keys,
             completed_keys=completed_keys,
             query_hints=req.recentSearchHints,
-            limit=36,
+            limit=72,
             use_semantic_embeddings=policy.semanticRetrievalEnabled,
         )
         if (
@@ -474,9 +478,10 @@ async def compose_homepage_v3(
                 "You are Laterbox's Cloud Homepage Composer. Design a personalized discovery layout using ONLY the provided "
                 "AVAILABLE_CATALOG mediaKeys. Choose 3 to 6 relevant rails from strategies: picked_for_you, because_you_enjoyed, "
                 "discover_something_new, similar_themes, hidden_gems, trending_in_interests, explore_different_genre, "
-                "franchise_discovery, session_recommendations. Respect verified originalLanguage, productionCountries, and "
+                "franchise_discovery, session_recommendations. Target 8 to 10 unique mediaKeys per rail (never invent keys or pad with "
+                "irrelevant entries). Respect verified originalLanguage, productionCountries, and "
                 "cinemaIndustries (do not treat English-dubbed anime/K-drama as English-original cinema). Avoid repeating identical "
-                "titles across adjacent rails, avoid heavy single-genre or single-region monotony unless session intent clearly focuses on it, "
+                "titles across adjacent rails, avoid items in RECENT_WATCH_HISTORY_KEYS unless strong rewatch fit, avoid heavy single-genre or single-region monotony unless session intent clearly focuses on it, "
                 "avoid items in negative/completed lists unless strong rewatch fit, ground every reasoning sentence strictly in actual plot, "
                 "theme, genre, or verified regional attributes (never fabricate watch history or unsupported facts), and pick one unexpected "
                 "surpriseMediaKey. Return valid JSON matching _GeminiHomepagePlan."
@@ -511,7 +516,7 @@ async def compose_homepage_v3(
                     contents=[{"role": "user", "parts": [{"text": prompt_payload}]}],
                     response_schema_model=_GeminiHomepagePlan,
                     temperature=0.25,
-                    max_output_tokens=1800,
+                    max_output_tokens=2400,
                 )
                 if isinstance(gen_res.parsedJson, dict):
                     gemini_plan = _GeminiHomepagePlan.model_validate(gen_res.parsedJson)
@@ -548,7 +553,7 @@ async def compose_homepage_v3(
                     used_item_keys.add(mk)
                     if len(top_keys_for_validation) < 8:
                         top_keys_for_validation.append(mk)
-                    if len(valid_items) >= 14:
+                    if len(valid_items) >= 10:
                         break
                 if valid_items:
                     strat = rplan.strategy if rplan.strategy in _ALLOWED_STRATEGIES else "picked_for_you"
@@ -558,7 +563,7 @@ async def compose_homepage_v3(
                             title=rplan.title[:120],
                             strategy=strat,
                             priority=(len(validated_rails) + 1) * 10,
-                            maxItems=14,
+                            maxItems=10,
                             recommendationId=rec_id,
                             reasoning=rplan.reasoning[:280],
                             anchorMediaKey=rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None,
@@ -634,6 +639,92 @@ async def compose_homepage_v3(
                     cleaned_rails.append(rail)
             validated_rails = cleaned_rails
 
+        # Enforce consistent 8-10 items per personalized rail without duplicating across rails or fabricating items
+        watch_avoid: Set[str] = set(req.watchHistoryKeys) | completed_keys
+        used_item_keys = {it.mediaKey for rail in validated_rails for it in rail.items}
+        used_canonicals: Set[str] = set()
+        for rail in validated_rails:
+            for it in rail.items:
+                cand_rec = candidates_by_key.get(it.mediaKey)
+                if cand_rec is not None:
+                    used_canonicals.add(cand_rec.canonicalId)
+
+        if validated_rails:
+            from ei.v3_catalog import is_record_eligible_for_recommendation
+
+            fallback_catalog: Optional[List[CatalogRecordV3]] = None
+            strict_unwatched_strategies = {
+                "picked_for_you",
+                "discover_something_new",
+                "explore_different_genre",
+            }
+            for rail in validated_rails:
+                rail.maxItems = 10
+                if len(rail.items) > 10:
+                    removed = rail.items[10:]
+                    rail.items = rail.items[:10]
+                    for r_it in removed:
+                        used_item_keys.discard(r_it.mediaKey)
+                        r_cand = candidates_by_key.get(r_it.mediaKey)
+                        if r_cand is not None:
+                            used_canonicals.discard(r_cand.canonicalId)
+                if len(rail.items) >= 8:
+                    continue
+
+                rail_seen_keys: Set[str] = {it.mediaKey for it in rail.items}
+                rail_rec_id = rail.recommendationId or f"rec_{_sanitize_id(rail.id)}_{uuid.uuid4().hex[:8]}"
+
+                def _try_append_pool(pool: List[CatalogRecordV3], allow_watched: bool) -> None:
+                    for cand in pool:
+                        if len(rail.items) >= 8:
+                            break
+                        mk = cand.mediaKey
+                        if (
+                            not mk
+                            or mk in excluded_keys
+                            or mk in d1_rejected
+                            or mk in rail_seen_keys
+                            or mk in used_item_keys
+                            or cand.canonicalId in used_canonicals
+                        ):
+                            continue
+                        if not allow_watched and (mk in watch_avoid or cand.canonicalId in watch_avoid):
+                            continue
+                        conf = 0.72
+                        if mk in d1_fit_scores:
+                            conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
+                        rail.items.append(
+                            _to_rail_item(
+                                cand,
+                                recommendation_id=rail_rec_id,
+                                confidence=conf,
+                                reason=rail.reasoning or "Matched to your discovery profile.",
+                                matched_dimensions=_matched_dimensions_for_record(cand, profile),
+                            )
+                        )
+                        rail_seen_keys.add(mk)
+                        used_item_keys.add(mk)
+                        used_canonicals.add(cand.canonicalId)
+
+                _try_append_pool(candidates, allow_watched=False)
+                if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
+                    _try_append_pool(candidates, allow_watched=True)
+                if len(rail.items) < 8:
+                    if fallback_catalog is None:
+                        eligible_extra: List[CatalogRecordV3] = []
+                        for rec in repo.list_all_catalog_records(include_unavailable=False):
+                            ok_elig, _ = is_record_eligible_for_recommendation(
+                                rec,
+                                allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                            )
+                            if ok_elig:
+                                eligible_extra.append(rec)
+                        eligible_extra.sort(key=lambda r: -(r.popularityScore or 0.0))
+                        fallback_catalog = eligible_extra
+                    _try_append_pool(fallback_catalog, allow_watched=False)
+                    if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
+                        _try_append_pool(fallback_catalog, allow_watched=True)
+
         # If Gemini failed or returned zero valid rails: preserve last valid snapshot before falling back
         if not validated_rails:
             if cached_snapshot is not None:
@@ -655,13 +746,60 @@ async def compose_homepage_v3(
         surprise_item: Optional[HomepageRailItemV3] = None
         if gemini_plan and gemini_plan.surpriseMediaKey and gemini_plan.surpriseMediaKey in candidates_by_key:
             s_cand = candidates_by_key[gemini_plan.surpriseMediaKey]
-            if s_cand.mediaKey not in excluded_keys:
+            if s_cand.mediaKey not in excluded_keys and s_cand.mediaKey not in d1_rejected:
                 surprise_item = _to_rail_item(
                     s_cand,
                     recommendation_id=f"rec_surprise_{uuid.uuid4().hex[:8]}",
                     confidence=0.78,
                     reason=gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
                 )
+
+        # Select 1-2 additive landscape EI hero picks distinct from visible rails and watch history
+        ei_hero_picks: List[HomepageRailItemV3] = []
+        seen_hero_titles: Set[str] = set()
+        for cand in candidates:
+            if len(ei_hero_picks) >= 2:
+                break
+            mk = cand.mediaKey
+            if (
+                not mk
+                or mk in excluded_keys
+                or mk in d1_rejected
+                or mk in used_item_keys
+                or mk in watch_avoid
+                or cand.canonicalId in used_canonicals
+                or cand.canonicalId in watch_avoid
+            ):
+                continue
+            if not cand.backdropUrl or not cand.backdropWidth or not cand.backdropHeight:
+                continue
+            if cand.backdropHeight <= 0 or (cand.backdropWidth / float(cand.backdropHeight)) < 1.4:
+                continue
+            norm_title = (cand.title or "").strip().lower()
+            if norm_title in seen_hero_titles:
+                continue
+            dims = _matched_dimensions_for_record(cand, profile)
+            conf = 0.82
+            if mk in d1_fit_scores:
+                conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
+            if conf < 0.72:
+                continue
+            hero_reason = (
+                f"For you — matches your {', '.join(dims[:2])} taste."
+                if dims
+                else "Picked for you based on your viewing taste."
+            )
+            ei_hero_picks.append(
+                _to_rail_item(
+                    cand,
+                    recommendation_id=f"rec_hero_{uuid.uuid4().hex[:8]}",
+                    confidence=conf,
+                    reason=hero_reason,
+                    matched_dimensions=dims,
+                )
+            )
+            seen_hero_titles.add(norm_title)
+            used_canonicals.add(cand.canonicalId)
 
         sess_sig = hashlib.sha256(
             f"{profile.sessionIntent.classification}:{','.join(profile.sessionIntent.recentQueries[-3:])}".encode("utf-8")
@@ -683,6 +821,7 @@ async def compose_homepage_v3(
             fallbackUsed=fallback_used,
             catalogSource="cloud_catalog+embeddings" if used_embeddings else "cloud_catalog",
             rails=validated_rails,
+            eiHeroPicks=ei_hero_picks,
             surpriseMe=surprise_item,
         )
         saved = repo.save_snapshot(scope_key, composition)

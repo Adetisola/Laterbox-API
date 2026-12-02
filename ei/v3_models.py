@@ -352,7 +352,11 @@ class CatalogRecordV3(BaseModel):
     relatedKeys: List[str] = Field(default_factory=list, max_length=16)
     relatedCanonicalIds: List[str] = Field(default_factory=list, max_length=16)
     posterUrl: str = Field(default="", max_length=512)
+    posterWidth: Optional[int] = Field(default=None, ge=1, le=20000)
+    posterHeight: Optional[int] = Field(default=None, ge=1, le=20000)
     backdropUrl: str = Field(default="", max_length=512)
+    backdropWidth: Optional[int] = Field(default=None, ge=1, le=20000)
+    backdropHeight: Optional[int] = Field(default=None, ge=1, le=20000)
     artworkRefs: Dict[str, str] = Field(default_factory=dict)
     imdbRating: Optional[float] = Field(default=None, ge=0.0, le=10.0)
     popularityScore: float = Field(default=0.0, ge=0.0)
@@ -545,7 +549,11 @@ class HomepageRailItemV3(BaseModel):
     kind: str = Field(default="movie", max_length=32)
     title: str = Field(default="", max_length=240)
     posterUrl: str = Field(default="", max_length=512)
+    posterWidth: Optional[int] = Field(default=None, ge=1, le=20000)
+    posterHeight: Optional[int] = Field(default=None, ge=1, le=20000)
     backdropUrl: str = Field(default="", max_length=512)
+    backdropWidth: Optional[int] = Field(default=None, ge=1, le=20000)
+    backdropHeight: Optional[int] = Field(default=None, ge=1, le=20000)
     releaseDate: str = Field(default="", max_length=32)
     releaseYear: Optional[int] = None
     runtimeMinutes: Optional[int] = None
@@ -573,7 +581,7 @@ class HomepageRailV3(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     strategy: str = Field(default="personalized_discovery", max_length=64)
     priority: int = Field(default=0, ge=0, le=100)
-    maxItems: int = Field(default=14, ge=1, le=50)
+    maxItems: int = Field(default=10, ge=1, le=50)
     recommendationId: str = Field(default="", max_length=128)
     reasoning: str = Field(default="", max_length=280)
     anchorMediaKey: Optional[str] = Field(default=None, max_length=160)
@@ -601,6 +609,7 @@ class HomepageCompositionV3(BaseModel):
     fallbackUsed: bool = False
     catalogSource: str = Field(default="cloud_catalog", max_length=64)
     rails: List[HomepageRailV3] = Field(default_factory=list, max_length=20)
+    eiHeroPicks: List[HomepageRailItemV3] = Field(default_factory=list, max_length=4)
     surpriseMe: Optional[HomepageRailItemV3] = None
 
 

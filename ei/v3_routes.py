@@ -177,7 +177,7 @@ async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeRe
 @router.post("/catalog/resolve", dependencies=[Depends(security.require_api_auth)])
 def post_catalog_resolve_v3(request: Request, body: CatalogBatchResolveRequestV3) -> CatalogBatchResolveResponseV3:
     _ = security.resolve_ei_identity(request)
-    clean_keys = [k.strip() for k in body.keys[:40] if k and k.strip()]
+    clean_keys = [k.strip() for k in body.keys[:60] if k and k.strip()]
     if not clean_keys:
         return CatalogBatchResolveResponseV3()
     with _translate_v3_persistence_errors():
