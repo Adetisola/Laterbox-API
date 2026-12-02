@@ -297,9 +297,13 @@ def post_assistant_context(
 
 @admin_router.get("/overview")
 def get_admin_ei_overview(_: AdminPrincipal = Depends(config_auth.require_admin_auth)) -> Dict[str, Any]:
+    from ei.v3_repository import get_ei_v3_repository
+
     gateway_metrics = get_model_gateway().get_metrics_snapshot()
     ei_stats = get_ei_repository().get_operational_stats()
+    ei_v3_stats = get_ei_v3_repository().get_operational_stats()
     return {
         "gateway": gateway_metrics,
         "experienceIntelligence": ei_stats,
+        "experienceIntelligenceV3": ei_v3_stats,
     }

@@ -1,0 +1,224 @@
+"""FastAPI router for Laterbox Experience Intelligence 3.0 (/ei/v3/*)."""
+
+from __future__ import annotations
+
+import os
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+import security
+from ei import v3_catalog, v3_composer, v3_understanding
+from ei.repository import EiPersistenceError
+from ei.v3_models import (
+    AccountDataDeletionStatusV3,
+    ComposeRequestV3,
+    ComposeResponseV3,
+    ConsentStateV3,
+    ConsentUpdateRequestV3,
+    ConsentResponseV3,
+    FeedbackBatchRequestV3,
+    FeedbackBatchResponseV3,
+    IngestBatchRequestV3,
+    IngestBatchResponseV3,
+    UnderstandingRefreshRequestV3,
+    UnderstandingResponseV3,
+)
+from ei.v3_repository import get_ei_v3_repository
+from gateway import get_model_gateway
+
+router = APIRouter(prefix="/ei/v3", tags=["experience-intelligence-v3"])
+
+
+@contextmanager
+def _translate_v3_persistence_errors() -> Iterator[None]:
+    try:
+        yield
+    except EiPersistenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ei_v3_persistence_unavailable",
+                "message": "Experience Intelligence storage is temporarily unavailable.",
+            },
+        ) from exc
+
+
+@router.get("/consent", dependencies=[Depends(security.require_api_auth)])
+def get_consent_v3(request: Request) -> ConsentStateV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        return get_ei_v3_repository().get_consent(identity.scope_key)
+
+
+@router.post("/consent", dependencies=[Depends(security.require_api_auth)])
+def update_consent_v3(request: Request, body: ConsentUpdateRequestV3) -> ConsentResponseV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        state, invalidated = get_ei_v3_repository().set_consent(identity.scope_key, body)
+    return ConsentResponseV3(
+        scopeKey=state.scopeKey,
+        cloudPersonalizationConsent=state.cloudPersonalizationConsent,
+        consentExplicitlySet=state.consentExplicitlySet,
+        consentUpdatedAtMs=state.consentUpdatedAtMs,
+        consentSource=state.consentSource,
+        snapshotInvalidated=invalidated,
+    )
+
+
+@router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
+def post_ingest_v3(request: Request, body: IngestBatchRequestV3) -> IngestBatchResponseV3:
+    """Fast decoupled behavioural event ingestion: validates, enforces consent, deduplicates, persists, marks dirty."""
+    identity = security.resolve_ei_identity(request)
+    policy = get_model_gateway().get_policy()
+    if not policy.eiV3Enabled:
+        raise HTTPException(status_code=503, detail={"code": "ei_v3_disabled", "message": "EI 3.0 is paused."})
+
+    with _translate_v3_persistence_errors():
+        repo = get_ei_v3_repository()
+        consent = repo.get_consent(identity.scope_key)
+        accepted, deduped, rejected, _, prof = repo.ingest_events(
+            identity.scope_key,
+            body.events,
+            min_signals_for_refresh=policy.userUnderstandingMinSignalsForRefresh,
+        )
+
+    return IngestBatchResponseV3(
+        scopeKey=identity.scope_key,
+        consentActive=consent.cloudPersonalizationConsent,
+        acceptedIds=accepted,
+        deduplicatedIds=deduped,
+        rejectedEvents=rejected,
+        acceptedCount=len(accepted),
+        deduplicatedCount=len(deduped),
+        rejectedCount=len(rejected),
+        profileDirty=prof.dirty,
+        snapshotDirty=bool(accepted),
+        dirtySignalCount=prof.dirtySignalCount,
+        refreshRecommended=(
+            consent.cloudPersonalizationConsent
+            and prof.dirtySignalCount >= policy.userUnderstandingMinSignalsForRefresh
+        ),
+    )
+
+
+@router.get("/understanding", dependencies=[Depends(security.require_api_auth)])
+def get_understanding_v3(request: Request) -> UnderstandingResponseV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        repo = get_ei_v3_repository()
+        consent = repo.get_consent(identity.scope_key)
+        if not consent.cloudPersonalizationConsent:
+            return UnderstandingResponseV3(
+                scopeKey=identity.scope_key,
+                consentActive=False,
+                exists=False,
+                refreshStatus="CONSENT_WITHDRAWN",
+                profile=None,
+            )
+        prof = repo.get_profile(identity.scope_key)
+    return UnderstandingResponseV3(
+        scopeKey=identity.scope_key,
+        consentActive=True,
+        exists=prof is not None,
+        refreshStatus="OK" if prof else "NOT_INITIALIZED",
+        profile=prof,
+    )
+
+
+@router.post("/understanding/refresh", dependencies=[Depends(security.require_api_auth)])
+async def refresh_understanding_v3(
+    request: Request,
+    body: UnderstandingRefreshRequestV3,
+) -> UnderstandingResponseV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        repo = get_ei_v3_repository()
+        consent = repo.get_consent(identity.scope_key)
+        if not consent.cloudPersonalizationConsent:
+            return UnderstandingResponseV3(
+                scopeKey=identity.scope_key,
+                consentActive=False,
+                exists=False,
+                synthesizedWithCloudModel=False,
+                refreshStatus="CONSENT_WITHDRAWN",
+                profile=None,
+            )
+        prof, used_cloud = await v3_understanding.synthesize_user_understanding_v3(
+            identity.scope_key,
+            force_cloud=body.forceCloudSynthesis,
+            mode=body.reconstructionMode,
+        )
+    return UnderstandingResponseV3(
+        scopeKey=identity.scope_key,
+        consentActive=True,
+        exists=True,
+        synthesizedWithCloudModel=used_cloud,
+        refreshStatus="SYNTHESIZED" if used_cloud else "ACCUMULATED",
+        profile=prof,
+    )
+
+
+@router.post("/compose", dependencies=[Depends(security.require_api_auth)])
+async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeResponseV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        return await v3_composer.compose_homepage_v3(identity.scope_key, body)
+
+
+@router.post("/feedback", dependencies=[Depends(security.require_api_auth)])
+def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> FeedbackBatchResponseV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        repo = get_ei_v3_repository()
+        consent = repo.get_consent(identity.scope_key)
+        if not consent.cloudPersonalizationConsent:
+            return FeedbackBatchResponseV3(scopeKey=identity.scope_key)
+        accepted, deduped, _ = repo.ingest_feedback(identity.scope_key, body.events)
+        prof = repo.get_profile(identity.scope_key)
+        if accepted and prof is not None:
+            prof.dirty = True
+            repo.save_profile(identity.scope_key, prof)
+    return FeedbackBatchResponseV3(
+        scopeKey=identity.scope_key,
+        acceptedIds=accepted,
+        deduplicatedIds=deduped,
+        acceptedCount=len(accepted),
+        deduplicatedCount=len(deduped),
+        profileDirty=bool(accepted),
+    )
+
+
+@router.get("/metrics", dependencies=[Depends(security.require_api_auth)])
+def get_metrics_v3(request: Request) -> Dict[str, Any]:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        metrics = get_ei_v3_repository().get_evaluation_metrics(identity.scope_key)
+    return {"scopeKey": identity.scope_key, "metrics": metrics.model_dump(mode="json")}
+
+
+@router.delete("/account/data", dependencies=[Depends(security.require_api_auth)])
+def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
+    identity = security.resolve_ei_identity(request)
+    with _translate_v3_persistence_errors():
+        return get_ei_v3_repository().delete_account_data(identity.scope_key)
+
+
+@router.post("/internal/cron")
+async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
+    """Protected bounded cron sweep for catalog embeddings backfill (Vercel Cron / Admin)."""
+    cron_secret = os.environ.get("CRON_SECRET", "").strip()
+    admin_tok = os.environ.get("MOVIEBOX_ADMIN_TOKEN", "").strip()
+    auth_hdr = request.headers.get("authorization", "").strip()
+    expected_tokens = {f"Bearer {tok}" for tok in (cron_secret, admin_tok) if tok}
+    if not expected_tokens or auth_hdr not in expected_tokens:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    with _translate_v3_persistence_errors():
+        embedded = await v3_catalog.backfill_catalog_embeddings(max_items=8)
+    return {
+        "ok": True,
+        "embeddedRecords": embedded,
+        "stats": get_ei_v3_repository().get_operational_stats(),
+    }

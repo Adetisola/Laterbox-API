@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -33,6 +33,8 @@ from analytics import routes as analytics_routes
 from config import routes as config_routes
 from config import service as config_service
 from ei import routes as ei_routes
+from ei import v3_catalog as ei_v3_catalog
+from ei import v3_routes as ei_v3_routes
 
 logger = logging.getLogger("moviebox_api")
 _REQUEST_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("moviebox_request_id", default=None)
@@ -212,6 +214,7 @@ app.include_router(analytics_routes.ingest_router)
 app.include_router(analytics_routes.admin_router)
 app.include_router(ei_routes.router)
 app.include_router(ei_routes.admin_router)
+app.include_router(ei_v3_routes.router)
 app.include_router(inbox_resolver.router)
 from segments import routes as segments_routes  # noqa: E402
 app.include_router(segments_routes.router)
@@ -3514,12 +3517,15 @@ def diagnostics_egress(probe: bool = False):
 @app.get("/search", dependencies=[Depends(security.require_api_auth)])
 def search(
     response: Response,
+    background_tasks: BackgroundTasks,
     q: str = Query(..., min_length=1, max_length=120),
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(20, ge=1, le=50),
 ):
     response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
-    return {"query": q, "page": page, "results": _get_engine().search(q, page=page, per_page=per_page)}
+    results = _get_engine().search(q, page=page, per_page=per_page)
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, {"items": results})
+    return {"query": q, "page": page, "results": results}
 
 
 @app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
@@ -3631,7 +3637,7 @@ class MovieRuntimeBatchRequest(BaseModel):
 
 
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
-def get_detail(subject_id: str, response: Response):
+def get_detail(subject_id: str, response: Response, background_tasks: BackgroundTasks):
     clean_id = security.validate_subject_id(subject_id)
     details = _get_engine().get_details(clean_id)
     if isinstance(details, dict) and details.get("subject_type") == 1:
@@ -3654,6 +3660,8 @@ def get_detail(subject_id: str, response: Response):
             except Exception:
                 pass
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
+    if isinstance(details, dict):
+        background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, details)
     return details
 
 
@@ -4333,6 +4341,7 @@ def _fetch_filter_catalogue(
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
 def get_movies(
     response: Response,
+    background_tasks: BackgroundTasks,
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
     sort: str = Query("ForYou", max_length=32),
@@ -4342,7 +4351,7 @@ def get_movies(
     classify: Optional[str] = Query(None, max_length=32),
 ):
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    return _fetch_filter_catalogue(
+    payload = _fetch_filter_catalogue(
         channel_id=1,
         page=page,
         per_page=per_page,
@@ -4352,11 +4361,14 @@ def get_movies(
         year=year,
         classify=classify,
     )
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
+    return payload
 
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
 def get_tv_series(
     response: Response,
+    background_tasks: BackgroundTasks,
     page: int = Query(1, ge=1, le=500),
     per_page: int = Query(24, ge=1, le=50),
     sort: str = Query("ForYou", max_length=32),
@@ -4366,7 +4378,7 @@ def get_tv_series(
     classify: Optional[str] = Query(None, max_length=32),
 ):
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    return _fetch_filter_catalogue(
+    payload = _fetch_filter_catalogue(
         channel_id=2,
         page=page,
         per_page=per_page,
@@ -4376,10 +4388,12 @@ def get_tv_series(
         year=year,
         classify=classify,
     )
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
+    return payload
 
 
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
-def get_home(response: Response, kind: Optional[str] = Query(None, max_length=16)):
+def get_home(response: Response, background_tasks: BackgroundTasks, kind: Optional[str] = Query(None, max_length=16)):
     normalized_kind: Optional[str] = None
     if kind is not None and kind.strip():
         clean_kind = kind.strip().lower()
@@ -4393,7 +4407,9 @@ def get_home(response: Response, kind: Optional[str] = Query(None, max_length=16
     with current_engine._catalogue_cache_lock:
         cached_home = current_engine._home_cache
         if cached_home is not None and cached_home[0] > now_mono:
-            return _filter_home_payload(cached_home[1], kind=normalized_kind)
+            filtered = _filter_home_payload(cached_home[1], kind=normalized_kind)
+            background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
+            return filtered
 
     def _fetch_home_raw() -> Dict[str, Any]:
         inner_now = time.monotonic()
@@ -4442,7 +4458,9 @@ def get_home(response: Response, kind: Optional[str] = Query(None, max_length=16
         raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
 
     raw_home, _ = current_engine._home_sf.run("home", _fetch_home_raw)
-    return _filter_home_payload(raw_home, kind=normalized_kind)
+    filtered = _filter_home_payload(raw_home, kind=normalized_kind)
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
+    return filtered
 
 
 @app.get("/notices", dependencies=[Depends(security.require_api_auth)])

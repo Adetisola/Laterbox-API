@@ -1,0 +1,552 @@
+"""Cloud Recommendation & Homepage Composition Engine (EI 3.0).
+
+Uses:
+- Sharded cloud catalog retrieval (`ei.v3_catalog`) instead of client-supplied 120-item lists
+- `UserUnderstandingProfileV3` + recent feedback outcomes
+- `homepage_composition` Gemini route (`gemini-3.5-flash-lite`) for contextual rail composition & selection
+- `decision_validation` (`gemini-decision-1`) to verify fit & constraint compliance
+- Persisted Firestore snapshots (`meta/snapshot`) with stale-while-revalidate & distributed single-flight leases
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Set
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ei.v3_catalog import retrieve_candidates_for_user
+from ei.v3_models import (
+    CatalogRecordV3,
+    ComposeRequestV3,
+    ComposeResponseV3,
+    HomepageCompositionV3,
+    HomepageRailItemV3,
+    HomepageRailV3,
+)
+from ei.v3_repository import get_ei_v3_repository
+from ei.v3_understanding import synthesize_user_understanding_v3
+from gateway import (
+    DecisionQuestionNoul,
+    DecisionQuestionScore,
+    GatewayError,
+    GatewayRequestOptions,
+    TaskPriority,
+    get_model_gateway,
+)
+
+logger = logging.getLogger("laterbox_ei.v3_composer")
+
+_ALLOWED_STRATEGIES = {
+    "picked_for_you",
+    "because_you_enjoyed",
+    "discover_something_new",
+    "similar_themes",
+    "hidden_gems",
+    "trending_in_interests",
+    "explore_different_genre",
+    "new_episodes",
+    "franchise_discovery",
+    "session_recommendations",
+}
+
+
+class _GeminiRailPlan(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    strategy: str = Field(default="picked_for_you", max_length=64)
+    reasoning: str = Field(default="", max_length=260)
+    anchorMediaKey: Optional[str] = Field(default=None, max_length=160)
+    mediaKeys: List[str] = Field(default_factory=list, max_length=24)
+
+
+class _GeminiHomepagePlan(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    rails: List[_GeminiRailPlan] = Field(default_factory=list, max_length=8)
+    surpriseMediaKey: Optional[str] = Field(default=None, max_length=160)
+    surpriseReason: str = Field(default="", max_length=220)
+
+
+def _to_rail_item(
+    rec: CatalogRecordV3,
+    *,
+    recommendation_id: str,
+    confidence: float = 0.72,
+    reason: str = "",
+) -> HomepageRailItemV3:
+    return HomepageRailItemV3(
+        mediaKey=rec.mediaKey,
+        canonicalId=rec.canonicalId or rec.mediaKey,
+        titleId=rec.titleId,
+        kind=rec.format,
+        title=rec.title,
+        posterUrl=rec.posterUrl,
+        releaseDate=rec.releaseDate,
+        genres=rec.genres[:6],
+        imdbRating=rec.imdbRating,
+        confidence=round(max(0.0, min(1.0, confidence)), 3),
+        recommendationId=recommendation_id,
+        reason=reason[:240],
+        matchedThemes=rec.themes[:5],
+    )
+
+
+def _build_non_personalized_composition(
+    scope_key: str,
+    records: List[CatalogRecordV3],
+    *,
+    excluded_keys: Set[str],
+    consent_active: bool,
+    status: str = "NON_PERSONALIZED",
+    profile_version: int = 0,
+    now_ms: Optional[int] = None,
+) -> HomepageCompositionV3:
+    cur_ms = now_ms or int(time.time() * 1000)
+    eligible = [
+        r for r in records
+        if r.mediaKey not in excluded_keys and r.canonicalId not in excluded_keys
+    ]
+    by_popular = sorted(eligible, key=lambda r: (r.popularityScore, r.imdbRating or 0.0), reverse=True)
+    by_recent = sorted(eligible, key=lambda r: (r.releaseDate, r.updatedAtMs), reverse=True)
+    by_top = sorted(eligible, key=lambda r: (r.imdbRating or 0.0, r.popularityScore), reverse=True)
+
+    rails: List[HomepageRailV3] = []
+    if by_popular:
+        rid = f"rec_np_pop_{uuid.uuid4().hex[:8]}"
+        rails.append(
+            HomepageRailV3(
+                id="popular_catalogue",
+                title="Popular on Laterbox",
+                strategy="catalogue_popular",
+                priority=10,
+                maxItems=14,
+                recommendationId=rid,
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_popular[:14]],
+            )
+        )
+    if by_recent:
+        rid = f"rec_np_new_{uuid.uuid4().hex[:8]}"
+        rails.append(
+            HomepageRailV3(
+                id="recently_added",
+                title="Recently Added",
+                strategy="catalogue_recent",
+                priority=20,
+                maxItems=14,
+                recommendationId=rid,
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_recent[:14]],
+            )
+        )
+    if by_top:
+        rid = f"rec_np_top_{uuid.uuid4().hex[:8]}"
+        rails.append(
+            HomepageRailV3(
+                id="top_rated",
+                title="Top Rated",
+                strategy="catalogue_top_rated",
+                priority=30,
+                maxItems=14,
+                recommendationId=rid,
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_top[:14]],
+            )
+        )
+
+    return HomepageCompositionV3(
+        snapshotId=f"snap_{uuid.uuid4().hex[:12]}",
+        scopeKey=scope_key,
+        generatedAtMs=cur_ms,
+        expiresAtMs=cur_ms + 900_000,
+        staleUntilMs=cur_ms + 86_400_000,
+        profileVersion=profile_version,
+        sessionContextVersion="non_personalized",
+        consentActive=consent_active,
+        personalized=False,
+        refreshStatus=status,  # type: ignore[arg-type]
+        usedCloudModel=False,
+        usedDecision1=False,
+        catalogSource="cloud_catalog",
+        rails=rails,
+        surpriseMe=_to_rail_item(by_popular[0], recommendation_id="rec_np_surprise", confidence=0.5) if by_popular else None,
+    )
+
+
+async def compose_homepage_v3(
+    scope_key: str,
+    req: ComposeRequestV3,
+) -> ComposeResponseV3:
+    """Orchestrates EI 3.0 cloud homepage composition with stale-while-revalidate caching & single-flight leases."""
+    repo = get_ei_v3_repository()
+    gw = get_model_gateway()
+    policy = gw.get_policy()
+    now_ms = int(time.time() * 1000)
+
+    consent = repo.get_consent(scope_key)
+    all_catalog = repo.list_all_catalog_records()
+
+    excluded_keys: Set[str] = set(req.hiddenKeys) | set(req.mutedKeys)
+    completed_keys: Set[str] = set(req.completedKeys)
+
+    # Hard consent gate: opted-out users NEVER trigger Gemini personalization or receive personalized snapshots
+    if not consent.cloudPersonalizationConsent or not policy.eiV3Enabled:
+        non_pers = _build_non_personalized_composition(
+            scope_key,
+            all_catalog,
+            excluded_keys=excluded_keys,
+            consent_active=consent.cloudPersonalizationConsent,
+            status="NON_PERSONALIZED",
+            now_ms=now_ms,
+        )
+        return ComposeResponseV3(composition=non_pers, servedFromCache=False, refreshTriggered=False)
+
+    existing_profile = repo.get_profile(scope_key)
+    if existing_profile is not None:
+        for nk, nv in existing_profile.negativePreferences.items():
+            if nk.startswith("title:") and nv >= 0.8:
+                excluded_keys.add(nk.removeprefix("title:"))
+
+    cached_snapshot = repo.get_snapshot(scope_key)
+    prof_ver = existing_profile.profileVersion if existing_profile else 0
+    is_dirty = bool(existing_profile and existing_profile.dirty)
+
+    if cached_snapshot is not None and not req.refresh:
+        if now_ms < cached_snapshot.expiresAtMs and not is_dirty and cached_snapshot.profileVersion == prof_ver:
+            return ComposeResponseV3(
+                composition=cached_snapshot.model_copy(update={"refreshStatus": "FRESH"}),
+                servedFromCache=True,
+                refreshTriggered=False,
+            )
+        if now_ms < cached_snapshot.staleUntilMs:
+            return ComposeResponseV3(
+                composition=cached_snapshot.model_copy(update={"refreshStatus": "STALE"}),
+                servedFromCache=True,
+                refreshTriggered=bool(is_dirty or now_ms >= cached_snapshot.expiresAtMs),
+            )
+
+    # Refresh needed: acquire distributed Firestore single-flight lease
+    lease_owner = f"worker_{uuid.uuid4().hex[:10]}"
+    acquired, lease_reason = repo.try_acquire_refresh_lease(
+        scope_key,
+        owner_id=lease_owner,
+        ttl_sec=float(policy.refreshLeaseTtlSec),
+        max_per_hour=int(policy.maxComposeRefreshesPerUserPerHour),
+    )
+    if not acquired:
+        if cached_snapshot is not None:
+            return ComposeResponseV3(
+                composition=cached_snapshot.model_copy(update={"refreshStatus": "STALE_REFRESHING"}),
+                servedFromCache=True,
+                refreshTriggered=False,
+                leaseActive=(lease_reason == "lease_held"),
+            )
+        fallback_np = _build_non_personalized_composition(
+            scope_key,
+            all_catalog,
+            excluded_keys=excluded_keys,
+            consent_active=True,
+            status="PENDING",
+            profile_version=prof_ver,
+            now_ms=now_ms,
+        )
+        return ComposeResponseV3(
+            composition=fallback_np,
+            servedFromCache=False,
+            refreshTriggered=False,
+            leaseActive=(lease_reason == "lease_held"),
+        )
+
+    try:
+        # Step 1-2: Ensure User Understanding is up to date if dirty
+        if existing_profile is None or existing_profile.dirty:
+            profile, _ = await synthesize_user_understanding_v3(scope_key, force_cloud=False, mode="incremental")
+        else:
+            profile = existing_profile
+
+        # Step 3-4: Retrieve relevant + exploration catalog candidates from sharded index
+        candidates, used_embeddings = await retrieve_candidates_for_user(
+            profile,
+            excluded_keys=excluded_keys,
+            completed_keys=completed_keys,
+            query_hints=req.recentSearchHints,
+            limit=36,
+            use_semantic_embeddings=policy.semanticRetrievalEnabled,
+        )
+        if not candidates:
+            if cached_snapshot is not None:
+                return ComposeResponseV3(
+                    composition=cached_snapshot.model_copy(update={"refreshStatus": "STALE"}),
+                    servedFromCache=True,
+                    refreshTriggered=False,
+                )
+            empty_comp = _build_non_personalized_composition(
+                scope_key,
+                [],
+                excluded_keys=excluded_keys,
+                consent_active=True,
+                status="DEGRADED",
+                profile_version=profile.profileVersion,
+                now_ms=now_ms,
+            )
+            return ComposeResponseV3(composition=empty_comp, servedFromCache=False, refreshTriggered=False)
+
+        candidates_by_key = {c.mediaKey: c for c in candidates}
+        recent_events = repo.list_recent_events(scope_key, limit=25)
+        eval_metrics = repo.get_evaluation_metrics(scope_key)
+
+        used_cloud = False
+        used_d1 = False
+        model_used = ""
+        fallback_used = False
+        gemini_plan: Optional[_GeminiHomepagePlan] = None
+        d1_fit_scores: Dict[str, float] = {}
+        d1_rejected: Set[str] = set()
+
+        if not policy.globalPaused:
+            compact_profile = {
+                "summary": profile.summaryNarrative[:360],
+                "explorationAppetite": profile.explorationAppetite,
+                "longTerm": dict(sorted(profile.longTermInterests.items(), key=lambda kv: -kv[1])[:10]),
+                "recent": dict(sorted(profile.recentInterests.items(), key=lambda kv: -kv[1])[:10]),
+                "explicit": dict(sorted(profile.explicitPreferences.items(), key=lambda kv: -kv[1])[:10]),
+                "negative": dict(sorted(profile.negativePreferences.items(), key=lambda kv: -kv[1])[:8]),
+                "mood": dict(list(profile.moodPreferences.items())[:6]),
+                "pacing": dict(list(profile.pacingPreferences.items())[:5]),
+                "session": {
+                    "label": profile.sessionIntent.intentLabel,
+                    "classification": profile.sessionIntent.classification,
+                    "queries": profile.sessionIntent.recentQueries[-5:],
+                },
+                "feedback": {
+                    "openRate": eval_metrics.openRate,
+                    "dismissalRate": eval_metrics.dismissalRate,
+                },
+            }
+            compact_catalog = [
+                {
+                    "mediaKey": c.mediaKey,
+                    "title": c.title[:80],
+                    "format": c.format,
+                    "genres": c.genres[:4],
+                    "themes": c.themes[:4],
+                    "franchise": c.franchiseStem,
+                    "rating": c.imdbRating,
+                    "watchedBefore": c.mediaKey in completed_keys or c.canonicalId in completed_keys,
+                    "synopsis": c.synopsis[:160],
+                }
+                for c in candidates
+            ]
+            prompt_payload = json.dumps(
+                {
+                    "USER_UNDERSTANDING": compact_profile,
+                    "RECENT_WATCH_HISTORY_KEYS": req.watchHistoryKeys[:20],
+                    "RECENT_EVENTS": [
+                        {"type": e.signalType, "q": e.searchQuery, "key": e.targetKey}
+                        for e in recent_events[-12:]
+                    ],
+                    "AVAILABLE_CATALOG": compact_catalog,
+                },
+                ensure_ascii=False,
+            )
+            system_inst = (
+                "You are Laterbox's Cloud Homepage Composer. Design a personalized discovery layout using ONLY the provided "
+                "AVAILABLE_CATALOG mediaKeys. Choose 3 to 6 relevant rails from strategies: picked_for_you, because_you_enjoyed, "
+                "discover_something_new, similar_themes, hidden_gems, trending_in_interests, explore_different_genre, "
+                "franchise_discovery, session_recommendations. Avoid repeating identical titles across adjacent rails, avoid "
+                "heavy single-genre concentration, avoid items in negative/completed lists unless strong rewatch fit, and pick "
+                "one unexpected surpriseMediaKey. Return valid JSON matching _GeminiHomepagePlan."
+            )
+            try:
+                comp_cache_key = gw.make_cache_key(
+                    "compose_v3",
+                    {
+                        "scope": scope_key,
+                        "pver": profile.profileVersion,
+                        "sess": profile.sessionIntent.classification,
+                        "hist": len(req.watchHistoryKeys),
+                        "cands": [c.mediaKey for c in candidates[:20]],
+                    },
+                )
+                gen_res = await gw.generate_structured(
+                    options=GatewayRequestOptions(
+                        task="homepage_composition",
+                        priority=TaskPriority.USER_FACING,
+                        cacheKey=comp_cache_key,
+                        cacheTtlSec=min(300.0, float(policy.homepageCompositionTtlSec)),
+                    ),
+                    system_instruction=system_inst,
+                    contents=[{"role": "user", "parts": [{"text": prompt_payload}]}],
+                    response_schema_model=_GeminiHomepagePlan,
+                    temperature=0.25,
+                    max_output_tokens=1800,
+                )
+                if isinstance(gen_res.parsedJson, dict):
+                    gemini_plan = _GeminiHomepagePlan.model_validate(gen_res.parsedJson)
+                    used_cloud = True
+                    model_used = gen_res.model
+                    fallback_used = gen_res.fallbackUsed
+            except GatewayError as exc:
+                logger.debug("Gemini homepage composition failed (%s): %s", scope_key, exc.kind.value)
+            except Exception as exc:
+                logger.debug("Gemini homepage composition parse error (%s): %s", scope_key, type(exc).__name__)
+
+        # Step 7-8: Validate Gemini output against catalog IDs, exclusions, and optional Decision 1 check
+        validated_rails: List[HomepageRailV3] = []
+        used_item_keys: Set[str] = set()
+        top_keys_for_validation: List[str] = []
+
+        if gemini_plan is not None and gemini_plan.rails:
+            for rplan in gemini_plan.rails:
+                valid_items: List[HomepageRailItemV3] = []
+                rec_id = f"rec_{_sanitize_id(rplan.id)}_{uuid.uuid4().hex[:8]}"
+                for mk in rplan.mediaKeys:
+                    cand = candidates_by_key.get(mk)
+                    if cand is None or mk in excluded_keys or mk in used_item_keys:
+                        continue
+                    valid_items.append(
+                        _to_rail_item(cand, recommendation_id=rec_id, confidence=0.82, reason=rplan.reasoning)
+                    )
+                    used_item_keys.add(mk)
+                    if len(top_keys_for_validation) < 8:
+                        top_keys_for_validation.append(mk)
+                    if len(valid_items) >= 14:
+                        break
+                if valid_items:
+                    strat = rplan.strategy if rplan.strategy in _ALLOWED_STRATEGIES else "picked_for_you"
+                    validated_rails.append(
+                        HomepageRailV3(
+                            id=_sanitize_id(rplan.id) or f"rail_{len(validated_rails) + 1}",
+                            title=rplan.title[:120],
+                            strategy=strat,
+                            priority=(len(validated_rails) + 1) * 10,
+                            maxItems=14,
+                            recommendationId=rec_id,
+                            reasoning=rplan.reasoning[:280],
+                            anchorMediaKey=rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None,
+                            items=valid_items,
+                        )
+                    )
+
+        # Decision 1 safety & fit validation on top selected titles when cloud composition ran
+        if validated_rails and top_keys_for_validation and not policy.globalPaused:
+            try:
+                questions: Dict[str, Any] = {}
+                for idx, mk in enumerate(top_keys_for_validation):
+                    c = candidates_by_key[mk]
+                    questions[f"fit_{idx}"] = DecisionQuestionScore(
+                        instructions=f"Rate personal fit for '{c.title[:60]}' ({', '.join(c.genres[:3])}).",
+                        criteria=["Poor", "Weak", "Moderate", "Strong", "Exceptional"],
+                    )
+                    questions[f"avoid_{idx}"] = DecisionQuestionNoul(
+                        instructions=f"Does '{c.title[:60]}' conflict with user dislikes or negative preferences?",
+                    )
+                d1_input = json.dumps(
+                    {
+                        "summary": profile.summaryNarrative[:250],
+                        "negative": list(profile.negativePreferences.keys())[:10],
+                        "titles": [candidates_by_key[mk].title for mk in top_keys_for_validation],
+                    },
+                    ensure_ascii=False,
+                )
+                d1_res = await gw.decide(
+                    options=GatewayRequestOptions(
+                        task="decision_validation",
+                        priority=TaskPriority.USER_FACING,
+                        cacheKey=gw.make_cache_key("d1_v3", {"s": scope_key, "k": top_keys_for_validation}),
+                        cacheTtlSec=180.0,
+                    ),
+                    shared_input=d1_input,
+                    questions=questions,
+                )
+                used_d1 = True
+                for idx, mk in enumerate(top_keys_for_validation):
+                    afit = d1_res.answers.get(f"fit_{idx}")
+                    aavoid = d1_res.answers.get(f"avoid_{idx}")
+                    if afit and afit.score is not None:
+                        d1_fit_scores[mk] = round(float(afit.score) / 4.0, 3)
+                    if aavoid and (aavoid.noul or 0.0) >= 0.72 and aavoid.confidence >= policy.decision1ClassificationConfidenceMin:
+                        d1_rejected.add(mk)
+            except GatewayError as exc:
+                logger.debug("Decision 1 validation skipped (%s): %s", scope_key, exc.kind.value)
+            except Exception:
+                pass
+
+        if d1_rejected or d1_fit_scores:
+            cleaned_rails: List[HomepageRailV3] = []
+            for rail in validated_rails:
+                kept = []
+                for it in rail.items:
+                    if it.mediaKey in d1_rejected:
+                        continue
+                    if it.mediaKey in d1_fit_scores:
+                        it.confidence = round((it.confidence + d1_fit_scores[it.mediaKey]) / 2.0, 3)
+                    kept.append(it)
+                if kept:
+                    rail.items = kept
+                    cleaned_rails.append(rail)
+            validated_rails = cleaned_rails
+
+        # If Gemini failed or returned zero valid rails: preserve last valid snapshot before falling back
+        if not validated_rails:
+            if cached_snapshot is not None:
+                degraded = cached_snapshot.model_copy(
+                    update={"refreshStatus": "DEGRADED", "usedCloudModel": False}
+                )
+                return ComposeResponseV3(composition=degraded, servedFromCache=True, refreshTriggered=False)
+            np_comp = _build_non_personalized_composition(
+                scope_key,
+                candidates,
+                excluded_keys=excluded_keys,
+                consent_active=True,
+                status="DEGRADED",
+                profile_version=profile.profileVersion,
+                now_ms=now_ms,
+            )
+            return ComposeResponseV3(composition=np_comp, servedFromCache=False, refreshTriggered=False)
+
+        surprise_item: Optional[HomepageRailItemV3] = None
+        if gemini_plan and gemini_plan.surpriseMediaKey and gemini_plan.surpriseMediaKey in candidates_by_key:
+            s_cand = candidates_by_key[gemini_plan.surpriseMediaKey]
+            if s_cand.mediaKey not in excluded_keys:
+                surprise_item = _to_rail_item(
+                    s_cand,
+                    recommendation_id=f"rec_surprise_{uuid.uuid4().hex[:8]}",
+                    confidence=0.78,
+                    reason=gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
+                )
+
+        sess_sig = hashlib.sha256(
+            f"{profile.sessionIntent.classification}:{','.join(profile.sessionIntent.recentQueries[-3:])}".encode("utf-8")
+        ).hexdigest()[:12]
+        composition = HomepageCompositionV3(
+            snapshotId=f"snap_{uuid.uuid4().hex[:12]}",
+            scopeKey=scope_key,
+            generatedAtMs=now_ms,
+            expiresAtMs=now_ms + int(policy.homepageCompositionTtlSec * 1000),
+            staleUntilMs=now_ms + int(policy.homepageCompositionStaleMaxSec * 1000),
+            profileVersion=profile.profileVersion,
+            sessionContextVersion=sess_sig,
+            consentActive=True,
+            personalized=True,
+            refreshStatus="FRESH",
+            usedCloudModel=used_cloud,
+            usedDecision1=used_d1,
+            modelUsed=model_used,
+            fallbackUsed=fallback_used,
+            catalogSource="cloud_catalog+embeddings" if used_embeddings else "cloud_catalog",
+            rails=validated_rails,
+            surpriseMe=surprise_item,
+        )
+        saved = repo.save_snapshot(scope_key, composition)
+        return ComposeResponseV3(composition=saved, servedFromCache=False, refreshTriggered=True)
+    finally:
+        repo.release_refresh_lease(scope_key, lease_owner)
+
+
+def _sanitize_id(raw: str) -> str:
+    return "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in (raw or "").strip().lower()).strip("_")[:64]
