@@ -543,4 +543,92 @@ def test_home_preserves_banner_dimensions_and_serves_stale_cache_on_upstream_fai
         api.MovieBoxEngine.reset_instance()
 
 
+def test_home_preserves_multi_group_banners_anime_fallbacks_and_rail_stills_dimensions(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+        monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
+        eng = api.MovieBoxEngine.get_instance()
+
+        first_group_items = [
+            {
+                "id": f"b_{i}",
+                "title": f"Banner {i}",
+                # First banner intentionally lacks subjectType (missing -> allowed on /home)
+                **({"subjectType": 4, "genre": "Anime"} if i == 2 else {"subjectType": 1} if i > 2 else {}),
+                "stills": {"url": f"https://cdn.example/b_{i}_still.jpg", "width": 1920, "height": 1080},
+            }
+            for i in range(1, 7)
+        ]
+        second_group_items = [
+            # Duplicate b_1 must be deduped
+            {"id": "b_1", "title": "Banner 1 Dup", "subjectType": 1, "image": {"url": "https://cdn.example/dup.jpg", "width": 1920, "height": 1080}},
+            *[
+                {
+                    "subjectId": f"b_{i}",
+                    "title": f"Banner {i}",
+                    "subjectType": 2 if i % 2 == 0 else 1,
+                    "image": {"url": f"https://cdn.example/b_{i}.jpg", "width": 1600, "height": 900},
+                }
+                for i in range(7, 14)  # 7..13 -> with b_1..b_6 that's 13 candidates, cap at 10 total!
+            ],
+        ]
+        raw_home = {
+            "code": 0,
+            "data": {
+                "operatingList": [
+                    {"type": "BANNER", "opId": "hero_top", "banner": {"items": first_group_items}},
+                    {"type": "BANNER", "opId": "hero_more", "banner": {"items": second_group_items}},
+                    {
+                        "type": "SUBJECTS_MOVIE",
+                        "title": "Anime & Landscape Stills",
+                        "subjects": [
+                            {
+                                "id": "an_1",
+                                "title": "Demon Slayer",
+                                "subjectType": 4,
+                                "type": "Anime Movie",
+                                "genre": "Anime,Action",
+                                "cover": {"url": "https://cdn.example/an1_cover.jpg", "width": 600, "height": 900},
+                                "stills": {"url": "https://cdn.example/an1_still.jpg", "width": 1920, "height": 1080},
+                            },
+                            {
+                                "subjectId": "unk_2",
+                                "title": "Missing Subject Type",
+                                "stills": {"url": "https://cdn.example/unk2_still.jpg", "width": 1280, "height": 720},
+                            },
+                        ],
+                    },
+                ]
+            },
+        }
+
+        class _MultiBannerSession:
+            def get(self, url, headers=None, timeout=None):
+                return _RecordingResponse(status_code=200, json_data=raw_home)
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _MultiBannerSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        resp = client.get("/home")
+        assert resp.status_code == 200
+        ops = resp.json()["data"]["operatingList"]
+        banner_ops = [op for op in ops if op["section_kind"] == "banner"]
+        all_banners = [item for op in banner_ops for item in op["banner"]["items"]]
+        assert len(all_banners) == 10
+        assert [b.get("subjectId") or b.get("id") for b in all_banners] == [f"b_{i}" for i in range(1, 11)]
+        assert all_banners[0]["stills"]["width"] == 1920
+        assert all_banners[0]["stills"]["height"] == 1080
+
+        rail_subjects = [op for op in ops if op["section_kind"] == "rail"][0]["subjects"]
+        assert [s["subjectId"] for s in rail_subjects] == ["an_1", "unk_2"]
+        assert rail_subjects[0]["cover"] == {"url": "https://cdn.example/an1_cover.jpg"}
+        assert rail_subjects[0]["stills"] == {"url": "https://cdn.example/an1_still.jpg", "width": 1920, "height": 1080}
+        assert rail_subjects[1]["stills"] == {"url": "https://cdn.example/unk2_still.jpg", "width": 1280, "height": 720}
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
 

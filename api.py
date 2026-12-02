@@ -4003,18 +4003,43 @@ def _coerce_int(value: Any) -> Optional[int]:
     return None
 
 
-def _matches_home_kind(subject_type: Optional[int], kind: Optional[str]) -> bool:
-    if subject_type not in _VALID_SUBJECT_TYPES:
+_EXCLUDED_HOME_SUBJECT_TYPES = {0, 9}
+
+
+def _matches_home_kind(
+    subject_type: Optional[int],
+    kind: Optional[str],
+    type_label: Optional[str] = None,
+    genre: Optional[str] = None,
+) -> bool:
+    if subject_type is not None and (subject_type in _EXCLUDED_HOME_SUBJECT_TYPES or subject_type <= 0):
         return False
+    if kind is None:
+        return True
+    if subject_type == 1:
+        return kind == "movie"
+    if subject_type in (2, 7):
+        return kind == "tv"
+    lbl = str(type_label or "").strip().lower()
+    is_explicit_series = any(tok in lbl for tok in ("series", "tv", "short", "mini", "show", "episode", "ova", "ona"))
+    is_explicit_movie = any(tok in lbl for tok in ("movie", "film"))
     if kind == "movie":
-        return subject_type == 1
+        if is_explicit_series and not is_explicit_movie:
+            return False
+        return is_explicit_movie
     if kind == "tv":
-        return subject_type in (2, 7)
+        if is_explicit_movie and not is_explicit_series:
+            return False
+        if is_explicit_series:
+            return True
+        g = str(genre or "").lower()
+        return "anime" in g or subject_type is not None
     return True
 
 
 _HOME_IMAGE_KEYS = ("url", "blurHash", "blur_hash")
 _HOME_SUBJECT_SCALAR_KEYS = (
+    "id",
     "subjectId",
     "subject_id",
     "subjectType",
@@ -4048,11 +4073,21 @@ _HOME_SUBJECT_SCALAR_KEYS = (
 _HOME_BANNER_SCALAR_KEYS = (
     "id",
     "subjectId",
+    "subject_id",
     "subjectType",
+    "subject_type",
     "title",
     "type",
     "detailPath",
+    "detail_path",
     "cover_blur_hash",
+    "stills_blur_hash",
+    "blurHash",
+    "blur_hash",
+    "imdbRatingValue",
+    "rating",
+    "genre",
+    "description",
     "releaseDate",
     "release_date",
     "year",
@@ -4104,7 +4139,10 @@ def _project_home_subject(sub: Dict[str, Any], include_image_dimensions: bool = 
             out[key] = sub[key]
     for img_key in ("cover", "stills", "image"):
         if img_key in sub and sub[img_key] is not None:
-            proj = _project_home_image(sub[img_key], include_dimensions=include_image_dimensions)
+            proj = _project_home_image(
+                sub[img_key],
+                include_dimensions=(include_image_dimensions or img_key in ("stills", "image")),
+            )
             if proj is not None:
                 out[img_key] = proj
     if "trailer" in sub and sub["trailer"] is not None:
@@ -4119,7 +4157,7 @@ def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, An
     for key in _HOME_BANNER_SCALAR_KEYS:
         if key in entry and entry[key] is not None:
             out[key] = entry[key]
-    for img_key in ("image", "cover"):
+    for img_key in ("image", "stills", "cover"):
         if img_key in entry and entry[img_key] is not None:
             proj = _project_home_image(entry[img_key], include_dimensions=True)
             if proj is not None:
@@ -4133,6 +4171,22 @@ def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, An
     return out
 
 
+_MAX_HOME_BANNERS = 10
+
+
+def _resolve_home_subject_id(*sources: Optional[Dict[str, Any]]) -> str:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in ("subjectId", "subject_id", "id"):
+            val = src.get(key)
+            if raw_sid_check(val):
+                cleaned = str(val).strip()
+                if cleaned and cleaned != "0" and cleaned.lower() != "none":
+                    return cleaned
+    return ""
+
+
 def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None) -> Dict[str, Any]:
     data = raw_payload.get("data")
     if not isinstance(data, dict):
@@ -4143,6 +4197,9 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
         return raw_payload
 
     filtered_ops: List[Dict[str, Any]] = []
+    seen_banner_ids: set = set()
+    total_banners_emitted = 0
+
     for op in operating_list:
         if not isinstance(op, dict):
             continue
@@ -4151,25 +4208,43 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
             continue
 
         if op_type == "BANNER" or isinstance(op.get("banner"), dict):
-            banner_obj = op.get("banner")
-            if not isinstance(banner_obj, dict):
+            if total_banners_emitted >= _MAX_HOME_BANNERS:
                 continue
-            raw_items = banner_obj.get("items") or []
+            banner_obj = op.get("banner") if isinstance(op.get("banner"), dict) else {}
+            raw_items = banner_obj.get("items") or op.get("items") or op.get("subjects") or []
+            if not isinstance(raw_items, list):
+                continue
             kept_banner_items = []
             for entry in raw_items:
+                if total_banners_emitted >= _MAX_HOME_BANNERS:
+                    break
                 if not isinstance(entry, dict):
                     continue
                 sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else None
                 src = sub or entry
-                sid_raw = src.get("subjectId") if src.get("subjectId") is not None else entry.get("subjectId")
-                sid_str = str(sid_raw).strip() if sid_raw is not None else ""
-                stype = _coerce_int(src.get("subjectType") if src.get("subjectType") is not None else entry.get("subjectType"))
+                sid_str = _resolve_home_subject_id(src, entry)
+                stype = _coerce_int(
+                    src.get("subjectType")
+                    if src.get("subjectType") is not None
+                    else src.get("subject_type")
+                    if src.get("subject_type") is not None
+                    else entry.get("subjectType")
+                    if entry.get("subjectType") is not None
+                    else entry.get("subject_type")
+                )
+                type_label = src.get("type") or entry.get("type")
+                genre_val = src.get("genre") or entry.get("genre")
                 external_url = str(entry.get("url") or "").strip()
-                if not sid_str or sid_str == "0" or external_url:
+                if not sid_str or external_url or sid_str in seen_banner_ids:
                     continue
-                if not _matches_home_kind(stype, kind):
+                if not _matches_home_kind(stype, kind, type_label=type_label, genre=genre_val):
                     continue
-                kept_banner_items.append(_project_home_banner_entry(entry, sub))
+                projected = _project_home_banner_entry(entry, sub)
+                if "subjectId" not in projected and (not isinstance(projected.get("subject"), dict) or "subjectId" not in projected["subject"]):
+                    projected["subjectId"] = sid_str
+                seen_banner_ids.add(sid_str)
+                kept_banner_items.append(projected)
+                total_banners_emitted += 1
 
             if kept_banner_items:
                 updated_op: Dict[str, Any] = {
@@ -4177,6 +4252,8 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
                     for k in ("type", "opId", "title", "subTitle", "description")
                     if k in op and op[k] is not None
                 }
+                if "type" not in updated_op:
+                    updated_op["type"] = "BANNER"
                 updated_op["banner"] = {"items": kept_banner_items}
                 updated_op["section_kind"] = "banner"
                 filtered_ops.append(updated_op)
@@ -4190,14 +4267,16 @@ def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None
         for sub in raw_subjects:
             if not isinstance(sub, dict):
                 continue
-            sid_raw = sub.get("subjectId") or sub.get("subject_id")
-            sid_str = str(sid_raw).strip() if raw_sid_check(sid_raw) else ""
-            stype = _coerce_int(sub.get("subjectType"))
-            if not sid_str or sid_str == "0":
+            sid_str = _resolve_home_subject_id(sub)
+            stype = _coerce_int(sub.get("subjectType") if sub.get("subjectType") is not None else sub.get("subject_type"))
+            if not sid_str:
                 continue
-            if not _matches_home_kind(stype, kind):
+            if not _matches_home_kind(stype, kind, type_label=sub.get("type"), genre=sub.get("genre")):
                 continue
-            kept_subjects.append(_project_home_subject(sub))
+            projected_sub = _project_home_subject(sub, include_image_dimensions=False)
+            if "subjectId" not in projected_sub and "subject_id" not in projected_sub:
+                projected_sub["subjectId"] = sid_str
+            kept_subjects.append(projected_sub)
 
         if not kept_subjects:
             continue
