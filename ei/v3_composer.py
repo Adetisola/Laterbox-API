@@ -256,7 +256,7 @@ async def compose_homepage_v3(
 
     consent = repo.get_consent(scope_key)
     excluded_keys: Set[str] = set(req.hiddenKeys) | set(req.mutedKeys)
-    completed_keys: Set[str] = set(req.completedKeys)
+    completed_keys: Set[str] = set(req.completedKeys or ())
 
     # Hard consent gate: opted-out users NEVER trigger Gemini personalization or receive personalized snapshots
     if not consent.cloudPersonalizationConsent or not policy.eiV3Enabled:
@@ -557,6 +557,36 @@ async def compose_homepage_v3(
                         break
                 if valid_items:
                     strat = rplan.strategy if rplan.strategy in _ALLOWED_STRATEGIES else "picked_for_you"
+                    is_byw_rail = (
+                        strat == "because_you_enjoyed"
+                        or rplan.strategy == "because_you_watched"
+                        or (rplan.title or "").strip().lower().startswith("because you watched")
+                    )
+                    resolved_anchor_key: Optional[str] = None
+                    if is_byw_rail:
+                        eligible_completed: Set[str] = set()
+                        for ck in completed_keys:
+                            if ck in excluded_keys:
+                                continue
+                            eligible_completed.add(ck)
+                            crec = repo.resolve_catalog_record(ck)
+                            if crec is not None:
+                                eligible_completed.add(crec.mediaKey)
+                                eligible_completed.add(crec.canonicalId)
+                        raw_anchor = (rplan.anchorMediaKey or "").strip()
+                        if raw_anchor:
+                            arec = repo.resolve_catalog_record(raw_anchor)
+                            anchor_matches = (
+                                raw_anchor in eligible_completed
+                                or (arec is not None and (arec.mediaKey in eligible_completed or arec.canonicalId in eligible_completed))
+                            )
+                            if not anchor_matches:
+                                continue
+                            resolved_anchor_key = raw_anchor
+                        elif req.completedKeys is not None and not eligible_completed:
+                            continue
+                    else:
+                        resolved_anchor_key = rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None
                     validated_rails.append(
                         HomepageRailV3(
                             id=_sanitize_id(rplan.id) or f"rail_{len(validated_rails) + 1}",
@@ -566,7 +596,7 @@ async def compose_homepage_v3(
                             maxItems=10,
                             recommendationId=rec_id,
                             reasoning=rplan.reasoning[:280],
-                            anchorMediaKey=rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None,
+                            anchorMediaKey=resolved_anchor_key,
                             items=valid_items,
                         )
                     )

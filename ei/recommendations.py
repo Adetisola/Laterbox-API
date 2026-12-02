@@ -385,9 +385,10 @@ async def compute_recommendations_v2(
         eligible_candidates.append(cand)
 
     # Batch-resolve anchor profiles (and candidate profiles when a personalized user profile exists).
-    liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]]
+    liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]] if req.completedKeys is None else []
+    anchor_history_source = req.completedKeys if req.completedKeys is not None else req.watchHistoryKeys
     history_anchor_keys = [
-        wk for wk in req.watchHistoryKeys[:6]
+        wk for wk in anchor_history_source[:6]
         if wk not in disliked_keys and wk not in hidden_keys
     ]
     candidate_lookup_keys = [c.mediaKey for c in eligible_candidates] if user_profile is not None else []
@@ -655,15 +656,15 @@ async def compute_recommendations_v2(
     picked_source = unwatched_pairs if len(unwatched_pairs) >= 4 else ranked_pairs
     picked_for_you = _rerank_with_mmr(picked_source, lam=0.66, limit=14)
 
-    # 2. Because You Watched groups anchored on validated current watch history (prioritizing liked watched titles)
-    # and falling back to non-hidden/non-disliked explicit likes with meaningful metadata.
+    # 2. Because You Watched groups anchored strictly on completed / explicitly watched titles when completedKeys is supplied.
     anchor_pool: List[Tuple[str, str, MediaContentProfileV2]] = []
     seen_anchor_keys: Set[str] = set()
     candidates_by_key = {c.mediaKey: c for c in req.candidates}
     liked_by_key = {fb.mediaKey: fb for fb in liked_feedback}
 
+    anchor_history_source = req.completedKeys if req.completedKeys is not None else req.watchHistoryKeys
     validated_history_keys = [
-        wk for wk in req.watchHistoryKeys
+        wk for wk in anchor_history_source
         if wk not in disliked_keys and wk not in hidden_keys
     ]
     prioritized_history_keys = [wk for wk in validated_history_keys if wk in liked_by_key] + [
@@ -678,7 +679,7 @@ async def compute_recommendations_v2(
             seen_anchor_keys.add(wkey)
             anchor_pool.append((wkey, liked_by_key.get(wkey).title if wkey in liked_by_key and liked_by_key[wkey].title else (ap.title or wkey), ap))
 
-    if len(anchor_pool) < 2:
+    if req.completedKeys is None and len(anchor_pool) < 2:
         for fb in liked_feedback[:6]:
             if fb.mediaKey in seen_anchor_keys or fb.mediaKey in disliked_keys or fb.mediaKey in hidden_keys:
                 continue

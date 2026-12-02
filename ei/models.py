@@ -238,6 +238,7 @@ class RecommendationRequestV2(BaseModel):
 
     candidates: List[MediaCatalogueItemInput] = Field(min_length=1, max_length=160)
     watchHistoryKeys: List[str] = Field(default_factory=list, max_length=200)
+    completedKeys: Optional[List[str]] = Field(default=None, max_length=200)
     watchlistKeys: List[str] = Field(default_factory=list, max_length=200)
     hiddenKeys: List[str] = Field(default_factory=list, max_length=200)
     mutedKeys: List[str] = Field(default_factory=list, max_length=200)

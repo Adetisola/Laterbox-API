@@ -442,3 +442,112 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
 
     asyncio.run(run_all())
 
+
+def test_byw_eligibility_blocks_incomplete_or_partial_anchors_in_v2_and_v3(monkeypatch):
+    from ei.models import CloudUserProfile, ExplicitTitleFeedbackRecord, MediaCatalogueItemInput, RecommendationRequestV2
+    from ei.recommendations import compute_recommendations_v2
+
+    async def run_all():
+        adapter = _MockAdapter()
+
+        async def gen_with_byw(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            plan = {
+                "rails": [
+                    {
+                        "id": "byw_partial",
+                        "title": "Because you watched Test Title 1",
+                        "strategy": "because_you_enjoyed",
+                        "anchorMediaKey": "moviebox:item_1",
+                        "reasoning": "Based on Test Title 1.",
+                        "mediaKeys": ["moviebox:item_2", "moviebox:item_3"],
+                    },
+                    {
+                        "id": "byw_completed",
+                        "title": "Because you watched Test Title 4",
+                        "strategy": "because_you_enjoyed",
+                        "anchorMediaKey": "moviebox:item_4",
+                        "reasoning": "Based on completed Test Title 4.",
+                        "mediaKeys": ["moviebox:item_5", "moviebox:item_6"],
+                    },
+                    {
+                        "id": "picked_main",
+                        "title": "Picked for You",
+                        "strategy": "picked_for_you",
+                        "reasoning": "Matches your profile.",
+                        "mediaKeys": ["moviebox:item_7", "moviebox:item_8"],
+                    },
+                ]
+            }
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(plan)}]}}]}
+
+        adapter.gen_handler = gen_with_byw
+        repo, _, _ = _setup(monkeypatch, adapter=adapter)
+        recs = [_make_catalog_rec(i) for i in range(1, 13)]
+        repo.upsert_catalog_records(recs)
+        for i in range(1, 13):
+            repo.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
+
+        scope = "install:inst-byw-gate"
+        # Case A: item_1 is only in watchHistoryKeys (partial) and completedKeys is empty -> byw_partial MUST be dropped
+        res_partial = await v3_composer.compose_homepage_v3(
+            scope,
+            ComposeRequestV3(
+                refresh=True,
+                watchHistoryKeys=["moviebox:item_1", "moviebox:item_4"],
+                completedKeys=[],
+            ),
+        )
+        assert not any(r.strategy == "because_you_enjoyed" for r in res_partial.composition.rails)
+
+        # Case B: item_4 IS in completedKeys while item_1 is partial -> only byw_completed survives with anchorMediaKey preserved
+        res_comp = await v3_composer.compose_homepage_v3(
+            scope,
+            ComposeRequestV3(
+                refresh=True,
+                watchHistoryKeys=["moviebox:item_1", "moviebox:item_4"],
+                completedKeys=["moviebox:item_4"],
+            ),
+        )
+        byw_rails = [r for r in res_comp.composition.rails if r.strategy == "because_you_enjoyed"]
+        assert len(byw_rails) == 1
+        assert byw_rails[0].anchorMediaKey == "moviebox:item_4"
+
+        # Case C: RecommendationRequestV2 with completedKeys=[] rejects partial watch & liked-only titles from BYW
+        cands = [
+            MediaCatalogueItemInput(mediaKey=f"moviebox:item_{i}", title=f"Test Title {i}", kind="movie", genres=["Drama", "Thriller"])
+            for i in range(1, 7)
+        ]
+        v2_partial = await compute_recommendations_v2(
+            scope,
+            RecommendationRequestV2(
+                candidates=cands,
+                watchHistoryKeys=["moviebox:item_1"],
+                completedKeys=[],
+                seedProfile=CloudUserProfile(
+                    scopeKey=scope,
+                    explicitTitleFeedback=[
+                        ExplicitTitleFeedbackRecord(mediaKey="moviebox:item_1", title="Test Title 1", genres=["Drama"], reaction="LIKE", updatedAtMs=1000)
+                    ],
+                    updatedAtMs=1000,
+                ),
+                useCloudModels=False,
+            ),
+        )
+        assert v2_partial.becauseYouWatchedGroups == []
+
+        # Case D: RecommendationRequestV2 with item_1 in completedKeys returns BYW anchored on item_1
+        v2_comp = await compute_recommendations_v2(
+            scope,
+            RecommendationRequestV2(
+                candidates=cands,
+                watchHistoryKeys=["moviebox:item_1"],
+                completedKeys=["moviebox:item_1"],
+                useCloudModels=False,
+            ),
+        )
+        assert len(v2_comp.becauseYouWatchedGroups) == 1
+        assert v2_comp.becauseYouWatchedGroups[0].anchorMediaKey == "moviebox:item_1"
+
+    asyncio.run(run_all())
+
+

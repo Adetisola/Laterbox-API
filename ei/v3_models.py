@@ -620,7 +620,7 @@ class ComposeRequestV3(BaseModel):
     sessionId: str = Field(default="", max_length=128)
     refresh: bool = False
     watchHistoryKeys: List[str] = Field(default_factory=list, max_length=200)
-    completedKeys: List[str] = Field(default_factory=list, max_length=200)
+    completedKeys: Optional[List[str]] = Field(default=None, max_length=200)
     watchlistKeys: List[str] = Field(default_factory=list, max_length=200)
     hiddenKeys: List[str] = Field(default_factory=list, max_length=200)
     mutedKeys: List[str] = Field(default_factory=list, max_length=200)
