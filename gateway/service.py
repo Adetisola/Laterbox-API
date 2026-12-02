@@ -446,6 +446,8 @@ class ModelGateway:
             }
             if system_instruction:
                 payload["system_instruction"] = {"parts": [{"text": system_instruction}]}
+            if getattr(options, "useGoogleSearchGrounding", False) and policy.catalogWebSearchGroundingEnabled:
+                payload["tools"] = [{"google_search": {}}]
 
             last_err: Optional[GatewayError] = None
             primary_attempted = models[0]
@@ -529,7 +531,7 @@ class ModelGateway:
                                 estimatedCostUsd=cost,
                                 text=text,
                                 parsedJson=parsed_obj,
-                                rawPayload=raw if response_schema_model is None else None,
+                                rawPayload=raw if (response_schema_model is None or options.useGoogleSearchGrounding) else None,
                             )
                             self._cache_put(options.cacheKey, options.cacheTtlSec, result)
                             return result

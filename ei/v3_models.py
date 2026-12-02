@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 EI_V3_SCHEMA_VERSION = 3
 
@@ -256,39 +256,140 @@ class UnderstandingResponseV3(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+StreamStatusV3 = Literal["UNKNOWN", "PLAYABLE", "UNAVAILABLE"]
+HydrationStatusV3 = Literal["BASIC", "PARTIAL", "COMPLETE"]
+EnrichmentStatusV3 = Literal["PENDING", "COMPLETED", "FAILED"]
+
+
+class ProviderPresenceV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    providerId: str = Field(min_length=1, max_length=64)
+    providerItemId: str = Field(min_length=1, max_length=128)
+    mediaKey: str = Field(default="", max_length=160)
+    detailPath: str = Field(default="", max_length=256)
+    catalogAvailable: bool = True
+    providerAvailable: bool = True
+    streamStatus: StreamStatusV3 = "UNKNOWN"
+    streamVerifiedAtMs: int = Field(default=0, ge=0)
+    lastPlaybackSuccessAtMs: int = Field(default=0, ge=0)
+    lastPlaybackFailureAtMs: int = Field(default=0, ge=0)
+    lastFailureCategory: str = Field(default="", max_length=64)
+    availabilityVersion: int = Field(default=1, ge=1)
+    metadataVersion: str = Field(default="", max_length=64)
+    lastVerifiedAtMs: int = Field(default=0, ge=0)
+    dubs: List[Dict[str, str]] = Field(default_factory=list, max_length=16)
+
+
+class SeasonSummaryV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    seasonNumber: int = Field(ge=1, le=500)
+    episodeCount: int = Field(default=0, ge=0, le=5000)
+    allEpisodes: List[int] = Field(default_factory=list, max_length=2000)
+
+
 class CatalogRecordV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    mediaKey: str = Field(min_length=1, max_length=160)
     canonicalId: str = Field(default="", max_length=160)
+    mediaKey: str = Field(min_length=1, max_length=160)
     imdbId: str = Field(default="", max_length=32)
     tmdbId: str = Field(default="", max_length=32)
     providerId: str = Field(default="moviebox", max_length=64)
     titleId: str = Field(default="", max_length=128)
     title: str = Field(min_length=1, max_length=240)
+    normalizedTitle: str = Field(default="", max_length=240)
     originalTitle: str = Field(default="", max_length=240)
+    alternativeTitles: List[str] = Field(default_factory=list, max_length=16)
     synopsis: str = Field(default="", max_length=2000)
     genres: List[str] = Field(default_factory=list, max_length=16)
     themes: List[str] = Field(default_factory=list, max_length=16)
+    narrativeCharacteristics: List[str] = Field(default_factory=list, max_length=16)
     keywords: List[str] = Field(default_factory=list, max_length=24)
     cast: List[str] = Field(default_factory=list, max_length=16)
     directors: List[str] = Field(default_factory=list, max_length=8)
+    creators: List[str] = Field(default_factory=list, max_length=8)
     writers: List[str] = Field(default_factory=list, max_length=8)
+    seasons: List[SeasonSummaryV3] = Field(default_factory=list, max_length=100)
+    episodeCount: Optional[int] = Field(default=None, ge=0, le=20000)
     releaseDate: str = Field(default="", max_length=32)
+    releaseYear: Optional[int] = Field(default=None, ge=1880, le=2100)
     country: str = Field(default="", max_length=64)
     language: str = Field(default="", max_length=48)
     runtimeMinutes: Optional[int] = Field(default=None, ge=0, le=2000)
-    format: str = Field(default="movie", max_length=32)
+    format: str = Field(default="", max_length=32)
+    contentType: str = Field(default="", max_length=32)
     franchiseStem: str = Field(default="", max_length=128)
     relatedKeys: List[str] = Field(default_factory=list, max_length=16)
+    relatedCanonicalIds: List[str] = Field(default_factory=list, max_length=16)
     posterUrl: str = Field(default="", max_length=512)
+    backdropUrl: str = Field(default="", max_length=512)
+    artworkRefs: Dict[str, str] = Field(default_factory=dict)
     imdbRating: Optional[float] = Field(default=None, ge=0.0, le=10.0)
     popularityScore: float = Field(default=0.0, ge=0.0)
+
+    providers: Dict[str, ProviderPresenceV3] = Field(default_factory=dict)
     available: bool = True
+
+    metadataConfidence: float = Field(default=0.5, ge=0.0, le=1.0)
     metadataVersion: str = Field(default="", max_length=64)
+    hydrationStatus: HydrationStatusV3 = "BASIC"
+    hydrationAttempts: int = Field(default=0, ge=0)
+    lastHydrationAttemptAtMs: int = Field(default=0, ge=0)
+    lastHydrationError: str = Field(default="", max_length=128)
+    hydratedAtMs: int = Field(default=0, ge=0)
+
+    enrichmentStatus: EnrichmentStatusV3 = "PENDING"
+    enrichmentAttempts: int = Field(default=0, ge=0)
+    enrichedAtMs: int = Field(default=0, ge=0)
+    enrichmentModel: str = Field(default="", max_length=64)
+    enrichmentError: str = Field(default="", max_length=128)
+    enrichmentSources: List[str] = Field(default_factory=list, max_length=12)
+
     embedding256: Optional[List[float]] = Field(default=None, max_length=1536)
     embeddingModel: str = Field(default="", max_length=64)
+    embeddingVersion: int = Field(default=1, ge=1)
+    embeddingDimensionality: int = Field(default=256, ge=64, le=1536)
+    embeddingSourceMetadataVersion: str = Field(default="", max_length=64)
+    embeddingGeneratedAtMs: int = Field(default=0, ge=0)
+
+    lastIndexedAtMs: int = Field(default=0, ge=0)
     updatedAtMs: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _populate_canonical_defaults(self) -> "CatalogRecordV3":
+        if not self.canonicalId:
+            self.canonicalId = self.mediaKey
+        fmt = (self.contentType or self.format or "movie").strip().lower()
+        if fmt in ("tv", "tv_series", "tv-series", "series", "show"):
+            fmt = "series"
+        elif fmt in ("film", "feature"):
+            fmt = "movie"
+        self.contentType = fmt
+        self.format = fmt
+        if not self.normalizedTitle and self.title:
+            self.normalizedTitle = " ".join(
+                "".join(ch.lower() if ch.isalnum() else " " for ch in self.title).split()
+            )
+        if not self.titleId and ":" in self.mediaKey:
+            _, item_part = self.mediaKey.split(":", 1)
+            self.titleId = item_part
+        if self.releaseYear is None and self.releaseDate:
+            digits = self.releaseDate[:4]
+            if digits.isdigit() and 1880 <= int(digits) <= 2100:
+                self.releaseYear = int(digits)
+        if self.providerId and (self.titleId or self.mediaKey) and self.providerId not in self.providers:
+            item_id = self.titleId or (self.mediaKey.split(":", 1)[1] if ":" in self.mediaKey else self.mediaKey)
+            if item_id:
+                self.providers[self.providerId] = ProviderPresenceV3(
+                    providerId=self.providerId,
+                    providerItemId=item_id,
+                    mediaKey=self.mediaKey or f"{self.providerId}:{item_id}",
+                    catalogAvailable=self.available,
+                    providerAvailable=self.available,
+                )
+        return self
 
 
 class CatalogShardV3(BaseModel):
@@ -306,11 +407,89 @@ class CatalogIndexStatsV3(BaseModel):
 
     shardCount: int = 0
     totalRecords: int = 0
+    totalProviderMappings: int = 0
+    hydratedRecords: int = 0
+    enrichedRecords: int = 0
     embeddedRecords: int = 0
+    playableVerifiedRecords: int = 0
+    unavailableRecords: int = 0
     firestoreReads: int = 0
     firestoreWrites: int = 0
     inMemoryCacheHits: int = 0
     inMemoryCacheMisses: int = 0
+
+
+class CatalogSyncCursorV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sliceIndex: int = Field(default=0, ge=0)
+    page: int = Field(default=1, ge=1, le=500)
+    categoryLabel: str = Field(default="home", max_length=64)
+    channelId: int = Field(default=0, ge=0, le=10)
+    sort: str = Field(default="ForYou", max_length=32)
+    genre: Optional[str] = Field(default=None, max_length=64)
+    lastPageSignature: str = Field(default="", max_length=64)
+    completedFullCycleCount: int = Field(default=0, ge=0)
+
+
+class CatalogIngestionStatusV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    status: Literal["IDLE", "RUNNING", "RATE_LIMITED", "COMPLETED", "FAILED"] = "IDLE"
+    lastSuccessfulSyncAtMs: int = 0
+    lastAttemptAtMs: int = 0
+    lastError: str = ""
+    cursor: CatalogSyncCursorV3 = Field(default_factory=CatalogSyncCursorV3)
+    pagesProcessedTotal: int = 0
+    titlesDiscoveredTotal: int = 0
+    titlesUpdatedTotal: int = 0
+    detailsHydratedTotal: int = 0
+    pendingHydrationCount: int = 0
+    enrichedCompletedCount: int = 0
+    enrichedPendingCount: int = 0
+    enrichedFailedCount: int = 0
+    embeddedCount: int = 0
+    upstream429Count: int = 0
+    upstream5xxCount: int = 0
+    retryCount: int = 0
+    failedJobsCount: int = 0
+    lastRunLatencyMs: int = 0
+    lockOwner: str = ""
+    lockExpiresAtMs: int = 0
+
+
+class AdminCatalogSyncRequestV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    categories: List[str] = Field(default_factory=list, max_length=16)
+    maxPages: Optional[int] = Field(default=None, ge=1, le=20)
+    hydrateDetails: bool = True
+    maxHydrateItems: Optional[int] = Field(default=None, ge=0, le=30)
+    runEnrichment: bool = True
+    maxEnrichItems: Optional[int] = Field(default=None, ge=0, le=20)
+    runEmbeddings: bool = True
+    maxEmbedItems: Optional[int] = Field(default=None, ge=0, le=30)
+    verifyStreams: bool = True
+    maxVerifyStreams: Optional[int] = Field(default=None, ge=0, le=25)
+    resetCursor: bool = False
+
+
+class AdminCatalogSyncResponseV3(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool = True
+    alreadyRunning: bool = False
+    stoppedEarlyReason: str = ""
+    pagesProcessed: int = 0
+    titlesDiscovered: int = 0
+    titlesUpdated: int = 0
+    detailsHydrated: int = 0
+    enrichedCount: int = 0
+    embeddedCount: int = 0
+    streamsVerified: int = 0
+    latencyMs: int = 0
+    status: CatalogIngestionStatusV3
+    indexStats: CatalogIndexStatsV3
 
 
 # ---------------------------------------------------------------------------

@@ -348,6 +348,35 @@ class IntelligenceGatewayControlConfig(BaseModel):
     refreshLeaseTtlSec: int = Field(default=45, ge=5, le=300)
     refreshMaxConcurrency: int = Field(default=4, ge=1, le=32)
 
+    # EI 3.0 Unified Catalog Understanding, Ingestion & Availability Controls
+    catalogSweepPagesPerInvocation: int = Field(default=3, ge=1, le=20)
+    catalogRefreshIntervalSec: int = Field(default=3600, ge=300, le=604800)
+    metadataFreshnessTtlSec: int = Field(default=86400, ge=600, le=2592000)
+    hydrationMaxItemsPerInvocation: int = Field(default=4, ge=0, le=30)
+    hydrationCooldownSec: int = Field(default=900, ge=60, le=86400)
+    geminiCatalogEnrichmentEnabled: bool = True
+    catalogEnrichmentMaxPerInvocation: int = Field(default=3, ge=0, le=20)
+    catalogEnrichmentMinPopularity: float = Field(default=5.5, ge=0.0, le=10.0)
+    catalogEnrichmentRefreshSec: int = Field(default=604800, ge=3600, le=5184000)
+    catalogWebSearchGroundingEnabled: bool = False
+    embeddingMaxPerInvocation: int = Field(default=8, ge=0, le=50)
+    streamVerificationEnabled: bool = True
+    streamVerificationTtlSec: int = Field(default=21600, ge=300, le=604800)
+    streamVerificationMaxChecksPerCompose: int = Field(default=2, ge=0, le=8)
+    streamVerificationCronBudget: int = Field(default=4, ge=0, le=25)
+    allowUnknownStreamStatusInRecommendations: bool = True
+    catalogProviders: Dict[str, Dict[str, Any]] = Field(
+        default_factory=lambda: {
+            "moviebox": {
+                "providerId": "moviebox",
+                "enabled": True,
+                "priority": 100,
+                "requestsPerMinute": 45,
+                "maxConcurrency": 3,
+            }
+        }
+    )
+
 
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")

@@ -28,6 +28,7 @@ from ei.repository import (
 from ei.v3_models import (
     AccountDataDeletionStatusV3,
     CatalogIndexStatsV3,
+    CatalogIngestionStatusV3,
     CatalogRecordV3,
     CatalogShardV3,
     ConsentStateV3,
@@ -36,6 +37,7 @@ from ei.v3_models import (
     EvaluationMetricsV3,
     FeedbackEventV3,
     HomepageCompositionV3,
+    ProviderPresenceV3,
     RejectedEventV3,
     UserUnderstandingProfileV3,
 )
@@ -54,6 +56,11 @@ def _shard_id_for_media_key(media_key: str) -> str:
     digest = hashlib.sha256((media_key or "").strip().encode("utf-8")).hexdigest()
     idx = int(digest[:8], 16) % CATALOG_SHARD_COUNT
     return f"shard_{idx:02d}"
+
+
+def _catalog_norm_title(title: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in (title or "").lower())
+    return " ".join(cleaned.split())
 
 
 class EiV3Repository:
@@ -77,6 +84,10 @@ class EiV3Repository:
         self._feedback_by_scope: Dict[str, Dict[str, FeedbackEventV3]] = {}
         self._metrics_by_scope: Dict[str, EvaluationMetricsV3] = {}
         self._catalog_shards: Dict[str, CatalogShardV3] = {}
+        self._provider_to_canonical: Dict[str, str] = {}
+        self._ext_id_to_canonical: Dict[str, str] = {}
+        self._title_year_to_canonical: Dict[str, str] = {}
+        self._catalog_sync_status: CatalogIngestionStatusV3 = CatalogIngestionStatusV3()
         self._deletion_records: Dict[str, AccountDataDeletionStatusV3] = {}
         self._refresh_timestamps_by_scope: Dict[str, List[int]] = {}
 
@@ -684,8 +695,44 @@ class EiV3Repository:
             return self._metrics_by_scope.get(scope_key, EvaluationMetricsV3()).model_copy(deep=True)
 
     # ------------------------------------------------------------------
-    # Sharded Cloud Catalog Index (8 Shards, Bounded Reads & In-Memory Cache)
+    # Sharded Canonical Content Intelligence Index (8 Shards)
     # ------------------------------------------------------------------
+
+    def _rebuild_catalog_indexes_locked(self) -> None:
+        prov_map: Dict[str, str] = {}
+        ext_map: Dict[str, str] = {}
+        ty_map: Dict[str, str] = {}
+        for shard in self._catalog_shards.values():
+            for cid, rec in shard.records.items():
+                if rec.mediaKey:
+                    prov_map[rec.mediaKey] = cid
+                if rec.providerId and rec.titleId:
+                    prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
+                for pkey, pval in rec.providers.items():
+                    prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
+                    if pval.mediaKey:
+                        prov_map[pval.mediaKey] = cid
+                    if pkey and ":" in pkey:
+                        prov_map[pkey] = cid
+                if rec.imdbId:
+                    ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+                if rec.tmdbId:
+                    ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
+                norm = rec.normalizedTitle or _catalog_norm_title(rec.title)
+                if norm and rec.releaseYear:
+                    ctype = (rec.contentType or rec.format or "movie").lower()
+                    ty_map[f"{ctype}:{norm}:{rec.releaseYear}"] = cid
+        self._provider_to_canonical = prov_map
+        self._ext_id_to_canonical = ext_map
+        self._title_year_to_canonical = ty_map
+
+    def invalidate_catalog_cache(self) -> None:
+        with self._lock:
+            self._catalog_shards.clear()
+            self._provider_to_canonical.clear()
+            self._ext_id_to_canonical.clear()
+            self._title_year_to_canonical.clear()
+            self._catalog_cache_exp = 0.0
 
     def _load_catalog_shards(self) -> Dict[str, CatalogShardV3]:
         now = time.monotonic()
@@ -699,6 +746,7 @@ class EiV3Repository:
         if db is None:
             with self._lock:
                 self._catalog_cache_exp = now + CATALOG_CACHE_TTL_SEC
+                self._rebuild_catalog_indexes_locked()
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
 
         refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
@@ -712,75 +760,464 @@ class EiV3Repository:
                         self._catalog_shards[sid] = CatalogShardV3.model_validate(snap.to_dict())
                     elif sid not in self._catalog_shards:
                         self._catalog_shards[sid] = CatalogShardV3(shardId=sid)
+                self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
         except Exception as exc:
             logger.warning("Failed loading catalog shards: %s", type(exc).__name__)
             with self._lock:
+                self._rebuild_catalog_indexes_locked()
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
 
+    def resolve_canonical_id(self, key_or_id: str) -> Optional[str]:
+        clean = (key_or_id or "").strip()
+        if not clean:
+            return None
+        shards = self._load_catalog_shards()
+        with self._lock:
+            for s in shards.values():
+                if clean in s.records:
+                    return clean
+            if clean in self._provider_to_canonical:
+                return self._provider_to_canonical[clean]
+            lowered = clean.lower()
+            if lowered in self._ext_id_to_canonical:
+                return self._ext_id_to_canonical[lowered]
+        return None
+
+    def resolve_catalog_record(self, key_or_id: str) -> Optional[CatalogRecordV3]:
+        cid = self.resolve_canonical_id(key_or_id)
+        if not cid:
+            return None
+        shards = self._load_catalog_shards()
+        sid = _shard_id_for_media_key(cid)
+        shard = shards.get(sid)
+        if shard and cid in shard.records:
+            return shard.records[cid].model_copy(deep=True)
+        for s in shards.values():
+            if cid in s.records:
+                return s.records[cid].model_copy(deep=True)
+        return None
+
+    def resolve_provider_item_id(self, key_or_id: str, provider_id: str = "moviebox") -> Optional[str]:
+        rec = self.resolve_catalog_record(key_or_id)
+        if rec is None:
+            return None
+        p = rec.providers.get(provider_id)
+        if p is not None and p.providerItemId:
+            return p.providerItemId
+        if rec.providerId == provider_id and rec.titleId:
+            return rec.titleId
+        prefix = f"{provider_id}:"
+        if rec.mediaKey.startswith(prefix):
+            return rec.mediaKey.removeprefix(prefix)
+        return None
+
+    @staticmethod
+    def _merge_provider_presence(
+        existing: Optional[ProviderPresenceV3],
+        incoming: ProviderPresenceV3,
+    ) -> ProviderPresenceV3:
+        if existing is None:
+            return incoming.model_copy(deep=True)
+        merged = existing.model_copy(deep=True)
+        merged.mediaKey = incoming.mediaKey or existing.mediaKey
+        merged.detailPath = incoming.detailPath or existing.detailPath
+        merged.catalogAvailable = incoming.catalogAvailable
+        merged.providerAvailable = incoming.providerAvailable
+        merged.lastVerifiedAtMs = max(existing.lastVerifiedAtMs, incoming.lastVerifiedAtMs)
+        merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
+        if incoming.dubs:
+            merged.dubs = list(incoming.dubs)
+        if incoming.streamStatus != "UNKNOWN":
+            if incoming.streamVerifiedAtMs >= existing.streamVerifiedAtMs or existing.streamStatus == "UNKNOWN":
+                merged.streamStatus = incoming.streamStatus
+                merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, incoming.streamVerifiedAtMs)
+                merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
+        if incoming.lastPlaybackSuccessAtMs > merged.lastPlaybackSuccessAtMs:
+            merged.lastPlaybackSuccessAtMs = incoming.lastPlaybackSuccessAtMs
+        if incoming.lastPlaybackFailureAtMs > merged.lastPlaybackFailureAtMs:
+            merged.lastPlaybackFailureAtMs = incoming.lastPlaybackFailureAtMs
+            merged.lastFailureCategory = incoming.lastFailureCategory or merged.lastFailureCategory
+        return merged
+
+    @classmethod
+    def _merge_catalog_records(
+        cls,
+        existing: Optional[CatalogRecordV3],
+        incoming: CatalogRecordV3,
+        canonical_id: str,
+        now_ms: int,
+    ) -> CatalogRecordV3:
+        if existing is None:
+            merged = incoming.model_copy(deep=True)
+            merged.canonicalId = canonical_id
+            if not merged.providers and merged.providerId and merged.titleId:
+                merged.providers[merged.providerId] = ProviderPresenceV3(
+                    providerId=merged.providerId,
+                    providerItemId=merged.titleId,
+                    mediaKey=merged.mediaKey,
+                    metadataVersion=merged.metadataVersion,
+                    lastVerifiedAtMs=now_ms,
+                )
+            if merged.providers:
+                merged.available = any(
+                    p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
+                    for p in merged.providers.values()
+                )
+            merged.lastIndexedAtMs = merged.lastIndexedAtMs or now_ms
+            merged.updatedAtMs = merged.updatedAtMs or now_ms
+            return merged
+
+        merged = existing.model_copy(deep=True)
+        merged.canonicalId = canonical_id
+        merged.imdbId = existing.imdbId or incoming.imdbId
+        merged.tmdbId = existing.tmdbId or incoming.tmdbId
+        merged.title = incoming.title if len(incoming.title) >= len(existing.title) else existing.title
+        merged.normalizedTitle = incoming.normalizedTitle or existing.normalizedTitle or _catalog_norm_title(merged.title)
+        merged.originalTitle = existing.originalTitle or incoming.originalTitle
+        alt = list(dict.fromkeys([*existing.alternativeTitles, *incoming.alternativeTitles]))
+        if incoming.title and incoming.title != merged.title and incoming.title not in alt:
+            alt.append(incoming.title)
+        merged.alternativeTitles = alt[:16]
+        if len(incoming.synopsis) > len(existing.synopsis):
+            merged.synopsis = incoming.synopsis
+        merged.genres = list(dict.fromkeys([*existing.genres, *incoming.genres]))[:16]
+        merged.themes = list(dict.fromkeys([*existing.themes, *incoming.themes]))[:16]
+        merged.narrativeCharacteristics = list(
+            dict.fromkeys([*existing.narrativeCharacteristics, *incoming.narrativeCharacteristics])
+        )[:16]
+        merged.keywords = list(dict.fromkeys([*existing.keywords, *incoming.keywords]))[:24]
+        merged.cast = incoming.cast[:16] if len(incoming.cast) >= len(existing.cast) else existing.cast
+        merged.directors = incoming.directors[:8] if len(incoming.directors) >= len(existing.directors) else existing.directors
+        merged.creators = incoming.creators[:8] if len(incoming.creators) >= len(existing.creators) else existing.creators
+        merged.writers = incoming.writers[:8] if len(incoming.writers) >= len(existing.writers) else existing.writers
+        if len(incoming.seasons) >= len(existing.seasons) and incoming.seasons:
+            merged.seasons = [s.model_copy(deep=True) for s in incoming.seasons]
+        merged.episodeCount = incoming.episodeCount or existing.episodeCount
+        merged.releaseDate = incoming.releaseDate or existing.releaseDate
+        merged.releaseYear = incoming.releaseYear or existing.releaseYear
+        merged.country = incoming.country or existing.country
+        merged.language = incoming.language or existing.language
+        merged.runtimeMinutes = incoming.runtimeMinutes or existing.runtimeMinutes
+        merged.franchiseStem = incoming.franchiseStem or existing.franchiseStem
+        merged.relatedKeys = list(dict.fromkeys([*existing.relatedKeys, *incoming.relatedKeys]))[:16]
+        merged.relatedCanonicalIds = list(
+            dict.fromkeys([*existing.relatedCanonicalIds, *incoming.relatedCanonicalIds])
+        )[:16]
+        merged.posterUrl = existing.posterUrl or incoming.posterUrl
+        merged.backdropUrl = existing.backdropUrl or incoming.backdropUrl
+        merged.artworkRefs = {**existing.artworkRefs, **incoming.artworkRefs}
+        merged.imdbRating = incoming.imdbRating if incoming.imdbRating is not None else existing.imdbRating
+        merged.popularityScore = max(existing.popularityScore, incoming.popularityScore)
+
+        merged_providers: Dict[str, ProviderPresenceV3] = {
+            k: v.model_copy(deep=True) for k, v in existing.providers.items()
+        }
+        inc_providers = dict(incoming.providers)
+        if not inc_providers and incoming.providerId and incoming.titleId:
+            inc_providers[incoming.providerId] = ProviderPresenceV3(
+                providerId=incoming.providerId,
+                providerItemId=incoming.titleId,
+                mediaKey=incoming.mediaKey,
+                metadataVersion=incoming.metadataVersion,
+                lastVerifiedAtMs=now_ms,
+            )
+        for pid, pval in inc_providers.items():
+            merged_providers[pid] = cls._merge_provider_presence(merged_providers.get(pid), pval)
+        merged.providers = merged_providers
+        if merged_providers:
+            merged.available = any(
+                p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
+                for p in merged_providers.values()
+            )
+        else:
+            merged.available = incoming.available
+
+        hyd_rank = {"BASIC": 0, "PARTIAL": 1, "COMPLETE": 2}
+        if hyd_rank.get(incoming.hydrationStatus, 0) >= hyd_rank.get(existing.hydrationStatus, 0):
+            merged.hydrationStatus = incoming.hydrationStatus
+        merged.hydratedAtMs = max(existing.hydratedAtMs, incoming.hydratedAtMs)
+        merged.hydrationAttempts = max(existing.hydrationAttempts, incoming.hydrationAttempts)
+        merged.lastHydrationAttemptAtMs = max(existing.lastHydrationAttemptAtMs, incoming.lastHydrationAttemptAtMs)
+        merged.lastHydrationError = incoming.lastHydrationError or existing.lastHydrationError
+
+        if incoming.enrichmentStatus == "COMPLETED" and incoming.enrichedAtMs >= existing.enrichedAtMs:
+            merged.enrichmentStatus = "COMPLETED"
+            merged.enrichedAtMs = incoming.enrichedAtMs
+            merged.enrichmentModel = incoming.enrichmentModel or existing.enrichmentModel
+            merged.enrichmentError = ""
+            merged.enrichmentSources = list(dict.fromkeys([*existing.enrichmentSources, *incoming.enrichmentSources]))[:12]
+        elif incoming.enrichmentStatus == "FAILED" and existing.enrichmentStatus != "COMPLETED":
+            merged.enrichmentStatus = "FAILED"
+            merged.enrichmentError = incoming.enrichmentError
+        merged.enrichmentAttempts = max(existing.enrichmentAttempts, incoming.enrichmentAttempts)
+        merged.metadataConfidence = max(existing.metadataConfidence, incoming.metadataConfidence)
+
+        # Preserve last valid embedding when incoming does not supply a newer validated one
+        if incoming.embedding256 is not None:
+            merged.embedding256 = list(incoming.embedding256)
+            merged.embeddingModel = incoming.embeddingModel or existing.embeddingModel
+            merged.embeddingVersion = max(existing.embeddingVersion, incoming.embeddingVersion)
+            merged.embeddingDimensionality = incoming.embeddingDimensionality
+            merged.embeddingSourceMetadataVersion = incoming.embeddingSourceMetadataVersion or incoming.metadataVersion
+            merged.embeddingGeneratedAtMs = incoming.embeddingGeneratedAtMs or now_ms
+
+        merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
+        merged.lastIndexedAtMs = now_ms
+        merged.updatedAtMs = now_ms
+        return merged
+
     def upsert_catalog_records(self, records: Sequence[CatalogRecordV3]) -> int:
-        """Upserts deduplicated catalog items grouped by shard ID to minimize Firestore writes."""
+        """Upserts deduplicated canonical catalog items grouped deterministically by canonicalId across 8 shards."""
         if not records:
             return 0
-        shards = self._load_catalog_shards()
-        dirty_shards: Set[str] = set()
-        now_ms = _utc_now_ms()
-        upserted = 0
+        with self._lock:
+            shards = self._load_catalog_shards()
+            dirty_shards: Set[str] = set()
+            now_ms = _utc_now_ms()
+            upserted = 0
 
-        for rec in records:
-            clean_key = (rec.mediaKey or "").strip()
-            if not clean_key:
-                continue
-            sid = _shard_id_for_media_key(clean_key)
-            shard = shards.get(sid) or CatalogShardV3(shardId=sid)
-            existing = shard.records.get(clean_key)
-            # Preserve existing 256-dim embedding if incoming passive scrape does not carry it and metadata version matches
-            merged = rec.model_copy(deep=True)
-            if merged.embedding256 is None and existing is not None and existing.embedding256 is not None:
-                if not merged.metadataVersion or merged.metadataVersion == existing.metadataVersion:
-                    merged.embedding256 = list(existing.embedding256)
-                    merged.embeddingModel = existing.embeddingModel
-            if existing is not None and existing.metadataVersion == merged.metadataVersion and existing.embedding256 == merged.embedding256:
-                continue
-            merged.updatedAtMs = merged.updatedAtMs or now_ms
-            shard.records[clean_key] = merged
+            for rec in records:
+                # Resolve canonical identity deterministically
+                target_cid: Optional[str] = None
+                if rec.canonicalId:
+                    for s in shards.values():
+                        if rec.canonicalId in s.records:
+                            target_cid = rec.canonicalId
+                            break
+                if target_cid is None and rec.imdbId:
+                    target_cid = self._ext_id_to_canonical.get(f"imdb:{rec.imdbId.strip().lower()}")
+                if target_cid is None and rec.tmdbId:
+                    target_cid = self._ext_id_to_canonical.get(f"tmdb:{rec.tmdbId.strip().lower()}")
+                if target_cid is None and rec.mediaKey:
+                    target_cid = self._provider_to_canonical.get(rec.mediaKey)
+                if target_cid is None:
+                    for pval in rec.providers.values():
+                        cand = self._provider_to_canonical.get(f"{pval.providerId}:{pval.providerItemId}")
+                        if cand:
+                            target_cid = cand
+                            break
+                if target_cid is None and rec.releaseYear:
+                    norm = rec.normalizedTitle or _catalog_norm_title(rec.title)
+                    ctype = (rec.contentType or rec.format or "movie").lower()
+                    if norm:
+                        target_cid = self._title_year_to_canonical.get(f"{ctype}:{norm}:{rec.releaseYear}")
+
+                canonical_id = (target_cid or rec.canonicalId or rec.mediaKey).strip()
+                if not canonical_id:
+                    continue
+
+                sid = _shard_id_for_media_key(canonical_id)
+                shard = shards.get(sid) or CatalogShardV3(shardId=sid)
+                existing = shard.records.get(canonical_id)
+
+                # Clean up any legacy non-canonical duplicate keyed by raw mediaKey (e.g. "moviebox:123")
+                for old_sid, old_shard in shards.items():
+                    if rec.mediaKey and rec.mediaKey != canonical_id and rec.mediaKey in old_shard.records:
+                        legacy = old_shard.records.pop(rec.mediaKey)
+                        if existing is None:
+                            existing = legacy
+                        dirty_shards.add(old_sid)
+
+                merged = self._merge_catalog_records(existing, rec, canonical_id, now_ms)
+                if (
+                    existing is not None
+                    and existing.metadataVersion == merged.metadataVersion
+                    and existing.embedding256 == merged.embedding256
+                    and existing.providers == merged.providers
+                    and existing.hydrationStatus == merged.hydrationStatus
+                    and existing.enrichmentStatus == merged.enrichmentStatus
+                    and existing.available == merged.available
+                    and canonical_id in shard.records
+                ):
+                    continue
+
+                shard.records[canonical_id] = merged
+                shard.version += 1
+                shard.updatedAtMs = now_ms
+                shards[sid] = shard
+                dirty_shards.add(sid)
+                upserted += 1
+                self._catalog_shards = shards
+                self._rebuild_catalog_indexes_locked()
+
+            if not dirty_shards:
+                return 0
+
+            db = self._require_db()
+            if db is not None:
+                try:
+                    writes = [
+                        (self._catalog_col(db).document(sid), shards[sid].model_dump(mode="json"), False)
+                        for sid in dirty_shards
+                    ]
+                    wcount = self._batch_set(db, writes)
+                    self._fs_writes += wcount
+                except Exception as exc:
+                    raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
+
+            self._catalog_shards = shards
+            self._rebuild_catalog_indexes_locked()
+            self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+            return upserted
+
+    def record_provider_stream_outcome(
+        self,
+        provider_id: str,
+        provider_item_id: str,
+        *,
+        playable: Optional[bool],
+        failure_category: str = "",
+        transient: bool = False,
+    ) -> Optional[CatalogRecordV3]:
+        """Records playback/stream verification outcome on a provider presence without mutating unrelated providers."""
+        now_ms = _utc_now_ms()
+        pkey = f"{provider_id}:{provider_item_id}"
+        cid = self.resolve_canonical_id(pkey)
+        if not cid:
+            return None
+        with self._lock:
+            shards = self._load_catalog_shards()
+            sid = _shard_id_for_media_key(cid)
+            shard = shards.get(sid)
+            if shard is None or cid not in shard.records:
+                return None
+            rec = shard.records[cid].model_copy(deep=True)
+            pres = rec.providers.get(provider_id) or ProviderPresenceV3(
+                providerId=provider_id,
+                providerItemId=provider_item_id,
+                mediaKey=pkey,
+            )
+            pres = pres.model_copy(deep=True)
+            pres.lastVerifiedAtMs = now_ms
+            pres.availabilityVersion += 1
+            if playable is True:
+                pres.streamStatus = "PLAYABLE"
+                pres.providerAvailable = True
+                pres.streamVerifiedAtMs = now_ms
+                pres.lastPlaybackSuccessAtMs = now_ms
+                pres.lastFailureCategory = ""
+            elif playable is False and not transient:
+                pres.streamStatus = "UNAVAILABLE"
+                pres.streamVerifiedAtMs = now_ms
+                pres.lastPlaybackFailureAtMs = now_ms
+                pres.lastFailureCategory = (failure_category or "unavailable")[:64]
+            else:
+                # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
+                pres.lastPlaybackFailureAtMs = now_ms
+                pres.lastFailureCategory = (failure_category or "transient")[:64]
+            rec.providers[provider_id] = pres
+            rec.available = any(
+                p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
+                for p in rec.providers.values()
+            )
+            rec.updatedAtMs = now_ms
+            shard.records[cid] = rec
             shard.version += 1
             shard.updatedAtMs = now_ms
             shards[sid] = shard
-            dirty_shards.add(sid)
-            upserted += 1
 
-        if not dirty_shards:
-            return 0
+            db = self._require_db()
+            if db is not None:
+                try:
+                    self._catalog_col(db).document(sid).set(shard.model_dump(mode="json"), merge=False)
+                    self._fs_writes += 1
+                except Exception as exc:
+                    raise EiPersistenceError(
+                        f"Firestore record_provider_stream_outcome failed ({type(exc).__name__})"
+                    ) from exc
 
-        db = self._require_db()
-        if db is not None:
-            try:
-                writes = [
-                    (self._catalog_col(db).document(sid), shards[sid].model_dump(mode="json"), False)
-                    for sid in dirty_shards
-                ]
-                wcount = self._batch_set(db, writes)
-                with self._lock:
-                    self._fs_writes += wcount
-            except Exception as exc:
-                raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
-
-        with self._lock:
-            for sid in dirty_shards:
-                self._catalog_shards[sid] = shards[sid].model_copy(deep=True)
+            self._catalog_shards = shards
+            self._rebuild_catalog_indexes_locked()
             self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
-        return upserted
+            return rec.model_copy(deep=True)
 
-    def list_all_catalog_records(self) -> List[CatalogRecordV3]:
+    def list_all_catalog_records(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
         shards = self._load_catalog_shards()
         out: List[CatalogRecordV3] = []
         for shard in shards.values():
             for rec in shard.records.values():
-                if rec.available:
+                if include_unavailable or rec.available:
                     out.append(rec)
         return out
+
+    # ------------------------------------------------------------------
+    # Catalog Sync State & Concurrency Lock
+    # ------------------------------------------------------------------
+
+    def get_catalog_sync_state(self) -> CatalogIngestionStatusV3:
+        db = self._require_db()
+        if db is not None:
+            try:
+                snap = self._catalog_col(db).document("sync_state").get()
+                with self._lock:
+                    self._fs_reads += 1
+                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                        self._catalog_sync_status = CatalogIngestionStatusV3.model_validate(snap.to_dict())
+            except Exception as exc:
+                logger.warning("Failed reading catalog sync_state: %s", type(exc).__name__)
+        with self._lock:
+            return self._catalog_sync_status.model_copy(deep=True)
+
+    def save_catalog_sync_state(self, state: CatalogIngestionStatusV3) -> CatalogIngestionStatusV3:
+        stored = state.model_copy(deep=True)
+        db = self._require_db()
+        if db is not None:
+            try:
+                self._catalog_col(db).document("sync_state").set(stored.model_dump(mode="json"), merge=False)
+                with self._lock:
+                    self._fs_writes += 1
+            except Exception as exc:
+                raise EiPersistenceError(f"Firestore save_catalog_sync_state failed ({type(exc).__name__})") from exc
+        with self._lock:
+            self._catalog_sync_status = stored
+            return stored.model_copy(deep=True)
+
+    def try_acquire_catalog_sync_lock(self, owner_id: str, ttl_sec: float = 55.0) -> Tuple[bool, CatalogIngestionStatusV3]:
+        now_ms = _utc_now_ms()
+        cur = self.get_catalog_sync_state()
+        if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
+            return False, cur
+        cur.lockOwner = owner_id
+        cur.lockExpiresAtMs = now_ms + int(ttl_sec * 1000)
+        cur.status = "RUNNING"
+        cur.lastAttemptAtMs = now_ms
+        saved = self.save_catalog_sync_state(cur)
+        return True, saved
+
+    def release_catalog_sync_lock(self, owner_id: str, final_state: Optional[CatalogIngestionStatusV3] = None) -> CatalogIngestionStatusV3:
+        state = (final_state or self.get_catalog_sync_state()).model_copy(deep=True)
+        if state.lockOwner in ("", owner_id):
+            state.lockOwner = ""
+            state.lockExpiresAtMs = 0
+        return self.save_catalog_sync_state(state)
+
+    def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
+        shards = self._catalog_shards if self._catalog_shards else {}
+        all_recs = [r for s in shards.values() for r in s.records.values()]
+        total_records = len(all_recs)
+        total_prov = sum(max(1, len(r.providers)) for r in all_recs)
+        hydrated = sum(1 for r in all_recs if r.hydrationStatus in ("PARTIAL", "COMPLETE"))
+        enriched = sum(1 for r in all_recs if r.enrichmentStatus == "COMPLETED")
+        embedded = sum(1 for r in all_recs if r.embedding256 is not None)
+        playable = sum(1 for r in all_recs if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()))
+        unavail = sum(1 for r in all_recs if not r.available)
+        with self._lock:
+            return CatalogIndexStatsV3(
+                shardCount=len(shards),
+                totalRecords=total_records,
+                totalProviderMappings=total_prov,
+                hydratedRecords=hydrated,
+                enrichedRecords=enriched,
+                embeddedRecords=embedded,
+                playableVerifiedRecords=playable,
+                unavailableRecords=unavail,
+                firestoreReads=self._fs_reads,
+                firestoreWrites=self._fs_writes,
+                inMemoryCacheHits=self._cache_hits,
+                inMemoryCacheMisses=self._cache_misses,
+            )
 
     # ------------------------------------------------------------------
     # Full Idempotent Cascade Deletion (DELETE /ei/v3/account/data)
@@ -872,22 +1309,12 @@ class EiV3Repository:
         return status
 
     def get_operational_stats(self) -> Dict[str, Any]:
-        shards = self._catalog_shards if self._catalog_shards else {}
-        total_records = sum(len(s.records) for s in shards.values())
-        embedded_records = sum(
-            1 for s in shards.values() for r in s.records.values() if r.embedding256 is not None
-        )
+        cat_stats = self.get_catalog_index_stats()
         with self._lock:
+            sync_stat = self._catalog_sync_status.model_dump(mode="json")
             return {
-                "catalog": CatalogIndexStatsV3(
-                    shardCount=len(shards),
-                    totalRecords=total_records,
-                    embeddedRecords=embedded_records,
-                    firestoreReads=self._fs_reads,
-                    firestoreWrites=self._fs_writes,
-                    inMemoryCacheHits=self._cache_hits,
-                    inMemoryCacheMisses=self._cache_misses,
-                ).model_dump(mode="json"),
+                "catalog": cat_stats.model_dump(mode="json"),
+                "catalogSync": sync_stat,
                 "activeCachedUsers": len(self._profiles_by_scope),
                 "activeCachedSnapshots": len(self._snapshots_by_scope),
                 "firestoreReads": self._fs_reads,
