@@ -378,6 +378,33 @@ class IntelligenceGatewayControlConfig(BaseModel):
     )
 
 
+class NotificationCategoryWeights(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    movies_tv: float = Field(default=1.0, ge=0.0, le=2.0)
+    inbox_digest: float = Field(default=1.0, ge=0.0, le=2.0)
+    collections: float = Field(default=1.0, ge=0.0, le=2.0)
+    downloads: float = Field(default=1.0, ge=0.0, le=2.0)
+    reminders: float = Field(default=1.0, ge=0.0, le=2.0)
+    system: float = Field(default=1.0, ge=0.0, le=2.0)
+
+
+class NotificationIntelligenceControlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    globalPaused: bool = False
+    pausedReason: str = Field(default="", max_length=240)
+    timingPersonalizationEnabled: bool = True
+    moviesTvNotificationsEnabled: bool = True
+    defaultDailyTier3Cap: int = Field(default=2, ge=0, le=10)
+    minTier3SpacingSeconds: int = Field(default=14400, ge=300, le=604800)
+    moviesNudgeCooldownSeconds: int = Field(default=86400, ge=3600, le=2592000)
+    fatigueCooldownMultiplier: float = Field(default=1.5, ge=1.0, le=5.0)
+    minRelevanceThreshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    maxPendingDeferredPerCategory: int = Field(default=2, ge=1, le=10)
+    categoryWeights: NotificationCategoryWeights = Field(default_factory=NotificationCategoryWeights)
+
+
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -388,6 +415,9 @@ class ConfigPayload(BaseModel):
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
     analytics: AnalyticsControlConfig = Field(default_factory=AnalyticsControlConfig)
     intelligence: IntelligenceGatewayControlConfig = Field(default_factory=IntelligenceGatewayControlConfig)
+    notifications: NotificationIntelligenceControlConfig = Field(
+        default_factory=NotificationIntelligenceControlConfig
+    )
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
     features: Dict[str, bool] = Field(default_factory=dict)
     ui: UiConfiguration = Field(default_factory=UiConfiguration)
@@ -473,6 +503,7 @@ def default_config_payload() -> ConfigPayload:
         versionPolicy=VersionPolicy(),
         maintenance=MaintenanceConfig(),
         analytics=AnalyticsControlConfig(),
+        notifications=NotificationIntelligenceControlConfig(),
         announcements=[],
         features=default_features_map(),
         ui=default_ui_configuration(),

@@ -168,6 +168,7 @@ _MAINTENANCE_EXEMPT_EXACT = {
 _MAINTENANCE_EXEMPT_PREFIXES = (
     "/config/v1",
     "/analytics/v1",
+    "/notifications/v1",
     "/updates",
     "/ei/v3/admin",
 )
@@ -215,6 +216,9 @@ app.include_router(ai_routes.router)
 app.include_router(ai_tts.router)
 app.include_router(analytics_routes.ingest_router)
 app.include_router(analytics_routes.admin_router)
+from notifications_intel import routes as notifications_intel_routes  # noqa: E402
+app.include_router(notifications_intel_routes.ingest_router)
+app.include_router(notifications_intel_routes.admin_router)
 app.include_router(ei_routes.router)
 app.include_router(ei_routes.admin_router)
 app.include_router(ei_v3_routes.router)

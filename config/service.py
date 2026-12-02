@@ -25,6 +25,7 @@ from config.models import (
     DraftConfigRecord,
     HeroAssetMetadata,
     MaintenanceConfig,
+    NotificationIntelligenceControlConfig,
     PublishedConfigRecord,
     RevisionRecord,
     VersionPolicy,
@@ -259,6 +260,10 @@ def build_client_published_payload(
         "versionPolicy": filtered_cfg["versionPolicy"],
         "maintenance": filtered_cfg["maintenance"],
         "analytics": filtered_cfg.get("analytics", {"collectionEnabled": True}),
+        "notifications": filtered_cfg.get(
+            "notifications",
+            NotificationIntelligenceControlConfig().model_dump(mode="json"),
+        ),
         "announcements": filtered_cfg["announcements"],
         "features": filtered_cfg["features"],
         "ui": filtered_cfg["ui"],
@@ -433,6 +438,17 @@ def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
         allow_stale_fallback=False,
     )
     return record.config.analytics
+
+
+def get_notifications_control_if_configured() -> NotificationIntelligenceControlConfig:
+    """Return authoritative NotificationIntelligenceControlConfig (defaulting safely if unconfigured)."""
+    if not _is_repo_configured_fast():
+        return NotificationIntelligenceControlConfig()
+    try:
+        record = get_published_policy_cached()
+    except Exception:
+        return NotificationIntelligenceControlConfig()
+    return record.config.notifications
 
 
 def get_enforcement_version_policy_if_configured() -> Optional[VersionPolicy]:

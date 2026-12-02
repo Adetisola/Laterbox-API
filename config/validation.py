@@ -246,6 +246,10 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     if _contains_unsafe_markup(parsed.analytics.pausedReason):
         errors.append({"field": "analytics.pausedReason", "message": "HTML/script markup is not permitted."})
 
+    # Validate Notification Intelligence control settings
+    if _contains_unsafe_markup(parsed.notifications.pausedReason):
+        errors.append({"field": "notifications.pausedReason", "message": "HTML/script markup is not permitted."})
+
     now_dt = datetime.now(timezone.utc)
 
     # Validate maintenance semantics
@@ -466,6 +470,17 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
         else:
             changes.append(
                 f"intelligence.globalPaused: {previous.intelligence.globalPaused}->{candidate.intelligence.globalPaused}"
+            )
+    if previous.notifications != candidate.notifications:
+        prev_notif = previous.notifications.model_dump(mode="json")
+        cand_notif = candidate.notifications.model_dump(mode="json")
+        changed_notif = [k for k in sorted(cand_notif.keys()) if prev_notif.get(k) != cand_notif.get(k)]
+        if changed_notif:
+            preview_keys = ", ".join(changed_notif[:5])
+            suffix = f" (+{len(changed_notif) - 5} more)" if len(changed_notif) > 5 else ""
+            changes.append(
+                f"notifications: updated {preview_keys}{suffix} "
+                f"(globalPaused={candidate.notifications.globalPaused}, dailyCap={candidate.notifications.defaultDailyTier3Cap})"
             )
     if previous.maintenance != candidate.maintenance:
         if (
