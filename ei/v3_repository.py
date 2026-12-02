@@ -438,16 +438,33 @@ class EiV3Repository:
     ) -> Tuple[bool, str]:
         """Acquires a Firestore-backed single-flight refresh lease and checks hourly rate limit."""
         now_ms = _utc_now_ms()
+        hour_ago = now_ms - 3_600_000
+        db = self._require_db()
+        if db is not None:
+            try:
+                snap = self._user_doc(db, scope_key).get()
+                with self._lock:
+                    self._fs_reads += 1
+                    data = snap.to_dict() or {} if getattr(snap, "exists", False) else {}
+                    remote_lease = data.get("lease")
+                    if isinstance(remote_lease, dict):
+                        self._leases_by_scope[scope_key] = dict(remote_lease)
+                    else:
+                        self._leases_by_scope.pop(scope_key, None)
+                    remote_ts = data.get("refreshTimestamps")
+                    if isinstance(remote_ts, list):
+                        merged = sorted({int(ts) for ts in remote_ts if isinstance(ts, (int, float)) and int(ts) >= hour_ago})
+                        local = [ts for ts in self._refresh_timestamps_by_scope.get(scope_key, []) if ts >= hour_ago]
+                        self._refresh_timestamps_by_scope[scope_key] = sorted(set(merged + local))
+            except Exception as exc:
+                logger.warning("Failed to read fresh refresh lease: %s", type(exc).__name__)
+
         with self._lock:
-            hour_ago = now_ms - 3_600_000
             recent_reqs = [ts for ts in self._refresh_timestamps_by_scope.get(scope_key, []) if ts >= hour_ago]
             self._refresh_timestamps_by_scope[scope_key] = recent_reqs
             if len(recent_reqs) >= max_per_hour:
                 return False, "hourly_rate_limited"
 
-        self._load_user_doc_cached(scope_key)
-        db = self._require_db()
-        with self._lock:
             cur_lease = self._leases_by_scope.get(scope_key)
             if cur_lease and int(cur_lease.get("expiresAtMs") or 0) > now_ms:
                 if cur_lease.get("ownerId") != owner_id:
@@ -458,11 +475,16 @@ class EiV3Repository:
                 "expiresAtMs": now_ms + int(ttl_sec * 1000),
             }
             self._leases_by_scope[scope_key] = lease_doc
-            self._refresh_timestamps_by_scope.setdefault(scope_key, []).append(now_ms)
+            recent_reqs.append(now_ms)
+            persisted_ts = recent_reqs[-max(max_per_hour, 24) :]
+            self._refresh_timestamps_by_scope[scope_key] = persisted_ts
 
         if db is not None:
             try:
-                self._user_doc(db, scope_key).set({"scopeKey": scope_key, "lease": lease_doc}, merge=True)
+                self._user_doc(db, scope_key).set(
+                    {"scopeKey": scope_key, "lease": lease_doc, "refreshTimestamps": persisted_ts},
+                    merge=True,
+                )
                 with self._lock:
                     self._fs_writes += 1
             except Exception as exc:

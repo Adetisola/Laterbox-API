@@ -377,3 +377,71 @@ def test_cron_requires_auth_and_isolation_between_users(monkeypatch):
     u_b = client.get("/ei/v3/understanding", headers=headers_b)
     assert u_b.status_code == 200
     assert u_b.json()["exists"] is False
+
+
+def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypatch):
+    adapter = _MockAdapter()
+    repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
+    client = TestClient(api.app)
+
+    scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
+    v3_catalog.index_upstream_payload_safely({
+        "items": [{"id": "m_lease", "title": "Dune", "subjectType": 1, "genre": "Sci-Fi", "imdbRatingValue": "8.0"}]
+    })
+    from ei.v3_models import HomepageCompositionV3, HomepageRailItemV3, HomepageRailV3, UserUnderstandingProfileV3
+
+    now = int(time.time() * 1000)
+    repo_v3.save_profile(scope_key, UserUnderstandingProfileV3(scopeKey=scope_key, profileVersion=2, dirty=False))
+    snap = HomepageCompositionV3(
+        snapshotId="snap-fresh",
+        scopeKey=scope_key,
+        profileVersion=2,
+        generatedAtMs=now - 10_000,
+        expiresAtMs=now + 60_000,
+        staleUntilMs=now + 300_000,
+        personalized=True,
+        usedCloudModel=True,
+        rails=[
+            HomepageRailV3(
+                id="picked_for_you",
+                title="Picked For You",
+                items=[HomepageRailItemV3(mediaKey="moviebox:m_lease", title="Dune")],
+            )
+        ],
+    )
+    repo_v3.save_snapshot(scope_key, snap)
+
+    # 1. Fresh snapshot returns FRESH with no refresh triggered
+    r_fresh = client.post("/ei/v3/compose", headers=headers, json={"refresh": False})
+    assert r_fresh.status_code == 200
+    assert r_fresh.json()["composition"]["refreshStatus"] == "FRESH"
+    assert r_fresh.json()["refreshTriggered"] is False
+    assert len(adapter.calls) == 0
+
+    # 2. Expired snapshot inside staleUntilMs returns STALE with refreshTriggered=True
+    stale_snap = snap.model_copy(update={"expiresAtMs": now - 1000})
+    repo_v3.save_snapshot(scope_key, stale_snap)
+    r_stale = client.post("/ei/v3/compose", headers=headers, json={"refresh": False})
+    assert r_stale.status_code == 200
+    assert r_stale.json()["composition"]["refreshStatus"] == "STALE"
+    assert r_stale.json()["refreshTriggered"] is True
+    assert len(adapter.calls) == 0
+
+    # 3. Forced refresh while another worker holds lease -> STALE_REFRESHING & leaseActive=True, zero Gemini calls
+    acquired, _ = repo_v3.try_acquire_refresh_lease(scope_key, owner_id="other_worker", ttl_sec=30.0, max_per_hour=12)
+    assert acquired is True
+    r_held = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
+    assert r_held.status_code == 200
+    assert r_held.json()["composition"]["refreshStatus"] == "STALE_REFRESHING"
+    assert r_held.json()["leaseActive"] is True
+    assert len(adapter.calls) == 0
+    repo_v3.release_refresh_lease(scope_key, owner_id="other_worker")
+
+    # 4. Hourly rate limit blocks additional refreshes beyond max_per_hour
+    ok_2, _ = repo_v3.try_acquire_refresh_lease(scope_key, owner_id="w2", max_per_hour=2)
+    assert ok_2 is True
+    repo_v3.release_refresh_lease(scope_key, owner_id="w2")
+    ok_3, reason_3 = repo_v3.try_acquire_refresh_lease(scope_key, owner_id="w3", max_per_hour=2)
+    assert ok_3 is False
+    assert reason_3 == "hourly_rate_limited"
+
