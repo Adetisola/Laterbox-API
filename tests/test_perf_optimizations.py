@@ -133,7 +133,7 @@ def test_home_gzip_and_v1_0_80_additive_safe_slimming(monkeypatch) -> None:
     body = resp.json()
     ops = body["data"]["operatingList"]
     banner_item = ops[0]["banner"]["items"][0]
-    assert banner_item["image"] == {"url": "https://cdn.example/hero.jpg", "blurHash": "LHERO"}
+    assert banner_item["image"] == {"url": "https://cdn.example/hero.jpg", "blurHash": "LHERO", "width": 1920, "height": 1080}
     assert "ops" not in banner_item
     sub0 = ops[1]["subjects"][0]
     # v1.0.80 required fields stay intact

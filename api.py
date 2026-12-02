@@ -4063,7 +4063,7 @@ _HOME_BANNER_SCALAR_KEYS = (
 )
 
 
-def _project_home_image(raw: Any) -> Any:
+def _project_home_image(raw: Any, include_dimensions: bool = False) -> Any:
     if isinstance(raw, dict):
         out: Dict[str, Any] = {}
         url = raw.get("url")
@@ -4072,6 +4072,11 @@ def _project_home_image(raw: Any) -> Any:
         blur_hash = raw.get("blurHash") or raw.get("blur_hash")
         if blur_hash:
             out["blurHash"] = blur_hash
+        if include_dimensions:
+            for dim_key in ("width", "height"):
+                dim_val = raw.get(dim_key)
+                if isinstance(dim_val, (int, float)) and not isinstance(dim_val, bool) and dim_val > 0:
+                    out[dim_key] = int(dim_val)
         return out or None
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
@@ -4092,14 +4097,14 @@ def _project_home_trailer(raw: Any) -> Optional[Dict[str, Any]]:
     return projected or None
 
 
-def _project_home_subject(sub: Dict[str, Any]) -> Dict[str, Any]:
+def _project_home_subject(sub: Dict[str, Any], include_image_dimensions: bool = False) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for key in _HOME_SUBJECT_SCALAR_KEYS:
         if key in sub and sub[key] is not None:
             out[key] = sub[key]
     for img_key in ("cover", "stills", "image"):
         if img_key in sub and sub[img_key] is not None:
-            proj = _project_home_image(sub[img_key])
+            proj = _project_home_image(sub[img_key], include_dimensions=include_image_dimensions)
             if proj is not None:
                 out[img_key] = proj
     if "trailer" in sub and sub["trailer"] is not None:
@@ -4116,7 +4121,7 @@ def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, An
             out[key] = entry[key]
     for img_key in ("image", "cover"):
         if img_key in entry and entry[img_key] is not None:
-            proj = _project_home_image(entry[img_key])
+            proj = _project_home_image(entry[img_key], include_dimensions=True)
             if proj is not None:
                 out[img_key] = proj
     if "trailer" in entry and entry["trailer"] is not None:
@@ -4124,7 +4129,7 @@ def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, An
         if proj_trailer is not None:
             out["trailer"] = proj_trailer
     if sub is not None:
-        out["subject"] = _project_home_subject(sub)
+        out["subject"] = _project_home_subject(sub, include_image_dimensions=True)
     return out
 
 
@@ -4434,6 +4439,7 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
         cached_home = eng._home_cache
         if cached_home is not None and cached_home[0] > now_mono:
             return cached_home[1]
+        stale_home = cached_home[1] if cached_home is not None else None
 
     def _fetch_home_raw() -> Dict[str, Any]:
         inner_now = time.monotonic()
@@ -4441,6 +4447,7 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
             cached_inner = eng._home_cache
             if cached_inner is not None and cached_inner[0] > inner_now:
                 return cached_inner[1]
+            stale_inner = cached_inner[1] if cached_inner is not None else stale_home
 
         last_status: Optional[int] = None
         saw_429 = False
@@ -4457,9 +4464,12 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
                 )
                 if resp.status_code == 200:
                     raw_json = resp.json()
-                    with eng._catalogue_cache_lock:
-                        eng._home_cache = (time.monotonic() + 90.0, raw_json)
-                    return raw_json
+                    if isinstance(raw_json, dict) and isinstance(raw_json.get("data"), dict):
+                        with eng._catalogue_cache_lock:
+                            eng._home_cache = (time.monotonic() + 120.0, raw_json)
+                        return raw_json
+                    last_status = 502
+                    continue
                 if resp.status_code == 429:
                     saw_429 = True
                     ra = eng._parse_retry_after_sec(getattr(resp, "headers", None))
@@ -4470,6 +4480,16 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
                 raise
             except Exception as exc:
                 logger.warning("home upstream error (%s): %s", url.split("/")[2], type(exc).__name__)
+        if stale_inner is not None:
+            backoff_sec = min(60.0, max(15.0, float(max_retry_after or 30.0)))
+            with eng._catalogue_cache_lock:
+                eng._home_cache = (time.monotonic() + backoff_sec, stale_inner)
+            logger.warning(
+                "Serving stale /home payload after upstream failure (status=%s, rate_limited=%s)",
+                last_status,
+                saw_429,
+            )
+            return stale_inner
         if saw_429:
             retry_sec = int(max(1, round(max_retry_after or 15.0)))
             raise HTTPException(

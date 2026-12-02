@@ -430,3 +430,117 @@ def test_movies_catalogue_forwards_description_and_imdb_id(monkeypatch):
         api.MovieBoxEngine.reset_instance()
 
 
+def test_home_preserves_banner_dimensions_and_serves_stale_cache_on_upstream_failure(monkeypatch):
+    api.MovieBoxEngine.reset_instance()
+    try:
+        eng = api._get_engine()
+        fail_upstream = False
+
+        class _BannerAndStaleSession:
+            def get(self, url, headers=None, params=None, timeout=None):
+                if fail_upstream:
+                    return _RecordingResponse(status_code=429, headers={"Retry-After": "12"}, json_data={})
+                return _RecordingResponse(
+                    status_code=200,
+                    json_data={
+                        "code": 0,
+                        "data": {
+                            "operatingList": [
+                                {
+                                    "type": "BANNER",
+                                    "banner": {
+                                        "items": [
+                                            {
+                                                "id": "b_land",
+                                                "title": "Landscape Banner",
+                                                "subjectType": 1,
+                                                "subjectId": "701",
+                                                "image": {
+                                                    "url": "https://cdn.example/b_land.jpg",
+                                                    "width": 1920,
+                                                    "height": 1080,
+                                                    "blurHash": "BLAND",
+                                                },
+                                                "subject": {
+                                                    "subjectId": "701",
+                                                    "title": "Landscape Banner",
+                                                    "subjectType": 1,
+                                                    "stills": {
+                                                        "url": "https://cdn.example/b_still.jpg",
+                                                        "width": 1280,
+                                                        "height": 720,
+                                                    },
+                                                    "cover": {
+                                                        "url": "https://cdn.example/b_poster.jpg",
+                                                        "width": 600,
+                                                        "height": 900,
+                                                    },
+                                                },
+                                            },
+                                            {
+                                                "id": "b_port",
+                                                "title": "Portrait Banner",
+                                                "subjectType": 2,
+                                                "subjectId": "702",
+                                                "image": {
+                                                    "url": "https://cdn.example/b_port.jpg",
+                                                    "width": 600,
+                                                    "height": 900,
+                                                },
+                                            },
+                                        ]
+                                    },
+                                },
+                                {
+                                    "type": "SUBJECTS_MOVIE",
+                                    "title": "Trending",
+                                    "subjects": [
+                                        {
+                                            "subjectId": "801",
+                                            "title": "Rail Card",
+                                            "subjectType": 1,
+                                            "cover": {
+                                                "url": "https://cdn.example/rail_cover.jpg",
+                                                "width": 600,
+                                                "height": 900,
+                                            },
+                                        }
+                                    ],
+                                },
+                            ]
+                        },
+                    },
+                )
+
+        monkeypatch.setattr(eng, "_create_session", lambda: _BannerAndStaleSession())
+        eng.reset_session()
+        client = TestClient(api.app)
+
+        first = client.get("/home")
+        assert first.status_code == 200
+        ops = first.json()["data"]["operatingList"]
+        banner_items = ops[0]["banner"]["items"]
+        assert banner_items[0]["image"]["width"] == 1920
+        assert banner_items[0]["image"]["height"] == 1080
+        assert banner_items[0]["subject"]["stills"]["width"] == 1280
+        assert banner_items[0]["subject"]["stills"]["height"] == 720
+        assert banner_items[0]["subject"]["cover"]["height"] == 900
+        assert banner_items[1]["image"]["width"] == 600
+        assert banner_items[1]["image"]["height"] == 900
+        # Non-banner rail items remain compacted without width/height bloat
+        assert ops[1]["subjects"][0]["cover"] == {"url": "https://cdn.example/rail_cover.jpg"}
+
+        # Force cache expiration while upstream returns 429 -> serves stale hero carousel gracefully
+        fail_upstream = True
+        with eng._catalogue_cache_lock:
+            assert eng._home_cache is not None
+            eng._home_cache = (0.0, eng._home_cache[1])
+
+        stale_resp = client.get("/home")
+        assert stale_resp.status_code == 200
+        assert len(stale_resp.json()["data"]["operatingList"][0]["banner"]["items"]) == 2
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
