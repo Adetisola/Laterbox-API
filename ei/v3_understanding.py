@@ -17,12 +17,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from ei.v3_models import (
+    CatalogRecordV3,
     EiV3Event,
     EmergingInterestV3,
     ProfileEvidenceV3,
+    RegionalPreferenceEntryV3,
     SessionIntentStateV3,
     UserUnderstandingProfileV3,
 )
+from ei.v3_regional import normalize_language_value
 from ei.v3_repository import get_ei_v3_repository
 from gateway import GatewayError, GatewayRequestOptions, TaskPriority, get_model_gateway
 
@@ -103,6 +106,9 @@ class _GeminiUserSynthesisV3(BaseModel):
     creatorAffinities: Dict[str, float] = Field(default_factory=dict)
     franchiseAffinities: Dict[str, float] = Field(default_factory=dict)
     languagePreferences: Dict[str, float] = Field(default_factory=dict)
+    originalLanguagePreferences: Dict[str, float] = Field(default_factory=dict)
+    productionCountryPreferences: Dict[str, float] = Field(default_factory=dict)
+    cinemaIndustryPreferences: Dict[str, float] = Field(default_factory=dict)
     emergingInterests: List[Dict[str, Any]] = Field(default_factory=list, max_length=12)
     sessionIntentLabel: str = Field(default="", max_length=160)
     sessionIntentClassification: str = Field(default="UNKNOWN", max_length=48)
@@ -123,17 +129,98 @@ def _sanitize_map(raw: Dict[str, float], *, lo: float = -3.0, hi: float = 5.0, l
     return out
 
 
+def _bump_regional_entry(
+    target: Dict[str, RegionalPreferenceEntryV3],
+    *,
+    code: str,
+    label: str = "",
+    pos_delta: float = 0.0,
+    neg_delta: float = 0.0,
+    confidence: float = 0.7,
+    source: str = "behavior",
+    now_ms: int = 0,
+    normalize_upper: bool = False,
+    long_term: bool = False,
+) -> None:
+    _ = label
+    clean_code = (code or "").strip().upper() if normalize_upper else (code or "").strip().lower()
+    clean_code = clean_code[:48]
+    if not clean_code or clean_code in ("UNKNOWN", "unknown", "OTHER", "other"):
+        return
+    entry = target.get(clean_code) or RegionalPreferenceEntryV3()
+    if entry.firstObservedAtMs == 0 and now_ms > 0:
+        entry.firstObservedAtMs = now_ms
+    entry.weight = round(_clamp(entry.weight + pos_delta - neg_delta, -5.0, 6.0), 3)
+    if pos_delta > 0:
+        entry.evidenceCount += 1
+        entry.recentWeight = round(min(5.0, entry.recentWeight + pos_delta * 0.65), 3)
+        if long_term:
+            entry.longTermWeight = round(min(6.0, entry.longTermWeight + pos_delta * 0.5), 3)
+    if neg_delta > 0:
+        entry.negativeWeight = round(min(5.0, entry.negativeWeight + neg_delta), 3)
+    entry.confidence = round(_clamp(max(entry.confidence, confidence), 0.1, 1.0), 3)
+    if source and source not in entry.provenance:
+        entry.provenance = [*entry.provenance, source][:12]
+    entry.lastObservedAtMs = max(entry.lastObservedAtMs, now_ms)
+    target[clean_code] = entry
+
+
+def _merge_regional_map_from_llm(
+    target: Dict[str, RegionalPreferenceEntryV3],
+    llm_scores: Dict[str, float],
+    *,
+    now_ms: int,
+    normalize_upper: bool = False,
+) -> Dict[str, RegionalPreferenceEntryV3]:
+    """Never invent regional affinities without prior observed behavioral evidence; only refine weights of existing or catalog-verified entries."""
+    out = {k: v.model_copy(deep=True) for k, v in target.items()}
+    for raw_k, raw_v in list(llm_scores.items())[:16]:
+        ck = (raw_k or "").strip().upper() if normalize_upper else (raw_k or "").strip().lower()
+        if not ck or ck not in out:
+            continue
+        try:
+            fv = _clamp(float(raw_v), -3.0, 6.0)
+        except (TypeError, ValueError):
+            continue
+        entry = out[ck]
+        if entry.evidenceCount > 0:
+            # Blend evidence-based deterministic weight with Gemini synthesis
+            entry.weight = round(_clamp(entry.weight * 0.7 + fv * 0.3, -5.0, 6.0), 3)
+            if "gemini_synthesis" not in entry.provenance:
+                entry.provenance = [*entry.provenance, "gemini_synthesis"][:12]
+            entry.lastObservedAtMs = max(entry.lastObservedAtMs, now_ms)
+    return out
+
+
 def apply_events_deterministic_v3(
     profile: UserUnderstandingProfileV3,
     events: List[EiV3Event],
     *,
     now_ms: Optional[int] = None,
+    catalog_by_key: Optional[Dict[str, CatalogRecordV3]] = None,
 ) -> UserUnderstandingProfileV3:
-    """Updates recent interests, session intent, and explicit/negative signals safely without overreacting to single clicks."""
+    """Updates recent interests, regional origin affinities, session intent, and explicit/negative signals safely without double-counting."""
     cur_ms = now_ms or int(time.time() * 1000)
     updated = profile.model_copy(deep=True)
     if not events:
         return updated
+
+    seen_ids = set(updated.processedEventIds)
+    new_events = [
+        ev for ev in sorted(events, key=lambda e: e.createdAtMs)
+        if not ev.eventId or ev.eventId not in seen_ids
+    ]
+    if not new_events:
+        return updated
+
+    resolved_catalog: Dict[str, CatalogRecordV3] = dict(catalog_by_key) if catalog_by_key is not None else {}
+    if catalog_by_key is None:
+        lookup_keys = [ev.targetKey for ev in new_events if ev.targetKey]
+        if lookup_keys:
+            try:
+                resolved_catalog = get_ei_v3_repository().resolve_catalog_records_batch(lookup_keys)
+            except Exception:
+                resolved_catalog = {}
 
     age_hours = max(0.0, (cur_ms - updated.updatedAtMs) / 3_600_000.0) if updated.updatedAtMs > 0 else 0.0
     if age_hours >= 6.0:
@@ -144,13 +231,42 @@ def apply_events_deterministic_v3(
     explored: List[str] = list(updated.sessionIntent.exploredMediaKeys)
     abandoned: List[str] = list(updated.sessionIntent.abandonedMediaKeys)
     evidence_refs: List[ProfileEvidenceV3] = list(updated.evidenceRefs)
+    processed_ids: List[str] = list(updated.processedEventIds)
     session_id = updated.sessionIntent.sessionId
 
-    for ev in sorted(events, key=lambda e: e.createdAtMs):
+    _REGIONAL_ENGAGEMENT_SIGNALS = {
+        "TITLE_LIKE",
+        "WATCH_COMPLETED",
+        "STORY_COMPLETED",
+        "EPISODE_COMPLETED",
+        "REWATCH",
+        "MANUAL_WATCHED",
+        "WATCHLIST_ADD",
+        "REMINDER_SET",
+        "MOVIE_DOWNLOAD",
+        "DOWNLOAD_COMPLETED",
+        "OFFLINE_PLAYBACK",
+        "TITLE_SHARE",
+        "COLLECTION_ADD",
+        "RECOMMENDATION_SELECTED",
+        "AUTOPLAY_ACCEPTED",
+        "WATCH_PROGRESS",
+        "PLAYBACK_START",
+        "EPISODE_RESUMED",
+        "DETAIL_OPEN",
+        "TITLE_SELECTED",
+    }
+
+    for ev in new_events:
+        if ev.eventId:
+            processed_ids.append(ev.eventId)
+            seen_ids.add(ev.eventId)
+
         stype = ev.signalType.strip().upper()
         if ev.sessionId:
             session_id = ev.sessionId
         meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+        cat_rec = resolved_catalog.get(ev.targetKey) if ev.targetKey else None
 
         if stype in _SEARCH_SIGNALS and ev.searchQuery:
             q = ev.searchQuery.strip()[:120]
@@ -182,37 +298,230 @@ def apply_events_deterministic_v3(
         if stype == "PLAYBACK_PAUSED" and watch_ms < 20_000:
             pos_w = None
 
+        # Track selected audio/dub & subtitle tracks completely separately from original production language
+        audio_track_raw = str(
+            meta.get("audioTrackLanguage")
+            or meta.get("selectedAudioLanguage")
+            or meta.get("audioLanguage")
+            or meta.get("dubLanguage")
+            or ""
+        ).strip()
+        if audio_track_raw and stype in (
+            "PLAYBACK_START",
+            "WATCH_PROGRESS",
+            "WATCH_COMPLETED",
+            "EPISODE_COMPLETED",
+            "OFFLINE_PLAYBACK",
+            "MOVIE_DOWNLOAD",
+            "DOWNLOAD_COMPLETED",
+        ):
+            a_code, _ = normalize_language_value(audio_track_raw)
+            a_key = a_code or _clean_key(audio_track_raw)
+            if a_key:
+                updated.audioTrackPreferences[a_key] = round(
+                    min(5.0, updated.audioTrackPreferences.get(a_key, 0.0) + 0.35),
+                    3,
+                )
+
+        sub_track_raw = str(
+            meta.get("subtitleLanguage")
+            or meta.get("selectedSubtitleLanguage")
+            or meta.get("captionLanguage")
+            or ""
+        ).strip()
+        if sub_track_raw and stype in (
+            "PLAYBACK_START",
+            "WATCH_PROGRESS",
+            "WATCH_COMPLETED",
+            "EPISODE_COMPLETED",
+            "OFFLINE_PLAYBACK",
+        ):
+            s_code, _ = normalize_language_value(sub_track_raw)
+            s_key = s_code or _clean_key(sub_track_raw)
+            if s_key:
+                updated.subtitleLanguagePreferences[s_key] = round(
+                    min(5.0, updated.subtitleLanguagePreferences.get(s_key, 0.0) + 0.3),
+                    3,
+                )
+
         if pos_w is not None:
             delta = pos_w * _clamp(ev.strength, 0.2, 2.5)
-            for topic in ev.topics[:8]:
+            merged_topics: List[str] = list(ev.topics[:8])
+            if cat_rec is not None:
+                for ct_field in (*cat_rec.genres[:4], *cat_rec.themes[:3]):
+                    if ct_field and ct_field not in merged_topics:
+                        merged_topics.append(ct_field)
+
+            for topic in merged_topics[:10]:
                 ct = _clean_key(topic)
                 if not ct:
                     continue
                 if stype == "TITLE_LIKE":
-                    updated.explicitPreferences[ct] = round(_clamp(updated.explicitPreferences.get(ct, 0.0) + delta, -5.0, 5.0), 3)
+                    updated.explicitPreferences[ct] = round(
+                        _clamp(updated.explicitPreferences.get(ct, 0.0) + delta, -5.0, 5.0),
+                        3,
+                    )
                 else:
-                    updated.recentInterests[ct] = round(_clamp(updated.recentInterests.get(ct, 0.0) + delta * 0.65, 0.0, 5.0), 3)
+                    updated.recentInterests[ct] = round(
+                        _clamp(updated.recentInterests.get(ct, 0.0) + delta * 0.65, 0.0, 5.0),
+                        3,
+                    )
                 if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "REWATCH", "WATCHLIST_ADD", "TITLE_LIKE"):
-                    updated.longTermInterests[ct] = round(_clamp(updated.longTermInterests.get(ct, 0.0) + delta * 0.45, 0.0, 6.0), 3)
+                    updated.longTermInterests[ct] = round(
+                        _clamp(updated.longTermInterests.get(ct, 0.0) + delta * 0.45, 0.0, 6.0),
+                        3,
+                    )
 
-            lang = str(meta.get("language") or "").strip().lower()
-            if lang and stype in ("WATCH_COMPLETED", "PLAYBACK_START", "DOWNLOAD_COMPLETED"):
-                updated.languagePreferences[lang] = round(min(4.0, updated.languagePreferences.get(lang, 0.0) + 0.4), 3)
+            if cat_rec is not None and stype in (
+                "WATCH_COMPLETED",
+                "STORY_COMPLETED",
+                "EPISODE_COMPLETED",
+                "REWATCH",
+                "TITLE_LIKE",
+                "WATCHLIST_ADD",
+            ):
+                for creator_name in (*cat_rec.directors[:2], *cat_rec.creators[:2]):
+                    ck = _clean_key(creator_name).replace(" ", "_")
+                    if ck:
+                        updated.creatorAffinities[ck] = round(
+                            _clamp(updated.creatorAffinities.get(ck, 0.0) + delta * 0.4, 0.0, 5.0),
+                            3,
+                        )
+                if cat_rec.franchiseStem:
+                    fk = _clean_key(cat_rec.franchiseStem).replace(" ", "_")
+                    if fk:
+                        updated.franchiseAffinities[fk] = round(
+                            _clamp(updated.franchiseAffinities.get(fk, 0.0) + delta * 0.4, 0.0, 5.0),
+                            3,
+                        )
+
+            # Regional affinity accumulation ONLY from verified original origin (catalog join or explicit originalLanguage metadata)
+            if stype in _REGIONAL_ENGAGEMENT_SIGNALS:
+                reg_weight = delta * (0.55 if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "EPISODE_COMPLETED", "REWATCH", "TITLE_LIKE") else 0.3)
+                orig_code = ""
+                orig_name = ""
+                reg_conf = 0.7
+                reg_source = "catalog_join"
+                countries: List[str] = []
+                clusters: List[str] = []
+
+                if cat_rec is not None:
+                    orig_code = cat_rec.originalLanguageCode
+                    orig_name = cat_rec.originalLanguageName
+                    countries = list(cat_rec.productionCountries)
+                    clusters = list(cat_rec.cinemaIndustryClusters)
+                    reg_conf = max(0.35, cat_rec.regionalOriginConfidence)
+                    if not orig_code and cat_rec.language and not audio_track_raw:
+                        c_code, c_name = normalize_language_value(cat_rec.language)
+                        orig_code, orig_name = c_code, c_name
+                        reg_conf = min(reg_conf or 0.55, 0.6)
+                        reg_source = "catalog_legacy"
+
+                if not orig_code and (meta.get("originalLanguageCode") or meta.get("originalLanguage")):
+                    m_code, m_name = normalize_language_value(
+                        meta.get("originalLanguageCode") or meta.get("originalLanguage")
+                    )
+                    orig_code, orig_name = m_code, m_name
+                    reg_conf = max(reg_conf, 0.75)
+                    reg_source = "event_original_lang"
+
+                is_dub_flag = bool(meta.get("isDub") or meta.get("isDubbed"))
+                if not orig_code and not is_dub_flag and not audio_track_raw and meta.get("language"):
+                    # Ambiguous legacy field: map into legacy languagePreferences lightly, NOT high-confidence origin
+                    amb_code, _ = normalize_language_value(meta.get("language"))
+                    amb_key = amb_code or _clean_key(str(meta.get("language")))
+                    if amb_key and stype in ("WATCH_COMPLETED", "PLAYBACK_START", "DOWNLOAD_COMPLETED"):
+                        updated.languagePreferences[amb_key] = round(
+                            min(4.0, updated.languagePreferences.get(amb_key, 0.0) + 0.3),
+                            3,
+                        )
+
+                if orig_code:
+                    _bump_regional_entry(
+                        updated.originalLanguagePreferences,
+                        code=orig_code,
+                        label=orig_name or orig_code,
+                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        confidence=reg_conf,
+                        source=reg_source,
+                        now_ms=ev.createdAtMs or cur_ms,
+                    )
+                    updated.languagePreferences[orig_code] = round(
+                        min(5.0, updated.languagePreferences.get(orig_code, 0.0) + reg_weight * 0.5),
+                        3,
+                    )
+
+                for pc in countries:
+                    _bump_regional_entry(
+                        updated.productionCountryPreferences,
+                        code=pc,
+                        label=pc,
+                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        confidence=reg_conf,
+                        source=reg_source,
+                        now_ms=ev.createdAtMs or cur_ms,
+                        normalize_upper=True,
+                    )
+
+                for cl in clusters:
+                    _bump_regional_entry(
+                        updated.cinemaIndustryPreferences,
+                        code=cl,
+                        label=cl.replace("_", " ").title(),
+                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        confidence=reg_conf,
+                        source=reg_source,
+                        now_ms=ev.createdAtMs or cur_ms,
+                        normalize_upper=True,
+                    )
 
         elif neg_w is not None:
             delta = neg_w * _clamp(ev.strength, 0.2, 2.5)
             if stype in ("TITLE_DISLIKE", "MOVIE_HIDE", "RECOMMENDATION_DISMISSED") and ev.targetKey:
                 updated.negativePreferences[f"title:{ev.targetKey}"] = round(min(5.0, delta), 3)
-            for topic in ev.topics[:6]:
+                if cat_rec is not None and cat_rec.canonicalId and cat_rec.canonicalId != ev.targetKey:
+                    updated.negativePreferences[f"title:{cat_rec.canonicalId}"] = round(min(5.0, delta), 3)
+            neg_topics = list(ev.topics[:6])
+            if not neg_topics and cat_rec is not None:
+                neg_topics = list(cat_rec.genres[:3])
+            for topic in neg_topics[:6]:
                 ct = _clean_key(topic)
                 if ct:
                     updated.negativePreferences[ct] = round(min(4.0, updated.negativePreferences.get(ct, 0.0) + delta * 0.5), 3)
+
+            if cat_rec is not None and stype in ("TITLE_DISLIKE", "MOVIE_HIDE", "EARLY_PLAYBACK_EXIT", "PLAYBACK_ABANDONED"):
+                neg_reg = delta * 0.12
+                if cat_rec.originalLanguageCode:
+                    _bump_regional_entry(
+                        updated.originalLanguagePreferences,
+                        code=cat_rec.originalLanguageCode,
+                        label=cat_rec.originalLanguageName or cat_rec.originalLanguageCode,
+                        neg_delta=neg_reg,
+                        confidence=cat_rec.regionalOriginConfidence or 0.6,
+                        source="negative_feedback",
+                        now_ms=ev.createdAtMs or cur_ms,
+                    )
+                for cl in cat_rec.cinemaIndustryClusters:
+                    _bump_regional_entry(
+                        updated.cinemaIndustryPreferences,
+                        code=cl,
+                        label=cl.replace("_", " ").title(),
+                        neg_delta=neg_reg,
+                        confidence=cat_rec.regionalOriginConfidence or 0.6,
+                        source="negative_feedback",
+                        now_ms=ev.createdAtMs or cur_ms,
+                        normalize_upper=True,
+                    )
 
         evidence_refs.append(
             ProfileEvidenceV3(
                 eventId=ev.eventId,
                 signalType=stype,
-                summary=(ev.searchQuery or ev.targetKey or stype)[:180],
+                summary=(
+                    f"{cat_rec.title} ({cat_rec.originalLanguageCode or cat_rec.contentType})"
+                    if cat_rec is not None
+                    else (ev.searchQuery or ev.targetKey or stype)
+                )[:180],
                 observedAtMs=ev.createdAtMs or cur_ms,
             )
         )
@@ -237,6 +546,7 @@ def apply_events_deterministic_v3(
         updatedAtMs=cur_ms,
     )
     updated.evidenceRefs = evidence_refs[-40:]
+    updated.processedEventIds = processed_ids[-250:]
     updated.updatedAtMs = cur_ms
     return updated
 
@@ -265,7 +575,14 @@ async def synthesize_user_understanding_v3(
         return existing, False
 
     recent_events = repo.list_recent_events(scope_key, limit=120)
-    updated = apply_events_deterministic_v3(existing, recent_events[-30:] if recent_events else [])
+    catalog_by_key = repo.resolve_catalog_records_batch(
+        [ev.targetKey for ev in recent_events if ev.targetKey]
+    )
+    updated = apply_events_deterministic_v3(
+        existing,
+        recent_events[-40:] if recent_events else [],
+        catalog_by_key=catalog_by_key,
+    )
 
     gw = get_model_gateway()
     policy = gw.get_policy()
@@ -288,6 +605,37 @@ async def synthesize_user_understanding_v3(
         return saved, False
 
     eval_metrics = repo.get_evaluation_metrics(scope_key)
+
+    def _signal_entry(ev: EiV3Event) -> Dict[str, Any]:
+        rec = catalog_by_key.get(ev.targetKey) if ev.targetKey else None
+        meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+        item: Dict[str, Any] = {
+            "id": ev.eventId,
+            "type": ev.signalType,
+            "surface": ev.sourceSurface or ev.surfaceScope,
+            "targetKey": ev.targetKey,
+            "topics": ev.topics[:6],
+            "watchMs": ev.actualWatchDurationMs,
+            "posMs": ev.positionMs,
+            "durMs": ev.durationMs,
+            "strength": ev.strength,
+        }
+        if meta.get("audioTrackLanguage") or meta.get("audioLanguage"):
+            item["selectedAudioLanguage"] = str(meta.get("audioTrackLanguage") or meta.get("audioLanguage"))[:32]
+        if meta.get("subtitleLanguage"):
+            item["selectedSubtitleLanguage"] = str(meta.get("subtitleLanguage"))[:32]
+        if rec is not None:
+            item["catalogContext"] = {
+                "title": rec.title,
+                "contentType": rec.contentType,
+                "genres": rec.genres[:5],
+                "themes": rec.themes[:4],
+                "originalLanguageCode": rec.originalLanguageCode,
+                "productionCountries": rec.productionCountries[:4],
+                "cinemaIndustryClusters": rec.cinemaIndustryClusters[:4],
+            }
+        return item
+
     digest = {
         "surfaceMix": list({e.surfaceScope for e in recent_events}),
         "recentSearches": [
@@ -295,20 +643,7 @@ async def synthesize_user_understanding_v3(
             for e in recent_events
             if e.searchQuery
         ][-15:],
-        "recentSignals": [
-            {
-                "id": e.eventId,
-                "type": e.signalType,
-                "surface": e.sourceSurface or e.surfaceScope,
-                "targetKey": e.targetKey,
-                "topics": e.topics[:6],
-                "watchMs": e.actualWatchDurationMs,
-                "posMs": e.positionMs,
-                "durMs": e.durationMs,
-                "strength": e.strength,
-            }
-            for e in recent_events[-50:]
-        ],
+        "recentSignals": [_signal_entry(e) for e in recent_events[-50:]],
         "feedbackOutcomeSummary": {
             "opens": eval_metrics.opens,
             "dismissals": eval_metrics.dismissals,
@@ -319,6 +654,16 @@ async def synthesize_user_understanding_v3(
             "longTerm": dict(list(updated.longTermInterests.items())[:12]),
             "explicit": dict(list(updated.explicitPreferences.items())[:12]),
             "negative": dict(list(updated.negativePreferences.items())[:10]),
+            "originalLanguagePreferences": {
+                k: v.weight for k, v in list(updated.originalLanguagePreferences.items())[:10]
+            },
+            "productionCountryPreferences": {
+                k: v.weight for k, v in list(updated.productionCountryPreferences.items())[:10]
+            },
+            "cinemaIndustryPreferences": {
+                k: v.weight for k, v in list(updated.cinemaIndustryPreferences.items())[:10]
+            },
+            "audioTrackPreferences": dict(list(updated.audioTrackPreferences.items())[:8]),
         },
     }
 
@@ -326,10 +671,13 @@ async def synthesize_user_understanding_v3(
     priority = TaskPriority.USER_UNDERSTANDING if mode == "deep" else TaskPriority.CATALOGUE_BACKGROUND
     sys_inst = (
         "You are Laterbox's Cloud User Understanding Engine. Infer an evidence-grounded structured taste profile "
-        "from the anonymized behavioural chronology (zero PII). Distinguish long-term tastes from recent emerging interests, "
-        "casual exploration, strong viewing intent, and abandonment. A single search or quick abandonment must NOT create "
-        "a strong long-term preference. Connect thematic patterns across genres, pacing, mood, storytelling style, creators, "
-        "franchises, and languages when supported by evidence. Output JSON matching _GeminiUserSynthesisV3 only."
+        "from the anonymized behavioural chronology and joined catalog metadata (zero PII). "
+        "CRITICAL: Strictly separate original production language (originalLanguageCode / productionCountries / "
+        "cinemaIndustryClusters like K_DRAMA, NOLLYWOOD, BOLLYWOOD, ANIME, HOLLYWOOD) from dubbed or selected audio tracks "
+        "(selectedAudioLanguage). Never infer an English-original cinema preference just because the user selected an English dub track. "
+        "Distinguish long-term tastes from recent emerging interests, casual exploration, strong viewing intent, and abandonment. "
+        "A single search or quick abandonment must NOT create a strong long-term preference. Connect thematic patterns across genres, "
+        "pacing, mood, storytelling style, creators, franchises, and verified regional origins. Output JSON matching _GeminiUserSynthesisV3 only."
     )
 
     try:
@@ -378,6 +726,26 @@ async def synthesize_user_understanding_v3(
                 updated.franchiseAffinities = _sanitize_map(parsed.franchiseAffinities)
             if parsed.languagePreferences:
                 updated.languagePreferences = _sanitize_map(parsed.languagePreferences)
+            if parsed.originalLanguagePreferences:
+                updated.originalLanguagePreferences = _merge_regional_map_from_llm(
+                    updated.originalLanguagePreferences,
+                    parsed.originalLanguagePreferences,
+                    now_ms=now_ms,
+                )
+            if parsed.productionCountryPreferences:
+                updated.productionCountryPreferences = _merge_regional_map_from_llm(
+                    updated.productionCountryPreferences,
+                    parsed.productionCountryPreferences,
+                    now_ms=now_ms,
+                    normalize_upper=True,
+                )
+            if parsed.cinemaIndustryPreferences:
+                updated.cinemaIndustryPreferences = _merge_regional_map_from_llm(
+                    updated.cinemaIndustryPreferences,
+                    parsed.cinemaIndustryPreferences,
+                    now_ms=now_ms,
+                    normalize_upper=True,
+                )
 
             emerging: List[EmergingInterestV3] = []
             for raw_em in parsed.emergingInterests[:12]:

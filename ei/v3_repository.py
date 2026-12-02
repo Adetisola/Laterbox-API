@@ -799,6 +799,40 @@ class EiV3Repository:
                 return s.records[cid].model_copy(deep=True)
         return None
 
+    def resolve_catalog_records_batch(self, keys_or_ids: Sequence[str]) -> Dict[str, CatalogRecordV3]:
+        """Resolves multiple media/provider/canonical/external keys in a single shard load."""
+        cleaned = [str(k).strip() for k in keys_or_ids if str(k).strip()]
+        if not cleaned:
+            return {}
+        shards = self._load_catalog_shards()
+        resolved: Dict[str, CatalogRecordV3] = {}
+        with self._lock:
+            for key in cleaned:
+                if key in resolved:
+                    continue
+                cid: Optional[str] = None
+                for s in shards.values():
+                    if key in s.records:
+                        cid = key
+                        break
+                if cid is None:
+                    cid = self._provider_to_canonical.get(key)
+                if cid is None:
+                    cid = self._ext_id_to_canonical.get(key.lower())
+                if not cid:
+                    continue
+                sid = _shard_id_for_media_key(cid)
+                shard = shards.get(sid)
+                rec = shard.records.get(cid) if shard else None
+                if rec is None:
+                    for s in shards.values():
+                        if cid in s.records:
+                            rec = s.records[cid]
+                            break
+                if rec is not None:
+                    resolved[key] = rec.model_copy(deep=True)
+        return resolved
+
     def resolve_provider_item_id(self, key_or_id: str, provider_id: str = "moviebox") -> Optional[str]:
         rec = self.resolve_catalog_record(key_or_id)
         if rec is None:
@@ -899,6 +933,31 @@ class EiV3Repository:
         merged.releaseYear = incoming.releaseYear or existing.releaseYear
         merged.country = incoming.country or existing.country
         merged.language = incoming.language or existing.language
+        # Merge separated original-language / regional / track fields with confidence preference
+        if incoming.originalLanguageCode and (
+            not existing.originalLanguageCode
+            or incoming.regionalOriginConfidence >= existing.regionalOriginConfidence
+        ):
+            merged.originalLanguageCode = incoming.originalLanguageCode
+            merged.originalLanguageName = incoming.originalLanguageName or existing.originalLanguageName
+        elif not merged.originalLanguageName and incoming.originalLanguageName:
+            merged.originalLanguageName = incoming.originalLanguageName
+
+        merged.audioLanguages = list(dict.fromkeys([*existing.audioLanguages, *incoming.audioLanguages]))[:16]
+        merged.subtitleLanguages = list(dict.fromkeys([*existing.subtitleLanguages, *incoming.subtitleLanguages]))[:16]
+        merged.productionCountries = list(
+            dict.fromkeys([*existing.productionCountries, *incoming.productionCountries])
+        )[:12]
+        merged.cinemaIndustryClusters = list(
+            dict.fromkeys([*existing.cinemaIndustryClusters, *incoming.cinemaIndustryClusters])
+        )[:8]
+        merged.regionalOriginConfidence = round(
+            max(existing.regionalOriginConfidence, incoming.regionalOriginConfidence),
+            3,
+        )
+        merged.regionalOriginSources = list(
+            dict.fromkeys([*existing.regionalOriginSources, *incoming.regionalOriginSources])
+        )[:12]
         merged.runtimeMinutes = incoming.runtimeMinutes or existing.runtimeMinutes
         merged.franchiseStem = incoming.franchiseStem or existing.franchiseStem
         merged.relatedKeys = list(dict.fromkeys([*existing.relatedKeys, *incoming.relatedKeys]))[:16]

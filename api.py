@@ -1735,6 +1735,8 @@ class MovieBoxEngine:
             "genre": data.get("genre"),
             "country": data.get("countryName"),
             "language": data.get("language"),
+            "original_language": data.get("originalLanguage") or data.get("original_language"),
+            "audio_language": data.get("audioLanguage") or data.get("audio_language"),
             "cover": cover_meta["url"] if cover_meta else None,
             "cover_width": cover_meta["width"] if cover_meta else None,
             "cover_height": cover_meta["height"] if cover_meta else None,
@@ -1752,6 +1754,7 @@ class MovieBoxEngine:
                     "subject_id": str(d.get("subjectId")),
                     "lang_name": d.get("lanName"),
                     "language": d.get("language"),
+                    "detail_path": d.get("detailPath") or d.get("detail_path"),
                 }
                 for d in data.get("dubs", [])
                 if isinstance(d, dict)

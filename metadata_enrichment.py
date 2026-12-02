@@ -96,6 +96,7 @@ def clear_caches() -> None:
         _imdb_lookup_cache.clear()
         _movie_runtime_cache.clear()
         _in_flight_runtime_events.clear()
+        _origin_cache.clear()
 
 
 def _cache_get(cache: Dict[str, tuple[float, Any]], key: str) -> Optional[Any]:
@@ -573,4 +574,98 @@ def resolve_movie_runtimes_batch(
         for sid, rt in pool.map(_resolve_one, deduped):
             results[sid] = rt
     return results
+
+
+_origin_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+
+
+def resolve_tmdb_origin_metadata(
+    *,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+    http_client_factory: Optional[Callable[[], httpx.Client]] = None,
+) -> Dict[str, Any]:
+    """Best-effort optional TMDB origin metadata (original_language, production_countries, tmdb_id, imdb_id)
+    for offline/background EI 3.0 catalog hydration. Never runs when TMDB_API_KEY is missing."""
+    tmdb_key = (os.getenv("TMDB_API_KEY") or "").strip()
+    if not tmdb_key:
+        return {}
+    norm_imdb = (imdb_id or "").strip() or None
+    media_kind = "tv" if str(kind or "").strip().lower() in ("series", "tv", "tv_series", "show") else "movie"
+    norm_title = _normalize_title(title) if title else ""
+    valid_year = release_year if isinstance(release_year, int) and 1880 <= release_year <= 2100 else None
+    valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+
+    if not norm_imdb and not valid_tmdb and not norm_title:
+        return {}
+
+    cache_key = f"origin:{media_kind}:{norm_imdb or ''}:{valid_tmdb or ''}:{norm_title}:{valid_year or ''}"
+    cached = _cache_get(_origin_cache, cache_key)
+    if isinstance(cached, dict):
+        return cached
+
+    out: Dict[str, Any] = {}
+    try:
+        def _default_client() -> httpx.Client:
+            return _get_httpx().Client(timeout=5.0, follow_redirects=True)
+
+        factory = http_client_factory or _default_client
+        headers, base_params = _tmdb_request_args(tmdb_key)
+        with factory() as client:
+            resolved_id = valid_tmdb
+            if not resolved_id and norm_imdb:
+                r = client.get(f"{_TMDB_API_BASE}/find/{norm_imdb}", headers=headers, params={**base_params, "external_source": "imdb_id"})
+                if r.status_code == 200 and r.content:
+                    data = r.json()
+                    bucket = data.get("tv_results" if media_kind == "tv" else "movie_results") or []
+                    if bucket and isinstance(bucket[0], dict) and isinstance(bucket[0].get("id"), int):
+                        resolved_id = bucket[0]["id"]
+            if not resolved_id and norm_title:
+                search_params = {**base_params, "query": title.strip()}
+                if valid_year:
+                    search_params["first_air_date_year" if media_kind == "tv" else "primary_release_year"] = valid_year
+                r = client.get(f"{_TMDB_API_BASE}/search/{media_kind}", headers=headers, params=search_params)
+                if r.status_code == 200 and r.content:
+                    results = r.json().get("results") or []
+                    for cand in results[:5]:
+                        if not isinstance(cand, dict):
+                            continue
+                        cand_title = _normalize_title(cand.get("name") if media_kind == "tv" else cand.get("title"))
+                        if cand_title == norm_title and isinstance(cand.get("id"), int):
+                            resolved_id = cand["id"]
+                            break
+            if resolved_id:
+                d_resp = client.get(
+                    f"{_TMDB_API_BASE}/{media_kind}/{resolved_id}",
+                    headers=headers,
+                    params={**base_params, "append_to_response": "external_ids"},
+                )
+                if d_resp.status_code == 200 and d_resp.content:
+                    d = d_resp.json()
+                    orig_lang = str(d.get("original_language") or "").strip().lower()
+                    prod_countries = [
+                        str(c.get("iso_3166_1") or c.get("name") or "").strip().upper()
+                        for c in (d.get("production_countries") or [])
+                        if isinstance(c, dict) and (c.get("iso_3166_1") or c.get("name"))
+                    ]
+                    if not prod_countries:
+                        prod_countries = [str(c).strip().upper() for c in (d.get("origin_country") or []) if str(c).strip()]
+                    ext_ids = d.get("external_ids") if isinstance(d.get("external_ids"), dict) else {}
+                    ext_imdb = str(d.get("imdb_id") or ext_ids.get("imdb_id") or norm_imdb or "").strip()
+                    out = {
+                        "original_language": orig_lang,
+                        "production_countries": list(dict.fromkeys(prod_countries)),
+                        "tmdb_id": str(resolved_id),
+                        "imdb_id": ext_imdb,
+                        "original_title": str(d.get("original_name") or d.get("original_title") or "").strip(),
+                    }
+    except Exception:
+        out = {}
+
+    _cache_set(_origin_cache, cache_key, out, _CACHE_HIT_TTL_SEC if out else _CACHE_MISS_TTL_SEC)
+    return out
+
 

@@ -15,6 +15,7 @@ from ei.v3_models import (
     SeasonSummaryV3,
     UserUnderstandingProfileV3,
 )
+from ei.v3_regional import extract_regional_and_track_metadata
 from ei.v3_repository import get_ei_v3_repository
 from gateway import GatewayRequestOptions, get_model_gateway
 
@@ -308,6 +309,11 @@ def _compute_metadata_version(
     language: str,
     imdb_rating: Optional[float],
     episode_count: Optional[int],
+    original_language_code: str = "",
+    production_countries: Sequence[str] = (),
+    cinema_industry_clusters: Sequence[str] = (),
+    audio_languages: Sequence[str] = (),
+    subtitle_languages: Sequence[str] = (),
 ) -> str:
     payload = "|".join(
         [
@@ -326,6 +332,11 @@ def _compute_metadata_version(
             language.strip().lower(),
             f"{imdb_rating:.1f}" if imdb_rating is not None else "",
             str(episode_count or ""),
+            original_language_code.strip().lower(),
+            ",".join(sorted(c.upper() for c in production_countries)),
+            ",".join(sorted(i.upper() for i in cinema_industry_clusters)),
+            ",".join(sorted(a.lower() for a in audio_languages)),
+            ",".join(sorted(s.lower() for s in subtitle_languages)),
         ]
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -451,10 +462,56 @@ def normalize_subject_to_catalog_record(
         _clean_str_list(raw.get("narrativeCharacteristics"), max_items=16, item_max_len=48) or det_narr
     )
 
-    country = str(raw.get("country") or raw.get("countryName") or "").strip()[:64]
-    language = str(
-        raw.get("language") or raw.get("lang") or raw.get("audioLanguage") or ""
-    ).strip()[:48]
+    detail_path = str(raw.get("detailPath") or raw.get("detail_path") or "").strip()[:256]
+    dubs_clean: List[Dict[str, str]] = []
+    if isinstance(raw.get("dubs"), list):
+        for d in raw["dubs"][:16]:
+            if not isinstance(d, dict):
+                continue
+            dsid = str(d.get("subject_id") or d.get("subjectId") or "").strip()
+            if not dsid:
+                continue
+            dubs_clean.append(
+                {
+                    "subjectId": dsid[:64],
+                    "lang": str(d.get("lang_name") or d.get("lanName") or d.get("language") or "")[:48],
+                    "detailPath": str(d.get("detail_path") or d.get("detailPath") or "")[:200],
+                }
+            )
+
+    raw_subs: List[str] = []
+    subs_input = raw.get("subtitleLanguages") or raw.get("subtitles") or raw.get("captions")
+    if isinstance(subs_input, list):
+        for s_item in subs_input[:16]:
+            if isinstance(s_item, str) and s_item.strip():
+                raw_subs.append(s_item.strip())
+            elif isinstance(s_item, dict):
+                val = s_item.get("lanName") or s_item.get("lang_name") or s_item.get("language") or s_item.get("lan")
+                if isinstance(val, str) and val.strip():
+                    raw_subs.append(val.strip())
+    elif isinstance(subs_input, str) and subs_input.strip():
+        raw_subs.append(subs_input.strip())
+
+    regional_meta = extract_regional_and_track_metadata(
+        raw,
+        content_type=content_type,
+        title=title,
+        synopsis=synopsis,
+        genres=genres,
+        keywords=keywords,
+        dubs=dubs_clean,
+        subtitles=raw_subs,
+    )
+    country = str(regional_meta.get("legacyCountry") or "")[:64]
+    language = str(regional_meta.get("legacyLanguage") or "")[:48]
+    orig_lang_code = str(regional_meta.get("originalLanguageCode") or "")
+    orig_lang_name = str(regional_meta.get("originalLanguageName") or "")
+    audio_languages = list(regional_meta.get("audioLanguages") or [])
+    subtitle_languages = list(regional_meta.get("subtitleLanguages") or [])
+    production_countries = list(regional_meta.get("productionCountries") or [])
+    cinema_clusters = list(regional_meta.get("cinemaIndustryClusters") or [])
+    regional_conf = float(regional_meta.get("regionalOriginConfidence") or 0.0)
+    regional_sources = list(regional_meta.get("regionalOriginSources") or [])
 
     runtime_min = _safe_int(raw.get("runtimeMinutes") or raw.get("runtime_minutes"))
     if runtime_min is None:
@@ -507,23 +564,6 @@ def normalize_subject_to_catalog_record(
                     if key not in related_keys:
                         related_keys.append(key)
 
-    detail_path = str(raw.get("detailPath") or raw.get("detail_path") or "").strip()[:256]
-    dubs_clean: List[Dict[str, str]] = []
-    if isinstance(raw.get("dubs"), list):
-        for d in raw["dubs"][:16]:
-            if not isinstance(d, dict):
-                continue
-            dsid = str(d.get("subject_id") or d.get("subjectId") or "").strip()
-            if not dsid:
-                continue
-            dubs_clean.append(
-                {
-                    "subjectId": dsid[:64],
-                    "lang": str(d.get("lang_name") or d.get("lanName") or d.get("language") or "")[:48],
-                    "detailPath": str(d.get("detail_path") or d.get("detailPath") or "")[:200],
-                }
-            )
-
     has_rich_detail = bool(synopsis) and (
         bool(cast or directors or creators or seasons) or (is_detail_payload and bool(genres or release_year))
     )
@@ -567,6 +607,11 @@ def normalize_subject_to_catalog_record(
         language=language,
         imdb_rating=imdb_rating,
         episode_count=episode_count,
+        original_language_code=orig_lang_code,
+        production_countries=production_countries,
+        cinema_industry_clusters=cinema_clusters,
+        audio_languages=audio_languages,
+        subtitle_languages=subtitle_languages,
     )
 
     now_ms = int(time.time() * 1000)
@@ -609,6 +654,14 @@ def normalize_subject_to_catalog_record(
         releaseYear=release_year,
         country=country,
         language=language,
+        originalLanguageCode=orig_lang_code,
+        originalLanguageName=orig_lang_name,
+        audioLanguages=audio_languages,
+        subtitleLanguages=subtitle_languages,
+        productionCountries=production_countries,
+        cinemaIndustryClusters=cinema_clusters,
+        regionalOriginConfidence=regional_conf,
+        regionalOriginSources=regional_sources,
         runtimeMinutes=runtime_min,
         format=content_type,
         contentType=content_type,
@@ -735,10 +788,20 @@ def build_catalog_embedding_text(record: CatalogRecordV3) -> str:
         parts.append(f"Creators/Directors: {', '.join([*record.directors, *record.creators][:6])}")
     if record.cast:
         parts.append(f"Cast: {', '.join(record.cast[:6])}")
-    if record.language:
+    if record.originalLanguageName or record.originalLanguageCode:
+        parts.append(
+            f"Original language: {record.originalLanguageName or record.originalLanguageCode}"
+        )
+    elif record.language:
         parts.append(f"Language: {record.language}")
-    if record.country:
+    if record.productionCountries:
+        parts.append(f"Production countries: {', '.join(record.productionCountries)}")
+    elif record.country:
         parts.append(f"Country: {record.country}")
+    if record.cinemaIndustryClusters:
+        parts.append(f"Cinema industries: {', '.join(record.cinemaIndustryClusters)}")
+    if record.audioLanguages:
+        parts.append(f"Audio tracks: {', '.join(record.audioLanguages[:8])}")
     if record.synopsis:
         parts.append(f"Synopsis: {record.synopsis[:600]}")
     return "\n".join(parts)
@@ -900,8 +963,10 @@ def _tokenize_profile_keywords(
             _add(k, float(v) * 1.2)
         for k, v in profile.franchiseAffinities.items():
             _add(k, float(v) * 1.2)
-        for k, v in profile.languagePreferences.items():
-            _add(k, float(v) * 0.9)
+        for k, entry in profile.originalLanguagePreferences.items():
+            _add(k, float(entry.weight) * 0.65)
+        for k, entry in profile.productionCountryPreferences.items():
+            _add(k, float(entry.weight) * 0.5)
         for q in profile.sessionIntent.recentQueries:
             _add(q, 1.35)
     for q in recent_searches:
@@ -938,18 +1003,28 @@ async def retrieve_candidates_for_user(
 
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
     excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
-    for k in list(excl):
-        resolved = repo.resolve_canonical_id(k)
-        if resolved:
-            excl.add(resolved)
 
     merged_searches = list(dict.fromkeys([*query_hints, *recent_searches]))
     pos_weights = _tokenize_profile_keywords(profile, merged_searches)
     neg_tokens: Dict[str, float] = {}
+    neg_title_penalties: Dict[str, float] = {}
     if profile is not None:
         for k, v in profile.negativePreferences.items():
-            for tok in _TOKEN_RE.findall(k.lower()):
+            clean_k = k.strip()
+            if clean_k.startswith("title:"):
+                target_id = clean_k.removeprefix("title:").strip()
+                if target_id:
+                    neg_title_penalties[target_id] = max(neg_title_penalties.get(target_id, 0.0), float(v))
+                    if float(v) >= 1.2:
+                        excl.add(target_id)
+                continue
+            for tok in _TOKEN_RE.findall(clean_k.lower()):
                 neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
+
+    for k in list(excl):
+        resolved = repo.resolve_canonical_id(k)
+        if resolved:
+            excl.add(resolved)
 
     q_vec: Optional[List[float]] = list(query_embedding) if query_embedding else None
     used_embeddings = bool(q_vec)
@@ -960,8 +1035,13 @@ async def retrieve_candidates_for_user(
         and policy.semanticRetrievalEnabled
         and has_catalog_embeddings
     ):
-        adapter = gateway._adapters.get("google_gemini")
-        if adapter is not None and adapter.is_configured():
+        is_gemini_ready = False
+        try:
+            adapter = gateway._adapters.get("google_gemini")
+            is_gemini_ready = adapter is not None and adapter.is_configured()
+        except Exception:
+            is_gemini_ready = False
+        if is_gemini_ready:
             q_parts: List[str] = []
             if profile is not None:
                 if profile.summaryNarrative:
@@ -972,11 +1052,29 @@ async def retrieve_candidates_for_user(
                 )[:12]
                 if top_interests:
                     q_parts.append("Interests: " + ", ".join(k for k, _ in top_interests))
+                if profile.originalLanguagePreferences:
+                    top_langs = sorted(
+                        profile.originalLanguagePreferences.items(),
+                        key=lambda kv: -kv[1].weight,
+                    )[:4]
+                    q_parts.append(
+                        "Preferred original languages: "
+                        + ", ".join(code for code, e in top_langs if e.weight > 0.2)
+                    )
+                if profile.cinemaIndustryPreferences:
+                    top_inds = sorted(
+                        profile.cinemaIndustryPreferences.items(),
+                        key=lambda kv: -kv[1].weight,
+                    )[:4]
+                    q_parts.append(
+                        "Preferred cinema industries: "
+                        + ", ".join(code for code, e in top_inds if e.weight > 0.2)
+                    )
                 if profile.sessionIntent.intentLabel:
                     q_parts.append(f"Session intent: {profile.sessionIntent.intentLabel}")
             if merged_searches:
                 q_parts.append("Recent searches: " + ", ".join(merged_searches[:6]))
-            q_text = "\n".join(q_parts).strip()
+            q_text = "\n".join(p for p in q_parts if p and not p.endswith(": ")).strip()
             if q_text:
                 try:
                     sig = hashlib.sha256(q_text.encode("utf-8")).hexdigest()[:12]
@@ -1023,14 +1121,43 @@ async def retrieve_candidates_for_user(
             " ".join(rec.creators),
             " ".join(rec.cast),
             rec.franchiseStem,
-            rec.language,
-            rec.country,
+            rec.originalLanguageName,
+            rec.originalLanguageCode,
+            " ".join(rec.productionCountries),
         ):
             if field_text:
                 rec_tokens.update(_TOKEN_RE.findall(field_text.lower()))
 
         lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights)
         negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens)
+        if rec.canonicalId in neg_title_penalties:
+            negative_penalty += neg_title_penalties[rec.canonicalId]
+        elif rec.mediaKey in neg_title_penalties:
+            negative_penalty += neg_title_penalties[rec.mediaKey]
+
+        regional_bonus = 0.0
+        if profile is not None:
+            if rec.originalLanguageCode:
+                orig_entry = profile.originalLanguagePreferences.get(rec.originalLanguageCode.lower())
+                if orig_entry and orig_entry.weight > 0:
+                    regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
+                elif orig_entry and orig_entry.weight < 0:
+                    negative_penalty += abs(orig_entry.weight) * 0.35
+            for pc in rec.productionCountries:
+                pc_entry = profile.productionCountryPreferences.get(pc.upper())
+                if pc_entry and pc_entry.weight > 0:
+                    regional_bonus += min(1.8, pc_entry.weight * 0.4)
+            for cl in rec.cinemaIndustryClusters:
+                cl_entry = profile.cinemaIndustryPreferences.get(cl.upper())
+                if cl_entry and cl_entry.weight > 0:
+                    regional_bonus += min(2.4, cl_entry.weight * 0.65)
+            # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
+            if rec.audioLanguages and profile.audioTrackPreferences:
+                for al in rec.audioLanguages:
+                    if al.lower() in profile.audioTrackPreferences:
+                        regional_bonus += min(0.35, profile.audioTrackPreferences[al.lower()] * 0.1)
+                        break
+
         semantic_sim = (
             cosine_similarity(q_vec, rec.embedding256)
             if (q_vec and rec.embedding256)
@@ -1043,6 +1170,7 @@ async def retrieve_candidates_for_user(
 
         total = (
             lexical_score * 1.4
+            + regional_bonus * 1.35
             + semantic_sim * 3.0
             + pop_norm
             + rating_norm

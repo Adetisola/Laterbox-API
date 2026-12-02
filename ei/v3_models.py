@@ -194,6 +194,20 @@ class SessionIntentStateV3(BaseModel):
     updatedAtMs: int = Field(default=0, ge=0)
 
 
+class RegionalPreferenceEntryV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    weight: float = Field(default=0.0, ge=-5.0, le=6.0)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    evidenceCount: int = Field(default=0, ge=0)
+    firstObservedAtMs: int = Field(default=0, ge=0)
+    lastObservedAtMs: int = Field(default=0, ge=0)
+    recentWeight: float = Field(default=0.0, ge=0.0, le=5.0)
+    longTermWeight: float = Field(default=0.0, ge=0.0, le=6.0)
+    negativeWeight: float = Field(default=0.0, ge=0.0, le=5.0)
+    provenance: List[str] = Field(default_factory=list, max_length=12)
+
+
 class UserUnderstandingProfileV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -220,9 +234,15 @@ class UserUnderstandingProfileV3(BaseModel):
     creatorAffinities: Dict[str, float] = Field(default_factory=dict)
     franchiseAffinities: Dict[str, float] = Field(default_factory=dict)
     languagePreferences: Dict[str, float] = Field(default_factory=dict)
+    originalLanguagePreferences: Dict[str, RegionalPreferenceEntryV3] = Field(default_factory=dict)
+    productionCountryPreferences: Dict[str, RegionalPreferenceEntryV3] = Field(default_factory=dict)
+    cinemaIndustryPreferences: Dict[str, RegionalPreferenceEntryV3] = Field(default_factory=dict)
+    audioTrackPreferences: Dict[str, float] = Field(default_factory=dict)
+    subtitleLanguagePreferences: Dict[str, float] = Field(default_factory=dict)
     emergingInterests: List[EmergingInterestV3] = Field(default_factory=list, max_length=24)
     sessionIntent: SessionIntentStateV3 = Field(default_factory=SessionIntentStateV3)
     evidenceRefs: List[ProfileEvidenceV3] = Field(default_factory=list, max_length=40)
+    processedEventIds: List[str] = Field(default_factory=list, max_length=160)
 
     dirty: bool = False
     dirtySignalCount: int = 0
@@ -317,6 +337,14 @@ class CatalogRecordV3(BaseModel):
     releaseYear: Optional[int] = Field(default=None, ge=1880, le=2100)
     country: str = Field(default="", max_length=64)
     language: str = Field(default="", max_length=48)
+    originalLanguageCode: str = Field(default="", max_length=32)
+    originalLanguageName: str = Field(default="", max_length=48)
+    audioLanguages: List[str] = Field(default_factory=list, max_length=16)
+    subtitleLanguages: List[str] = Field(default_factory=list, max_length=16)
+    productionCountries: List[str] = Field(default_factory=list, max_length=8)
+    cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=6)
+    regionalOriginConfidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    regionalOriginSources: List[str] = Field(default_factory=list, max_length=8)
     runtimeMinutes: Optional[int] = Field(default=None, ge=0, le=2000)
     format: str = Field(default="", max_length=32)
     contentType: str = Field(default="", max_length=32)
@@ -399,6 +427,9 @@ class CatalogShardV3(BaseModel):
     schemaVersion: int = EI_V3_SCHEMA_VERSION
     version: int = 1
     updatedAtMs: int = 0
+    migratedToPerRecordDocs: bool = False
+    recordCount: int = 0
+    canonicalIds: List[str] = Field(default_factory=list)
     records: Dict[str, CatalogRecordV3] = Field(default_factory=dict)
 
 
@@ -413,6 +444,11 @@ class CatalogIndexStatsV3(BaseModel):
     embeddedRecords: int = 0
     playableVerifiedRecords: int = 0
     unavailableRecords: int = 0
+    unknownStreamRecords: int = 0
+    hydrationFailures: int = 0
+    embeddingFailures: int = 0
+    migratedShardCount: int = 0
+    perRecordStorageActive: bool = False
     firestoreReads: int = 0
     firestoreWrites: int = 0
     inMemoryCacheHits: int = 0
@@ -503,16 +539,31 @@ class HomepageRailItemV3(BaseModel):
     mediaKey: str = Field(min_length=1, max_length=160)
     canonicalId: str = Field(default="", max_length=160)
     titleId: str = Field(default="", max_length=128)
+    providerId: str = Field(default="moviebox", max_length=64)
+    providerItemId: str = Field(default="", max_length=128)
+    detailPath: str = Field(default="", max_length=256)
     kind: str = Field(default="movie", max_length=32)
     title: str = Field(default="", max_length=240)
     posterUrl: str = Field(default="", max_length=512)
+    backdropUrl: str = Field(default="", max_length=512)
     releaseDate: str = Field(default="", max_length=32)
+    releaseYear: Optional[int] = None
+    runtimeMinutes: Optional[int] = None
+    overview: str = Field(default="", max_length=600)
     genres: List[str] = Field(default_factory=list, max_length=12)
+    originalLanguageCode: str = Field(default="", max_length=32)
+    originalLanguageName: str = Field(default="", max_length=48)
+    productionCountries: List[str] = Field(default_factory=list, max_length=8)
+    cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=6)
     imdbRating: Optional[float] = None
     confidence: float = Field(default=0.6, ge=0.0, le=1.0)
     recommendationId: str = Field(default="", max_length=128)
     reason: str = Field(default="", max_length=240)
     matchedThemes: List[str] = Field(default_factory=list, max_length=8)
+    matchedDimensions: List[str] = Field(default_factory=list, max_length=12)
+    available: bool = True
+    streamStatus: StreamStatusV3 = "UNKNOWN"
+    providers: Dict[str, ProviderPresenceV3] = Field(default_factory=dict)
 
 
 class HomepageRailV3(BaseModel):
@@ -637,3 +688,17 @@ class EvaluationMetricsV3(BaseModel):
     uniqueRecommendedCount: int = 0
     uniqueGenresExploredCount: int = 0
     strategyBreakdown: Dict[str, Dict[str, int]] = Field(default_factory=dict)
+
+
+class CatalogBatchResolveRequestV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    keys: List[str] = Field(default_factory=list, max_length=40)
+
+
+class CatalogBatchResolveResponseV3(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schemaVersion: int = EI_V3_SCHEMA_VERSION
+    items: Dict[str, HomepageRailItemV3] = Field(default_factory=dict)
+    missingKeys: List[str] = Field(default_factory=list)

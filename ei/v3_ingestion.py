@@ -15,7 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ei import v3_catalog
+import metadata_enrichment
+from ei import v3_catalog, v3_regional
 from ei.v3_models import (
     AdminCatalogSyncRequestV3,
     AdminCatalogSyncResponseV3,
@@ -36,6 +37,9 @@ class _CatalogEnrichmentOutput(BaseModel):
     keywords: List[str] = Field(default_factory=list, max_length=14)
     franchiseStem: str = Field(default="", max_length=96)
     briefSummary: str = Field(default="", max_length=600)
+    originalLanguage: str = Field(default="", max_length=48)
+    productionCountries: List[str] = Field(default_factory=list, max_length=6)
+    cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=4)
     confidence: float = Field(default=0.75, ge=0.0, le=1.0)
 
 
@@ -384,11 +388,22 @@ async def enrich_catalog_records_selective(
 
     repo = get_ei_v3_repository()
     all_recs = repo.list_all_catalog_records(include_unavailable=False)
-    candidates = [
-        r
-        for r in all_recs
-        if r.enrichmentStatus != "COMPLETED" and (r.enrichmentStatus != "FAILED" or r.enrichmentAttempts < 3)
-    ]
+    now_ms = int(time.time() * 1000)
+    min_pop = float(getattr(policy, "catalogEnrichmentMinPopularity", 0.0) or 0.0)
+    refresh_ms = max(3600_000, int(getattr(policy, "catalogEnrichmentRefreshSec", 604800) or 604800) * 1000)
+
+    def _is_eligible(r: CatalogRecordV3) -> bool:
+        if r.enrichmentStatus == "FAILED" and r.enrichmentAttempts >= 3:
+            return False
+        if r.enrichmentStatus == "COMPLETED":
+            return r.enrichedAtMs > 0 and (now_ms - r.enrichedAtMs) >= refresh_ms
+        if min_pop > 0 and (r.popularityScore > 0.0 or r.imdbRating is not None):
+            score_proxy = max(r.popularityScore, r.imdbRating or 0.0)
+            if score_proxy < min_pop and r.hydrationStatus != "COMPLETE":
+                return False
+        return True
+
+    candidates = [r for r in all_recs if _is_eligible(r)]
     if not candidates:
         return stats
 
@@ -397,6 +412,7 @@ async def enrich_catalog_records_selective(
         key=lambda r: (
             1 if r.hydrationStatus == "COMPLETE" else 0,
             1 if not r.themes else 0,
+            1 if not r.originalLanguageCode else 0,
             r.popularityScore,
             r.imdbRating or 0.0,
         ),
@@ -410,11 +426,15 @@ async def enrich_catalog_records_selective(
         if deadline_mono is not None and time.monotonic() > deadline_mono - 2.0:
             break
         prompt = (
-            "Enrich this catalog item with structured thematic, narrative, tone, and franchise metadata "
+            "Enrich this catalog item with structured thematic, narrative, tone, franchise, and verified regional origin metadata "
+            "(originalLanguage, productionCountries as ISO-3166-1 alpha-2 codes, cinemaIndustryClusters such as K_DRAMA, NOLLYWOOD, "
+            "BOLLYWOOD, HOLLYWOOD, ANIME, KOREAN_CINEMA, JAPANESE_CINEMA, TURKISH_DRAMA, EUROPEAN_CINEMA) "
             "using the provided metadata fields only (plus grounding only if enabled). "
-            "Do NOT fabricate stream availability or provider links.\n"
+            "Never treat dubbed audio tracks as original production language and do NOT invent unverified country/language guesses or stream links.\n"
             f"Title: {rec.title}\n"
+            f"OriginalTitle: {rec.originalTitle or rec.title}\n"
             f"Type: {rec.contentType} | Year: {rec.releaseYear or 'unknown'} | "
+            f"ExistingOrigin: {rec.originalLanguageCode or rec.language or 'unknown'} / {', '.join(rec.productionCountries) or rec.country or 'unknown'}\n"
             f"Genres: {', '.join(rec.genres) or 'none'}\n"
             f"Cast/Creators: {', '.join([*rec.directors, *rec.creators, *rec.cast][:6]) or 'unknown'}\n"
             f"Synopsis: {rec.synopsis[:600] or 'unavailable'}\n"
@@ -431,7 +451,7 @@ async def enrich_catalog_records_selective(
                 system_instruction="You are a concise structured film and TV metadata analyst.",
                 response_schema_model=_CatalogEnrichmentOutput,
                 temperature=0.15,
-                max_output_tokens=420,
+                max_output_tokens=480,
             )
             if not isinstance(gw_res.parsedJson, dict):
                 continue
@@ -453,6 +473,45 @@ async def enrich_catalog_records_selective(
                 copy.franchiseStem = parsed.franchiseStem.strip().lower()[:96]
             if not copy.synopsis and parsed.briefSummary.strip():
                 copy.synopsis = parsed.briefSummary.strip()[:600]
+
+            if parsed.originalLanguage.strip() and not copy.originalLanguageCode:
+                ol_code, ol_name = v3_regional.normalize_language_value(parsed.originalLanguage)
+                if ol_code:
+                    copy.originalLanguageCode = ol_code
+                    copy.originalLanguageName = ol_name or copy.originalLanguageName
+                    if not copy.language:
+                        copy.language = ol_name or ol_code
+                    if "gemini_enrichment" not in copy.regionalOriginSources:
+                        copy.regionalOriginSources = [*copy.regionalOriginSources, "gemini_enrichment"][:12]
+                    copy.regionalOriginConfidence = max(copy.regionalOriginConfidence, min(0.8, float(parsed.confidence)))
+
+            if parsed.productionCountries and not copy.productionCountries:
+                norm_countries = v3_regional.normalize_countries(parsed.productionCountries)
+                if norm_countries:
+                    copy.productionCountries = norm_countries
+                    if not copy.country:
+                        copy.country = ", ".join(norm_countries)[:64]
+
+            if parsed.cinemaIndustryClusters or (copy.originalLanguageCode or copy.productionCountries):
+                clusters, cl_conf, cl_sources = v3_regional.classify_cinema_industries(
+                    original_language_code=copy.originalLanguageCode,
+                    production_countries=copy.productionCountries,
+                    content_type=copy.contentType,
+                    genres=copy.genres,
+                    keywords=copy.keywords,
+                    title=copy.title,
+                    synopsis=copy.synopsis,
+                )
+                for raw_cl in parsed.cinemaIndustryClusters:
+                    clean_cl = raw_cl.strip().upper().replace("-", "_").replace(" ", "_")
+                    if clean_cl and clean_cl not in clusters and clean_cl in v3_regional.KNOWN_CINEMA_CLUSTERS:
+                        clusters.append(clean_cl)
+                if clusters:
+                    copy.cinemaIndustryClusters = clusters[:6]
+                copy.regionalOriginConfidence = round(max(copy.regionalOriginConfidence, cl_conf), 3)
+                for s in cl_sources:
+                    if s not in copy.regionalOriginSources:
+                        copy.regionalOriginSources = [*copy.regionalOriginSources, s][:12]
 
             copy.metadataConfidence = max(copy.metadataConfidence, float(parsed.confidence))
             copy.enrichmentStatus = "COMPLETED"
@@ -478,6 +537,11 @@ async def enrich_catalog_records_selective(
                 language=copy.language,
                 imdb_rating=copy.imdbRating,
                 episode_count=copy.episodeCount,
+                original_language_code=copy.originalLanguageCode,
+                production_countries=copy.productionCountries,
+                cinema_industry_clusters=copy.cinemaIndustryClusters,
+                audio_languages=copy.audioLanguages,
+                subtitle_languages=copy.subtitleLanguages,
             )
             updated_batch.append(copy)
             stats["enriched"] += 1
@@ -652,6 +716,7 @@ async def run_catalog_sync_cycle(
         if req.hydrateDetails and max_hydrate > 0 and not circuit.is_circuit_open():
             all_recs = repo.list_all_catalog_records(include_unavailable=False)
             now_ms = int(time.time() * 1000)
+            cooldown_ms = max(60_000, int(getattr(policy, "hydrationCooldownSec", 900) or 900) * 1000)
             to_hydrate = [
                 r
                 for r in all_recs
@@ -661,7 +726,8 @@ async def run_catalog_sync_cycle(
                     or (r.contentType == "series" and not r.seasons)
                     or not r.synopsis
                 )
-                and (r.hydrationAttempts < 3 or (now_ms - r.lastHydrationAttemptAtMs) > 3600_000)
+                and r.hydrationAttempts < 3
+                and (r.lastHydrationAttemptAtMs == 0 or (now_ms - r.lastHydrationAttemptAtMs) > cooldown_ms)
             ]
             to_hydrate.sort(
                 key=lambda r: (1 if r.hydrationStatus == "BASIC" else 0, r.popularityScore, r.imdbRating or 0.0),
@@ -684,6 +750,79 @@ async def run_catalog_sync_cycle(
                                 item.hydrationAttempts = rec.hydrationAttempts + 1
                                 item.lastHydrationAttemptAtMs = int(time.time() * 1000)
                                 item.lastHydrationError = ""
+                                # Optional non-blocking TMDB origin enrichment if still missing or low confidence
+                                if (
+                                    (not item.originalLanguageCode or not item.productionCountries)
+                                    and time.monotonic() < deadline - 4.0
+                                ):
+                                    try:
+                                        tmdb_origin = await metadata_enrichment.resolve_tmdb_origin_metadata(
+                                            title=item.title,
+                                            tmdb_id=item.tmdbId or rec.tmdbId,
+                                            imdb_id=item.imdbId or rec.imdbId,
+                                            content_type=item.contentType,
+                                            release_year=item.releaseYear or rec.releaseYear,
+                                        )
+                                        if tmdb_origin:
+                                            t_lang = tmdb_origin.get("original_language")
+                                            if t_lang and not item.originalLanguageCode:
+                                                c_code, c_name = v3_regional.normalize_language_value(t_lang)
+                                                if c_code:
+                                                    item.originalLanguageCode = c_code
+                                                    item.originalLanguageName = c_name or item.originalLanguageName
+                                                    if not item.language:
+                                                        item.language = c_name or c_code
+                                            t_countries = tmdb_origin.get("production_countries") or tmdb_origin.get("origin_country")
+                                            if t_countries and not item.productionCountries:
+                                                item.productionCountries = v3_regional.normalize_countries(t_countries)
+                                                if item.productionCountries and not item.country:
+                                                    item.country = ", ".join(item.productionCountries)[:64]
+                                            if tmdb_origin.get("tmdb_id") and not item.tmdbId:
+                                                item.tmdbId = str(tmdb_origin["tmdb_id"])[:64]
+                                            cl_list, cl_conf, cl_sources = v3_regional.classify_cinema_industries(
+                                                original_language_code=item.originalLanguageCode,
+                                                production_countries=item.productionCountries,
+                                                content_type=item.contentType,
+                                                genres=item.genres,
+                                                keywords=item.keywords,
+                                                title=item.title,
+                                                synopsis=item.synopsis,
+                                            )
+                                            if cl_list:
+                                                item.cinemaIndustryClusters = list(
+                                                    dict.fromkeys([*item.cinemaIndustryClusters, *cl_list])
+                                                )[:6]
+                                            item.regionalOriginConfidence = round(
+                                                max(item.regionalOriginConfidence, cl_conf, 0.85 if t_lang else 0.75),
+                                                3,
+                                            )
+                                            for s in ["tmdb_origin", *cl_sources]:
+                                                if s not in item.regionalOriginSources:
+                                                    item.regionalOriginSources = [*item.regionalOriginSources, s][:12]
+                                            item.metadataVersion = v3_catalog._compute_metadata_version(
+                                                title=item.title,
+                                                synopsis=item.synopsis,
+                                                genres=item.genres,
+                                                themes=item.themes,
+                                                narrative_characteristics=item.narrativeCharacteristics,
+                                                keywords=item.keywords,
+                                                cast=item.cast,
+                                                directors=item.directors,
+                                                creators=item.creators,
+                                                content_type=item.contentType,
+                                                release_year=item.releaseYear,
+                                                country=item.country,
+                                                language=item.language,
+                                                imdb_rating=item.imdbRating,
+                                                episode_count=item.episodeCount,
+                                                original_language_code=item.originalLanguageCode,
+                                                production_countries=item.productionCountries,
+                                                cinema_industry_clusters=item.cinemaIndustryClusters,
+                                                audio_languages=item.audioLanguages,
+                                                subtitle_languages=item.subtitleLanguages,
+                                            )
+                                    except Exception:
+                                        pass
                         repo.upsert_catalog_records(extracted)
                         details_hydrated += 1
                         state.detailsHydratedTotal += 1
@@ -736,9 +875,13 @@ async def run_catalog_sync_cycle(
         state.embeddedCount = sum(1 for r in all_now if r.embedding256 is not None)
         state.lastRunLatencyMs = int((time.monotonic() - t_start) * 1000)
         if state.status != "RATE_LIMITED":
-            state.status = "COMPLETED"
-            state.lastSuccessfulSyncAtMs = int(time.time() * 1000)
-            state.lastError = ""
+            if stopped_reason:
+                state.status = "PARTIAL"
+                state.lastError = stopped_reason
+            else:
+                state.status = "COMPLETED"
+                state.lastSuccessfulSyncAtMs = int(time.time() * 1000)
+                state.lastError = ""
     finally:
         saved_state = repo.release_catalog_sync_lock(owner_id, final_state=state)
 
