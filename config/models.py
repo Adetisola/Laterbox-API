@@ -335,6 +335,19 @@ class IntelligenceGatewayControlConfig(BaseModel):
     decision1FitConfidenceMin: float = Field(default=0.55, ge=0.0, le=0.99)
     decision1ClassificationConfidenceMin: float = Field(default=0.60, ge=0.0, le=0.99)
 
+    # EI 3.0 Cloud Intelligence & Refresh Policies (managed via Control Centre, kept internal to backend)
+    eiV3Enabled: bool = True
+    userUnderstandingRefreshIntervalSec: int = Field(default=1800, ge=60, le=604800)
+    userUnderstandingMinSignalsForRefresh: int = Field(default=3, ge=1, le=100)
+    homepageCompositionTtlSec: int = Field(default=1800, ge=60, le=604800)
+    homepageCompositionStaleMaxSec: int = Field(default=86400, ge=300, le=2592000)
+    catalogIndexingEnabled: bool = True
+    semanticRetrievalEnabled: bool = True
+    embeddingDimensionality: int = Field(default=256, ge=64, le=1536)
+    maxComposeRefreshesPerUserPerHour: int = Field(default=12, ge=1, le=240)
+    refreshLeaseTtlSec: int = Field(default=45, ge=5, le=300)
+    refreshMaxConcurrency: int = Field(default=4, ge=1, le=32)
+
 
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")

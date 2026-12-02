@@ -144,9 +144,17 @@ class ProviderAdapter(Protocol):
         timeout_sec: float,
     ) -> Dict[str, Any]: ...
 
+    async def embed_content(
+        self,
+        *,
+        model: str,
+        payload: Dict[str, Any],
+        timeout_sec: float,
+    ) -> Dict[str, Any]: ...
+
 
 class GeminiRestAdapter:
-    """Google Gemini REST adapter for GenerateContent and Decisions v1beta APIs."""
+    """Google Gemini REST adapter for GenerateContent, EmbedContent, and Decisions v1beta APIs."""
 
     provider_id = "google_gemini"
 
@@ -217,6 +225,64 @@ class GeminiRestAdapter:
             raise GatewayError(
                 GatewayErrorKind.SCHEMA_MISMATCH,
                 "Upstream returned malformed JSON response.",
+                retryable=False,
+                model=model,
+                provider=self.provider_id,
+            ) from exc
+
+    async def embed_content(
+        self,
+        *,
+        model: str,
+        payload: Dict[str, Any],
+        timeout_sec: float,
+    ) -> Dict[str, Any]:
+        api_key = self._require_key()
+        hx = _get_httpx()
+        url = f"{GEMINI_MODELS_BASE}/{model}:embedContent"
+        try:
+            async with hx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                    json=payload,
+                )
+        except hx.TimeoutException as exc:
+            raise GatewayError(
+                GatewayErrorKind.TIMEOUT,
+                f"Embedding model timed out after {timeout_sec}s.",
+                retryable=True,
+                model=model,
+                provider=self.provider_id,
+            ) from exc
+        except hx.HTTPError as exc:
+            raise GatewayError(
+                GatewayErrorKind.CONNECTION_ERROR,
+                f"Embedding connection failed: {type(exc).__name__}",
+                retryable=True,
+                model=model,
+                provider=self.provider_id,
+            ) from exc
+
+        if not resp.is_success:
+            raise classify_http_error(
+                resp.status_code,
+                resp.text,
+                model=model,
+                provider=self.provider_id,
+                retry_after_sec=parse_retry_after_header(resp.headers.get("Retry-After")),
+                secret_to_redact=api_key,
+            )
+
+        try:
+            return resp.json()
+        except Exception as exc:
+            raise GatewayError(
+                GatewayErrorKind.SCHEMA_MISMATCH,
+                "Embedding API returned malformed JSON response.",
                 retryable=False,
                 model=model,
                 provider=self.provider_id,

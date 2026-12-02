@@ -62,6 +62,8 @@ TaskKind = Literal[
     "user_understanding",
     "catalogue_enrichment",
     "recommendation_reasoning",
+    "homepage_composition",
+    "semantic_embedding",
     "decision_validation",
     "assistant_reasoning",
     "title_generation",
@@ -98,8 +100,22 @@ class GatewayRuntimeConfig(BaseModel):
     decision1FitConfidenceMin: float = Field(default=0.55, ge=0.0, le=0.99)
     decision1ClassificationConfidenceMin: float = Field(default=0.60, ge=0.0, le=0.99)
 
+    # EI 3.0 operational & refresh policy controls
+    eiV3Enabled: bool = True
+    userUnderstandingRefreshIntervalSec: int = Field(default=1800, ge=60, le=604800)
+    userUnderstandingMinSignalsForRefresh: int = Field(default=3, ge=1, le=100)
+    homepageCompositionTtlSec: int = Field(default=1800, ge=60, le=604800)
+    homepageCompositionStaleMaxSec: int = Field(default=86400, ge=300, le=2592000)
+    catalogIndexingEnabled: bool = True
+    semanticRetrievalEnabled: bool = True
+    embeddingDimensionality: int = Field(default=256, ge=64, le=1536)
+    maxComposeRefreshesPerUserPerHour: int = Field(default=12, ge=1, le=240)
+    refreshLeaseTtlSec: int = Field(default=45, ge=5, le=300)
+    refreshMaxConcurrency: int = Field(default=4, ge=1, le=32)
 
-# Verified live Nov 2026 model pricing (USD per 1M tokens: input, output, cached_input)
+
+# Verified live Nov/Dec 2026 model pricing (USD per 1M tokens: input, output, cached_input)
+# Unknown or unlisted model IDs fall back in estimate_cost_usd() to conservative Flash rates.
 MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float, float]] = {
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
     "gemini-3.6-flash": (0.75, 3.75, 0.075),
@@ -108,6 +124,7 @@ MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float, float]] = {
     "gemini-4-carbon": (2.00, 10.00, 0.10),
     "gemini-4-neon": (3.00, 15.00, 0.15),
     "gemini-decision-1": (0.10, 0.00, 0.10),
+    "gemini-embedding-001": (0.15, 0.00, 0.015),
     "gemini-3.8-flash-lite-tts": (0.50, 12.00, 0.05),
     "gemini-3.8-flash-tts": (0.75, 12.00, 0.075),
     "gemini-3.1-flash-tts-preview": (0.50, 12.00, 0.05),
@@ -120,31 +137,45 @@ MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float, float]] = {
 DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     "routine_extraction": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-3-flash-preview", "gemini-flash-lite-latest"],
+        fallbackModels=["gemini-3.8-flash", "gemini-flash-lite-latest"],
         timeoutSec=8.0,
         maxConcurrency=8,
         thinkingLevel="minimal",
     ),
     "user_understanding": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3-flash-preview"],
-        timeoutSec=12.0,
+        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        timeoutSec=14.0,
         maxConcurrency=4,
         thinkingLevel="low",
     ),
     "catalogue_enrichment": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3-flash-preview"],
-        timeoutSec=12.0,
+        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        timeoutSec=14.0,
         maxConcurrency=3,
         thinkingLevel="low",
     ),
     "recommendation_reasoning": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-4-hydrogen", "gemini-3-flash-preview"],
+        fallbackModels=["gemini-3.8-flash", "gemini-4-hydrogen"],
         timeoutSec=9.0,
         maxConcurrency=4,
         thinkingLevel="minimal",
+    ),
+    "homepage_composition": TaskRouteConfig(
+        primaryModel="gemini-3.5-flash-lite",
+        fallbackModels=["gemini-3.8-flash"],
+        timeoutSec=12.0,
+        maxConcurrency=6,
+        thinkingLevel="minimal",
+    ),
+    "semantic_embedding": TaskRouteConfig(
+        primaryModel="gemini-embedding-001",
+        fallbackModels=[],
+        timeoutSec=8.0,
+        maxConcurrency=6,
+        thinkingLevel=None,
     ),
     "decision_validation": TaskRouteConfig(
         primaryModel="gemini-decision-1",
@@ -155,14 +186,14 @@ DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     ),
     "assistant_reasoning": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3-flash-preview"],
+        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
         timeoutSec=25.0,
         maxConcurrency=6,
         thinkingLevel="low",
     ),
     "title_generation": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-flash-lite-latest", "gemini-3-flash-preview"],
+        fallbackModels=["gemini-flash-lite-latest", "gemini-3.8-flash"],
         timeoutSec=8.0,
         maxConcurrency=6,
         thinkingLevel="minimal",
@@ -218,6 +249,9 @@ class GatewayResult(BaseModel):
     provider: str = "google_gemini"
     model: str
     task: str
+    primaryModelAttempted: Optional[str] = None
+    fallbackUsed: bool = False
+    attemptErrors: List[str] = Field(default_factory=list)
     cached: bool = False
     latencyMs: int = 0
     inputTokens: int = 0
@@ -226,6 +260,7 @@ class GatewayResult(BaseModel):
     estimatedCostUsd: float = 0.0
     text: Optional[str] = None
     parsedJson: Optional[Any] = None
+    embeddingValues: Optional[List[float]] = None
     rawPayload: Optional[Dict[str, Any]] = None
 
 

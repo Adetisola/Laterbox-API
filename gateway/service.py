@@ -116,6 +116,8 @@ class ModelGateway:
         self._model_stats: Dict[str, Dict[str, Any]] = {}
         self._error_counts: Dict[str, int] = {}
         self._task_counts: Dict[str, int] = {}
+        self._task_costs: Dict[str, float] = {}
+        self._fallback_counts: Dict[str, int] = {}
 
     @staticmethod
     def _current_day_key() -> str:
@@ -257,6 +259,7 @@ class ModelGateway:
             self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
             self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
             self._task_counts[task] = self._task_counts.get(task, 0) + 1
+            self._task_costs[task] = round(self._task_costs.get(task, 0.0) + cost, 6)
 
             ms = self._model_stats.setdefault(
                 model,
@@ -300,7 +303,11 @@ class ModelGateway:
 
             if err.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
                 cooldown = err.retry_after_sec or policy.projectQuotaCooldownSec
-                self._project_quota_open_until = max(self._project_quota_open_until, now + cooldown)
+                if model:
+                    # Isolate per-model quota exhaustion so sibling models (e.g. flash-lite / embeddings / decisions) stay healthy
+                    self._model_open_until[model] = max(self._model_open_until.get(model, 0.0), now + cooldown)
+                else:
+                    self._project_quota_open_until = max(self._project_quota_open_until, now + cooldown)
             elif model and err.kind in (
                 GatewayErrorKind.RATE_LIMITED,
                 GatewayErrorKind.SERVER_ERROR,
@@ -441,8 +448,10 @@ class ModelGateway:
                 payload["system_instruction"] = {"parts": [{"text": system_instruction}]}
 
             last_err: Optional[GatewayError] = None
+            primary_attempted = models[0]
+            attempt_errors: List[str] = []
             async with sem:
-                for model in models:
+                for idx, model in enumerate(models):
                     if self._is_circuit_open(model):
                         last_err = GatewayError(
                             GatewayErrorKind.CIRCUIT_OPEN,
@@ -450,6 +459,7 @@ class ModelGateway:
                             model=model,
                             provider=provider_id,
                         )
+                        attempt_errors.append(f"{model}:CIRCUIT_OPEN")
                         continue
 
                     model_payload = dict(payload)
@@ -488,7 +498,13 @@ class ModelGateway:
                                     )
                                     self._record_failure(model, schema_err, policy)
                                     last_err = schema_err
+                                    attempt_errors.append(f"{model}:SCHEMA_MISMATCH")
                                     break
+
+                            used_fallback = idx > 0
+                            if used_fallback:
+                                with self._lock:
+                                    self._fallback_counts[options.task] = self._fallback_counts.get(options.task, 0) + 1
 
                             cost = self._record_success(
                                 task=options.task,
@@ -502,6 +518,9 @@ class ModelGateway:
                                 provider=provider_id,
                                 model=model,
                                 task=options.task,
+                                primaryModelAttempted=primary_attempted,
+                                fallbackUsed=used_fallback,
+                                attemptErrors=attempt_errors,
                                 cached=False,
                                 latencyMs=latency_ms,
                                 inputTokens=in_tok,
@@ -520,16 +539,17 @@ class ModelGateway:
                         except GatewayError as exc:
                             self._record_failure(model, exc, policy)
                             last_err = exc
+                            attempt_errors.append(f"{model}:{exc.kind.value}")
                             if exc.kind in (
                                 GatewayErrorKind.INVALID_REQUEST,
                                 GatewayErrorKind.AUTH_FAILED,
                                 GatewayErrorKind.SAFETY_BLOCKED,
                                 GatewayErrorKind.NOT_CONFIGURED,
                             ):
-                                # Never retry invalid requests or auth errors on the same or fallback model unless invalid model syntax
                                 raise exc
                             if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
-                                raise exc
+                                # Break out of same-model retries so configured fallbackModels (if any) can run
+                                break
                             if exc.retryable and attempt + 1 < attempts:
                                 base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
                                 await asyncio.sleep(min(4.0, base_delay + random.uniform(0.05, 0.25)))
@@ -660,6 +680,161 @@ class ModelGateway:
 
         return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
 
+    async def embed_text(
+        self,
+        *,
+        options: GatewayRequestOptions,
+        text: str,
+        output_dimensionality: Optional[int] = None,
+        provider_id: str = "google_gemini",
+    ) -> GatewayResult:
+        """Generates bounded text embeddings via configured semantic_embedding route (e.g. gemini-embedding-001)."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise GatewayError(
+                GatewayErrorKind.INVALID_REQUEST,
+                "Cannot embed empty text.",
+                retryable=False,
+                provider=provider_id,
+            )
+
+        cached = self._cache_get(options.cacheKey)
+        if cached is not None and isinstance(cached, GatewayResult):
+            return cached.model_copy(update={"cached": True})
+        if options.cacheKey:
+            with self._lock:
+                self._cache_misses += 1
+
+        async def _execute() -> GatewayResult:
+            policy = self.get_policy()
+            self._check_gate_and_budget(options, policy)
+            adapter = self._adapters.get(provider_id)
+            if adapter is None or not adapter.is_configured():
+                err = GatewayError(
+                    GatewayErrorKind.NOT_CONFIGURED,
+                    "Model provider key is not configured.",
+                    retryable=False,
+                    provider=provider_id,
+                )
+                self._record_failure(None, err, policy)
+                raise err
+
+            models = self._candidate_models(options.task, policy)
+            if not models:
+                err = GatewayError(
+                    GatewayErrorKind.MODEL_DISABLED,
+                    f"No enabled models configured for task '{options.task}'.",
+                    retryable=False,
+                    provider=provider_id,
+                )
+                self._record_failure(None, err, policy)
+                raise err
+
+            route = self._resolve_route(options.task, policy)
+            sem = self._get_semaphore(f"task:{options.task}", route.maxConcurrency)
+            dim = int(output_dimensionality or policy.embeddingDimensionality or 256)
+            req_payload = {
+                "content": {"parts": [{"text": clean_text[:4000]}]},
+                "outputDimensionality": dim,
+            }
+
+            last_err: Optional[GatewayError] = None
+            primary_attempted = models[0]
+            attempt_errors: List[str] = []
+            async with sem:
+                for idx, model in enumerate(models):
+                    if self._is_circuit_open(model):
+                        last_err = GatewayError(
+                            GatewayErrorKind.CIRCUIT_OPEN,
+                            f"Circuit breaker open for model '{model}'.",
+                            model=model,
+                            provider=provider_id,
+                        )
+                        attempt_errors.append(f"{model}:CIRCUIT_OPEN")
+                        continue
+
+                    attempts = 1 + max(0, policy.maxRetriesPerModel)
+                    for attempt in range(attempts):
+                        started = time.monotonic()
+                        try:
+                            raw = await adapter.embed_content(
+                                model=model,
+                                payload=req_payload,
+                                timeout_sec=route.timeoutSec,
+                            )
+                            latency_ms = int((time.monotonic() - started) * 1000)
+                            emb = raw.get("embedding") if isinstance(raw.get("embedding"), dict) else {}
+                            raw_vals = emb.get("values") if isinstance(emb, dict) else None
+                            if not isinstance(raw_vals, list) or not raw_vals:
+                                schema_err = GatewayError(
+                                    GatewayErrorKind.SCHEMA_MISMATCH,
+                                    f"Embedding model '{model}' returned empty vector.",
+                                    retryable=False,
+                                    model=model,
+                                    provider=provider_id,
+                                )
+                                self._record_failure(model, schema_err, policy)
+                                last_err = schema_err
+                                attempt_errors.append(f"{model}:SCHEMA_MISMATCH")
+                                break
+
+                            values = [round(float(v), 6) for v in raw_vals]
+                            in_tok = max(1, len(clean_text) // 4)
+                            if idx > 0:
+                                with self._lock:
+                                    self._fallback_counts[options.task] = self._fallback_counts.get(options.task, 0) + 1
+                            cost = self._record_success(
+                                task=options.task,
+                                model=model,
+                                latency_ms=latency_ms,
+                                input_tokens=in_tok,
+                                output_tokens=0,
+                                cached_tokens=0,
+                            )
+                            result = GatewayResult(
+                                provider=provider_id,
+                                model=model,
+                                task=options.task,
+                                primaryModelAttempted=primary_attempted,
+                                fallbackUsed=idx > 0,
+                                attemptErrors=attempt_errors,
+                                cached=False,
+                                latencyMs=latency_ms,
+                                inputTokens=in_tok,
+                                outputTokens=0,
+                                cachedTokens=0,
+                                estimatedCostUsd=cost,
+                                embeddingValues=values,
+                            )
+                            self._cache_put(options.cacheKey, options.cacheTtlSec, result)
+                            return result
+                        except asyncio.CancelledError:
+                            raise
+                        except GatewayError as exc:
+                            self._record_failure(model, exc, policy)
+                            last_err = exc
+                            attempt_errors.append(f"{model}:{exc.kind.value}")
+                            if exc.kind in (
+                                GatewayErrorKind.INVALID_REQUEST,
+                                GatewayErrorKind.AUTH_FAILED,
+                                GatewayErrorKind.SAFETY_BLOCKED,
+                                GatewayErrorKind.NOT_CONFIGURED,
+                            ):
+                                raise exc
+                            if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+                                break
+                            if exc.retryable and attempt + 1 < attempts:
+                                base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
+                                await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
+                                continue
+                            break
+
+            if last_err is not None:
+                raise last_err
+            raise GatewayError(GatewayErrorKind.UNKNOWN, "All embedding attempts failed.")
+
+        return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
+
     def record_external_call(
         self,
         *,
@@ -740,11 +915,26 @@ class ModelGateway:
                 "openCircuits": open_circuits,
                 "errorCounts": dict(self._error_counts),
                 "taskCounts": dict(self._task_counts),
+                "taskCostsUsd": dict(self._task_costs),
+                "fallbackCounts": dict(self._fallback_counts),
                 "models": models_summary,
                 "taskRoutes": effective_routes,
                 "decision1Thresholds": {
                     "fitConfidenceMin": policy.decision1FitConfidenceMin,
                     "classificationConfidenceMin": policy.decision1ClassificationConfidenceMin,
+                },
+                "eiV3Policy": {
+                    "eiV3Enabled": policy.eiV3Enabled,
+                    "userUnderstandingRefreshIntervalSec": policy.userUnderstandingRefreshIntervalSec,
+                    "userUnderstandingMinSignalsForRefresh": policy.userUnderstandingMinSignalsForRefresh,
+                    "homepageCompositionTtlSec": policy.homepageCompositionTtlSec,
+                    "homepageCompositionStaleMaxSec": policy.homepageCompositionStaleMaxSec,
+                    "catalogIndexingEnabled": policy.catalogIndexingEnabled,
+                    "semanticRetrievalEnabled": policy.semanticRetrievalEnabled,
+                    "embeddingDimensionality": policy.embeddingDimensionality,
+                    "maxComposeRefreshesPerUserPerHour": policy.maxComposeRefreshesPerUserPerHour,
+                    "refreshLeaseTtlSec": policy.refreshLeaseTtlSec,
+                    "refreshMaxConcurrency": policy.refreshMaxConcurrency,
                 },
             }
 

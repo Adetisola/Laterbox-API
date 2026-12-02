@@ -35,6 +35,7 @@ class _MockAdapter:
         self.calls: List[Dict[str, Any]] = []
         self.gen_handler = None
         self.decide_handler = None
+        self.embed_handler = None
 
     def is_configured(self) -> bool:
         return self.configured
@@ -47,6 +48,13 @@ class _MockAdapter:
             "candidates": [{"content": {"parts": [{"text": json.dumps({"label": "thriller", "score": 0.9})}]}}],
             "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 15, "cachedContentTokenCount": 20},
         }
+
+    async def embed_content(self, *, model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+        self.calls.append({"op": "embed", "model": model, "payload": payload, "timeout": timeout_sec})
+        if self.embed_handler is not None:
+            return await self.embed_handler(model, payload)
+        dim = int(payload.get("outputDimensionality") or 256)
+        return {"embedding": {"values": [0.125] * dim}}
 
     async def decide(self, *, model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
         self.calls.append({"op": "decide", "model": model, "payload": payload, "timeout": timeout_sec})
