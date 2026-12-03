@@ -265,6 +265,7 @@ def build_client_published_payload(
             NotificationIntelligenceControlConfig().model_dump(mode="json"),
         ),
         "announcements": filtered_cfg["announcements"],
+        "seasonalCategoryRules": filtered_cfg.get("seasonalCategoryRules", []),
         "features": filtered_cfg["features"],
         "ui": filtered_cfg["ui"],
     }

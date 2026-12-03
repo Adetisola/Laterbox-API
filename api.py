@@ -3647,10 +3647,15 @@ class MovieRuntimeBatchRequest(BaseModel):
 
 
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
-def get_detail(subject_id: str, response: Response, background_tasks: BackgroundTasks):
+def get_detail(
+    subject_id: str,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    fast: bool = Query(default=False),
+):
     clean_id = security.validate_subject_id(subject_id)
     details = _get_engine().get_details(clean_id)
-    if isinstance(details, dict) and details.get("subject_type") == 1:
+    if not fast and isinstance(details, dict) and details.get("subject_type") == 1:
         raw_dur = _coerce_int(details.get("duration"))
         if raw_dur is None or raw_dur <= 0:
             try:

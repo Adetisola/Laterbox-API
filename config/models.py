@@ -405,6 +405,16 @@ class NotificationIntelligenceControlConfig(BaseModel):
     categoryWeights: NotificationCategoryWeights = Field(default_factory=NotificationCategoryWeights)
 
 
+class SeasonalCategoryRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=64)
+    months: List[int] = Field(default_factory=list, max_length=12)
+    keywords: List[str] = Field(default_factory=list, max_length=20)
+    boost: float = Field(default=1.5, ge=0.1, le=10.0)
+    enabled: bool = True
+
+
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -419,6 +429,7 @@ class ConfigPayload(BaseModel):
         default_factory=NotificationIntelligenceControlConfig
     )
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
+    seasonalCategoryRules: List[SeasonalCategoryRule] = Field(default_factory=list, max_length=24)
     features: Dict[str, bool] = Field(default_factory=dict)
     ui: UiConfiguration = Field(default_factory=UiConfiguration)
 

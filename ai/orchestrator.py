@@ -354,9 +354,13 @@ def _maybe_fetch_catalog_context(
         return ""
     query = " ".join(tokens)
 
-    lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    if moviebox_on:
+    lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
+    hx = _get_httpx()
+
+    def _fetch_moviebox() -> List[str]:
+        out: List[str] = []
         try:
             import api as main_api
 
@@ -373,21 +377,22 @@ def _maybe_fetch_catalog_context(
                         continue
                     release = _sanitize_catalog_attr(item.get("releaseDate"))[:4]
                     stype = "TV Series" if str(item.get("subjectType") or "") == "2" else "Movie"
-                    lines.append(
+                    out.append(
                         f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"'
                     )
         except Exception:
             pass
+        return out
 
-    if ia_on:
+    def _fetch_ia() -> List[str]:
+        out: List[str] = []
         try:
-            hx = _get_httpx()
             ia_query = (
                 "(collection:feature_films OR collection:film_noir OR collection:sci_fi_horror "
                 "OR collection:comedy_films OR collection:animationandcartoons) "
                 f"AND mediatype:movies AND format:h.264 AND ({query})"
             )
-            with hx.Client(timeout=2.5) as client:
+            with hx.Client(timeout=1.4) as client:
                 resp = client.get(
                     "https://archive.org/advancedsearch.php",
                     params={
@@ -418,16 +423,17 @@ def _maybe_fetch_catalog_context(
                             if isinstance(raw_year, list):
                                 raw_year = raw_year[0] if raw_year else ""
                             year = _sanitize_catalog_attr(raw_year)[:4]
-                            lines.append(
+                            out.append(
                                 f'- providerId="ia" titleId="{ident}" type="Movie" title="{title}" year="{year}"'
                             )
         except Exception:
             pass
+        return out
 
-    if tvmaze_on:
+    def _fetch_tvmaze() -> List[str]:
+        out: List[str] = []
         try:
-            hx = _get_httpx()
-            with hx.Client(timeout=2.5) as client:
+            with hx.Client(timeout=1.4) as client:
                 resp = client.get(
                     "https://api.tvmaze.com/search/shows",
                     params={"q": query},
@@ -447,11 +453,36 @@ def _maybe_fetch_catalog_context(
                             if not show_id or not name:
                                 continue
                             premiered = _sanitize_catalog_attr(show.get("premiered"))[:4]
-                            lines.append(
+                            out.append(
                                 f'- providerId="tvmaze" titleId="{show_id}" type="TV Series" title="{name}" year="{premiered}"'
                             )
         except Exception:
             pass
+        return out
+
+    tasks = []
+    if moviebox_on:
+        tasks.append(("mb", _fetch_moviebox))
+    if ia_on:
+        tasks.append(("ia", _fetch_ia))
+    if tvmaze_on:
+        tasks.append(("tv", _fetch_tvmaze))
+
+    if tasks:
+        results_by_key: Dict[str, List[str]] = {}
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = {pool.submit(fn): key for key, fn in tasks}
+            try:
+                for fut in as_completed(futs, timeout=1.6):
+                    key = futs[fut]
+                    try:
+                        results_by_key[key] = fut.result()
+                    except Exception:
+                        results_by_key[key] = []
+            except Exception:
+                pass
+        for key, _ in tasks:
+            lines.extend(results_by_key.get(key, []))
 
     return "\n".join(lines) if len(lines) > 1 else ""
 
