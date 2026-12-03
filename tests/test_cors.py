@@ -5,9 +5,10 @@ import security
 
 SITE_CUSTOM = "https://laterbox.xyz"
 SITE_WWW = "https://www.laterbox.xyz"
+ADMIN_CUSTOM = "https://admin.laterbox.xyz"
 SITE = "https://laterbox-website.vercel.app"
 CONTROL_CENTRE = "https://laterbox-control-centre.vercel.app"
-DEFAULT_ORIGINS = [SITE_CUSTOM, SITE_WWW, SITE, CONTROL_CENTRE]
+DEFAULT_ORIGINS = [SITE_CUSTOM, SITE_WWW, ADMIN_CUSTOM, SITE, CONTROL_CENTRE]
 EVIL = "https://evil.example"
 
 

@@ -161,6 +161,7 @@ DEFAULT_PUBLIC_SITE_URL = "https://laterbox.xyz"
 DEFAULT_CORS_ORIGINS: List[str] = [
     "https://laterbox.xyz",
     "https://www.laterbox.xyz",
+    "https://admin.laterbox.xyz",
     "https://laterbox-website.vercel.app",
     "https://laterbox-control-centre.vercel.app",
 ]
