@@ -40,7 +40,7 @@ SKIPDB_LICENSE_ID = "ODbL-1.0"
 SKIPDB_LICENSE_URL = "https://skipdb.tv/license"
 SKIPDB_SOURCE_URL = "https://skipdb.tv"
 
-USER_AGENT = "Laterbox-Segments/1.0 (+https://laterbox.app)"
+USER_AGENT = "Laterbox-Segments/1.0 (+https://laterbox.xyz)"
 
 
 class ProviderRateLimitedError(Exception):

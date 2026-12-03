@@ -1256,6 +1256,9 @@ def _resolve_release_version_code(
 def get_latest_release_hint_from_cache() -> Dict[str, Any]:
     """Non-blocking helper for 426 Upgrade Required payloads reading only warm memory caches."""
     repo = _get_repo_slug()
+    from security import get_public_site_url
+
+    public_site_url = get_public_site_url()
     with _state_lock:
         cat = _catalogue_cache.get(repo)
         if cat:
@@ -1266,7 +1269,7 @@ def get_latest_release_hint_from_cache() -> Dict[str, Any]:
                     "latestStableTag": tag,
                     "latestStableVersion": str(latest.get("version") or _clean_version(tag)),
                     "latestVersionCode": int(latest.get("versionCode") or 0),
-                    "updateUrl": f"https://laterbox-website.vercel.app/releases/{tag}",
+                    "updateUrl": f"{public_site_url}/releases/{tag}",
                 }
         rel_entry = _release_cache.get(repo)
         if rel_entry:
@@ -1279,13 +1282,13 @@ def get_latest_release_hint_from_cache() -> Dict[str, Any]:
                     "latestStableTag": tag,
                     "latestStableVersion": str(rel_payload.get("version") or _clean_version(tag)),
                     "latestVersionCode": int(vcode or 0),
-                    "updateUrl": f"https://laterbox-website.vercel.app/releases/{tag}",
+                    "updateUrl": f"{public_site_url}/releases/{tag}",
                 }
     return {
         "latestStableTag": "",
         "latestStableVersion": "",
         "latestVersionCode": 0,
-        "updateUrl": "https://laterbox-website.vercel.app",
+        "updateUrl": public_site_url,
     }
 
 

@@ -3,9 +3,11 @@ from fastapi.testclient import TestClient
 import api
 import security
 
+SITE_CUSTOM = "https://laterbox.xyz"
+SITE_WWW = "https://www.laterbox.xyz"
 SITE = "https://laterbox-website.vercel.app"
 CONTROL_CENTRE = "https://laterbox-control-centre.vercel.app"
-DEFAULT_ORIGINS = [SITE, CONTROL_CENTRE]
+DEFAULT_ORIGINS = [SITE_CUSTOM, SITE_WWW, SITE, CONTROL_CENTRE]
 EVIL = "https://evil.example"
 
 
@@ -88,6 +90,8 @@ def test_preflight_untrusted_origin_rejected():
     client = TestClient(api.app)
     for bad_origin in (
         EVIL,
+        "http://laterbox.xyz",
+        "https://laterbox.xyz.evil.example",
         "http://laterbox-control-centre.vercel.app",
         "https://laterbox-control-centre.vercel.app.evil.example",
         "https://laterbox-website.vercel.app.evil.example",

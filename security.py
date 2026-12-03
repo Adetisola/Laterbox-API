@@ -156,10 +156,21 @@ def get_allowed_appcheck_app_ids() -> Set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
+DEFAULT_PUBLIC_SITE_URL = "https://laterbox.xyz"
+
 DEFAULT_CORS_ORIGINS: List[str] = [
+    "https://laterbox.xyz",
+    "https://www.laterbox.xyz",
     "https://laterbox-website.vercel.app",
     "https://laterbox-control-centre.vercel.app",
 ]
+
+
+def get_public_site_url() -> str:
+    raw = os.environ.get("LATERBOX_PUBLIC_SITE_URL", "").strip().rstrip("/")
+    if raw.startswith("https://") or raw.startswith("http://"):
+        return raw
+    return DEFAULT_PUBLIC_SITE_URL
 
 
 def _parse_origin_list(raw: str) -> List[str]:
@@ -410,13 +421,14 @@ def enforce_minimum_app_version(request: Request) -> None:
     latest_version = str(
         (rec_tag.lstrip("vV") if rec_tag else "") or hint.get("latestStableVersion") or (target_tag.lstrip("vV") if target_tag else "")
     ).strip()
+    public_site_url = get_public_site_url()
     update_url = (
-        f"https://laterbox-website.vercel.app/releases/{rec_tag}"
+        f"{public_site_url}/releases/{rec_tag}"
         if rec_tag
         else (
             str(hint["updateUrl"])
             if hint.get("latestStableTag") and hint.get("updateUrl")
-            else (f"https://laterbox-website.vercel.app/releases/{target_tag}" if target_tag else "https://laterbox-website.vercel.app")
+            else (f"{public_site_url}/releases/{target_tag}" if target_tag else public_site_url)
         )
     )
     custom_msg = (policy.updateMessage or "").strip()
