@@ -215,14 +215,14 @@ def _trigger_policy_swr_refresh() -> None:
 def get_published_policy_cached() -> PublishedConfigRecord:
     # Instance-local cache only (Vercel serverless workers do not share in-memory caches).
     # Keep default TTLs tight (15s SWR / 30s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 15.0, 0.0, 60.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
     if policy_ttl <= 0.0:
         record, _ = get_published_cached(ttl_override_sec=0.0)
         return record
 
     hard_ttl = max(
         policy_ttl,
-        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 30.0, 1.0, 300.0),
+        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 120.0, 1.0, 600.0),
     )
     now = time.monotonic()
     with _state_lock:

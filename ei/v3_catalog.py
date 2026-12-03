@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 import re
+import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -797,12 +799,48 @@ def extract_catalog_records_from_payload(
     return list(by_media_key.values())
 
 
+_PASSIVE_INDEX_LOCK = threading.Lock()
+_PASSIVE_INDEX_COOLDOWN: Dict[str, float] = {}
+_PASSIVE_INDEX_COOLDOWN_SEC = max(10.0, float(os.environ.get("LATERBOX_EI_V3_INDEX_COOLDOWN_SEC", "300.0") or 300.0))
+_PASSIVE_INDEX_MAX_ENTRIES = 512
+_passive_index_skipped_count = 0
+
+
+def reset_passive_index_cooldown_for_testing() -> None:
+    global _passive_index_skipped_count
+    with _PASSIVE_INDEX_LOCK:
+        _PASSIVE_INDEX_COOLDOWN.clear()
+        _passive_index_skipped_count = 0
+
+
+def get_passive_index_stats() -> Dict[str, Any]:
+    with _PASSIVE_INDEX_LOCK:
+        return {
+            "cooldownSec": _PASSIVE_INDEX_COOLDOWN_SEC,
+            "trackedSignatures": len(_PASSIVE_INDEX_COOLDOWN),
+            "skippedCount": _passive_index_skipped_count,
+        }
+
+
 def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
     """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
+    global _passive_index_skipped_count
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
         if not records:
             return 0
+        sig_parts = sorted(f"{r.mediaKey}|{r.title}|{r.imdbId or ''}|{r.tmdbId or ''}" for r in records)
+        sig = hashlib.sha256(f"{provider_id}:" .encode("utf-8") + "\n".join(sig_parts).encode("utf-8")).hexdigest()[:24]
+        now = time.monotonic()
+        with _PASSIVE_INDEX_LOCK:
+            exp = _PASSIVE_INDEX_COOLDOWN.get(sig, 0.0)
+            if now < exp:
+                _passive_index_skipped_count += 1
+                return 0
+            if len(_PASSIVE_INDEX_COOLDOWN) >= _PASSIVE_INDEX_MAX_ENTRIES:
+                oldest = min(_PASSIVE_INDEX_COOLDOWN, key=lambda k: _PASSIVE_INDEX_COOLDOWN[k])
+                _PASSIVE_INDEX_COOLDOWN.pop(oldest, None)
+            _PASSIVE_INDEX_COOLDOWN[sig] = now + _PASSIVE_INDEX_COOLDOWN_SEC
         return get_ei_v3_repository().upsert_catalog_records(records)
     except Exception as exc:
         logger.debug("Catalog passive index skipped: %s", type(exc).__name__)

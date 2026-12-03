@@ -34,7 +34,28 @@ def post_notification_events(body: NotificationEventsIngestRequest):
         }
 
     repo = get_notifications_repository()
-    result = repo.ingest_events(body.events)
+    try:
+        result = repo.ingest_events(body.events)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        name = type(exc).__name__
+        if name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                },
+            ) from exc
+        logger.warning("Failed ingesting notification events: %s", name)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "notifications_unavailable",
+                "message": "Notification Intelligence store is temporarily unavailable.",
+            },
+        ) from exc
     return {
         **result,
         "paused": False,
@@ -56,7 +77,16 @@ def get_admin_notifications_overview(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Failed loading notification intelligence overview: %s", type(exc).__name__)
+        name = type(exc).__name__
+        if name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                },
+            ) from exc
+        logger.warning("Failed loading notification intelligence overview: %s", name)
         raise HTTPException(
             status_code=503,
             detail={

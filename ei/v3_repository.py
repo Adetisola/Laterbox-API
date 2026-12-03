@@ -47,9 +47,18 @@ logger = logging.getLogger("laterbox_ei.v3_repository")
 CATALOG_SHARD_COUNT = 8
 MAX_IN_MEMORY_USER_ENTRIES = 256
 USER_STATE_CACHE_TTL_SEC = 15.0
-CATALOG_CACHE_TTL_SEC = 300.0
+CATALOG_CACHE_TTL_SEC = max(60.0, float(os.environ.get("LATERBOX_EI_V3_CATALOG_CACHE_TTL_SEC", "3600.0") or 3600.0))
+CATALOG_INDEX_CACHE_TTL_SEC = max(60.0, float(os.environ.get("LATERBOX_EI_V3_INDEX_CACHE_TTL_SEC", "1800.0") or 1800.0))
+POINT_RECORD_CACHE_TTL_SEC = 900.0
+MAX_POINT_RECORD_CACHE_ENTRIES = 512
 MAX_EVENTS_PER_USER = 400
 MAX_FEEDBACK_PER_USER = 400
+
+
+def _is_quota_or_rate_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return name in ("ResourceExhausted", "TooManyRequests") or "quota" in msg or "429" in msg
 
 
 def _shard_id_for_media_key(media_key: str) -> str:
@@ -84,6 +93,9 @@ class EiV3Repository:
         self._feedback_by_scope: Dict[str, Dict[str, FeedbackEventV3]] = {}
         self._metrics_by_scope: Dict[str, EvaluationMetricsV3] = {}
         self._catalog_shards: Dict[str, CatalogShardV3] = {}
+        self._manifest_shards: Dict[str, CatalogShardV3] = {}
+        self._manifests_have_lookup_index: bool = False
+        self._point_record_cache: Dict[str, Tuple[CatalogRecordV3, float]] = {}
         self._provider_to_canonical: Dict[str, str] = {}
         self._ext_id_to_canonical: Dict[str, str] = {}
         self._title_year_to_canonical: Dict[str, str] = {}
@@ -95,10 +107,14 @@ class EiV3Repository:
         self._user_cache_exp: Dict[str, float] = {}
         self._snapshot_cache_exp: Dict[str, float] = {}
         self._catalog_cache_exp: float = 0.0
+        self._index_cache_exp: float = 0.0
 
         # Observable counters for quota governance
         self._fs_reads = 0
         self._fs_writes = 0
+        self._fs_full_scans = 0
+        self._fs_point_reads = 0
+        self._fs_quota_errors = 0
         self._cache_hits = 0
         self._cache_misses = 0
 
@@ -838,10 +854,144 @@ class EiV3Repository:
     def invalidate_catalog_cache(self) -> None:
         with self._lock:
             self._catalog_shards.clear()
+            self._manifest_shards.clear()
+            self._manifests_have_lookup_index = False
+            self._point_record_cache.clear()
             self._provider_to_canonical.clear()
             self._ext_id_to_canonical.clear()
             self._title_year_to_canonical.clear()
             self._catalog_cache_exp = 0.0
+            self._index_cache_exp = 0.0
+
+    def _cache_point_record_locked(self, cid: str, rec: CatalogRecordV3) -> None:
+        if len(self._point_record_cache) >= MAX_POINT_RECORD_CACHE_ENTRIES:
+            oldest_key = min(self._point_record_cache, key=lambda k: self._point_record_cache[k][1])
+            self._point_record_cache.pop(oldest_key, None)
+        self._point_record_cache[cid] = (rec.model_copy(deep=True), time.monotonic() + POINT_RECORD_CACHE_TTL_SEC)
+
+    def _load_catalog_manifests_only(self) -> Dict[str, CatalogShardV3]:
+        """Reads only the 8 shard manifest docs (0 subcollection streams) to serve stats and index lookups."""
+        now = time.monotonic()
+        with self._lock:
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                self._cache_hits += 1
+                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+            if self._manifest_shards and now < self._index_cache_exp:
+                self._cache_hits += 1
+                return {k: v.model_copy(deep=True) for k, v in self._manifest_shards.items()}
+            self._cache_misses += 1
+
+        db = self._require_db()
+        if db is None:
+            with self._lock:
+                self._index_cache_exp = now + CATALOG_INDEX_CACHE_TTL_SEC
+                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+
+        refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
+        try:
+            snaps = self._batch_get(db, refs)
+            manifests: Dict[str, CatalogShardV3] = {}
+            prov_map: Dict[str, str] = {}
+            ext_map: Dict[str, str] = {}
+            has_lookup = False
+            for i, snap in enumerate(snaps):
+                sid = f"shard_{i:02d}"
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    shard_obj = CatalogShardV3.model_validate(snap.to_dict())
+                else:
+                    shard_obj = CatalogShardV3(shardId=sid)
+                if shard_obj.lookupIndex:
+                    has_lookup = True
+                    for k, cid in shard_obj.lookupIndex.items():
+                        if k.startswith("imdb:") or k.startswith("tmdb:"):
+                            ext_map[k.lower()] = cid
+                        else:
+                            prov_map[k] = cid
+                for cid, rec in shard_obj.records.items():
+                    if rec.mediaKey:
+                        prov_map[rec.mediaKey] = cid
+                    if rec.providerId and rec.titleId:
+                        prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
+                    for pkey, pval in rec.providers.items():
+                        prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
+                        if pval.mediaKey:
+                            prov_map[pval.mediaKey] = cid
+                        if pkey and ":" in pkey:
+                            prov_map[pkey] = cid
+                    if rec.imdbId:
+                        ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+                    if rec.tmdbId:
+                        ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
+                manifests[sid] = shard_obj
+
+            with self._lock:
+                self._fs_reads += len(refs)
+                self._manifest_shards = manifests
+                self._manifests_have_lookup_index = has_lookup
+                if prov_map:
+                    self._provider_to_canonical.update(prov_map)
+                if ext_map:
+                    self._ext_id_to_canonical.update(ext_map)
+                self._index_cache_exp = time.monotonic() + CATALOG_INDEX_CACHE_TTL_SEC
+                return {k: v.model_copy(deep=True) for k, v in manifests.items()}
+        except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                with self._lock:
+                    self._fs_quota_errors += 1
+                    self._index_cache_exp = time.monotonic() + 120.0
+            logger.warning("Failed loading catalog manifests: %s", type(exc).__name__)
+            with self._lock:
+                return {k: v.model_copy(deep=True) for k, v in (self._manifest_shards or self._catalog_shards).items()}
+
+    def _fetch_single_catalog_record(self, cid: str) -> Optional[CatalogRecordV3]:
+        """Point-lookup for a single CatalogRecordV3 without streaming shard subcollections."""
+        clean_cid = (cid or "").strip()
+        if not clean_cid:
+            return None
+        now = time.monotonic()
+        sid = _shard_id_for_media_key(clean_cid)
+        with self._lock:
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                shard = self._catalog_shards.get(sid)
+                if shard and clean_cid in shard.records:
+                    self._cache_hits += 1
+                    return shard.records[clean_cid].model_copy(deep=True)
+                for s in self._catalog_shards.values():
+                    if clean_cid in s.records:
+                        self._cache_hits += 1
+                        return s.records[clean_cid].model_copy(deep=True)
+            cached = self._point_record_cache.get(clean_cid)
+            if cached is not None and now < cached[1]:
+                self._cache_hits += 1
+                return cached[0].model_copy(deep=True)
+            if self._manifest_shards and sid in self._manifest_shards:
+                mrec = self._manifest_shards[sid].records.get(clean_cid)
+                if mrec is not None:
+                    self._cache_hits += 1
+                    return mrec.model_copy(deep=True)
+
+        db = self._require_db()
+        if db is None:
+            return None
+        try:
+            doc_ref = self._catalog_record_doc(db, sid, clean_cid)
+            snap = doc_ref.get()
+            with self._lock:
+                self._fs_reads += 1
+                self._fs_point_reads += 1
+            if getattr(snap, "exists", False):
+                rdata = snap.to_dict() if hasattr(snap, "to_dict") else None
+                if isinstance(rdata, dict):
+                    rec = CatalogRecordV3.model_validate(rdata)
+                    with self._lock:
+                        self._cache_point_record_locked(clean_cid, rec)
+                    return rec.model_copy(deep=True)
+        except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                with self._lock:
+                    self._fs_quota_errors += 1
+            logger.debug("Point catalog fetch failed for %s: %s", clean_cid, type(exc).__name__)
+        return None
 
     def _load_catalog_shards(self) -> Dict[str, CatalogShardV3]:
         now = time.monotonic()
@@ -884,8 +1034,9 @@ class EiV3Repository:
                                     shard_obj.records[cid] = rec_obj
                         if rec_snaps:
                             shard_obj.migratedToPerRecordDocs = True
-                except Exception:
-                    pass
+                except Exception as sub_exc:
+                    if _is_quota_or_rate_error(sub_exc):
+                        raise
                 shard_obj.recordCount = len(shard_obj.records)
                 if not shard_obj.canonicalIds and shard_obj.records:
                     shard_obj.canonicalIds = list(shard_obj.records.keys())
@@ -893,11 +1044,16 @@ class EiV3Repository:
 
             with self._lock:
                 self._fs_reads += len(refs) + extra_reads
+                self._fs_full_scans += 1
                 self._catalog_shards = loaded_shards
                 self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
         except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                with self._lock:
+                    self._fs_quota_errors += 1
+                    self._catalog_cache_exp = time.monotonic() + 120.0
             logger.warning("Failed loading catalog shards: %s", type(exc).__name__)
             with self._lock:
                 self._rebuild_catalog_indexes_locked()
@@ -907,65 +1063,141 @@ class EiV3Repository:
         clean = (key_or_id or "").strip()
         if not clean:
             return None
-        shards = self._load_catalog_shards()
+        now = time.monotonic()
         with self._lock:
-            for s in shards.values():
-                if clean in s.records:
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                for s in self._catalog_shards.values():
+                    if clean in s.records:
+                        return clean
+                if clean in self._provider_to_canonical:
+                    return self._provider_to_canonical[clean]
+                lowered = clean.lower()
+                if lowered in self._ext_id_to_canonical:
+                    return self._ext_id_to_canonical[lowered]
+                return None
+            if self._index_cache_exp > now:
+                if clean in self._provider_to_canonical:
+                    return self._provider_to_canonical[clean]
+                lowered = clean.lower()
+                if lowered in self._ext_id_to_canonical:
+                    return self._ext_id_to_canonical[lowered]
+                if clean in self._point_record_cache and now < self._point_record_cache[clean][1]:
                     return clean
+
+        manifests = self._load_catalog_manifests_only()
+        with self._lock:
             if clean in self._provider_to_canonical:
                 return self._provider_to_canonical[clean]
             lowered = clean.lower()
             if lowered in self._ext_id_to_canonical:
                 return self._ext_id_to_canonical[lowered]
+            for s in manifests.values():
+                if clean in s.canonicalIds or clean in s.records:
+                    return clean
+
+        # Direct canonical ID point-lookup (1 read, no subcollection scan)
+        if ":" in clean:
+            direct = self._fetch_single_catalog_record(clean)
+            if direct is not None:
+                return direct.canonicalId or clean
+
+        # Legacy fallback only if shard manifests exist without lookupIndex
+        has_legacy_unindexed = any(
+            s.recordCount > 0 and not s.lookupIndex and not s.records for s in manifests.values()
+        )
+        if has_legacy_unindexed and not self._manifests_have_lookup_index:
+            shards = self._load_catalog_shards()
+            with self._lock:
+                for s in shards.values():
+                    if clean in s.records:
+                        return clean
+                if clean in self._provider_to_canonical:
+                    return self._provider_to_canonical[clean]
+                lowered = clean.lower()
+                if lowered in self._ext_id_to_canonical:
+                    return self._ext_id_to_canonical[lowered]
         return None
 
     def resolve_catalog_record(self, key_or_id: str) -> Optional[CatalogRecordV3]:
         cid = self.resolve_canonical_id(key_or_id)
         if not cid:
             return None
-        shards = self._load_catalog_shards()
-        sid = _shard_id_for_media_key(cid)
-        shard = shards.get(sid)
-        if shard and cid in shard.records:
-            return shard.records[cid].model_copy(deep=True)
-        for s in shards.values():
-            if cid in s.records:
-                return s.records[cid].model_copy(deep=True)
-        return None
+        return self._fetch_single_catalog_record(cid)
 
     def resolve_catalog_records_batch(self, keys_or_ids: Sequence[str]) -> Dict[str, CatalogRecordV3]:
-        """Resolves multiple media/provider/canonical/external keys in a single shard load."""
+        """Resolves multiple media/provider/canonical/external keys using manifest index + bounded point reads."""
         cleaned = [str(k).strip() for k in keys_or_ids if str(k).strip()]
         if not cleaned:
             return {}
-        shards = self._load_catalog_shards()
-        resolved: Dict[str, CatalogRecordV3] = {}
+        now = time.monotonic()
+        with self._lock:
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                resolved: Dict[str, CatalogRecordV3] = {}
+                for key in cleaned:
+                    if key in resolved:
+                        continue
+                    cid = key if any(key in s.records for s in self._catalog_shards.values()) else None
+                    if cid is None:
+                        cid = self._provider_to_canonical.get(key) or self._ext_id_to_canonical.get(key.lower())
+                    if not cid:
+                        continue
+                    sid = _shard_id_for_media_key(cid)
+                    shard = self._catalog_shards.get(sid)
+                    rec = shard.records.get(cid) if shard else None
+                    if rec is None:
+                        for s in self._catalog_shards.values():
+                            if cid in s.records:
+                                rec = s.records[cid]
+                                break
+                    if rec is not None:
+                        resolved[key] = rec.model_copy(deep=True)
+                return resolved
+
+        self._load_catalog_manifests_only()
+        resolved_out: Dict[str, CatalogRecordV3] = {}
+        key_to_cid: Dict[str, str] = {}
+        missing_cids: List[str] = []
         with self._lock:
             for key in cleaned:
-                if key in resolved:
+                if key in key_to_cid:
                     continue
-                cid: Optional[str] = None
-                for s in shards.values():
-                    if key in s.records:
-                        cid = key
-                        break
-                if cid is None:
-                    cid = self._provider_to_canonical.get(key)
-                if cid is None:
-                    cid = self._ext_id_to_canonical.get(key.lower())
+                cid = self._provider_to_canonical.get(key) or self._ext_id_to_canonical.get(key.lower())
+                if cid is None and ":" in key:
+                    cid = key
                 if not cid:
                     continue
-                sid = _shard_id_for_media_key(cid)
-                shard = shards.get(sid)
-                rec = shard.records.get(cid) if shard else None
-                if rec is None:
-                    for s in shards.values():
-                        if cid in s.records:
-                            rec = s.records[cid]
-                            break
-                if rec is not None:
-                    resolved[key] = rec.model_copy(deep=True)
-        return resolved
+                key_to_cid[key] = cid
+                cached = self._point_record_cache.get(cid)
+                if cached is not None and now < cached[1]:
+                    resolved_out[key] = cached[0].model_copy(deep=True)
+                elif cid not in missing_cids:
+                    missing_cids.append(cid)
+
+        db = self._require_db()
+        if db is not None and missing_cids:
+            refs = [self._catalog_record_doc(db, _shard_id_for_media_key(cid), cid) for cid in missing_cids]
+            try:
+                snaps = self._batch_get(db, refs)
+                with self._lock:
+                    self._fs_reads += len(refs)
+                    self._fs_point_reads += len(refs)
+                    for cid, snap in zip(missing_cids, snaps):
+                        if getattr(snap, "exists", False):
+                            rdata = snap.to_dict() if hasattr(snap, "to_dict") else None
+                            if isinstance(rdata, dict):
+                                rec = CatalogRecordV3.model_validate(rdata)
+                                self._cache_point_record_locked(cid, rec)
+                for key, cid in key_to_cid.items():
+                    if key not in resolved_out:
+                        cached = self._point_record_cache.get(cid)
+                        if cached is not None:
+                            resolved_out[key] = cached[0].model_copy(deep=True)
+            except Exception as exc:
+                if _is_quota_or_rate_error(exc):
+                    with self._lock:
+                        self._fs_quota_errors += 1
+                logger.warning("Batch point catalog fetch failed: %s", type(exc).__name__)
+        return resolved_out
 
     def resolve_provider_item_id(self, key_or_id: str, provider_id: str = "moviebox") -> Optional[str]:
         rec = self.resolve_catalog_record(key_or_id)
@@ -1163,6 +1395,22 @@ class EiV3Repository:
 
     @staticmethod
     def _shard_manifest_dict(shard: CatalogShardV3) -> Dict[str, Any]:
+        lookup: Dict[str, str] = {}
+        for cid, rec in shard.records.items():
+            if rec.mediaKey:
+                lookup[rec.mediaKey] = cid
+            if rec.providerId and rec.titleId:
+                lookup[f"{rec.providerId}:{rec.titleId}"] = cid
+            for pkey, pval in rec.providers.items():
+                lookup[f"{pval.providerId}:{pval.providerItemId}"] = cid
+                if pval.mediaKey:
+                    lookup[pval.mediaKey] = cid
+                if pkey and ":" in pkey:
+                    lookup[pkey] = cid
+            if rec.imdbId:
+                lookup[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+            if rec.tmdbId:
+                lookup[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
         return {
             "shardId": shard.shardId,
             "schemaVersion": shard.schemaVersion,
@@ -1171,6 +1419,7 @@ class EiV3Repository:
             "migratedToPerRecordDocs": True,
             "recordCount": len(shard.records),
             "canonicalIds": list(shard.records.keys())[:2000],
+            "lookupIndex": lookup,
             "records": {},
         }
 
@@ -1376,57 +1625,45 @@ class EiV3Repository:
         failure_category: str = "",
         transient: bool = False,
     ) -> Optional[CatalogRecordV3]:
-        """Records playback/stream verification outcome on a provider presence without holding lock across Firestore I/O."""
+        """Records playback/stream verification outcome on a single record without full catalog scans."""
         now_ms = _utc_now_ms()
         pkey = f"{provider_id}:{provider_item_id}"
-        cid = self.resolve_canonical_id(pkey)
-        if not cid:
+        rec = self.resolve_catalog_record(pkey)
+        if rec is None:
             return None
-        shards = self._load_catalog_shards()
-        with self._lock:
-            shards = {k: v.model_copy(deep=True) for k, v in (self._catalog_shards or shards).items()}
-            sid = _shard_id_for_media_key(cid)
-            shard = shards.get(sid)
-            if shard is None or cid not in shard.records:
-                return None
-            rec = shard.records[cid].model_copy(deep=True)
-            pres = rec.providers.get(provider_id) or ProviderPresenceV3(
-                providerId=provider_id,
-                providerItemId=provider_item_id,
-                mediaKey=pkey,
-            )
-            pres = pres.model_copy(deep=True)
-            pres.lastVerifiedAtMs = now_ms
-            pres.availabilityVersion += 1
-            if playable is True:
-                pres.streamStatus = "PLAYABLE"
-                pres.providerAvailable = True
-                pres.streamVerifiedAtMs = now_ms
-                pres.lastPlaybackSuccessAtMs = now_ms
-                pres.lastFailureCategory = ""
-            elif playable is False and not transient:
-                pres.streamStatus = "UNAVAILABLE"
-                pres.streamVerifiedAtMs = now_ms
-                pres.lastPlaybackFailureAtMs = now_ms
-                pres.lastFailureCategory = (failure_category or "unavailable")[:64]
-            else:
-                # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
-                pres.lastPlaybackFailureAtMs = now_ms
-                pres.lastFailureCategory = (failure_category or "transient")[:64]
-            rec.providers[provider_id] = pres
-            rec.available = any(
-                p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
-                for p in rec.providers.values()
-            )
-            rec.updatedAtMs = now_ms
-            shard.records[cid] = rec
-            shard.version += 1
-            shard.updatedAtMs = now_ms
-            shard.migratedToPerRecordDocs = True
-            shard.recordCount = len(shard.records)
-            shards[sid] = shard
-            rec_copy = rec.model_copy(deep=True)
-            shard_copy = shard.model_copy(deep=True)
+        cid = rec.canonicalId or rec.mediaKey
+        sid = _shard_id_for_media_key(cid)
+
+        pres = rec.providers.get(provider_id) or ProviderPresenceV3(
+            providerId=provider_id,
+            providerItemId=provider_item_id,
+            mediaKey=pkey,
+        )
+        pres = pres.model_copy(deep=True)
+        pres.lastVerifiedAtMs = now_ms
+        pres.availabilityVersion += 1
+        if playable is True:
+            pres.streamStatus = "PLAYABLE"
+            pres.providerAvailable = True
+            pres.streamVerifiedAtMs = now_ms
+            pres.lastPlaybackSuccessAtMs = now_ms
+            pres.lastFailureCategory = ""
+        elif playable is False and not transient:
+            pres.streamStatus = "UNAVAILABLE"
+            pres.streamVerifiedAtMs = now_ms
+            pres.lastPlaybackFailureAtMs = now_ms
+            pres.lastFailureCategory = (failure_category or "unavailable")[:64]
+        else:
+            # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
+            pres.lastPlaybackFailureAtMs = now_ms
+            pres.lastFailureCategory = (failure_category or "transient")[:64]
+        rec.providers[provider_id] = pres
+        rec.available = any(
+            p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
+            for p in rec.providers.values()
+        )
+        rec.updatedAtMs = now_ms
+        rec_copy = rec.model_copy(deep=True)
 
         db = self._require_db()
         writes_done = 0
@@ -1434,26 +1671,30 @@ class EiV3Repository:
             try:
                 shard_doc = self._catalog_col(db).document(sid)
                 if hasattr(shard_doc, "collection"):
-                    writes_done = self._batch_set(
-                        db,
-                        [
-                            (self._catalog_record_doc(db, sid, cid), rec_copy.model_dump(mode="json"), False),
-                            (shard_doc, self._shard_manifest_dict(shard_copy), False),
-                        ],
-                    )
+                    self._catalog_record_doc(db, sid, cid).set(rec_copy.model_dump(mode="json"), merge=False)
+                    writes_done = 1
                 else:
-                    shard_doc.set(shard_copy.model_dump(mode="json"), merge=False)
+                    with self._lock:
+                        shard = (self._catalog_shards.get(sid) or CatalogShardV3(shardId=sid)).model_copy(deep=True)
+                        shard.records[cid] = rec_copy
+                        shard.version += 1
+                        shard.updatedAtMs = now_ms
+                    shard_doc.set(shard.model_dump(mode="json"), merge=False)
                     writes_done = 1
             except Exception as exc:
+                if _is_quota_or_rate_error(exc):
+                    with self._lock:
+                        self._fs_quota_errors += 1
                 raise EiPersistenceError(
                     f"Firestore record_provider_stream_outcome failed ({type(exc).__name__})"
                 ) from exc
 
         with self._lock:
             self._fs_writes += writes_done
-            self._catalog_shards = shards
-            self._rebuild_catalog_indexes_locked()
-            self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+            self._cache_point_record_locked(cid, rec_copy)
+            if sid in self._catalog_shards:
+                self._catalog_shards[sid].records[cid] = rec_copy
+                self._catalog_shards[sid].updatedAtMs = now_ms
             return rec_copy
 
     def list_all_catalog_records(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
@@ -1567,22 +1808,35 @@ class EiV3Repository:
         return self.save_catalog_sync_state(state)
 
     def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
-        shards = self._catalog_shards if self._catalog_shards else self._load_catalog_shards()
-        all_recs = [r for s in shards.values() for r in s.records.values()]
-        total_records = len(all_recs)
-        total_prov = sum(max(1, len(r.providers)) for r in all_recs)
-        hydrated = sum(1 for r in all_recs if r.hydrationStatus in ("PARTIAL", "COMPLETE"))
-        enriched = sum(1 for r in all_recs if r.enrichmentStatus == "COMPLETED")
-        embedded = sum(1 for r in all_recs if r.embedding256 is not None)
-        playable = sum(1 for r in all_recs if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()))
-        unavail = sum(1 for r in all_recs if not r.available)
-        unknown_stream = sum(
-            1
-            for r in all_recs
-            if r.available and not any(p.streamStatus == "PLAYABLE" for p in r.providers.values())
-        )
-        hyd_failures = sum(1 for r in all_recs if bool(r.lastHydrationError))
-        emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
+        if self._catalog_shards:
+            shards = self._catalog_shards
+            all_recs = [r for s in shards.values() for r in s.records.values()]
+            total_records = len(all_recs)
+            total_prov = sum(max(1, len(r.providers)) for r in all_recs)
+            hydrated = sum(1 for r in all_recs if r.hydrationStatus in ("PARTIAL", "COMPLETE"))
+            enriched = sum(1 for r in all_recs if r.enrichmentStatus == "COMPLETED")
+            embedded = sum(1 for r in all_recs if r.embedding256 is not None)
+            playable = sum(1 for r in all_recs if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()))
+            unavail = sum(1 for r in all_recs if not r.available)
+            unknown_stream = sum(
+                1
+                for r in all_recs
+                if r.available and not any(p.streamStatus == "PLAYABLE" for p in r.providers.values())
+            )
+            hyd_failures = sum(1 for r in all_recs if bool(r.lastHydrationError))
+            emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
+        else:
+            shards = self._load_catalog_manifests_only()
+            total_records = sum(max(s.recordCount, len(s.canonicalIds), len(s.records)) for s in shards.values())
+            total_prov = sum(max(len(s.lookupIndex), s.recordCount) for s in shards.values())
+            hydrated = 0
+            enriched = 0
+            embedded = 0
+            playable = 0
+            unavail = 0
+            unknown_stream = 0
+            hyd_failures = 0
+            emb_failures = 0
         migrated_cnt = sum(1 for s in shards.values() if s.migratedToPerRecordDocs)
         with self._lock:
             return CatalogIndexStatsV3(
@@ -1768,6 +2022,11 @@ class EiV3Repository:
                 "activeCachedSnapshots": len(self._snapshots_by_scope),
                 "firestoreReads": self._fs_reads,
                 "firestoreWrites": self._fs_writes,
+                "firestorePointReads": self._fs_point_reads,
+                "firestoreFullScans": self._fs_full_scans,
+                "firestoreQuotaErrors": self._fs_quota_errors,
+                "cacheHits": self._cache_hits,
+                "cacheMisses": self._cache_misses,
             }
 
 
@@ -1787,4 +2046,12 @@ def reset_ei_v3_repository_for_testing(repo: Optional[EiV3Repository] = None) ->
     global _v3_repo_singleton
     with _v3_repo_lock:
         _v3_repo_singleton = repo or EiV3Repository()
-        return _v3_repo_singleton
+    try:
+        from ei.v3_catalog import reset_passive_index_cooldown_for_testing
+        from ei.v3_ingestion import reset_stream_outcome_cooldown_for_testing
+
+        reset_passive_index_cooldown_for_testing()
+        reset_stream_outcome_cooldown_for_testing()
+    except Exception:
+        pass
+    return _v3_repo_singleton

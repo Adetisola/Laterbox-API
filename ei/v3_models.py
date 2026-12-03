@@ -434,6 +434,7 @@ class CatalogShardV3(BaseModel):
     migratedToPerRecordDocs: bool = False
     recordCount: int = 0
     canonicalIds: List[str] = Field(default_factory=list)
+    lookupIndex: Dict[str, str] = Field(default_factory=dict)
     records: Dict[str, CatalogRecordV3] = Field(default_factory=dict)
 
 

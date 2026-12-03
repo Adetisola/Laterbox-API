@@ -29,7 +29,28 @@ def post_analytics_ingest(body: AnalyticsIngestRequest):
             "collectionEnabled": False,
         }
     repo = get_analytics_repository()
-    return repo.ingest_events(body.events)
+    try:
+        return repo.ingest_events(body.events)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        name = type(exc).__name__
+        if name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                },
+            ) from exc
+        logger.warning("Failed ingesting analytics events: %s", name)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "analytics_unavailable",
+                "message": "Analytics store is temporarily unavailable.",
+            },
+        ) from exc
 
 
 @admin_router.get("/overview")
@@ -50,7 +71,16 @@ def get_admin_analytics_overview(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Failed loading analytics overview: %s", type(exc).__name__)
+        name = type(exc).__name__
+        if name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                },
+            ) from exc
+        logger.warning("Failed loading analytics overview: %s", name)
         raise HTTPException(
             status_code=503,
             detail={
@@ -62,4 +92,6 @@ def get_admin_analytics_overview(
     overview["pausedReason"] = ctl.pausedReason
     if isinstance(overview.get("versionEnforcementSummary"), dict):
         overview["versionEnforcementSummary"]["mode"] = enforcement_mode
+    if hasattr(repo, "get_operational_stats"):
+        overview["operationalStats"] = repo.get_operational_stats()
     return overview

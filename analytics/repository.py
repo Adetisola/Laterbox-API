@@ -868,6 +868,24 @@ class FirestoreAnalyticsRepository:
         self._enforcement_flush_inflight = False
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
+        self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
+        self._fs_reads = 0
+        self._fs_writes = 0
+        self._fs_batches = 0
+        self._fs_quota_errors = 0
+        self._overview_cache_hits = 0
+        self._overview_cache_misses = 0
+
+    def get_operational_stats(self) -> Dict[str, Any]:
+        with self._overview_lock:
+            return {
+                "firestoreReads": self._fs_reads,
+                "firestoreWrites": self._fs_writes,
+                "firestoreBatches": self._fs_batches,
+                "firestoreQuotaErrors": self._fs_quota_errors,
+                "overviewCacheHits": self._overview_cache_hits,
+                "overviewCacheMisses": self._overview_cache_misses,
+            }
 
     def _db(self) -> Any:
         fb_firestore = _get_fb_firestore()
@@ -1043,8 +1061,8 @@ class FirestoreAnalyticsRepository:
         accepted = 0
         duplicates = 0
         live_updated = 0
+        candidate_events: List[tuple[AnalyticsEventInput, int]] = []
         seen_in_batch: set[str] = set()
-
         for ev in events:
             effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
             if effective_ts is None:
@@ -1053,6 +1071,172 @@ class FirestoreAnalyticsRepository:
                 duplicates += 1
                 continue
             seen_in_batch.add(ev.eventId)
+            candidate_events.append((ev, effective_ts))
+
+        if not candidate_events:
+            return {"acceptedCount": 0, "skippedDuplicates": duplicates, "liveUpdated": 0}
+
+        # Fast batched path for real Firestore (reduces N transactions to 1 batch get_all + 1 WriteBatch)
+        if hasattr(db, "batch") and hasattr(db, "get_all"):
+            ev_refs = [events_col.document(ev.eventId) for ev, _ in candidate_events]
+            ev_snaps = list(db.get_all(ev_refs))
+            self._fs_reads += len(ev_refs)
+            filtered_candidates: List[tuple[AnalyticsEventInput, int]] = []
+            for (ev, effective_ts), snap in zip(candidate_events, ev_snaps):
+                if getattr(snap, "exists", False):
+                    ev_data = snap.to_dict() or {}
+                    state = ev_data.get("state")
+                    if state is None or state == "applied":
+                        self._record_event_id_committed_local(ev.eventId)
+                        duplicates += 1
+                        continue
+                filtered_candidates.append((ev, effective_ts))
+            candidate_events = filtered_candidates
+
+            if not candidate_events:
+                return {"acceptedCount": 0, "skippedDuplicates": duplicates, "liveUpdated": 0}
+            unique_install_ids = sorted({ev.installId for ev, _ in candidate_events})
+            unique_win_sids = sorted({ev.sessionId for ev, _ in candidate_events if ev.eventType in SESSION_WINDOW_EVENT_TYPES})
+            unique_live_sids = sorted({
+                ev.sessionId
+                for ev, ts in candidate_events
+                if not ev.isOfflineReplay and (current_ms - ts) <= LIVE_SESSION_WINDOW_MS and ev.eventType in SESSION_WINDOW_EVENT_TYPES
+            })
+
+            batch_refs: List[Any] = []
+            inst_refs = {iid: installs_col.document(iid) for iid in unique_install_ids}
+            win_refs = {sid: windows_col.document(sid) for sid in unique_win_sids}
+            live_refs = {sid: live_col.document(sid) for sid in unique_live_sids}
+            batch_refs.extend(inst_refs.values())
+            batch_refs.extend(win_refs.values())
+            batch_refs.extend(live_refs.values())
+
+            existing_inst_by_id: Dict[str, Dict[str, Any]] = {}
+            existing_win_by_sid: Dict[str, Dict[str, Any]] = {}
+            existing_live_by_sid: Dict[str, Dict[str, Any]] = {}
+            if batch_refs:
+                snaps = list(db.get_all(batch_refs))
+                self._fs_reads += len(batch_refs)
+                idx = 0
+                for iid in unique_install_ids:
+                    s = snaps[idx]; idx += 1
+                    existing_inst_by_id[iid] = (s.to_dict() or {}) if getattr(s, "exists", False) else {}
+                for sid in unique_win_sids:
+                    s = snaps[idx]; idx += 1
+                    existing_win_by_sid[sid] = (s.to_dict() or {}) if getattr(s, "exists", False) else {}
+                for sid in unique_live_sids:
+                    s = snaps[idx]; idx += 1
+                    existing_live_by_sid[sid] = (s.to_dict() or {}) if getattr(s, "exists", False) else {}
+
+            daily_ops: Dict[str, List[Dict[str, Any]]] = {}
+            pending_ops: List[tuple[str, Any, Dict[str, Any], bool]] = []
+            for ev, effective_ts in candidate_events:
+                day = _day_key(effective_ts)
+                expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
+                pending_ops.append(("set", events_col.document(ev.eventId), {
+                    "createdAtMs": effective_ts,
+                    "state": "applied",
+                    "expireAt": expire_dt,
+                }, False))
+                daily_ops.setdefault(day, []).append(self._build_daily_increment_payload(ev, effective_ts))
+
+                existing_inst = existing_inst_by_id.get(ev.installId, {})
+                prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
+                prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
+                candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
+                new_last_activity = max(prev_last_activity, candidate_activity)
+                should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
+                if should_advance_seen or new_last_activity > prev_last_activity:
+                    inst_payload: Dict[str, Any] = {
+                        "installId": ev.installId,
+                        "lastActivityAtMs": new_last_activity,
+                    }
+                    if should_advance_seen:
+                        inst_payload.update({
+                            "lastSeenAtMs": effective_ts,
+                            "lastDay": day,
+                            "versionLabel": _version_key(ev.versionName, ev.versionCode),
+                            "versionName": ev.versionName,
+                            "versionCode": ev.versionCode,
+                            "expireAt": expire_dt,
+                        })
+                    existing_inst = {**existing_inst, **inst_payload}
+                    existing_inst_by_id[ev.installId] = existing_inst
+
+                if ev.eventType in SESSION_WINDOW_EVENT_TYPES:
+                    existing_win = existing_win_by_sid.get(ev.sessionId, {})
+                    existing_win_by_sid[ev.sessionId] = _compute_session_window_state(
+                        existing_win,
+                        session_id=ev.sessionId,
+                        install_id=ev.installId,
+                        event_type=ev.eventType,
+                        effective_ts=effective_ts,
+                        expire_dt=expire_dt,
+                    )
+
+                if ev.sessionId in live_refs:
+                    existing_sess = existing_live_by_sid.get(ev.sessionId, {})
+                    prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0) or 0)
+                    prev_ended_at = int(existing_sess.get("endedAtMs", 0) or 0)
+                    prev_ended = bool(existing_sess.get("ended", False))
+                    if ev.eventType == "app_session_ended":
+                        new_hb = max(effective_ts, prev_hb)
+                        new_ended_at = max(effective_ts, prev_ended_at)
+                        existing_live_by_sid[ev.sessionId] = {
+                            "sessionId": ev.sessionId,
+                            "installId": ev.installId,
+                            "versionName": ev.versionName,
+                            "versionCode": ev.versionCode,
+                            "lastHeartbeatAtMs": new_hb,
+                            "ended": new_ended_at >= prev_hb,
+                            "endedAtMs": new_ended_at,
+                            "expireAt": expire_dt,
+                        }
+                    elif not (prev_ended and effective_ts <= prev_ended_at):
+                        live_updated += 1
+                        existing_live_by_sid[ev.sessionId] = {
+                            "sessionId": ev.sessionId,
+                            "installId": ev.installId,
+                            "versionName": ev.versionName,
+                            "versionCode": ev.versionCode,
+                            "lastHeartbeatAtMs": max(effective_ts, prev_hb),
+                            "ended": False,
+                            "endedAtMs": prev_ended_at,
+                            "expireAt": expire_dt,
+                        }
+
+            for day, payloads in daily_ops.items():
+                d_ref = daily_col.document(day)
+                for p in payloads:
+                    pending_ops.append(("set", d_ref, p, True))
+            for iid, inst_payload in existing_inst_by_id.items():
+                if inst_payload:
+                    pending_ops.append(("set", inst_refs[iid], inst_payload, True))
+            for sid, win_payload in existing_win_by_sid.items():
+                if win_payload:
+                    pending_ops.append(("set", win_refs[sid], win_payload, True))
+            for sid, sess_payload in existing_live_by_sid.items():
+                if sess_payload:
+                    pending_ops.append(("set", live_refs[sid], sess_payload, True))
+
+            for start in range(0, len(pending_ops), 400):
+                chunk = pending_ops[start : start + 400]
+                batch = db.batch()
+                for _, ref, data, merge in chunk:
+                    batch.set(ref, data, merge=merge)
+                batch.commit()
+                self._fs_batches += 1
+                self._fs_writes += len(chunk)
+
+            for ev, _ in candidate_events:
+                self._record_event_id_committed_local(ev.eventId)
+                accepted += 1
+            if accepted > 0:
+                with self._overview_lock:
+                    self._overview_cache.clear()
+            return {"acceptedCount": accepted, "skippedDuplicates": duplicates, "liveUpdated": live_updated}
+
+        for ev, effective_ts in candidate_events:
 
             day = _day_key(effective_ts)
             expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
@@ -1192,8 +1376,14 @@ class FirestoreAnalyticsRepository:
             "liveUpdated": live_updated,
         }
 
+    @staticmethod
+    def _bounded_stream(query: Any, limit: int) -> Iterable[Any]:
+        if hasattr(query, "limit"):
+            query = query.limit(limit)
+        return query.stream()
+
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
-        cache_ttl = 30.0
+        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "120.0") or 120.0))
         if now_ms is None:
             now_mono = time.monotonic()
             with self._overview_lock:
@@ -1201,224 +1391,247 @@ class FirestoreAnalyticsRepository:
                 if cached is not None:
                     payload, exp = cached
                     if now_mono < exp:
+                        self._overview_cache_hits += 1
                         return copy.deepcopy(payload)
                     self._overview_cache.pop(str(range_key), None)
+                self._overview_cache_misses += 1
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
-        db = self._db()
-        daily_col = db.collection(f"{self._prefix}_analytics_daily")
-        installs_col = db.collection(f"{self._prefix}_analytics_installs")
-        live_col = db.collection(f"{self._prefix}_analytics_live_sessions")
 
-        live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
-        live_sessions = 0
-        live_installs_set: set[str] = set()
-        for snap in live_col.where("lastHeartbeatAtMs", ">=", live_cutoff).stream():
-            doc = snap.to_dict() or {}
-            if _is_doc_expired(doc, now_dt):
-                continue
-            if not doc.get("ended"):
-                live_sessions += 1
-                if doc.get("installId"):
-                    live_installs_set.add(str(doc["installId"]))
+        try:
+            db = self._db()
+            daily_col = db.collection(f"{self._prefix}_analytics_daily")
+            installs_col = db.collection(f"{self._prefix}_analytics_installs")
+            live_col = db.collection(f"{self._prefix}_analytics_live_sessions")
+            live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
+            live_sessions = 0
+            live_installs_set: set[str] = set()
+            for snap in self._bounded_stream(live_col.where("lastHeartbeatAtMs", ">=", live_cutoff), 500):
+                self._fs_reads += 1
+                doc = snap.to_dict() or {}
+                if _is_doc_expired(doc, now_dt):
+                    continue
+                if not doc.get("ended"):
+                    live_sessions += 1
+                    if doc.get("installId"):
+                        live_installs_set.add(str(doc["installId"]))
 
-        cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
-        cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
-        cutoff_24h = current_ms - (24 * 60 * 60 * 1000)
-        range_cutoff = _range_cutoff_ms(range_key, current_ms)
-        retention_cutoff = current_ms - RETENTION_WINDOW_MS
+            cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
+            cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
+            cutoff_24h = current_ms - (24 * 60 * 60 * 1000)
+            range_cutoff = _range_cutoff_ms(range_key, current_ms)
+            retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
-        known_installs_count = 0
-        dau_count = 0
-        wau_count = 0
-        mau_count = 0
-        range_installs_count = 0
-        version_entries: Dict[str, Dict[str, Any]] = {}
-        missing_version_install_count = 0
+            known_installs_count = 0
+            dau_count = 0
+            wau_count = 0
+            mau_count = 0
+            range_installs_count = 0
+            version_entries: Dict[str, Dict[str, Any]] = {}
+            missing_version_install_count = 0
 
-        for snap in installs_col.where("lastSeenAtMs", ">=", retention_cutoff).stream():
-            doc = snap.to_dict() or {}
-            if _is_doc_expired(doc, now_dt):
-                continue
-            last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
-            if last_seen < retention_cutoff:
-                continue
-            known_installs_count += 1
-            raw_activity = doc.get("lastActivityAtMs")
-            activity_ts = int(raw_activity) if raw_activity is not None else last_seen
+            for snap in self._bounded_stream(installs_col.where("lastSeenAtMs", ">=", retention_cutoff), 2000):
+                self._fs_reads += 1
+                doc = snap.to_dict() or {}
+                if _is_doc_expired(doc, now_dt):
+                    continue
+                last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
+                if last_seen < retention_cutoff:
+                    continue
+                known_installs_count += 1
+                raw_activity = doc.get("lastActivityAtMs")
+                activity_ts = int(raw_activity) if raw_activity is not None else last_seen
 
-            if activity_ts >= cutoff_30d:
-                mau_count += 1
-            if activity_ts >= cutoff_7d:
-                wau_count += 1
-            if activity_ts >= cutoff_24h:
-                dau_count += 1
-            if activity_ts >= range_cutoff:
-                range_installs_count += 1
-                ver = _extract_version_entry(doc)
-                if ver is None:
-                    missing_version_install_count += 1
-                else:
-                    label, v_name, v_code = ver
-                    entry = version_entries.setdefault(
-                        label,
+                if activity_ts >= cutoff_30d:
+                    mau_count += 1
+                if activity_ts >= cutoff_7d:
+                    wau_count += 1
+                if activity_ts >= cutoff_24h:
+                    dau_count += 1
+                if activity_ts >= range_cutoff:
+                    range_installs_count += 1
+                    ver = _extract_version_entry(doc)
+                    if ver is None:
+                        missing_version_install_count += 1
+                    else:
+                        label, v_name, v_code = ver
+                        entry = version_entries.setdefault(
+                            label,
+                            {
+                                "label": label,
+                                "versionName": v_name,
+                                "versionCode": v_code,
+                                "count": 0,
+                            },
+                        )
+                        entry["count"] += 1
+
+            days_count = _range_days_count(range_key)
+            target_days = [
+                (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+                for offset in reversed(range(days_count))
+            ]
+            days_to_fetch = list(target_days)
+            if range_key == "24h":
+                earliest_24h_day = (now_dt - timedelta(hours=23)).strftime("%Y-%m-%d")
+                if earliest_24h_day not in days_to_fetch:
+                    days_to_fetch.insert(0, earliest_24h_day)
+
+            docs_by_day: Dict[str, Dict[str, Any]] = {}
+            refs = [daily_col.document(d) for d in days_to_fetch]
+            for snap in db.get_all(refs):
+                if snap.exists:
+                    docs_by_day[snap.id] = snap.to_dict() or {}
+
+            total_events = 0
+            total_raw_signals = 0
+            total_sessions = 0
+            total_screens = 0
+            total_features = 0
+            total_errors = 0
+            screen_totals: Dict[str, int] = {}
+            feature_totals: Dict[str, int] = {}
+            error_totals: Dict[str, int] = {}
+            perf_totals: Dict[str, Dict[str, Any]] = {}
+            enforcement_totals: Dict[str, int] = {}
+
+            raw_trend: List[Dict[str, Any]] = []
+            if range_key == "24h":
+                for offset in reversed(range(24)):
+                    dt = now_dt - timedelta(hours=offset)
+                    d_str = dt.strftime("%Y-%m-%d")
+                    h_str = dt.strftime("%H")
+                    hr_start_dt = dt.replace(minute=0, second=0, microsecond=0)
+                    hr_start_ms = int(hr_start_dt.timestamp() * 1000)
+                    hr_end_ms = hr_start_ms + 3_600_000
+                    raw_doc = docs_by_day.get(d_str) or {}
+                    hb = _extract_firestore_hourly_bucket(raw_doc, h_str) if raw_doc else {}
+                    total_events += int(hb.get("eventsCount", 0))
+                    total_raw_signals += int(hb.get("rawSignalsCount", hb.get("eventsCount", 0)))
+                    total_sessions += int(hb.get("sessionsStarted", 0))
+                    total_screens += int(hb.get("screenViews", 0))
+                    total_features += int(hb.get("featureUses", 0))
+                    total_errors += int(hb.get("errorsCount", 0))
+                    _merge_nested_counts(screen_totals, hb.get("screens") or {})
+                    _merge_nested_counts(feature_totals, hb.get("features") or {})
+                    _merge_nested_counts(error_totals, hb.get("errors") or {})
+                    _merge_perf_counts(perf_totals, hb.get("perf") or {})
+                    _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
+                    raw_trend.append(
                         {
-                            "label": label,
-                            "versionName": v_name,
-                            "versionCode": v_code,
-                            "count": 0,
-                        },
+                            "bucketLabel": dt.strftime("%H:00"),
+                            "timestampIso": dt.strftime("%Y-%m-%dT%H:00:00Z"),
+                            "startMs": hr_start_ms,
+                            "endMs": hr_end_ms,
+                            "eventsCount": int(hb.get("eventsCount", 0)),
+                            "sessionsStarted": int(hb.get("sessionsStarted", 0)),
+                            "screenViews": int(hb.get("screenViews", 0)),
+                            "featureUses": int(hb.get("featureUses", 0)),
+                        }
                     )
-                    entry["count"] += 1
+            else:
+                for day in target_days:
+                    raw_doc = docs_by_day.get(day) or {}
+                    db_doc = _extract_firestore_daily_bucket(raw_doc) if raw_doc else {}
+                    day_start_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    day_start_ms = int(day_start_dt.timestamp() * 1000)
+                    day_end_ms = day_start_ms + 86_400_000
+                    total_events += int(db_doc.get("eventsCount", 0))
+                    total_raw_signals += int(db_doc.get("rawSignalsCount", db_doc.get("eventsCount", 0)))
+                    total_sessions += int(db_doc.get("sessionsStarted", 0))
+                    total_screens += int(db_doc.get("screenViews", 0))
+                    total_features += int(db_doc.get("featureUses", 0))
+                    total_errors += int(db_doc.get("errorsCount", 0))
+                    _merge_nested_counts(screen_totals, db_doc.get("screens") or {})
+                    _merge_nested_counts(feature_totals, db_doc.get("features") or {})
+                    _merge_nested_counts(error_totals, db_doc.get("errors") or {})
+                    _merge_perf_counts(perf_totals, db_doc.get("perf") or {})
+                    _merge_nested_counts(enforcement_totals, db_doc.get("enforcementChecks") or {})
+                    raw_trend.append(
+                        {
+                            "bucketLabel": day[5:],
+                            "timestampIso": f"{day}T00:00:00Z",
+                            "startMs": day_start_ms,
+                            "endMs": day_end_ms,
+                            "eventsCount": int(db_doc.get("eventsCount", 0)),
+                            "sessionsStarted": int(db_doc.get("sessionsStarted", 0)),
+                            "screenViews": int(db_doc.get("screenViews", 0)),
+                            "featureUses": int(db_doc.get("featureUses", 0)),
+                        }
+                    )
 
-        days_count = _range_days_count(range_key)
-        target_days = [
-            (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
-            for offset in reversed(range(days_count))
-        ]
-        days_to_fetch = list(target_days)
-        if range_key == "24h":
-            earliest_24h_day = (now_dt - timedelta(hours=23)).strftime("%Y-%m-%d")
-            if earliest_24h_day not in days_to_fetch:
-                days_to_fetch.insert(0, earliest_24h_day)
+            earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
+            windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
+            window_docs: List[Dict[str, Any]] = []
+            for snap in self._bounded_stream(windows_col.where("endMs", ">=", earliest_start_ms), 2000):
+                self._fs_reads += 1
+                w_doc = snap.to_dict() or {}
+                if not _is_doc_expired(w_doc, now_dt):
+                    window_docs.append(w_doc)
 
-        docs_by_day: Dict[str, Dict[str, Any]] = {}
-        refs = [daily_col.document(d) for d in days_to_fetch]
-        for snap in db.get_all(refs):
-            if snap.exists:
-                docs_by_day[snap.id] = snap.to_dict() or {}
+            has_prior_session = False
+            if range_key == "24h" and raw_trend:
+                earliest_dt = datetime.fromtimestamp(earliest_start_ms / 1000.0, tz=timezone.utc)
+                earliest_day = earliest_dt.strftime("%Y-%m-%d")
+                raw_earliest_doc = docs_by_day.get(earliest_day) or {}
+                for prev_hr in range(earliest_dt.hour):
+                    prev_hb = _extract_firestore_hourly_bucket(raw_earliest_doc, f"{prev_hr:02d}")
+                    if int(prev_hb.get("sessionsStarted", 0) or 0) > 0:
+                        has_prior_session = True
+                        break
 
-        total_events = 0
-        total_raw_signals = 0
-        total_sessions = 0
-        total_screens = 0
-        total_features = 0
-        total_errors = 0
-        screen_totals: Dict[str, int] = {}
-        feature_totals: Dict[str, int] = {}
-        error_totals: Dict[str, int] = {}
-        perf_totals: Dict[str, Dict[str, Any]] = {}
-        enforcement_totals: Dict[str, int] = {}
+            trend = _finalize_trend_with_session_sanity(
+                raw_trend,
+                window_docs,
+                has_prior_session_before_range=has_prior_session,
+            )
 
-        raw_trend: List[Dict[str, Any]] = []
-        if range_key == "24h":
-            for offset in reversed(range(24)):
-                dt = now_dt - timedelta(hours=offset)
-                d_str = dt.strftime("%Y-%m-%d")
-                h_str = dt.strftime("%H")
-                hr_start_dt = dt.replace(minute=0, second=0, microsecond=0)
-                hr_start_ms = int(hr_start_dt.timestamp() * 1000)
-                hr_end_ms = hr_start_ms + 3_600_000
-                raw_doc = docs_by_day.get(d_str) or {}
-                hb = _extract_firestore_hourly_bucket(raw_doc, h_str) if raw_doc else {}
-                total_events += int(hb.get("eventsCount", 0))
-                total_raw_signals += int(hb.get("rawSignalsCount", hb.get("eventsCount", 0)))
-                total_sessions += int(hb.get("sessionsStarted", 0))
-                total_screens += int(hb.get("screenViews", 0))
-                total_features += int(hb.get("featureUses", 0))
-                total_errors += int(hb.get("errorsCount", 0))
-                _merge_nested_counts(screen_totals, hb.get("screens") or {})
-                _merge_nested_counts(feature_totals, hb.get("features") or {})
-                _merge_nested_counts(error_totals, hb.get("errors") or {})
-                _merge_perf_counts(perf_totals, hb.get("perf") or {})
-                _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
-                raw_trend.append(
-                    {
-                        "bucketLabel": dt.strftime("%H:00"),
-                        "timestampIso": dt.strftime("%Y-%m-%dT%H:00:00Z"),
-                        "startMs": hr_start_ms,
-                        "endMs": hr_end_ms,
-                        "eventsCount": int(hb.get("eventsCount", 0)),
-                        "sessionsStarted": int(hb.get("sessionsStarted", 0)),
-                        "screenViews": int(hb.get("screenViews", 0)),
-                        "featureUses": int(hb.get("featureUses", 0)),
-                    }
-                )
-        else:
-            for day in target_days:
-                raw_doc = docs_by_day.get(day) or {}
-                db_doc = _extract_firestore_daily_bucket(raw_doc) if raw_doc else {}
-                day_start_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                day_start_ms = int(day_start_dt.timestamp() * 1000)
-                day_end_ms = day_start_ms + 86_400_000
-                total_events += int(db_doc.get("eventsCount", 0))
-                total_raw_signals += int(db_doc.get("rawSignalsCount", db_doc.get("eventsCount", 0)))
-                total_sessions += int(db_doc.get("sessionsStarted", 0))
-                total_screens += int(db_doc.get("screenViews", 0))
-                total_features += int(db_doc.get("featureUses", 0))
-                total_errors += int(db_doc.get("errorsCount", 0))
-                _merge_nested_counts(screen_totals, db_doc.get("screens") or {})
-                _merge_nested_counts(feature_totals, db_doc.get("features") or {})
-                _merge_nested_counts(error_totals, db_doc.get("errors") or {})
-                _merge_perf_counts(perf_totals, db_doc.get("perf") or {})
-                _merge_nested_counts(enforcement_totals, db_doc.get("enforcementChecks") or {})
-                raw_trend.append(
-                    {
-                        "bucketLabel": day[5:],
-                        "timestampIso": f"{day}T00:00:00Z",
-                        "startMs": day_start_ms,
-                        "endMs": day_end_ms,
-                        "eventsCount": int(db_doc.get("eventsCount", 0)),
-                        "sessionsStarted": int(db_doc.get("sessionsStarted", 0)),
-                        "screenViews": int(db_doc.get("screenViews", 0)),
-                        "featureUses": int(db_doc.get("featureUses", 0)),
-                    }
-                )
-
-        earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
-        windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
-        window_docs: List[Dict[str, Any]] = []
-        for snap in windows_col.where("endMs", ">=", earliest_start_ms).stream():
-            w_doc = snap.to_dict() or {}
-            if not _is_doc_expired(w_doc, now_dt):
-                window_docs.append(w_doc)
-
-        has_prior_session = False
-        if range_key == "24h" and raw_trend:
-            earliest_dt = datetime.fromtimestamp(earliest_start_ms / 1000.0, tz=timezone.utc)
-            earliest_day = earliest_dt.strftime("%Y-%m-%d")
-            raw_earliest_doc = docs_by_day.get(earliest_day) or {}
-            for prev_hr in range(earliest_dt.hour):
-                prev_hb = _extract_firestore_hourly_bucket(raw_earliest_doc, f"{prev_hr:02d}")
-                if int(prev_hb.get("sessionsStarted", 0) or 0) > 0:
-                    has_prior_session = True
-                    break
-
-        trend = _finalize_trend_with_session_sanity(
-            raw_trend,
-            window_docs,
-            has_prior_session_before_range=has_prior_session,
-        )
-
-        result = _format_overview_response(
-            range_key=range_key,
-            now_dt=now_dt,
-            live_active_sessions=live_sessions,
-            live_active_installs=len(live_installs_set),
-            known_installs=known_installs_count,
-            active_installs=range_installs_count,
-            dau=dau_count,
-            wau=wau_count,
-            mau=mau_count,
-            total_sessions=total_sessions,
-            total_events=total_events,
-            total_raw_signals=total_raw_signals,
-            total_screen_views=total_screens,
-            total_feature_uses=total_features,
-            total_errors=total_errors,
-            screen_totals=screen_totals,
-            feature_totals=feature_totals,
-            error_totals=error_totals,
-            perf_totals=perf_totals,
-            enforcement_totals=enforcement_totals,
-            version_entries=version_entries,
-            missing_version_install_count=missing_version_install_count,
-            trend=trend,
-        )
-        if now_ms is None:
-            with self._overview_lock:
-                self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + cache_ttl)
-        return result
+            result = _format_overview_response(
+                range_key=range_key,
+                now_dt=now_dt,
+                live_active_sessions=live_sessions,
+                live_active_installs=len(live_installs_set),
+                known_installs=known_installs_count,
+                active_installs=range_installs_count,
+                dau=dau_count,
+                wau=wau_count,
+                mau=mau_count,
+                total_sessions=total_sessions,
+                total_events=total_events,
+                total_raw_signals=total_raw_signals,
+                total_screen_views=total_screens,
+                total_feature_uses=total_features,
+                total_errors=total_errors,
+                screen_totals=screen_totals,
+                feature_totals=feature_totals,
+                error_totals=error_totals,
+                perf_totals=perf_totals,
+                enforcement_totals=enforcement_totals,
+                version_entries=version_entries,
+                missing_version_install_count=missing_version_install_count,
+                trend=trend,
+            )
+            if now_ms is None:
+                with self._overview_lock:
+                    self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + cache_ttl)
+                    self._stale_overview_cache[str(range_key)] = copy.deepcopy(result)
+            return result
+        except Exception as exc:
+            name = type(exc).__name__
+            is_quota = name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower()
+            if is_quota:
+                self._fs_quota_errors += 1
+                self._reset_db_client()
+                if now_ms is None:
+                    with self._overview_lock:
+                        stale = self._stale_overview_cache.get(str(range_key))
+                        if stale is not None:
+                            stale_copy = copy.deepcopy(stale)
+                            stale_copy["stale"] = True
+                            stale_copy["quotaDegraded"] = True
+                            self._overview_cache[str(range_key)] = (copy.deepcopy(stale_copy), time.monotonic() + 60.0)
+                            return stale_copy
+            raise
 
 
 _repo_lock = threading.Lock()

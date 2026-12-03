@@ -403,13 +403,23 @@ class InMemoryNotificationsRepository:
         return _build_overview_from_daily_docs(range_key, day_keys, docs_copy, now_dt)
 
 
+def _is_quota_or_rate_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return name in ("ResourceExhausted", "TooManyRequests") or "quota" in msg or "429" in msg
+
+
 class FirestoreNotificationsRepository:
     def __init__(self, *, client: Optional[Any] = None) -> None:
         self._client = client
+        self._cached_db_id: Optional[str] = None
         self._lock = threading.Lock()
         self._seen_cache: Dict[str, int] = {}
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
+        self._fs_reads = 0
+        self._fs_writes = 0
+        self._fs_quota_errors = 0
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -417,9 +427,23 @@ class FirestoreNotificationsRepository:
         fb_firestore = _get_fb_firestore()
         if fb_firestore is None:
             raise RuntimeError("firebase_admin.firestore is unavailable")
-        app = get_firebase_app()
-        self._client = fb_firestore.client(app=app)
-        return self._client
+        database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
+        with self._lock:
+            if self._client is not None and self._cached_db_id == database_id:
+                return self._client
+            app = get_firebase_app()
+            self._client = (
+                fb_firestore.client(app=app, database_id=database_id)
+                if database_id
+                else fb_firestore.client(app=app)
+            )
+            self._cached_db_id = database_id
+            return self._client
+
+    def _reset_client(self) -> None:
+        with self._lock:
+            self._client = None
+            self._cached_db_id = None
 
     def ingest_events(self, events: List[NotificationEventInput], now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()

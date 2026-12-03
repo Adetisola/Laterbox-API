@@ -172,6 +172,29 @@ def _classify_exception(exc: Exception) -> Tuple[Optional[int], bool, str, Optio
     return None, True, type(exc).__name__[:48], None
 
 
+_STREAM_OUTCOME_LOCK = threading.Lock()
+_STREAM_OUTCOME_COOLDOWN: Dict[Tuple[str, str, Optional[bool], bool], float] = {}
+_STREAM_OUTCOME_COOLDOWN_SEC = max(10.0, float(os.environ.get("LATERBOX_EI_V3_STREAM_OUTCOME_COOLDOWN_SEC", "600.0") or 600.0))
+_STREAM_OUTCOME_MAX_ENTRIES = 1024
+_stream_outcome_skipped_count = 0
+
+
+def reset_stream_outcome_cooldown_for_testing() -> None:
+    global _stream_outcome_skipped_count
+    with _STREAM_OUTCOME_LOCK:
+        _STREAM_OUTCOME_COOLDOWN.clear()
+        _stream_outcome_skipped_count = 0
+
+
+def get_stream_outcome_stats() -> Dict[str, Any]:
+    with _STREAM_OUTCOME_LOCK:
+        return {
+            "cooldownSec": _STREAM_OUTCOME_COOLDOWN_SEC,
+            "trackedKeys": len(_STREAM_OUTCOME_COOLDOWN),
+            "skippedCount": _stream_outcome_skipped_count,
+        }
+
+
 def observe_stream_outcome_safely(
     subject_id: str,
     *,
@@ -182,7 +205,19 @@ def observe_stream_outcome_safely(
     provider_id: str = "moviebox",
 ) -> None:
     """Non-blocking background helper hooked into /api/stream/{subject_id}."""
+    global _stream_outcome_skipped_count
     try:
+        key = (provider_id, subject_id, playable, transient)
+        now = time.monotonic()
+        with _STREAM_OUTCOME_LOCK:
+            exp = _STREAM_OUTCOME_COOLDOWN.get(key, 0.0)
+            if now < exp:
+                _stream_outcome_skipped_count += 1
+                return
+            if len(_STREAM_OUTCOME_COOLDOWN) >= _STREAM_OUTCOME_MAX_ENTRIES:
+                oldest = min(_STREAM_OUTCOME_COOLDOWN, key=lambda k: _STREAM_OUTCOME_COOLDOWN[k])
+                _STREAM_OUTCOME_COOLDOWN.pop(oldest, None)
+            _STREAM_OUTCOME_COOLDOWN[key] = now + _STREAM_OUTCOME_COOLDOWN_SEC
         repo = get_ei_v3_repository()
         repo.record_provider_stream_outcome(
             provider_id,
