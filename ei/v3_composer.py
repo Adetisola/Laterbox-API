@@ -244,6 +244,42 @@ def _hash_list(values: List[str]) -> str:
     return hashlib.sha256("|".join(values).encode("utf-8")).hexdigest()[:12]
 
 
+_NON_PERS_CACHE: Dict[Tuple[str, bool, str], Tuple[HomepageCompositionV3, float]] = {}
+_NON_PERS_CACHE_TTL_SEC = 120.0
+
+
+def _get_or_build_non_personalized_cached(
+    *,
+    repo: Any,
+    scope_key: str,
+    excluded_keys: Set[str],
+    consent_active: bool,
+    status: str,
+    now_ms: int,
+) -> HomepageCompositionV3:
+    now_mono = time.monotonic()
+    cache_key = ("global", consent_active, status)
+    if not excluded_keys:
+        cached = _NON_PERS_CACHE.get(cache_key)
+        if cached is not None and now_mono < cached[1]:
+            return cached[0].model_copy(update={"scopeKey": scope_key})
+
+    all_catalog = repo.list_all_catalog_records()
+    comp = _build_non_personalized_composition(
+        scope_key,
+        all_catalog,
+        excluded_keys=excluded_keys,
+        consent_active=consent_active,
+        status=status,
+        now_ms=now_ms,
+    )
+    if not excluded_keys:
+        if len(_NON_PERS_CACHE) >= 8:
+            _NON_PERS_CACHE.clear()
+        _NON_PERS_CACHE[cache_key] = (comp, now_mono + _NON_PERS_CACHE_TTL_SEC)
+    return comp
+
+
 async def compose_homepage_v3(
     scope_key: str,
     req: ComposeRequestV3,
@@ -260,16 +296,15 @@ async def compose_homepage_v3(
 
     # Hard consent gate: opted-out users NEVER trigger Gemini personalization or receive personalized snapshots
     if not consent.cloudPersonalizationConsent or not policy.eiV3Enabled:
-        all_catalog = repo.list_all_catalog_records()
-        non_pers = _build_non_personalized_composition(
-            scope_key,
-            all_catalog,
+        non_pers = _get_or_build_non_personalized_cached(
+            repo=repo,
+            scope_key=scope_key,
             excluded_keys=excluded_keys,
             consent_active=consent.cloudPersonalizationConsent,
             status="NON_PERSONALIZED",
             now_ms=now_ms,
         )
-        return ComposeResponseV3(composition=non_pers, servedFromCache=False, refreshTriggered=False)
+        return ComposeResponseV3(composition=non_pers, servedFromCache=True, refreshTriggered=False)
 
     existing_profile = repo.get_profile(scope_key)
     if existing_profile is not None:

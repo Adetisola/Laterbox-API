@@ -151,7 +151,18 @@ app.add_middleware(
         "X-Laterbox-Version-Name",
     ],
 )
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
+
+
+@app.middleware("http")
+async def _diagnostics_cpu_header_middleware(request: Request, call_next):
+    if os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() not in ("1", "true", "yes"):
+        return await call_next(request)
+    cpu_start = time.process_time()
+    response = await call_next(request)
+    cpu_ms = (time.process_time() - cpu_start) * 1000.0
+    response.headers["X-Laterbox-Cpu-Ms"] = f"{cpu_ms:.2f}"
+    return response
 
 _MAINTENANCE_EXEMPT_EXACT = {
     "/health",
@@ -4690,6 +4701,10 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
     return raw_home
 
 
+_HOME_FILTERED_CACHE: Dict[Tuple[int, Optional[str]], Dict[str, Any]] = {}
+_HOME_INDEXED_IDS: set = set()
+
+
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
 def get_home(response: Response, background_tasks: BackgroundTasks, kind: Optional[str] = Query(None, max_length=16)):
     normalized_kind: Optional[str] = None
@@ -4701,8 +4716,19 @@ def get_home(response: Response, background_tasks: BackgroundTasks, kind: Option
 
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     raw_home = _get_home_payload_cached(_get_engine())
-    filtered = _filter_home_payload(raw_home, kind=normalized_kind)
-    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
+    raw_id = id(raw_home)
+    cache_key = (raw_id, normalized_kind)
+    filtered = _HOME_FILTERED_CACHE.get(cache_key)
+    if filtered is None:
+        if len(_HOME_FILTERED_CACHE) >= 12:
+            _HOME_FILTERED_CACHE.clear()
+        filtered = _filter_home_payload(raw_home, kind=normalized_kind)
+        _HOME_FILTERED_CACHE[cache_key] = filtered
+    if normalized_kind is None and raw_id not in _HOME_INDEXED_IDS:
+        if len(_HOME_INDEXED_IDS) >= 16:
+            _HOME_INDEXED_IDS.clear()
+        _HOME_INDEXED_IDS.add(raw_id)
+        background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
     return filtered
 
 

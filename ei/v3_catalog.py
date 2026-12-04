@@ -801,7 +801,7 @@ def extract_catalog_records_from_payload(
 
 _PASSIVE_INDEX_LOCK = threading.Lock()
 _PASSIVE_INDEX_COOLDOWN: Dict[str, float] = {}
-_PASSIVE_INDEX_COOLDOWN_SEC = max(10.0, float(os.environ.get("LATERBOX_EI_V3_INDEX_COOLDOWN_SEC", "300.0") or 300.0))
+_PASSIVE_INDEX_COOLDOWN_SEC = max(10.0, float(os.environ.get("LATERBOX_EI_V3_INDEX_COOLDOWN_SEC", "900.0") or 900.0))
 _PASSIVE_INDEX_MAX_ENTRIES = 512
 _passive_index_skipped_count = 0
 
@@ -825,6 +825,8 @@ def get_passive_index_stats() -> Dict[str, Any]:
 def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
     """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
     global _passive_index_skipped_count
+    if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
+        return 0
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
         if not records:

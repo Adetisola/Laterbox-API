@@ -1392,7 +1392,7 @@ class FirestoreAnalyticsRepository:
                     payload, exp = cached
                     if now_mono < exp:
                         self._overview_cache_hits += 1
-                        return copy.deepcopy(payload)
+                        return payload
                     self._overview_cache.pop(str(range_key), None)
                 self._overview_cache_misses += 1
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
@@ -1613,8 +1613,8 @@ class FirestoreAnalyticsRepository:
             )
             if now_ms is None:
                 with self._overview_lock:
-                    self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + cache_ttl)
-                    self._stale_overview_cache[str(range_key)] = copy.deepcopy(result)
+                    self._overview_cache[str(range_key)] = (result, time.monotonic() + cache_ttl)
+                    self._stale_overview_cache[str(range_key)] = result
             return result
         except Exception as exc:
             name = type(exc).__name__
@@ -1626,10 +1626,10 @@ class FirestoreAnalyticsRepository:
                     with self._overview_lock:
                         stale = self._stale_overview_cache.get(str(range_key))
                         if stale is not None:
-                            stale_copy = copy.deepcopy(stale)
+                            stale_copy = dict(stale)
                             stale_copy["stale"] = True
                             stale_copy["quotaDegraded"] = True
-                            self._overview_cache[str(range_key)] = (copy.deepcopy(stale_copy), time.monotonic() + 60.0)
+                            self._overview_cache[str(range_key)] = (stale_copy, time.monotonic() + 60.0)
                             return stale_copy
             raise
 
