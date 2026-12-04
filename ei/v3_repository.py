@@ -46,7 +46,7 @@ logger = logging.getLogger("laterbox_ei.v3_repository")
 
 CATALOG_SHARD_COUNT = 8
 MAX_IN_MEMORY_USER_ENTRIES = 256
-USER_STATE_CACHE_TTL_SEC = 15.0
+USER_STATE_CACHE_TTL_SEC = max(15.0, float(os.environ.get("LATERBOX_EI_V3_USER_CACHE_TTL_SEC", "60.0") or 60.0))
 CATALOG_CACHE_TTL_SEC = max(60.0, float(os.environ.get("LATERBOX_EI_V3_CATALOG_CACHE_TTL_SEC", "3600.0") or 3600.0))
 CATALOG_INDEX_CACHE_TTL_SEC = max(60.0, float(os.environ.get("LATERBOX_EI_V3_INDEX_CACHE_TTL_SEC", "1800.0") or 1800.0))
 POINT_RECORD_CACHE_TTL_SEC = 900.0
@@ -253,11 +253,16 @@ class EiV3Repository:
             exp = self._user_cache_exp.get(scope_key, 0.0)
             if now < exp and (scope_key in self._consent_by_scope or scope_key in self._profiles_by_scope):
                 self._cache_hits += 1
+                from firestore_telemetry import record_firestore_op
+                record_firestore_op(repository="ei_v3", collection="ei_v3_users", op_type="cache_hit", cache_status="hit")
                 return None  # callers read directly from mirrored dicts
             self._cache_misses += 1
 
+        from firestore_telemetry import record_firestore_op
+        record_firestore_op(repository="ei_v3", collection="ei_v3_users", op_type="cache_miss", cache_status="miss")
         try:
             snap = self._user_doc(db, scope_key).get()
+            record_firestore_op(repository="ei_v3", collection="ei_v3_users", op_type="point_read", count=1)
             with self._lock:
                 self._fs_reads += 1
                 self._evict_if_needed_locked()
@@ -2011,6 +2016,8 @@ class EiV3Repository:
         return status
 
     def get_operational_stats(self) -> Dict[str, Any]:
+        from firestore_telemetry import get_firestore_telemetry_snapshot
+
         cat_stats = self.get_catalog_index_stats()
         sync_stat_obj = self.get_catalog_sync_state()
         with self._lock:
@@ -2027,6 +2034,7 @@ class EiV3Repository:
                 "firestoreQuotaErrors": self._fs_quota_errors,
                 "cacheHits": self._cache_hits,
                 "cacheMisses": self._cache_misses,
+                "firestoreTelemetry": get_firestore_telemetry_snapshot(),
             }
 
 

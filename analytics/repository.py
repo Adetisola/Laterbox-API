@@ -268,7 +268,7 @@ def _finalize_trend_with_session_sanity(
 
 class AnalyticsRepositoryProtocol(Protocol):
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
-    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]: ...
     def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None: ...
 
 
@@ -464,7 +464,7 @@ class InMemoryAnalyticsRepository:
             "liveUpdated": live_updated,
         }
 
-    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
 
@@ -877,6 +877,8 @@ class FirestoreAnalyticsRepository:
         self._overview_cache_misses = 0
 
     def get_operational_stats(self) -> Dict[str, Any]:
+        from firestore_telemetry import get_firestore_telemetry_snapshot
+
         with self._overview_lock:
             return {
                 "firestoreReads": self._fs_reads,
@@ -885,6 +887,7 @@ class FirestoreAnalyticsRepository:
                 "firestoreQuotaErrors": self._fs_quota_errors,
                 "overviewCacheHits": self._overview_cache_hits,
                 "overviewCacheMisses": self._overview_cache_misses,
+                "firestoreTelemetry": get_firestore_telemetry_snapshot(),
             }
 
     def _db(self) -> Any:
@@ -965,9 +968,6 @@ class FirestoreAnalyticsRepository:
                         doc_ref.set(payload, merge=True, timeout=3.0)
                     except TypeError:
                         doc_ref.set(payload, merge=True)
-                if by_day:
-                    with self._overview_lock:
-                        self._overview_cache.clear()
             except Exception as exc:
                 # Best-effort telemetry counter; never fail or block live API traffic.
                 self._reset_db_client()
@@ -1078,25 +1078,45 @@ class FirestoreAnalyticsRepository:
 
         # Fast batched path for real Firestore (reduces N transactions to 1 batch get_all + 1 WriteBatch)
         if hasattr(db, "batch") and hasattr(db, "get_all"):
-            ev_refs = [events_col.document(ev.eventId) for ev, _ in candidate_events]
-            ev_snaps = list(db.get_all(ev_refs))
-            self._fs_reads += len(ev_refs)
-            filtered_candidates: List[tuple[AnalyticsEventInput, int]] = []
-            for (ev, effective_ts), snap in zip(candidate_events, ev_snaps):
-                if getattr(snap, "exists", False):
-                    ev_data = snap.to_dict() or {}
-                    state = ev_data.get("state")
-                    if state is None or state == "applied":
-                        self._record_event_id_committed_local(ev.eventId)
-                        duplicates += 1
-                        continue
-                filtered_candidates.append((ev, effective_ts))
-            candidate_events = filtered_candidates
+            from firestore_telemetry import record_firestore_op
 
+            activity_candidates = [
+                (ev, ts) for ev, ts in candidate_events if ev.eventType not in HEARTBEAT_ONLY_EVENT_TYPES
+            ]
+            heartbeat_candidates = [
+                (ev, ts) for ev, ts in candidate_events if ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES
+            ]
+
+            if activity_candidates:
+                ev_refs = [events_col.document(ev.eventId) for ev, _ in activity_candidates]
+                ev_snaps = list(db.get_all(ev_refs))
+                self._fs_reads += len(ev_refs)
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_events",
+                    op_type="batch_read",
+                    count=len(ev_refs),
+                )
+                filtered_activity: List[tuple[AnalyticsEventInput, int]] = []
+                for (ev, effective_ts), snap in zip(activity_candidates, ev_snaps):
+                    if getattr(snap, "exists", False):
+                        ev_data = snap.to_dict() or {}
+                        state = ev_data.get("state")
+                        if state is None or state == "applied":
+                            self._record_event_id_committed_local(ev.eventId)
+                            duplicates += 1
+                            continue
+                    filtered_activity.append((ev, effective_ts))
+                activity_candidates = filtered_activity
+
+            candidate_events = activity_candidates + heartbeat_candidates
             if not candidate_events:
                 return {"acceptedCount": 0, "skippedDuplicates": duplicates, "liveUpdated": 0}
-            unique_install_ids = sorted({ev.installId for ev, _ in candidate_events})
-            unique_win_sids = sorted({ev.sessionId for ev, _ in candidate_events if ev.eventType in SESSION_WINDOW_EVENT_TYPES})
+
+            unique_install_ids = sorted({ev.installId for ev, _ in activity_candidates})
+            unique_win_sids = sorted({
+                ev.sessionId for ev, _ in activity_candidates if ev.eventType in SESSION_WINDOW_EVENT_TYPES
+            })
             unique_live_sids = sorted({
                 ev.sessionId
                 for ev, ts in candidate_events
@@ -1117,6 +1137,12 @@ class FirestoreAnalyticsRepository:
             if batch_refs:
                 snaps = list(db.get_all(batch_refs))
                 self._fs_reads += len(batch_refs)
+                if inst_refs:
+                    record_firestore_op(repository="analytics", collection="analytics_installs", op_type="batch_read", count=len(inst_refs))
+                if win_refs:
+                    record_firestore_op(repository="analytics", collection="analytics_session_windows", op_type="batch_read", count=len(win_refs))
+                if live_refs:
+                    record_firestore_op(repository="analytics", collection="analytics_live_sessions", op_type="batch_read", count=len(live_refs))
                 idx = 0
                 for iid in unique_install_ids:
                     s = snaps[idx]; idx += 1
@@ -1130,49 +1156,53 @@ class FirestoreAnalyticsRepository:
 
             daily_ops: Dict[str, List[Dict[str, Any]]] = {}
             pending_ops: List[tuple[str, Any, Dict[str, Any], bool]] = []
+            live_dirty_sids: set[str] = set()
             for ev, effective_ts in candidate_events:
+                is_heartbeat = ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES
                 day = _day_key(effective_ts)
                 expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
-                pending_ops.append(("set", events_col.document(ev.eventId), {
-                    "createdAtMs": effective_ts,
-                    "state": "applied",
-                    "expireAt": expire_dt,
-                }, False))
+                if not is_heartbeat:
+                    pending_ops.append(("set", events_col.document(ev.eventId), {
+                        "createdAtMs": effective_ts,
+                        "state": "applied",
+                        "expireAt": expire_dt,
+                    }, False))
                 daily_ops.setdefault(day, []).append(self._build_daily_increment_payload(ev, effective_ts))
 
-                existing_inst = existing_inst_by_id.get(ev.installId, {})
-                prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
-                prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
-                candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
-                new_last_activity = max(prev_last_activity, candidate_activity)
-                should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
-                if should_advance_seen or new_last_activity > prev_last_activity:
-                    inst_payload: Dict[str, Any] = {
-                        "installId": ev.installId,
-                        "lastActivityAtMs": new_last_activity,
-                    }
-                    if should_advance_seen:
-                        inst_payload.update({
-                            "lastSeenAtMs": effective_ts,
-                            "lastDay": day,
-                            "versionLabel": _version_key(ev.versionName, ev.versionCode),
-                            "versionName": ev.versionName,
-                            "versionCode": ev.versionCode,
-                            "expireAt": expire_dt,
-                        })
-                    existing_inst = {**existing_inst, **inst_payload}
-                    existing_inst_by_id[ev.installId] = existing_inst
+                if not is_heartbeat:
+                    existing_inst = existing_inst_by_id.get(ev.installId, {})
+                    prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
+                    prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
+                    candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
+                    new_last_activity = max(prev_last_activity, candidate_activity)
+                    should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
+                    if should_advance_seen or new_last_activity > prev_last_activity:
+                        inst_payload: Dict[str, Any] = {
+                            "installId": ev.installId,
+                            "lastActivityAtMs": new_last_activity,
+                        }
+                        if should_advance_seen:
+                            inst_payload.update({
+                                "lastSeenAtMs": effective_ts,
+                                "lastDay": day,
+                                "versionLabel": _version_key(ev.versionName, ev.versionCode),
+                                "versionName": ev.versionName,
+                                "versionCode": ev.versionCode,
+                                "expireAt": expire_dt,
+                            })
+                        existing_inst = {**existing_inst, **inst_payload}
+                        existing_inst_by_id[ev.installId] = existing_inst
 
-                if ev.eventType in SESSION_WINDOW_EVENT_TYPES:
-                    existing_win = existing_win_by_sid.get(ev.sessionId, {})
-                    existing_win_by_sid[ev.sessionId] = _compute_session_window_state(
-                        existing_win,
-                        session_id=ev.sessionId,
-                        install_id=ev.installId,
-                        event_type=ev.eventType,
-                        effective_ts=effective_ts,
-                        expire_dt=expire_dt,
-                    )
+                    if ev.eventType in SESSION_WINDOW_EVENT_TYPES:
+                        existing_win = existing_win_by_sid.get(ev.sessionId, {})
+                        existing_win_by_sid[ev.sessionId] = _compute_session_window_state(
+                            existing_win,
+                            session_id=ev.sessionId,
+                            install_id=ev.installId,
+                            event_type=ev.eventType,
+                            effective_ts=effective_ts,
+                            expire_dt=expire_dt,
+                        )
 
                 if ev.sessionId in live_refs:
                     existing_sess = existing_live_by_sid.get(ev.sessionId, {})
@@ -1192,7 +1222,11 @@ class FirestoreAnalyticsRepository:
                             "endedAtMs": new_ended_at,
                             "expireAt": expire_dt,
                         }
+                        live_dirty_sids.add(ev.sessionId)
                     elif not (prev_ended and effective_ts <= prev_ended_at):
+                        # For heartbeat-only events, skip redundant writes if timestamp does not advance.
+                        if is_heartbeat and existing_sess and not prev_ended and effective_ts <= prev_hb:
+                            continue
                         live_updated += 1
                         existing_live_by_sid[ev.sessionId] = {
                             "sessionId": ev.sessionId,
@@ -1204,6 +1238,7 @@ class FirestoreAnalyticsRepository:
                             "endedAtMs": prev_ended_at,
                             "expireAt": expire_dt,
                         }
+                        live_dirty_sids.add(ev.sessionId)
 
             for day, payloads in daily_ops.items():
                 d_ref = daily_col.document(day)
@@ -1215,7 +1250,8 @@ class FirestoreAnalyticsRepository:
             for sid, win_payload in existing_win_by_sid.items():
                 if win_payload:
                     pending_ops.append(("set", win_refs[sid], win_payload, True))
-            for sid, sess_payload in existing_live_by_sid.items():
+            for sid in live_dirty_sids:
+                sess_payload = existing_live_by_sid.get(sid)
                 if sess_payload:
                     pending_ops.append(("set", live_refs[sid], sess_payload, True))
 
@@ -1227,13 +1263,11 @@ class FirestoreAnalyticsRepository:
                 batch.commit()
                 self._fs_batches += 1
                 self._fs_writes += len(chunk)
+                record_firestore_op(repository="analytics", collection="analytics_batch", op_type="write", count=len(chunk))
 
             for ev, _ in candidate_events:
                 self._record_event_id_committed_local(ev.eventId)
                 accepted += 1
-            if accepted > 0:
-                with self._overview_lock:
-                    self._overview_cache.clear()
             return {"acceptedCount": accepted, "skippedDuplicates": duplicates, "liveUpdated": live_updated}
 
         for ev, effective_ts in candidate_events:
@@ -1382,9 +1416,11 @@ class FirestoreAnalyticsRepository:
             query = query.limit(limit)
         return query.stream()
 
-    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None) -> Dict[str, Any]:
-        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "120.0") or 120.0))
-        if now_ms is None:
+    def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
+        from firestore_telemetry import record_firestore_op
+
+        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "300.0") or 300.0))
+        if now_ms is None and not force_refresh:
             now_mono = time.monotonic()
             with self._overview_lock:
                 cached = self._overview_cache.get(str(range_key))
@@ -1392,9 +1428,30 @@ class FirestoreAnalyticsRepository:
                     payload, exp = cached
                     if now_mono < exp:
                         self._overview_cache_hits += 1
+                        record_firestore_op(
+                            repository="analytics",
+                            collection="analytics_overview",
+                            op_type="cache_hit",
+                            cache_status="hit",
+                        )
                         return payload
                     self._overview_cache.pop(str(range_key), None)
                 self._overview_cache_misses += 1
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_overview",
+                    op_type="cache_miss",
+                    cache_status="miss",
+                )
+        elif now_ms is None:
+            with self._overview_lock:
+                self._overview_cache_misses += 1
+            record_firestore_op(
+                repository="analytics",
+                collection="analytics_overview",
+                op_type="cache_miss",
+                cache_status="miss",
+            )
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
 
@@ -1406,8 +1463,10 @@ class FirestoreAnalyticsRepository:
             live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
             live_sessions = 0
             live_installs_set: set[str] = set()
+            live_read_count = 0
             for snap in self._bounded_stream(live_col.where("lastHeartbeatAtMs", ">=", live_cutoff), 500):
                 self._fs_reads += 1
+                live_read_count += 1
                 doc = snap.to_dict() or {}
                 if _is_doc_expired(doc, now_dt):
                     continue
@@ -1415,6 +1474,8 @@ class FirestoreAnalyticsRepository:
                     live_sessions += 1
                     if doc.get("installId"):
                         live_installs_set.add(str(doc["installId"]))
+            if live_read_count:
+                record_firestore_op(repository="analytics", collection="analytics_live_sessions", op_type="query", count=live_read_count)
 
             cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
             cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
@@ -1430,8 +1491,10 @@ class FirestoreAnalyticsRepository:
             version_entries: Dict[str, Dict[str, Any]] = {}
             missing_version_install_count = 0
 
+            install_read_count = 0
             for snap in self._bounded_stream(installs_col.where("lastSeenAtMs", ">=", retention_cutoff), 2000):
                 self._fs_reads += 1
+                install_read_count += 1
                 doc = snap.to_dict() or {}
                 if _is_doc_expired(doc, now_dt):
                     continue
@@ -1466,6 +1529,9 @@ class FirestoreAnalyticsRepository:
                         )
                         entry["count"] += 1
 
+            if install_read_count:
+                record_firestore_op(repository="analytics", collection="analytics_installs", op_type="query", count=install_read_count)
+
             days_count = _range_days_count(range_key)
             target_days = [
                 (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
@@ -1479,6 +1545,9 @@ class FirestoreAnalyticsRepository:
 
             docs_by_day: Dict[str, Dict[str, Any]] = {}
             refs = [daily_col.document(d) for d in days_to_fetch]
+            if refs:
+                self._fs_reads += len(refs)
+                record_firestore_op(repository="analytics", collection="analytics_daily", op_type="batch_read", count=len(refs))
             for snap in db.get_all(refs):
                 if snap.exists:
                     docs_by_day[snap.id] = snap.to_dict() or {}
@@ -1563,11 +1632,15 @@ class FirestoreAnalyticsRepository:
             earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
             windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
             window_docs: List[Dict[str, Any]] = []
+            window_read_count = 0
             for snap in self._bounded_stream(windows_col.where("endMs", ">=", earliest_start_ms), 2000):
                 self._fs_reads += 1
+                window_read_count += 1
                 w_doc = snap.to_dict() or {}
                 if not _is_doc_expired(w_doc, now_dt):
                     window_docs.append(w_doc)
+            if window_read_count:
+                record_firestore_op(repository="analytics", collection="analytics_session_windows", op_type="query", count=window_read_count)
 
             has_prior_session = False
             if range_key == "24h" and raw_trend:

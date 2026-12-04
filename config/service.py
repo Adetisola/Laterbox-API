@@ -129,7 +129,9 @@ def get_published_cached(
     ttl_override_sec: Optional[float] = None,
     allow_stale_fallback: bool = True,
 ) -> Tuple[PublishedConfigRecord, str]:
-    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 5.0, 1.0, 3600.0)
+    from firestore_telemetry import record_firestore_op
+
+    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 1.0, 3600.0)
     cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, ttl_override_sec)
     stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
     now = time.monotonic()
@@ -137,6 +139,12 @@ def get_published_cached(
     with _state_lock:
         cached = _published_cache
         if not force_refresh and cached and cache_ttl > 0.0 and (now - cached["fetched_at"]) < cache_ttl:
+            record_firestore_op(
+                repository="config",
+                collection="config_published",
+                op_type="cache_hit",
+                cache_status="hit",
+            )
             return cached["record"], "hit"
 
     def _load() -> Tuple[PublishedConfigRecord, str]:
@@ -145,8 +153,20 @@ def get_published_cached(
         with _state_lock:
             inner_cached = _published_cache
             if not force_refresh and inner_cached and cache_ttl > 0.0 and (inner_now - inner_cached["fetched_at"]) < cache_ttl:
+                record_firestore_op(
+                    repository="config",
+                    collection="config_published",
+                    op_type="cache_hit",
+                    cache_status="hit",
+                )
                 return inner_cached["record"], "hit"
 
+        record_firestore_op(
+            repository="config",
+            collection="config_published",
+            op_type="cache_miss",
+            cache_status="miss",
+        )
         repo = get_config_repository()
         try:
             record = repo.get_published()

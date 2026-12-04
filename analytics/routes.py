@@ -56,6 +56,7 @@ def post_analytics_ingest(body: AnalyticsIngestRequest):
 @admin_router.get("/overview")
 def get_admin_analytics_overview(
     range: AnalyticsRange = Query(default="4d"),
+    refresh: bool = Query(default=False),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     ctl = config_service.get_analytics_control_if_configured()
@@ -67,7 +68,7 @@ def get_admin_analytics_overview(
     )
     repo = get_analytics_repository()
     try:
-        overview = repo.get_overview(range_key=range)
+        overview = repo.get_overview(range_key=range, force_refresh=refresh)
     except HTTPException:
         raise
     except Exception as exc:

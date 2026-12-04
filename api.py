@@ -155,6 +155,19 @@ app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
 
 
 @app.middleware("http")
+async def _firestore_route_context_middleware(request: Request, call_next):
+    from firestore_telemetry import reset_route_context, set_route_context
+
+    route_obj = request.scope.get("route")
+    route_path = getattr(route_obj, "path", None) or "unmatched"
+    token = set_route_context(f"{request.method} {route_path}")
+    try:
+        return await call_next(request)
+    finally:
+        reset_route_context(token)
+
+
+@app.middleware("http")
 async def _diagnostics_cpu_header_middleware(request: Request, call_next):
     if os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() not in ("1", "true", "yes"):
         return await call_next(request)
