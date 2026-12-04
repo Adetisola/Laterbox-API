@@ -206,12 +206,14 @@ def test_instagram_parses_video_carousel_and_photo(monkeypatch) -> None:
         "url": "https://scontent-sin6-1.cdninstagram.com/v/reel.mp4",
         "thumbnail": "https://scontent-sin6-1.cdninstagram.com/v/thumb.jpg",
         "requires_referer": True,
+        "download_headers": {"Referer": "https://www.instagram.com/"},
     }
 
     r_car = client.post("/api/inbox/resolve/instagram", json={"url": "https://www.instagram.com/p/CARO1/"})
     assert r_car.status_code == 200
     assert r_car.json()["type"] == "carousel"
     assert r_car.json()["requires_referer"] is True
+    assert r_car.json()["download_headers"] == {"Referer": "https://www.instagram.com/"}
     assert len(r_car.json()["items"]) == 2
     assert r_car.json()["items"][1]["type"] == "video"
 
@@ -221,6 +223,7 @@ def test_instagram_parses_video_carousel_and_photo(monkeypatch) -> None:
         "type": "image",
         "url": "https://scontent.cdninstagram.com/solo.jpg&ccb=7-5",
         "requires_referer": True,
+        "download_headers": {"Referer": "https://www.instagram.com/"},
     }
 
     r_blk = client.post("/api/inbox/resolve/instagram", json={"url": "https://www.instagram.com/reel/BLKD1/"})
@@ -228,52 +231,40 @@ def test_instagram_parses_video_carousel_and_photo(monkeypatch) -> None:
     assert r_blk.json()["detail"] == "no_media"
 
 
-def test_instagram_download_proxy_enforces_cdn_allowlist_and_adds_referer(monkeypatch) -> None:
+def test_instagram_download_endpoint_redirects_without_proxying_bytes(monkeypatch) -> None:
     _bypass_auth(monkeypatch)
 
     client = TestClient(api.app)
-    bad_host = client.get("/api/inbox/download/instagram", params={"url": "https://evil.example.com/payload.mp4"})
+    bad_host = client.get("/api/inbox/download/instagram", params={"url": "https://evil.example.com/payload.mp4"}, follow_redirects=False)
     assert bad_host.status_code == 400
 
-    ssrf_metadata = client.get("/api/inbox/download/instagram", params={"url": "http://169.254.169.254/"})
+    ssrf_metadata = client.get("/api/inbox/download/instagram", params={"url": "http://169.254.169.254/"}, follow_redirects=False)
     assert ssrf_metadata.status_code == 400
 
-    ssrf_https_metadata = client.get("/api/inbox/download/instagram", params={"url": "https://169.254.169.254/latest/meta-data/"})
+    ssrf_https_metadata = client.get("/api/inbox/download/instagram", params={"url": "https://169.254.169.254/latest/meta-data/"}, follow_redirects=False)
     assert ssrf_https_metadata.status_code == 400
 
-    non_cdn_ig = client.get("/api/inbox/download/instagram", params={"url": "https://www.instagram.com/p/ABC123/"})
+    non_cdn_ig = client.get("/api/inbox/download/instagram", params={"url": "https://www.instagram.com/p/ABC123/"}, follow_redirects=False)
     assert non_cdn_ig.status_code == 400
 
-    bad_scheme = client.get("/api/inbox/download/instagram", params={"url": "http://scontent.cdninstagram.com/v.mp4"})
+    bad_scheme = client.get("/api/inbox/download/instagram", params={"url": "http://scontent.cdninstagram.com/v.mp4"}, follow_redirects=False)
     assert bad_scheme.status_code == 400
 
-    seen_headers: dict[str, str] = {}
+    def fail_if_called():
+        raise AssertionError("Backend must not fetch or proxy Instagram CDN bytes")
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen_headers.update(dict(req.headers))
-        return httpx.Response(
-            200,
-            content=b"FAKE_MP4_BYTES",
-            headers={"Content-Type": "video/mp4", "Content-Length": "14"},
-            request=req,
-        )
+    monkeypatch.setattr(inbox_resolver, "_get_httpx", fail_if_called)
 
-    transport = httpx.MockTransport(handler)
-    orig_async = httpx.AsyncClient
-    monkeypatch.setattr(inbox_resolver, "_get_httpx", lambda: type("M", (), {
-        "AsyncClient": lambda *a, **kw: orig_async(transport=transport),
-        "Timeout": httpx.Timeout,
-    })())
-
-    ok = client.get("/api/inbox/download/instagram", params={"url": "https://scontent-sin6-1.cdninstagram.com/v/clip.mp4"})
-    assert ok.status_code == 200
-    assert ok.content == b"FAKE_MP4_BYTES"
-    assert ok.headers["content-type"].startswith("video/mp4")
+    ig_url = "https://scontent-sin6-1.cdninstagram.com/v/clip.mp4"
+    ok = client.get("/api/inbox/download/instagram", params={"url": ig_url}, follow_redirects=False)
+    assert ok.status_code == 307
+    assert ok.headers["location"] == ig_url
     assert ok.headers["cache-control"] == "no-store"
-    assert seen_headers.get("referer") == "https://www.instagram.com/"
 
-    ok_fb = client.get("/api/inbox/download/instagram", params={"url": "https://video-sin6-1.xx.fbcdn.net/v/clip.mp4"})
-    assert ok_fb.status_code == 200
+    fb_url = "https://video-sin6-1.xx.fbcdn.net/v/clip.mp4"
+    ok_fb = client.get("/api/inbox/download/instagram", params={"url": fb_url}, follow_redirects=False)
+    assert ok_fb.status_code == 307
+    assert ok_fb.headers["location"] == fb_url
 
 
 def test_spotify_resolves_via_spotify_metadata_and_piped_youtube_match(monkeypatch) -> None:

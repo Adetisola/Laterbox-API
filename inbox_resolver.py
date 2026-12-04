@@ -2,7 +2,7 @@
 Inbox media link resolution endpoints for X/Twitter, Instagram, and Spotify.
 
 Mirrors public embed / syndication extraction paths cleanly without proxying
-media bytes except on `/api/inbox/download/instagram` when `Referer` is needed.
+media bytes.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import security
@@ -289,6 +289,14 @@ def _extract_embedded_media_image(raw_html: str) -> str:
     return ""
 
 
+_IG_DIRECT_DOWNLOAD_HEADERS = {"Referer": "https://www.instagram.com/"}
+
+
+def _with_ig_headers(payload: Dict[str, Any]) -> Dict[str, Any]:
+    payload["download_headers"] = dict(_IG_DIRECT_DOWNLOAD_HEADERS)
+    return payload
+
+
 def parse_instagram_embed_html(raw_html: str) -> Optional[Dict[str, Any]]:
     if not raw_html:
         return None
@@ -321,41 +329,41 @@ def parse_instagram_embed_html(raw_html: str) -> Optional[Dict[str, Any]]:
                 elif disp_url and not is_vid:
                     items.append({"type": "image", "url": disp_url, "thumbnail": disp_url})
             if items:
-                return {"type": "carousel", "items": items, "requires_referer": True}
+                return _with_ig_headers({"type": "carousel", "items": items, "requires_referer": True})
 
         video_url = str(media.get("video_url") or "").strip()
         display_url = str(media.get("display_url") or "").strip() or None
         if video_url:
-            return {
+            return _with_ig_headers({
                 "type": "video",
                 "url": video_url,
                 "thumbnail": display_url,
                 "requires_referer": True,
-            }
+            })
         if display_url and not is_video_post:
-            return {
+            return _with_ig_headers({
                 "type": "image",
                 "url": display_url,
                 "requires_referer": True,
-            }
+            })
 
     # Lightweight HTML fallback inside embed/captioned when JSON is omitted (single-photo posts)
     video_match = re.search(r'<video[^>]+src=["\']([^"\']+)["\']', raw_html, re.IGNORECASE)
     vid_src = html.unescape(video_match.group(1)).strip() if video_match else ""
     img_src = _extract_embedded_media_image(raw_html)
     if vid_src.startswith("http") and "rsrc.php" not in vid_src:
-        return {
+        return _with_ig_headers({
             "type": "video",
             "url": vid_src,
             "thumbnail": img_src if img_src.startswith("http") else None,
             "requires_referer": True,
-        }
+        })
     if not is_video_post and img_src.startswith("http") and "rsrc.php" not in img_src:
-        return {
+        return _with_ig_headers({
             "type": "image",
             "url": img_src,
             "requires_referer": True,
-        }
+        })
     return None
 
 
@@ -678,60 +686,10 @@ def resolve_instagram(body: ResolveUrlRequest, response: Response) -> Dict[str, 
 async def download_instagram_proxy(
     url: str = Query(..., min_length=10, max_length=4096),
 ):
+    """Legacy compatibility redirect to a validated Instagram CDN URL without proxying media bytes."""
     if not _is_allowed_ig_cdn_url(url):
         raise HTTPException(status_code=400, detail="Unsupported Instagram CDN URL")
-
-    hx = _get_httpx()
-    client = hx.AsyncClient(timeout=hx.Timeout(connect=8.0, read=30.0, write=10.0, pool=8.0), follow_redirects=False)
-    try:
-        req = client.build_request(
-            "GET",
-            url,
-            headers={
-                "User-Agent": _BROWSER_USER_AGENT,
-                "Referer": "https://www.instagram.com/",
-            },
-        )
-        resp = await client.send(req, stream=True)
-    except Exception as exc:
-        await client.aclose()
-        logger.warning("inbox.download.instagram stream init failed err=%s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Upstream download failed") from exc
-
-    if resp.status_code in (301, 302, 303, 307, 308):
-        loc = (resp.headers.get("location") or "").strip()
-        await resp.aclose()
-        if not _is_allowed_ig_cdn_url(loc):
-            await client.aclose()
-            raise HTTPException(status_code=400, detail="Blocked redirect target")
-        req2 = client.build_request(
-            "GET",
-            loc,
-            headers={"User-Agent": _BROWSER_USER_AGENT, "Referer": "https://www.instagram.com/"},
-        )
-        resp = await client.send(req2, stream=True)
-
-    if resp.status_code not in (200, 206):
-        status = resp.status_code
-        await resp.aclose()
-        await client.aclose()
-        logger.warning("inbox.download.instagram upstream status=%s", status)
-        raise HTTPException(status_code=502 if status >= 500 else status, detail="Upstream download unavailable")
-
-    content_type = resp.headers.get("content-type") or "application/octet-stream"
-    headers = {"Cache-Control": "no-store"}
-    if resp.headers.get("content-length"):
-        headers["Content-Length"] = resp.headers["content-length"]
-
-    async def _iter_bytes():
-        try:
-            async for chunk in resp.aiter_bytes(chunk_size=65536):
-                yield chunk
-        finally:
-            await resp.aclose()
-            await client.aclose()
-
-    return StreamingResponse(_iter_bytes(), status_code=resp.status_code, media_type=content_type, headers=headers)
+    return RedirectResponse(url=url, status_code=307, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/resolve/spotify", dependencies=[Depends(security.require_api_auth)])
