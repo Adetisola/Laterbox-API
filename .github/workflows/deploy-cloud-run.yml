@@ -1,0 +1,91 @@
+name: Deploy laterbox-api to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: gen-lang-client-0860665988
+  GCP_REGION: europe-west2
+  AR_REPOSITORY: laterbox
+  SERVICE_NAME: laterbox-api
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - run: PYTHONPATH=. pytest -q tests
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${{ env.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Build and push container image
+        env:
+          IMAGE_URI: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}
+        run: |
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+
+      - name: Deploy to Cloud Run
+        env:
+          IMAGE_URI: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.AR_REPOSITORY }}/${{ env.SERVICE_NAME }}:${{ github.sha }}
+        run: |
+          gcloud run deploy "${{ env.SERVICE_NAME }}" \
+            --project="${{ env.GCP_PROJECT_ID }}" \
+            --region="${{ env.GCP_REGION }}" \
+            --image="${IMAGE_URI}" \
+            --platform=managed \
+            --service-account="laterbox-api-sa@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
+            --allow-unauthenticated \
+            --port=8080 \
+            --cpu=1 \
+            --memory=1Gi \
+            --concurrency=40 \
+            --min-instances=0 \
+            --max-instances=3 \
+            --timeout=300 \
+            --cpu-throttling \
+            --set-env-vars="GOOGLE_CLOUD_PROJECT=${{ env.GCP_PROJECT_ID }},LATERBOX_FIRESTORE_DATABASE_ID=ai-studio-97c6d26f-0c18-4b05-a3c8-5b44b0cc8827,LATERBOX_PUBLIC_SITE_URL=https://laterbox.xyz,LATERBOX_GITHUB_REPO=Adetisola/Laterbox,MOVIEBOX_DISABLE_DOCS=1,MOVIEBOX_REQUIRE_AUTH=1,MOVIEBOX_REQUIRE_APPCHECK=1,FIREBASE_PROJECT_NUMBER=936855916350,MOVIEBOX_APPCHECK_ALLOWED_APP_IDS=1:936855916350:android:d34f56b8681f29a8c3c277,LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX=0" \
+            --set-secrets="GEMINI_API_KEY=GEMINI_API_KEY:latest,MOVIEBOX_API_KEY=MOVIEBOX_API_KEY:latest,LATERBOX_SHARE_METADATA_KEY=LATERBOX_SHARE_METADATA_KEY:latest,OPENSUBTITLES_API_KEY=OPENSUBTITLES_API_KEY:latest,GITHUB_APP_ID=GITHUB_APP_ID:latest,GITHUB_APP_INSTALLATION_ID=GITHUB_APP_INSTALLATION_ID:latest,GITHUB_APP_PRIVATE_KEY=GITHUB_APP_PRIVATE_KEY:latest,LATERBOX_GITHUB_WEBHOOK_SECRET=LATERBOX_GITHUB_WEBHOOK_SECRET:latest" \
+            --labels="managed-by=github-actions,service=laterbox-api,commit=${{ github.sha }}"
+
+      - name: Verify deployed revision health
+        run: |
+          SERVICE_URL="$(gcloud run services describe "${{ env.SERVICE_NAME }}" --project="${{ env.GCP_PROJECT_ID }}" --region="${{ env.GCP_REGION }}" --format='value(status.url)')"
+          REVISION="$(gcloud run services describe "${{ env.SERVICE_NAME }}" --project="${{ env.GCP_PROJECT_ID }}" --region="${{ env.GCP_REGION }}" --format='value(status.latestReadyRevisionName)')"
+          echo "Deployed revision=${REVISION} url=${SERVICE_URL} commit=${{ github.sha }}"
+          curl --fail --silent --show-error --max-time 15 "${SERVICE_URL}/health"
+          echo ""

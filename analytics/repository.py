@@ -1646,17 +1646,11 @@ def set_analytics_repository_for_testing(repo: Optional[AnalyticsRepositoryProto
 
 def get_analytics_repository() -> AnalyticsRepositoryProtocol:
     global _analytics_repository
+    from config.auth import has_firebase_adc_or_env
     with _repo_lock:
         if _analytics_repository is not None:
             return _analytics_repository
-        has_creds = bool(
-            os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-            or (
-                os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-                and os.environ.get("FIREBASE_CLIENT_EMAIL", "").strip()
-                and os.environ.get("FIREBASE_PRIVATE_KEY", "").strip()
-            )
-        )
+        has_creds = has_firebase_adc_or_env()
         if has_creds and _get_fb_firestore() is not None:
             _analytics_repository = FirestoreAnalyticsRepository()
         else:
