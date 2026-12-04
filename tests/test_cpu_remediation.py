@@ -104,20 +104,3 @@ def test_non_personalized_composition_cache_avoids_repeated_catalog_scans(monkey
     assert list_calls == 1
     assert c1.scopeKey == "user_a"
     assert c2.scopeKey == "user_b"
-
-
-def test_cloud_run_adc_detection_without_json_key(monkeypatch):
-    from config import auth as config_auth
-    from config import service as config_service
-
-    monkeypatch.delenv("FIREBASE_SERVICE_ACCOUNT_JSON", raising=False)
-    monkeypatch.delenv("FIREBASE_CREDENTIALS_JSON", raising=False)
-    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-    monkeypatch.delenv("FIREBASE_PROJECT_ID", raising=False)
-    monkeypatch.delenv("K_SERVICE", raising=False)
-    assert config_auth.has_firebase_adc_or_env() is False
-
-    monkeypatch.setenv("K_SERVICE", "laterbox-api")
-    assert config_auth.has_firebase_adc_or_env() is True
-    assert config_service._is_repo_configured_fast() is True
-

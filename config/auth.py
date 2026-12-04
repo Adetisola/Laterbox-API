@@ -104,22 +104,6 @@ def _load_service_account_dict() -> Optional[Dict[str, Any]]:
     return None
 
 
-def has_firebase_adc_or_env() -> bool:
-    if (
-        os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-        or os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip()
-        or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-        or os.environ.get("K_SERVICE", "").strip()
-        or os.environ.get("FIREBASE_USE_ADC", "").strip().lower() in ("1", "true", "yes")
-    ):
-        return True
-    return bool(
-        os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-        and os.environ.get("FIREBASE_CLIENT_EMAIL", "").strip()
-        and os.environ.get("FIREBASE_PRIVATE_KEY", "").strip()
-    )
-
-
 def get_firebase_app():
     fb_admin_mod, _, fb_creds_mod = _ensure_firebase_sdk()
     if fb_admin_mod is None or fb_creds_mod is None:
@@ -130,24 +114,14 @@ def get_firebase_app():
         except ValueError:
             pass
         sa_info = _load_service_account_dict()
-        if sa_info:
-            cred = fb_creds_mod.Certificate(sa_info)
-            options = None
-        elif has_firebase_adc_or_env():
-            cred = fb_creds_mod.ApplicationDefault()
-            project_id = (
-                os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-                or os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-                or os.environ.get("GCLOUD_PROJECT", "").strip()
-            )
-            options = {"projectId": project_id} if project_id else None
-        else:
+        if not sa_info:
             raise HTTPException(
                 status_code=503,
                 detail="Firebase Admin credentials are not configured on the server.",
             )
         try:
-            return fb_admin_mod.initialize_app(cred, options=options, name=_APP_NAME)
+            cred = fb_creds_mod.Certificate(sa_info)
+            return fb_admin_mod.initialize_app(cred, name=_APP_NAME)
         except HTTPException:
             raise
         except Exception as exc:

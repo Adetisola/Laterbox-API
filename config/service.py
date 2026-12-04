@@ -177,12 +177,13 @@ def get_published_cached(
 
 
 def _is_repo_configured_fast() -> bool:
-    from config.auth import has_firebase_adc_or_env
     with _state_lock:
         return (
             _repo_override is not None
             or _published_cache is not None
-            or has_firebase_adc_or_env()
+            or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
+            or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
+            or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
         )
 
 
