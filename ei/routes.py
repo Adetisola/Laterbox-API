@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -306,15 +308,43 @@ def post_assistant_context(
 # ---------------------------------------------------------------------------
 
 
+_ADMIN_EI_OVERVIEW_CACHE_LOCK = threading.Lock()
+_ADMIN_EI_OVERVIEW_CACHE: Optional[Tuple[float, int, Dict[str, Any]]] = None
+_ADMIN_EI_OVERVIEW_CACHE_TTL_SEC = 60.0
+
+
 @admin_router.get("/overview")
-def get_admin_ei_overview(_: AdminPrincipal = Depends(config_auth.require_admin_auth)) -> Dict[str, Any]:
+def get_admin_ei_overview(
+    refresh: int = Query(default=0, ge=0, le=1),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+) -> Dict[str, Any]:
+    global _ADMIN_EI_OVERVIEW_CACHE
     from ei.v3_repository import get_ei_v3_repository
+
+    repo_v3 = get_ei_v3_repository()
+    repo_id = id(repo_v3)
+    now = time.monotonic()
+    if refresh == 0:
+        with _ADMIN_EI_OVERVIEW_CACHE_LOCK:
+            if (
+                _ADMIN_EI_OVERVIEW_CACHE is not None
+                and _ADMIN_EI_OVERVIEW_CACHE[1] == repo_id
+                and now < _ADMIN_EI_OVERVIEW_CACHE[0]
+            ):
+                return _ADMIN_EI_OVERVIEW_CACHE[2]
 
     gateway_metrics = get_model_gateway().get_metrics_snapshot()
     ei_stats = get_ei_repository().get_operational_stats()
-    repo_v3 = get_ei_v3_repository()
     ei_v3_stats = repo_v3.get_operational_stats()
-    all_recs = repo_v3.list_all_catalog_records(include_unavailable=True)
+    # Use already-warm in-memory catalog shards only; NEVER trigger a cold 8-shard
+    # subcollection full scan for admin monitoring (avoids 1,600+ reads & 504 timeouts).
+    with repo_v3._lock:
+        all_recs = [
+            rec
+            for shard in repo_v3._catalog_shards.values()
+            for rec in shard.records.values()
+        ]
+        metrics_vals = list(repo_v3._metrics_by_scope.values())
     if all_recs:
         orig_known = sum(1 for r in all_recs if bool(r.originalLanguageCode))
         country_known = sum(1 for r in all_recs if bool(r.productionCountries))
@@ -326,8 +356,6 @@ def get_admin_ei_overview(_: AdminPrincipal = Depends(config_auth.require_admin_
             "cinemaClusterKnown": cluster_known,
             "coveragePct": round((orig_known / len(all_recs)) * 100.0, 1),
         }
-    with repo_v3._lock:
-        metrics_vals = list(repo_v3._metrics_by_scope.values())
     if metrics_vals:
         imp = sum(m.impressions for m in metrics_vals)
         opn = sum(m.opens for m in metrics_vals)
@@ -342,8 +370,11 @@ def get_admin_ei_overview(_: AdminPrincipal = Depends(config_auth.require_admin_
             "openRate": round(opn / max(1, imp), 4),
             "completionRate": round(cmp_ / max(1, imp), 4),
         }
-    return {
+    payload = {
         "gateway": gateway_metrics,
         "experienceIntelligence": ei_stats,
         "experienceIntelligenceV3": ei_v3_stats,
     }
+    with _ADMIN_EI_OVERVIEW_CACHE_LOCK:
+        _ADMIN_EI_OVERVIEW_CACHE = (time.monotonic() + _ADMIN_EI_OVERVIEW_CACHE_TTL_SEC, repo_id, payload)
+    return payload
