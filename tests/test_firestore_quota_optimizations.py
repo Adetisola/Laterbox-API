@@ -287,3 +287,156 @@ def test_ei_v3_cold_start_429_circuit_breaker_stops_repeated_shard_scans():
     assert db.calls == 1
     assert repo._fs_quota_errors == 1
 
+
+def test_ei_v3_serving_pool_avoids_full_shard_scan_on_cold_start():
+    from ei.v3_models import CatalogRecordV3
+    from ei.v3_repository import EiV3Repository
+
+    sample_rec = CatalogRecordV3(
+        canonicalId="tmdb:movie:101",
+        mediaKey="moviebox:101",
+        providerId="moviebox",
+        titleId="101",
+        title="Arrival",
+        contentType="movie",
+        format="movie",
+        releaseYear=2016,
+        popularityScore=92.5,
+        available=True,
+    )
+
+    class _FakeSnap:
+        def __init__(self, data):
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return self._data
+
+    class _ServingPoolDb:
+        def __init__(self) -> None:
+            self.pool_gets = 0
+            self.shard_scans = 0
+            self.pool_doc = {
+                "version": 1,
+                "recordCount": 1,
+                "records": [sample_rec.model_dump(mode="json", exclude_none=True)],
+            }
+
+        def collection(self, name: str):
+            db = self
+
+            class _Col:
+                def document(self, doc_id: str):
+                    class _Doc:
+                        def get(self):
+                            if doc_id == "serving_pool":
+                                db.pool_gets += 1
+                                return _FakeSnap(db.pool_doc)
+                            return _FakeSnap(None)
+
+                        def set(self, payload, merge=False):
+                            if doc_id == "serving_pool":
+                                db.pool_doc = payload
+
+                    return _Doc()
+
+            return _Col()
+
+        def get_all(self, refs):
+            self.shard_scans += 1
+            raise AssertionError("Cold-start serving_pool read must NOT trigger 8-shard get_all scan")
+
+    db = _ServingPoolDb()
+    repo = EiV3Repository(prefix="testlb")
+    repo._require_db = lambda: db  # type: ignore[method-assign]
+
+    recs1 = repo.get_catalog_serving_pool()
+    recs2 = repo.get_catalog_serving_pool()
+    assert len(recs1) == 1
+    assert recs1[0].canonicalId == "tmdb:movie:101"
+    assert len(recs2) == 1
+    assert db.pool_gets == 1
+    assert db.shard_scans == 0
+    assert repo._fs_reads == 1
+    assert repo._fs_full_scans == 0
+
+
+def test_analytics_batch_merges_multiple_same_day_daily_writes_into_one():
+    from analytics.models import AnalyticsEventInput
+    from analytics.repository import FirestoreAnalyticsRepository
+
+    class _Snap:
+        def __init__(self, doc_id: str, data=None):
+            self.id = doc_id
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return self._data
+
+    class _DocRef:
+        def __init__(self, col_name: str, doc_id: str):
+            self.col_name = col_name
+            self.id = doc_id
+
+    class _Col:
+        def __init__(self, name: str):
+            self.name = name
+
+        def document(self, doc_id: str):
+            return _DocRef(self.name, doc_id)
+
+    class _Batch:
+        def __init__(self, log: list):
+            self._log = log
+
+        def set(self, ref, data, merge=False):
+            self._log.append((ref.col_name, ref.id, data, merge))
+
+        def commit(self):
+            pass
+
+    class _Db:
+        def __init__(self):
+            self.writes: list = []
+
+        def collection(self, name: str):
+            return _Col(name)
+
+        def get_all(self, refs):
+            return [_Snap(r.id, None) for r in refs]
+
+        def batch(self):
+            return _Batch(self.writes)
+
+    db = _Db()
+    repo = FirestoreAnalyticsRepository(prefix="testlb")
+    repo._db = lambda: db  # type: ignore[method-assign]
+
+    now_ms = 1_765_000_000_000
+    events = [
+        AnalyticsEventInput(
+            eventId=f"ev_merge_{i}",
+            installId="inst_merge_1",
+            sessionId="sess_merge_1",
+            eventType="screen_viewed",
+            screenId="inbox",
+            timestampMs=now_ms + i * 1000,
+            versionName="2.6.0",
+            versionCode=260,
+        )
+        for i in range(10)
+    ]
+
+    res = repo.ingest_events(events, now_ms=now_ms + 15_000)
+    assert res["acceptedCount"] == 10
+    daily_writes = [w for w in db.writes if w[0] == "testlb_analytics_daily"]
+    assert len(daily_writes) == 1
+    daily_payload = daily_writes[0][2]
+    ev_inc = daily_payload["eventsCount"]
+    assert getattr(ev_inc, "value", ev_inc) == 10
+    screen_inc = daily_payload["screens"]["inbox"]
+    assert getattr(screen_inc, "value", screen_inc) == 10
+
+

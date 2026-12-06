@@ -109,6 +109,8 @@ class EiV3Repository:
         self._catalog_cache_exp: float = 0.0
         self._catalog_quota_backoff_until: float = 0.0
         self._index_cache_exp: float = 0.0
+        self._serving_pool_records: Optional[List[CatalogRecordV3]] = None
+        self._serving_pool_cache_exp: float = 0.0
 
         # Observable counters for quota governance
         self._fs_reads = 0
@@ -1565,18 +1567,26 @@ class EiV3Repository:
                     for sid in dirty_shards:
                         writes.append((self._catalog_col(db).document(sid), shards_snapshot[sid].model_dump(mode="json"), False))
 
+                pool_records, pool_payload = self._build_serving_pool_payload(shards_snapshot)
+                writes.append((self._catalog_col(db).document("serving_pool"), pool_payload, False))
+
                 if deletes:
                     writes_done += self._batch_delete(db, deletes)
                 if writes:
                     writes_done += self._batch_set(db, writes)
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
+        else:
+            pool_records, _ = self._build_serving_pool_payload(shards_snapshot)
 
         with self._lock:
             self._fs_writes += writes_done
             self._catalog_shards = shards_snapshot
             self._rebuild_catalog_indexes_locked()
-            self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+            now_after = time.monotonic()
+            self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+            self._serving_pool_records = [r.model_copy(deep=True) for r in pool_records]
+            self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
         return upserted
 
     def migrate_legacy_catalog_shards(self, *, max_shards: int = CATALOG_SHARD_COUNT) -> Dict[str, Any]:
@@ -1711,6 +1721,156 @@ class EiV3Repository:
                 self._catalog_shards[sid].records[cid] = rec_copy
                 self._catalog_shards[sid].updatedAtMs = now_ms
             return rec_copy
+
+    @staticmethod
+    def _build_serving_pool_payload(
+        shards: Dict[str, CatalogShardV3],
+        *,
+        max_records: int = 180,
+        max_bytes: int = 820_000,
+    ) -> Tuple[List[CatalogRecordV3], Dict[str, Any]]:
+        """Builds a single compact Firestore serving-pool doc (<1 MiB) of top diverse available titles."""
+        import json as _json
+
+        available_recs: List[CatalogRecordV3] = []
+        for shard in shards.values():
+            for rec in shard.records.values():
+                if rec.available:
+                    available_recs.append(rec)
+
+        available_recs.sort(
+            key=lambda r: (
+                1 if r.hydrationStatus == "COMPLETE" else 0,
+                float(r.popularityScore or 0.0),
+                float(r.imdbRating or 0.0),
+                r.canonicalId,
+            ),
+            reverse=True,
+        )
+        selected = available_recs[: max(1, max_records)]
+
+        serialized: List[Dict[str, Any]] = []
+        kept_records: List[CatalogRecordV3] = []
+        total_bytes = 256
+        for rec in selected:
+            copy_rec = rec.model_copy(deep=True)
+            if copy_rec.embedding256:
+                copy_rec.embedding256 = [round(float(v), 4) for v in copy_rec.embedding256]
+            item_dict = copy_rec.model_dump(mode="json", exclude_none=True)
+            item_bytes = len(_json.dumps(item_dict, separators=(",", ":")).encode("utf-8"))
+            if total_bytes + item_bytes > max_bytes and copy_rec.embedding256:
+                copy_rec.embedding256 = None
+                item_dict = copy_rec.model_dump(mode="json", exclude_none=True)
+                item_bytes = len(_json.dumps(item_dict, separators=(",", ":")).encode("utf-8"))
+            if total_bytes + item_bytes > max_bytes:
+                break
+            serialized.append(item_dict)
+            kept_records.append(copy_rec)
+            total_bytes += item_bytes
+
+        payload = {
+            "version": 1,
+            "updatedAtMs": _utc_now_ms(),
+            "recordCount": len(serialized),
+            "records": serialized,
+        }
+        return kept_records, payload
+
+    def get_catalog_serving_pool(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
+        """Returns compact serving catalog candidates via 1-read persisted pool doc (no 8-shard full scan)."""
+        from firestore_telemetry import record_firestore_op
+
+        now = time.monotonic()
+        with self._lock:
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                self._cache_hits += 1
+                out: List[CatalogRecordV3] = []
+                for shard in self._catalog_shards.values():
+                    for rec in shard.records.values():
+                        if include_unavailable or rec.available:
+                            out.append(rec.model_copy(deep=True))
+                return out
+            if self._serving_pool_records is not None and now < self._serving_pool_cache_exp:
+                self._cache_hits += 1
+                return [
+                    r.model_copy(deep=True)
+                    for r in self._serving_pool_records
+                    if include_unavailable or r.available
+                ]
+            if now < self._catalog_quota_backoff_until:
+                self._cache_hits += 1
+                return [
+                    r.model_copy(deep=True)
+                    for r in (self._serving_pool_records or [])
+                    if include_unavailable or r.available
+                ]
+            self._cache_misses += 1
+
+        db = self._require_db()
+        if db is None:
+            return self.list_all_catalog_records(include_unavailable=include_unavailable)
+
+        pool_ref = self._catalog_col(db).document("serving_pool")
+        try:
+            snap = pool_ref.get()
+            with self._lock:
+                self._fs_reads += 1
+                self._fs_point_reads += 1
+            record_firestore_op(
+                repository="ei_v3",
+                collection="ei_v3_catalog_serving_pool",
+                op_type="read",
+                count=1,
+            )
+            if getattr(snap, "exists", False):
+                data = snap.to_dict() if hasattr(snap, "to_dict") else None
+                raw_recs = data.get("records") if isinstance(data, dict) else None
+                if isinstance(raw_recs, list):
+                    parsed: List[CatalogRecordV3] = []
+                    for item in raw_recs:
+                        if isinstance(item, dict):
+                            try:
+                                parsed.append(CatalogRecordV3.model_validate(item))
+                            except Exception:
+                                continue
+                    with self._lock:
+                        self._serving_pool_records = parsed
+                        self._serving_pool_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+                        self._catalog_quota_backoff_until = 0.0
+                    return [
+                        r.model_copy(deep=True)
+                        for r in parsed
+                        if include_unavailable or r.available
+                    ]
+        except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                with self._lock:
+                    self._fs_quota_errors += 1
+                    self._catalog_quota_backoff_until = time.monotonic() + 120.0
+                    self._serving_pool_cache_exp = time.monotonic() + 120.0
+                return [
+                    r.model_copy(deep=True)
+                    for r in (self._serving_pool_records or [])
+                    if include_unavailable or r.available
+                ]
+            logger.warning("Failed reading catalog serving_pool: %s", type(exc).__name__)
+
+        # One-time bootstrap if serving_pool does not exist yet: load shards once and persist serving_pool
+        shards = self._load_catalog_shards()
+        pool_records, pool_payload = self._build_serving_pool_payload(shards)
+        if pool_records:
+            try:
+                pool_ref.set(pool_payload, merge=False)
+                with self._lock:
+                    self._fs_writes += 1
+            except Exception as write_exc:
+                logger.debug("Best-effort serving_pool bootstrap write skipped: %s", type(write_exc).__name__)
+        with self._lock:
+            self._serving_pool_records = [r.model_copy(deep=True) for r in pool_records]
+            self._serving_pool_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+        if include_unavailable:
+            return [rec.model_copy(deep=True) for s in shards.values() for rec in s.records.values()]
+        return [r.model_copy(deep=True) for r in pool_records]
 
     def list_all_catalog_records(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
         shards = self._load_catalog_shards()

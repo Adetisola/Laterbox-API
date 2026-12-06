@@ -1070,7 +1070,7 @@ async def retrieve_candidates_for_user(
 ) -> Tuple[List[CatalogRecordV3], bool]:
     """Retrieves diverse, availability-verified canonical catalog candidates for cloud composition."""
     repo = get_ei_v3_repository()
-    source_records = list(records) if records is not None else repo.list_all_catalog_records(include_unavailable=False)
+    source_records = list(records) if records is not None else repo.get_catalog_serving_pool(include_unavailable=False)
     if not source_records:
         return [], False
 

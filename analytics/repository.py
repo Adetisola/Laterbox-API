@@ -1240,10 +1240,39 @@ class FirestoreAnalyticsRepository:
                         }
                         live_dirty_sids.add(ev.sessionId)
 
+            fb_firestore = _get_fb_firestore()
+            inc_cls = getattr(fb_firestore, "Increment", None) if fb_firestore is not None else None
+
+            def _unwrap_inc(val: Any) -> Any:
+                if inc_cls is not None and isinstance(val, inc_cls):
+                    return getattr(val, "value", 0)
+                return val
+
+            def _merge_nested_increments(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+                for k, v in src.items():
+                    if isinstance(v, dict):
+                        sub = dst.get(k)
+                        if not isinstance(sub, dict):
+                            sub = {}
+                            dst[k] = sub
+                        _merge_nested_increments(sub, v)
+                    elif (inc_cls is not None and isinstance(v, inc_cls)) or isinstance(v, (int, float)):
+                        cur = _unwrap_inc(dst.get(k, 0)) if k in dst else 0
+                        nxt = _unwrap_inc(v)
+                        total = cur + nxt
+                        dst[k] = inc_cls(total) if inc_cls is not None else total
+                    else:
+                        dst[k] = v
+
             for day, payloads in daily_ops.items():
                 d_ref = daily_col.document(day)
-                for p in payloads:
-                    pending_ops.append(("set", d_ref, p, True))
+                if len(payloads) == 1:
+                    pending_ops.append(("set", d_ref, payloads[0], True))
+                elif payloads:
+                    merged_daily: Dict[str, Any] = {}
+                    for p in payloads:
+                        _merge_nested_increments(merged_daily, p)
+                    pending_ops.append(("set", d_ref, merged_daily, True))
             for iid, inst_payload in existing_inst_by_id.items():
                 if inst_payload:
                     pending_ops.append(("set", inst_refs[iid], inst_payload, True))

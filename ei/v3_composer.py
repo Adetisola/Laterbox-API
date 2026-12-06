@@ -264,7 +264,11 @@ def _get_or_build_non_personalized_cached(
         if cached is not None and now_mono < cached[1]:
             return cached[0].model_copy(update={"scopeKey": scope_key})
 
-    all_catalog = repo.list_all_catalog_records()
+    all_catalog = (
+        repo.get_catalog_serving_pool()
+        if hasattr(repo, "get_catalog_serving_pool")
+        else repo.list_all_catalog_records()
+    )
     comp = _build_non_personalized_composition(
         scope_key,
         all_catalog,
@@ -347,7 +351,7 @@ async def compose_homepage_v3(
                 refreshTriggered=False,
                 leaseActive=(lease_reason == "lease_held"),
             )
-        all_catalog = repo.list_all_catalog_records()
+        all_catalog = repo.get_catalog_serving_pool()
         fallback_np = _build_non_personalized_composition(
             scope_key,
             all_catalog,
@@ -777,7 +781,7 @@ async def compose_homepage_v3(
                 if len(rail.items) < 8:
                     if fallback_catalog is None:
                         eligible_extra: List[CatalogRecordV3] = []
-                        for rec in repo.list_all_catalog_records(include_unavailable=False):
+                        for rec in repo.get_catalog_serving_pool(include_unavailable=False):
                             ok_elig, _ = is_record_eligible_for_recommendation(
                                 rec,
                                 allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
