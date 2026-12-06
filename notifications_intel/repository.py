@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -414,12 +415,18 @@ class FirestoreNotificationsRepository:
         self._client = client
         self._cached_db_id: Optional[str] = None
         self._lock = threading.Lock()
-        self._seen_cache: Dict[str, int] = {}
+        self._seen_cache: "OrderedDict[str, int]" = OrderedDict()
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
         self._fs_reads = 0
         self._fs_writes = 0
         self._fs_quota_errors = 0
+
+    def _record_seen_locked(self, event_id: str, ts_ms: int) -> None:
+        self._seen_cache[event_id] = ts_ms
+        self._seen_cache.move_to_end(event_id)
+        while len(self._seen_cache) > 10_000:
+            self._seen_cache.popitem(last=False)
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -477,27 +484,23 @@ class FirestoreNotificationsRepository:
             batch_seen_ids.add(ev.eventId)
             candidates.append((ev, effective_ts, dedup_col.document(ev.eventId)))
 
-        # Use batched get_all + WriteBatch when available to reduce O(N) Firestore RPCs to 2 RPCs.
-        new_candidates: List[Tuple[NotificationEventInput, int]] = []
-        if candidates and hasattr(db, "get_all") and hasattr(db, "batch"):
+        # Resolve which candidates are new without eagerly committing dedup markers before rollups.
+        use_atomic_batch = bool(candidates and hasattr(db, "get_all") and hasattr(db, "batch"))
+        new_candidates: List[Tuple[NotificationEventInput, int, Any]] = []
+        eager_created_refs: List[Any] = []
+        if use_atomic_batch:
             refs = [ref for _, _, ref in candidates]
             existing_ids: set[str] = set()
             for snap in db.get_all(refs):
                 if getattr(snap, "exists", False):
                     existing_ids.add(str(getattr(snap, "id", "")))
-            write_batch = db.batch()
-            batch_writes = 0
             for ev, effective_ts, dedup_ref in candidates:
                 if ev.eventId in existing_ids:
                     with self._lock:
-                        self._seen_cache[ev.eventId] = current_ms
+                        self._record_seen_locked(ev.eventId, current_ms)
                     skipped += 1
                     continue
-                write_batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
-                batch_writes += 1
-                new_candidates.append((ev, effective_ts))
-            if batch_writes > 0:
-                write_batch.commit()
+                new_candidates.append((ev, effective_ts, dedup_ref))
         else:
             for ev, effective_ts, dedup_ref in candidates:
                 try:
@@ -505,18 +508,14 @@ class FirestoreNotificationsRepository:
                 except Exception as exc:
                     if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
                         with self._lock:
-                            self._seen_cache[ev.eventId] = current_ms
+                            self._record_seen_locked(ev.eventId, current_ms)
                         skipped += 1
                         continue
                     raise
-                new_candidates.append((ev, effective_ts))
+                eager_created_refs.append(dedup_ref)
+                new_candidates.append((ev, effective_ts, dedup_ref))
 
-        for ev, effective_ts in new_candidates:
-            with self._lock:
-                if len(self._seen_cache) > 10_000:
-                    self._seen_cache.clear()
-                self._seen_cache[ev.eventId] = current_ms
-
+        for ev, effective_ts, _ in new_candidates:
             dk = _day_key(effective_ts)
             day_acc = per_day.setdefault(dk, _new_day_bucket())
             day_acc["eventsCount"] += 1
@@ -549,10 +548,14 @@ class FirestoreNotificationsRepository:
                 h_entry = day_acc["hours"].setdefault(h_key, {})
                 h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
 
-            accepted += 1
-
         if per_day:
             batch = db.batch()
+            if use_atomic_batch:
+                for _, _, dedup_ref in new_candidates:
+                    if hasattr(batch, "create"):
+                        batch.create(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                    else:
+                        batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
             for dk, acc in per_day.items():
                 doc_payload: Dict[str, Any] = {
                     "date": dk,
@@ -598,7 +601,22 @@ class FirestoreNotificationsRepository:
                         for hr, stats in acc["hours"].items()
                     }
                 batch.set(daily_col.document(dk), doc_payload, merge=True)
-            batch.commit()
+            try:
+                batch.commit()
+            except Exception:
+                # Best-effort rollback for fallback path where markers were created eagerly.
+                for ref in eager_created_refs:
+                    try:
+                        if hasattr(ref, "delete"):
+                            ref.delete()
+                    except Exception:
+                        pass
+                raise
+
+        with self._lock:
+            for ev, _, _ in new_candidates:
+                self._record_seen_locked(ev.eventId, current_ms)
+        accepted = len(new_candidates)
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 

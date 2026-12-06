@@ -35,6 +35,15 @@ GEMINI_GENERATE_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TTS_CACHE_MAX_ENTRIES = 50
 TTS_REQUEST_TIMEOUT_SEC = 22.0
 
+
+def _tts_cache_ttl_sec() -> float:
+    raw = (os.environ.get("LATERBOX_TTS_CACHE_TTL_SEC") or "3600").strip()
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 3600.0
+
+
 _EXISTING_TAG_RE = re.compile(
     r"<\s*(?:sigh|chuckle|laugh|gasp|groan|yawn|cough|clear_throat)\s*>",
     re.IGNORECASE,
@@ -55,7 +64,7 @@ _PCM_RATE_RE = re.compile(r"rate=(\d+)", re.IGNORECASE)
 _PCM_CHANNELS_RE = re.compile(r"channels=(\d+)", re.IGNORECASE)
 
 _tts_cache_lock = threading.Lock()
-_tts_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_tts_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
 
 class AssistantTtsRequest(BaseModel):
@@ -199,8 +208,8 @@ def _extract_audio_from_gemini_payload(data: Dict[str, Any]) -> Optional[Tuple[b
     return None
 
 
-def _cache_key(text: str, voice: str, speed: float) -> str:
-    canonical = f"{text}\x00{voice}\x00{speed:.2f}"
+def _cache_key(text: str, voice: str, speed: float, models: Tuple[str, ...] = ()) -> str:
+    canonical = f"{text}\x00{voice}\x00{speed:.2f}\x00{','.join(models)}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -212,13 +221,18 @@ def post_assistant_tts(body: AssistantTtsRequest):
 
     voice_name = (body.voice or "Aoede").strip() or "Aoede"
     speed = float(body.speed or 1.0)
-    key = _cache_key(normalized_text, voice_name, speed)
+    candidates = tuple(get_gemini_tts_model_candidates())
+    key = _cache_key(normalized_text, voice_name, speed, candidates)
 
+    now_mono = time.monotonic()
     with _tts_cache_lock:
         cached = _tts_cache.get(key)
         if cached is not None:
-            _tts_cache.move_to_end(key)
-            return dict(cached)
+            expires_at, cached_payload = cached
+            if expires_at > now_mono:
+                _tts_cache.move_to_end(key)
+                return dict(cached_payload)
+            _tts_cache.pop(key, None)
 
     api_key = titles.get_gemini_api_key()
     if not api_key:
@@ -298,7 +312,7 @@ def post_assistant_tts(body: AssistantTtsRequest):
     }
 
     with _tts_cache_lock:
-        _tts_cache[key] = dict(result)
+        _tts_cache[key] = (time.monotonic() + _tts_cache_ttl_sec(), dict(result))
         _tts_cache.move_to_end(key)
         while len(_tts_cache) > TTS_CACHE_MAX_ENTRIES:
             _tts_cache.popitem(last=False)

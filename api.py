@@ -583,6 +583,7 @@ class _SingleFlightGroup:
                     "cond": threading.Condition(self._lock),
                     "result": None,
                     "error": None,
+                    "fatal": False,
                 }
                 self._inflight[key] = entry
                 is_leader = True
@@ -590,6 +591,8 @@ class _SingleFlightGroup:
                 is_leader = False
                 while not entry["done"]:
                     entry["cond"].wait()
+                if entry["fatal"]:
+                    raise RuntimeError("upstream worker aborted")
                 if entry["error"] is not None:
                     raise entry["error"]
                 return entry["result"], True
@@ -603,9 +606,16 @@ class _SingleFlightGroup:
                     self._inflight.pop(key, None)
                     entry["cond"].notify_all()
                 return res, False
-            except BaseException as exc:
+            except Exception as exc:
                 with self._lock:
                     entry["error"] = exc
+                    entry["done"] = True
+                    self._inflight.pop(key, None)
+                    entry["cond"].notify_all()
+                raise
+            except BaseException:
+                with self._lock:
+                    entry["fatal"] = True
                     entry["done"] = True
                     self._inflight.pop(key, None)
                     entry["cond"].notify_all()
@@ -4998,8 +5008,11 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
     return raw_home
 
 
-_HOME_FILTERED_CACHE: Dict[Tuple[int, Optional[str]], Tuple[Dict[str, Any], bytes, bytes]] = {}
-_HOME_INDEXED_IDS: set = set()
+from collections import OrderedDict as _OrderedDict
+
+_HOME_FILTERED_CACHE: "_OrderedDict[Tuple[int, Optional[str]], Tuple[Dict[str, Any], Dict[str, Any], bytes, bytes]]" = _OrderedDict()
+_HOME_INDEXED_IDS: "_OrderedDict[int, Dict[str, Any]]" = _OrderedDict()
+_HOME_CACHE_LOCK = threading.Lock()
 
 
 def _preencode_json_bytes(payload: Any) -> Tuple[bytes, bytes]:
@@ -5027,22 +5040,34 @@ def get_home(
     raw_home = _get_home_payload_cached(_get_engine())
     raw_id = id(raw_home)
     cache_key = (raw_id, normalized_kind)
-    entry = _HOME_FILTERED_CACHE.get(cache_key)
+    entry = None
+    with _HOME_CACHE_LOCK:
+        cached_entry = _HOME_FILTERED_CACHE.get(cache_key)
+        if cached_entry is not None and cached_entry[0] is raw_home:
+            _HOME_FILTERED_CACHE.move_to_end(cache_key)
+            entry = cached_entry
     if entry is None:
-        if len(_HOME_FILTERED_CACHE) >= 12:
-            _HOME_FILTERED_CACHE.clear()
         filtered = _filter_home_payload(raw_home, kind=normalized_kind)
         raw_bytes, gz_bytes = _preencode_json_bytes(filtered)
-        entry = (filtered, raw_bytes, gz_bytes)
-        _HOME_FILTERED_CACHE[cache_key] = entry
+        with _HOME_CACHE_LOCK:
+            _HOME_FILTERED_CACHE[cache_key] = (raw_home, filtered, raw_bytes, gz_bytes)
+            _HOME_FILTERED_CACHE.move_to_end(cache_key)
+            while len(_HOME_FILTERED_CACHE) > 12:
+                _HOME_FILTERED_CACHE.popitem(last=False)
     else:
-        filtered, raw_bytes, gz_bytes = entry
+        _, filtered, raw_bytes, gz_bytes = entry
 
-    if normalized_kind is None and raw_id not in _HOME_INDEXED_IDS:
-        if len(_HOME_INDEXED_IDS) >= 16:
-            _HOME_INDEXED_IDS.clear()
-        _HOME_INDEXED_IDS.add(raw_id)
-        background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
+    if normalized_kind is None:
+        should_index = False
+        with _HOME_CACHE_LOCK:
+            if _HOME_INDEXED_IDS.get(raw_id) is not raw_home:
+                _HOME_INDEXED_IDS[raw_id] = raw_home
+                _HOME_INDEXED_IDS.move_to_end(raw_id)
+                while len(_HOME_INDEXED_IDS) > 16:
+                    _HOME_INDEXED_IDS.popitem(last=False)
+                should_index = True
+        if should_index:
+            background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
 
     accept_enc = request.headers.get("accept-encoding", "")
     headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
