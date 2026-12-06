@@ -71,7 +71,7 @@ def evaluate_runtime_capabilities(
 ):
     remote_cfg = None
     try:
-        published = config_service.get_config_repository().get_published()
+        published = config_service.get_published_policy_cached()
         remote_cfg = published.config
     except Exception:
         remote_cfg = None
