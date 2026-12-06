@@ -523,7 +523,7 @@ def _build_gemini_payload(
 async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     remote_cfg = None
     try:
-        remote_cfg = config_service.get_config_repository().get_published().config
+        remote_cfg = config_service.get_published_policy_cached().config
     except Exception:
         remote_cfg = None
 

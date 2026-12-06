@@ -567,8 +567,6 @@ class FirestoreNotificationsRepository:
                     }
                 batch.set(daily_col.document(dk), doc_payload, merge=True)
             batch.commit()
-            with self._overview_lock:
-                self._overview_cache.clear()
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
@@ -598,8 +596,12 @@ class FirestoreNotificationsRepository:
 
         result = _build_overview_from_daily_docs(range_key, day_keys, docs_by_day, now_dt)
         if now_ms is None:
+            ttl_sec = max(
+                10.0,
+                float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "300.0") or 300.0),
+            )
             with self._overview_lock:
-                self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + 20.0)
+                self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)
         return result
 
 

@@ -107,6 +107,7 @@ class EiV3Repository:
         self._user_cache_exp: Dict[str, float] = {}
         self._snapshot_cache_exp: Dict[str, float] = {}
         self._catalog_cache_exp: float = 0.0
+        self._catalog_quota_backoff_until: float = 0.0
         self._index_cache_exp: float = 0.0
 
         # Observable counters for quota governance
@@ -975,6 +976,9 @@ class EiV3Repository:
                     self._cache_hits += 1
                     return mrec.model_copy(deep=True)
 
+            if now < self._catalog_quota_backoff_until:
+                return None
+
         db = self._require_db()
         if db is None:
             return None
@@ -995,6 +999,7 @@ class EiV3Repository:
             if _is_quota_or_rate_error(exc):
                 with self._lock:
                     self._fs_quota_errors += 1
+                    self._catalog_quota_backoff_until = time.monotonic() + 120.0
             logger.debug("Point catalog fetch failed for %s: %s", clean_cid, type(exc).__name__)
         return None
 
@@ -1002,6 +1007,9 @@ class EiV3Repository:
         now = time.monotonic()
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
+                self._cache_hits += 1
+                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+            if now < self._catalog_quota_backoff_until:
                 self._cache_hits += 1
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
             self._cache_misses += 1
@@ -1053,12 +1061,14 @@ class EiV3Repository:
                 self._catalog_shards = loaded_shards
                 self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+                self._catalog_quota_backoff_until = 0.0
                 return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
         except Exception as exc:
             if _is_quota_or_rate_error(exc):
                 with self._lock:
                     self._fs_quota_errors += 1
                     self._catalog_cache_exp = time.monotonic() + 120.0
+                    self._catalog_quota_backoff_until = time.monotonic() + 120.0
             logger.warning("Failed loading catalog shards: %s", type(exc).__name__)
             with self._lock:
                 self._rebuild_catalog_indexes_locked()

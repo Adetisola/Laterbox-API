@@ -230,3 +230,60 @@ def test_firestore_telemetry_records_route_and_low_cardinality_ops():
     snap = get_firestore_telemetry_snapshot()
     assert "totals" in snap
     assert "byOperation" in snap
+
+
+def test_config_service_cold_start_429_circuit_breaker_stops_repeated_reads(monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("LATERBOX_CONFIG_FAILURE_BACKOFF_SEC", "60")
+    reset_firestore_telemetry_for_testing()
+
+    class _QuotaFailingConfigRepo:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def get_published(self):
+            self.reads += 1
+            raise HTTPException(status_code=503, detail="429 Quota exceeded")
+
+    fake = _QuotaFailingConfigRepo()
+    config_service.set_config_repository_for_testing(fake)
+    try:
+        # First call fails and trips the circuit breaker; subsequent policy checks in the
+        # same or later requests fail open with ZERO additional Firestore reads.
+        assert config_service.get_active_maintenance_if_configured() is None
+        assert config_service.get_analytics_control_if_configured().collectionEnabled is True
+        assert config_service.get_active_maintenance_if_configured() is None
+        assert fake.reads == 1
+    finally:
+        config_service.set_config_repository_for_testing(None)
+
+
+def test_ei_v3_cold_start_429_circuit_breaker_stops_repeated_shard_scans():
+    from ei.v3_repository import EiV3Repository
+
+    class _QuotaFailingDb:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def collection(self, name: str):
+            class _Col:
+                def document(self, doc_id: str):
+                    return doc_id
+            return _Col()
+
+        def get_all(self, refs):
+            self.calls += 1
+            raise RuntimeError("429 Quota exceeded for Firestore")
+
+    db = _QuotaFailingDb()
+    repo = EiV3Repository()
+    repo._require_db = lambda: db  # type: ignore[method-assign]
+
+    res1 = repo._load_catalog_shards()
+    res2 = repo._load_catalog_shards()
+    assert res1 == {}
+    assert res2 == {}
+    assert db.calls == 1
+    assert repo._fs_quota_errors == 1
+
