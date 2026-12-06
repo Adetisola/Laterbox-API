@@ -85,6 +85,9 @@ _default_firestore_repo: Optional[FirestoreConfigRepository] = None
 _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
 _published_failure_backoff_until: float = 0.0
 _policy_refresh_inflight: bool = False
+_client_payload_cache: Dict[Tuple[Any, ...], Tuple[Dict[str, Any], str]] = {}
+_hero_asset_cache: Dict[str, Dict[str, Any]] = {}
+_capabilities_catalog_cache: Optional[Dict[str, Any]] = None
 
 
 def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
@@ -94,6 +97,8 @@ def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) 
         _published_cache = None
         _published_failure_backoff_until = 0.0
         _policy_refresh_inflight = False
+        _client_payload_cache.clear()
+        _hero_asset_cache.clear()
         if repo is None:
             _default_firestore_repo = None
 
@@ -104,6 +109,8 @@ def reset_config_cache() -> None:
         _published_cache = None
         _published_failure_backoff_until = 0.0
         _policy_refresh_inflight = False
+        _client_payload_cache.clear()
+        _hero_asset_cache.clear()
     from firestore_telemetry import reset_firestore_quota_breaker
 
     reset_firestore_quota_breaker()
@@ -313,6 +320,16 @@ def build_client_published_payload(
     force_refresh: bool = False,
 ) -> Tuple[Dict[str, Any], str, str]:
     record, cache_status = get_published_cached(force_refresh=force_refresh)
+    # Include a 15-second time bucket so scheduled startsAt/endsAt/expiresAt notice windows stay accurate.
+    time_bucket = int(time.time() // 15)
+    cap_key = frozenset(client_capabilities) if client_capabilities else None
+    payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket)
+    if not force_refresh:
+        with _state_lock:
+            cached_payload = _client_payload_cache.get(payload_key)
+        if cached_payload is not None:
+            return cached_payload[0], cached_payload[1], cache_status
+
     filtered_cfg = filter_config_for_client(
         record.config,
         client_version_code=client_version_code,
@@ -339,6 +356,10 @@ def build_client_published_payload(
     canonical = json.dumps(response_body, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     etag = f'"rev-{record.revision}-{digest}"'
+    with _state_lock:
+        if len(_client_payload_cache) >= 64:
+            _client_payload_cache.clear()
+        _client_payload_cache[payload_key] = (response_body, etag)
     return response_body, etag, cache_status
 
 
@@ -467,6 +488,39 @@ def get_admin_overview() -> Dict[str, Any]:
     }
 
 
+def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[MaintenanceConfig]]:
+    """Fast-path maintenance lookup strictly from RAM without blocking the ASGI event loop.
+    Returns (True, maint_or_none) if answered without I/O, or (False, None) if a cache miss
+    requires calling get_active_maintenance_if_configured() on a worker thread."""
+    if not _is_repo_configured_fast():
+        return True, None
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
+    if policy_ttl <= 0.0:
+        return False, None
+    hard_ttl = max(
+        policy_ttl,
+        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 120.0, 1.0, 600.0),
+    )
+    now = time.monotonic()
+    with _state_lock:
+        cached = _published_cache
+    if cached is None:
+        return False, None
+    age = now - cached["fetched_at"]
+    if age > hard_ttl:
+        return False, None
+    if age >= policy_ttl:
+        _trigger_policy_swr_refresh()
+    maint = cached["record"].config.maintenance
+    if (
+        maint.enabled
+        and maint.mode in ("partial", "full")
+        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
+    ):
+        return True, maint
+    return True, None
+
+
 def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
     """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
     if not _is_repo_configured_fast():
@@ -537,7 +591,11 @@ def get_enforcement_version_policy_if_configured() -> Optional[VersionPolicy]:
 
 
 def get_capabilities_catalog() -> Dict[str, Any]:
-    return {
+    global _capabilities_catalog_cache
+    cached = _capabilities_catalog_cache
+    if cached is not None:
+        return cached
+    built = {
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "features": [spec.model_dump(mode="json") for spec in ALLOWLISTED_FEATURE_SPECS.values()],
         "uiComponentTypes": list(ALLOWLISTED_UI_COMPONENT_TYPES),
@@ -545,6 +603,8 @@ def get_capabilities_catalog() -> Dict[str, Any]:
         "railIds": list(ALLOWLISTED_RAIL_IDS),
         "destinations": ["movies", "downloads", "collections", "inbox", "archive", "assistant", "settings"],
     }
+    _capabilities_catalog_cache = built
+    return built
 
 
 def list_revisions(limit: int = 30) -> List[RevisionRecord]:
@@ -583,7 +643,15 @@ def upload_hero_asset(
 
 
 def get_hero_asset_payload(asset_id: str) -> Dict[str, Any]:
+    with _state_lock:
+        cached = _hero_asset_cache.get(asset_id)
+    if cached is not None:
+        return cached
     asset = get_config_repository().get_hero_asset(asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="Hero asset not found.")
+    with _state_lock:
+        if len(_hero_asset_cache) >= 32:
+            _hero_asset_cache.pop(next(iter(_hero_asset_cache)), None)
+        _hero_asset_cache[asset_id] = asset
     return asset

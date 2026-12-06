@@ -172,6 +172,18 @@ class GeminiRestAdapter:
             )
         return key
 
+    def _get_async_client(self, timeout_sec: float):
+        hx = _get_httpx()
+        client = getattr(self, "_async_client", None)
+        if client is not None and not getattr(client, "is_closed", False):
+            return client
+        client = hx.AsyncClient(
+            timeout=hx.Timeout(connect=10.0, read=max(30.0, timeout_sec), write=15.0, pool=10.0),
+            limits=hx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
+        )
+        self._async_client = client
+        return client
+
     async def generate_content(
         self,
         *,
@@ -183,15 +195,16 @@ class GeminiRestAdapter:
         hx = _get_httpx()
         url = f"{GEMINI_MODELS_BASE}/{model}:generateContent"
         try:
-            async with hx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key,
-                    },
-                    json=payload,
-                )
+            client = self._get_async_client(timeout_sec)
+            resp = await client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+                timeout=timeout_sec,
+            )
         except hx.TimeoutException as exc:
             raise GatewayError(
                 GatewayErrorKind.TIMEOUT,
@@ -241,15 +254,16 @@ class GeminiRestAdapter:
         hx = _get_httpx()
         url = f"{GEMINI_MODELS_BASE}/{model}:embedContent"
         try:
-            async with hx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key,
-                    },
-                    json=payload,
-                )
+            client = self._get_async_client(timeout_sec)
+            resp = await client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+                timeout=timeout_sec,
+            )
         except hx.TimeoutException as exc:
             raise GatewayError(
                 GatewayErrorKind.TIMEOUT,

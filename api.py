@@ -154,29 +154,6 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
 
 
-@app.middleware("http")
-async def _firestore_route_context_middleware(request: Request, call_next):
-    from firestore_telemetry import reset_route_context, set_route_context
-
-    route_obj = request.scope.get("route")
-    route_path = getattr(route_obj, "path", None) or "unmatched"
-    token = set_route_context(f"{request.method} {route_path}")
-    try:
-        return await call_next(request)
-    finally:
-        reset_route_context(token)
-
-
-@app.middleware("http")
-async def _diagnostics_cpu_header_middleware(request: Request, call_next):
-    if os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() not in ("1", "true", "yes"):
-        return await call_next(request)
-    cpu_start = time.process_time()
-    response = await call_next(request)
-    cpu_ms = (time.process_time() - cpu_start) * 1000.0
-    response.headers["X-Laterbox-Cpu-Ms"] = f"{cpu_ms:.2f}"
-    return response
-
 _MAINTENANCE_EXEMPT_EXACT = {
     "/health",
     "/notices",
@@ -197,41 +174,109 @@ _MAINTENANCE_EXEMPT_PREFIXES = (
     "/ei/v3/admin",
 )
 
-
-@app.middleware("http")
-async def enforce_maintenance_mode(request: Request, call_next) -> Response:
-    if request.method == "OPTIONS":
-        return await call_next(request)
-    path = request.url.path
-    if path in _MAINTENANCE_EXEMPT_EXACT or any(path.startswith(prefix) for prefix in _MAINTENANCE_EXEMPT_PREFIXES):
-        return await call_next(request)
-    maint = config_service.get_active_maintenance_if_configured()
-    if maint is not None:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "detail": (maint.message or "").strip()
-                or "Laterbox online services are temporarily unavailable for maintenance.",
-                "maintenanceEnabled": True,
-                "maintenanceMode": maint.mode,
-            },
-        )
-    return await call_next(request)
+_FS_TELEMETRY_FUNCS: Optional[Tuple[Callable[..., Any], Callable[..., Any]]] = None
 
 
-@app.middleware("http")
-async def add_security_headers(request: Request, call_next) -> Response:
-    req_id = (request.headers.get("X-Request-Id") or "").strip()[:32] or secrets.token_hex(4)
-    ctx_token = _REQUEST_ID_CTX.set(req_id)
-    try:
-        response = await call_next(request)
-    finally:
-        _REQUEST_ID_CTX.reset(ctx_token)
-    response.headers.setdefault("X-Request-Id", req_id)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    if getattr(request.state, "legacy_auth_deprecated", False):
-        response.headers.setdefault("Deprecation", "true")
-    return response
+def _get_fs_telemetry_funcs() -> Tuple[Callable[..., Any], Callable[..., Any]]:
+    global _FS_TELEMETRY_FUNCS
+    funcs = _FS_TELEMETRY_FUNCS
+    if funcs is None:
+        from firestore_telemetry import reset_route_context, set_route_context
+
+        funcs = (set_route_context, reset_route_context)
+        _FS_TELEMETRY_FUNCS = funcs
+    return funcs
+
+
+class _LaterboxRequestMiddleware:
+    """Single pure-ASGI middleware consolidating request-id, security headers,
+    route telemetry context, optional CPU diagnostics, and non-blocking maintenance checks.
+    Replaces 4 stacked BaseHTTPMiddleware layers to avoid per-request task-group overhead."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        path = scope.get("path", "")
+
+        # Extract optional X-Request-Id header without constructing a full Starlette Request object.
+        req_id = ""
+        for raw_name, raw_val in scope.get("headers") or ():
+            if raw_name == b"x-request-id":
+                req_id = raw_val.decode("latin-1").strip()[:32]
+                break
+        if not req_id:
+            req_id = secrets.token_hex(4)
+
+        diag_enabled = os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes")
+        cpu_start = time.process_time() if diag_enabled else 0.0
+
+        set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
+        route_token = set_route_ctx(f"{method} {path or 'unmatched'}")
+        ctx_token = _REQUEST_ID_CTX.set(req_id)
+
+        req_id_bytes = req_id.encode("latin-1")
+
+        async def send_with_headers(message: Dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or ())
+                existing = {k.lower() for k, _ in headers}
+                if b"x-request-id" not in existing:
+                    headers.append((b"x-request-id", req_id_bytes))
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                state = scope.get("state")
+                if isinstance(state, dict) and state.get("legacy_auth_deprecated") and b"deprecation" not in existing:
+                    headers.append((b"deprecation", b"true"))
+                if diag_enabled and b"x-laterbox-cpu-ms" not in existing:
+                    cpu_ms = (time.process_time() - cpu_start) * 1000.0
+                    headers.append((b"x-laterbox-cpu-ms", f"{cpu_ms:.2f}".encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            if (
+                method != "OPTIONS"
+                and path not in _MAINTENANCE_EXEMPT_EXACT
+                and not any(path.startswith(prefix) for prefix in _MAINTENANCE_EXEMPT_PREFIXES)
+            ):
+                fast_fn = getattr(config_service, "try_get_active_maintenance_nonblocking", None)
+                if fast_fn is not None:
+                    resolved, maint = fast_fn()
+                    if not resolved:
+                        import asyncio
+
+                        maint = await asyncio.to_thread(config_service.get_active_maintenance_if_configured)
+                else:
+                    import asyncio
+
+                    maint = await asyncio.to_thread(config_service.get_active_maintenance_if_configured)
+
+                if maint is not None:
+                    resp = JSONResponse(
+                        status_code=503,
+                        content={
+                            "detail": (maint.message or "").strip()
+                            or "Laterbox online services are temporarily unavailable for maintenance.",
+                            "maintenanceEnabled": True,
+                            "maintenanceMode": maint.mode,
+                        },
+                    )
+                    await resp(scope, receive, send_with_headers)
+                    return
+
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            _REQUEST_ID_CTX.reset(ctx_token)
+            reset_route_ctx(route_token)
+
+
+app.add_middleware(_LaterboxRequestMiddleware)
 
 
 app.include_router(updates.router)
@@ -572,6 +617,8 @@ class MovieBoxEngine:
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._episodes_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._suggest_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._search_cache: Dict[Tuple[str, int, int], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._staff_cache: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Any]]] = {}
         self._subtitle_cache: Dict[Tuple[str, int, int, str], Tuple[float, List[Dict[str, Any]]]] = {}
         self._sizes_cache: Dict[Tuple[str, int, Tuple[int, ...]], Tuple[float, Dict[str, Any]]] = {}
         self._home_cache: Optional[Tuple[float, Dict[str, Any]]] = None
@@ -580,12 +627,18 @@ class MovieBoxEngine:
         self._catalogue_cache_lock = threading.Lock()
         self._meta_cache_lock = threading.Lock()
         self._cooldown_lock = threading.Lock()
+        self._session_lock = threading.Lock()
+        self._shared_httpx_client: Any = None
+        self._shared_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="moviebox-io")
         self._host_rate_limited_until: Dict[str, float] = {}
         self._native_region_blocked_until: float = 0.0
         self._stream_sf = _SingleFlightGroup()
         self._detail_sf = _SingleFlightGroup()
         self._episodes_sf = _SingleFlightGroup()
         self._suggest_sf = _SingleFlightGroup()
+        self._search_sf = _SingleFlightGroup()
+        self._staff_sf = _SingleFlightGroup()
+        self._subtitle_sf = _SingleFlightGroup()
         self._sizes_sf = _SingleFlightGroup()
         self._home_sf = _SingleFlightGroup()
         self._catalogue_sf = _SingleFlightGroup()
@@ -602,6 +655,7 @@ class MovieBoxEngine:
         self.http_backend = "httpx"
         return hx.Client(
             timeout=hx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
+            limits=hx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
             follow_redirects=True,
             **proxy_config.httpx_kwargs(self.proxy_url),
         )
@@ -659,10 +713,25 @@ class MovieBoxEngine:
 
     @property
     def session(self):
-        client = getattr(self._thread_local, "session", None)
-        if client is None:
-            client = self._create_session()
-            self._thread_local.session = client
+        # Respect explicit per-thread override (used by unit tests and curl_cffi thread-local sessions).
+        override = getattr(self._thread_local, "session", None)
+        if override is not None:
+            return override
+        if self._prefer_httpx or _get_curl_cffi_requests() is None:
+            client = self._shared_httpx_client
+            if client is not None and not getattr(client, "is_closed", False):
+                return client
+            with self._session_lock:
+                client = self._shared_httpx_client
+                if client is None or getattr(client, "is_closed", False):
+                    client = self._create_session()
+                    if not self._is_curl_cffi_session(client):
+                        self._shared_httpx_client = client
+                    else:
+                        self._thread_local.session = client
+                return client
+        client = self._create_session()
+        self._thread_local.session = client
         return client
 
     @session.setter
@@ -677,6 +746,8 @@ class MovieBoxEngine:
             self._detail_cache.clear()
             self._episodes_cache.clear()
             self._suggest_cache.clear()
+            self._search_cache.clear()
+            self._staff_cache.clear()
             self._subtitle_cache.clear()
             self._sizes_cache.clear()
         client = getattr(self._thread_local, "session", None)
@@ -684,6 +755,14 @@ class MovieBoxEngine:
         if client is not None and hasattr(client, "close"):
             try:
                 client.close()
+            except Exception:
+                pass
+        with self._session_lock:
+            shared = self._shared_httpx_client
+            self._shared_httpx_client = None
+        if shared is not None and hasattr(shared, "close"):
+            try:
+                shared.close()
             except Exception:
                 pass
 
@@ -1442,24 +1521,57 @@ class MovieBoxEngine:
         return self._normalize_search_items(raw_items)
 
     def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
-        payload = {"keyword": query, "page": page, "perPage": per_page}
-        url = "/wefeed-mobile-bff/subject-api/search"
-        try:
-            data = self.api_request("POST", url, body_dict=payload).get("data", {})
-            raw_items = data.get("items", []) or data.get("list", [])
-            return self._normalize_search_items(raw_items)
-        except HTTPException as native_exc:
-            logger.info(
-                "native search unavailable (status=%s detail=%s); falling back to H5 search",
-                native_exc.status_code,
-                native_exc.detail,
-            )
-            try:
-                return self._search_h5(query, page=page, per_page=per_page)
-            except HTTPException:
-                raise native_exc
-            except Exception:
-                raise native_exc
+        norm_q = (query or "").strip().lower()
+        cache_key = (norm_q, int(page), int(per_page))
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._search_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return [dict(item) for item in cached[1]]
+
+        def _fetch() -> List[Dict[str, Any]]:
+            now_inner = time.monotonic()
+            with self._meta_cache_lock:
+                cached_inner = self._search_cache.get(cache_key)
+                if cached_inner is not None and cached_inner[0] > now_inner:
+                    return [dict(item) for item in cached_inner[1]]
+
+            if self._is_native_region_blocked():
+                items = self._search_h5(query, page=page, per_page=per_page)
+            else:
+                payload = {"keyword": query, "page": page, "perPage": per_page}
+                url = "/wefeed-mobile-bff/subject-api/search"
+                try:
+                    data = self.api_request("POST", url, body_dict=payload).get("data", {})
+                    raw_items = data.get("items", []) or data.get("list", [])
+                    items = self._normalize_search_items(raw_items)
+                except HTTPException as native_exc:
+                    logger.info(
+                        "native search unavailable (status=%s detail=%s); falling back to H5 search",
+                        native_exc.status_code,
+                        native_exc.detail,
+                    )
+                    try:
+                        items = self._search_h5(query, page=page, per_page=per_page)
+                    except HTTPException:
+                        raise native_exc
+                    except Exception:
+                        raise native_exc
+
+            cache_now = time.monotonic()
+            with self._meta_cache_lock:
+                if len(self._search_cache) >= 256:
+                    expired = [k for k, v in self._search_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        self._search_cache.pop(k, None)
+                    if len(self._search_cache) >= 256:
+                        oldest = min(self._search_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._search_cache.pop(oldest, None)
+                self._search_cache[cache_key] = (cache_now + 60.0, [dict(item) for item in items])
+            return items
+
+        res, _ = self._search_sf.run(cache_key, _fetch)
+        return [dict(item) for item in res]
 
     @staticmethod
     def _normalize_image_meta(raw: Any, *, include_dimensions: bool = True) -> Optional[Dict[str, Any]]:
@@ -1626,13 +1738,22 @@ class MovieBoxEngine:
                 return {}, HTTPException(status_code=502, detail=f"Native detail failed ({type(exc).__name__})")
             return {}, None
 
-        with ThreadPoolExecutor(max_workers=3) as detail_pool:
-            native_future = detail_pool.submit(_fetch_native_detail)
-            h5_detail_future = detail_pool.submit(self._fetch_h5_detail, subject_id)
-            h5_related_future = detail_pool.submit(self._fetch_h5_related, subject_id)
+        executor = getattr(self, "_shared_executor", None)
+        if executor is not None:
+            native_future = executor.submit(_fetch_native_detail)
+            h5_detail_future = executor.submit(self._fetch_h5_detail, subject_id)
+            h5_related_future = executor.submit(self._fetch_h5_related, subject_id)
             native_data, native_error = native_future.result()
             h5_data = h5_detail_future.result()
             raw_related = h5_related_future.result()
+        else:
+            with ThreadPoolExecutor(max_workers=3) as detail_pool:
+                native_future = detail_pool.submit(_fetch_native_detail)
+                h5_detail_future = detail_pool.submit(self._fetch_h5_detail, subject_id)
+                h5_related_future = detail_pool.submit(self._fetch_h5_related, subject_id)
+                native_data, native_error = native_future.result()
+                h5_data = h5_detail_future.result()
+                raw_related = h5_related_future.result()
 
         h5_subject = h5_data.get("subject") if isinstance(h5_data.get("subject"), dict) else {}
 
@@ -1822,6 +1943,15 @@ class MovieBoxEngine:
             cached = self._episodes_cache.get(subject_id)
             if cached is not None and cached[0] > now:
                 return [dict(item) for item in cached[1]]
+            cached_detail = self._detail_cache.get(subject_id)
+            if cached_detail is not None and cached_detail[0] > now:
+                detail_seasons = cached_detail[1].get("seasons")
+                if isinstance(detail_seasons, list) and detail_seasons:
+                    self._episodes_cache[str(subject_id)] = (
+                        now + self._EPISODES_CACHE_TTL_SEC,
+                        [dict(item) for item in detail_seasons],
+                    )
+                    return [dict(item) for item in detail_seasons]
 
         native_seasons: List[Dict[str, Any]] = []
         native_error: Optional[HTTPException] = None
@@ -1888,57 +2018,85 @@ class MovieBoxEngine:
         return season_list
 
     def get_staff_titles(self, staff_id: str, page: int = 1, per_page: int = 24) -> Dict[str, Any]:
-        url = f"{API_BASE}/staff/subject-list?staffId={staff_id}&page={page}&perPage={per_page}"
-        headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
-        try:
-            resp = self._http_get(url, headers=headers, timeout=_upstream_timeout())
-            if resp.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
-            data = resp.json().get("data", {})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.warning("staff_titles upstream error (%s): %s", staff_id, type(exc).__name__)
-            raise HTTPException(status_code=502, detail="Failed to fetch staff filmography from upstream")
+        cache_key = (str(staff_id), int(page), int(per_page))
+        now = time.monotonic()
+        with self._meta_cache_lock:
+            cached = self._staff_cache.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return dict(cached[1])
 
-        raw_items = data.get("items") or data.get("subjectList") or []
-        items = []
-        for entry in raw_items:
-            if not isinstance(entry, dict):
-                continue
-            sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else entry
-            sid = str(sub.get("subjectId") or sub.get("subject_id") or "").strip()
-            stype = _coerce_int(sub.get("subjectType"))
-            if not sid or sid == "0" or stype not in _VALID_SUBJECT_TYPES:
-                continue
-            cover_meta = self._normalize_image_meta(sub.get("cover"))
-            stills_meta = self._normalize_image_meta(sub.get("stills"))
-            items.append({
-                "title": sub.get("title"),
-                "subject_id": sid,
-                "subject_type": stype,
-                "type": "Movie" if stype == 1 else "Series",
-                "detail_path": sub.get("detailPath"),
-                "cover": cover_meta["url"] if cover_meta else None,
-                "cover_width": cover_meta["width"] if cover_meta else None,
-                "cover_height": cover_meta["height"] if cover_meta else None,
-                "stills": stills_meta,
-                "rating": sub.get("imdbRatingValue"),
-                "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
-                "release_date": sub.get("releaseDate"),
-                "duration": sub.get("duration"),
-                "language": sub.get("language"),
-                "genre": sub.get("genre"),
-                "country": sub.get("countryName"),
-            })
-        pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
-        return {
-            "staff_id": staff_id,
-            "page": page,
-            "per_page": per_page,
-            "total": pager.get("totalCount") or len(items),
-            "items": items,
-        }
+        def _fetch() -> Dict[str, Any]:
+            now_inner = time.monotonic()
+            with self._meta_cache_lock:
+                cached_inner = self._staff_cache.get(cache_key)
+                if cached_inner is not None and cached_inner[0] > now_inner:
+                    return dict(cached_inner[1])
+
+            url = f"{API_BASE}/staff/subject-list?staffId={staff_id}&page={page}&perPage={per_page}"
+            headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+            try:
+                resp = self._http_get(url, headers=headers, timeout=_upstream_timeout())
+                if resp.status_code != 200:
+                    raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
+                data = resp.json().get("data", {})
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("staff_titles upstream error (%s): %s", staff_id, type(exc).__name__)
+                raise HTTPException(status_code=502, detail="Failed to fetch staff filmography from upstream")
+
+            raw_items = data.get("items") or data.get("subjectList") or []
+            items = []
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else entry
+                sid = str(sub.get("subjectId") or sub.get("subject_id") or "").strip()
+                stype = _coerce_int(sub.get("subjectType"))
+                if not sid or sid == "0" or stype not in _VALID_SUBJECT_TYPES:
+                    continue
+                cover_meta = self._normalize_image_meta(sub.get("cover"))
+                stills_meta = self._normalize_image_meta(sub.get("stills"))
+                items.append({
+                    "title": sub.get("title"),
+                    "subject_id": sid,
+                    "subject_type": stype,
+                    "type": "Movie" if stype == 1 else "Series",
+                    "detail_path": sub.get("detailPath"),
+                    "cover": cover_meta["url"] if cover_meta else None,
+                    "cover_width": cover_meta["width"] if cover_meta else None,
+                    "cover_height": cover_meta["height"] if cover_meta else None,
+                    "stills": stills_meta,
+                    "rating": sub.get("imdbRatingValue"),
+                    "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
+                    "release_date": sub.get("releaseDate"),
+                    "duration": sub.get("duration"),
+                    "language": sub.get("language"),
+                    "genre": sub.get("genre"),
+                    "country": sub.get("countryName"),
+                })
+            pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
+            result = {
+                "staff_id": staff_id,
+                "page": page,
+                "per_page": per_page,
+                "total": pager.get("totalCount") or len(items),
+                "items": items,
+            }
+            cache_now = time.monotonic()
+            with self._meta_cache_lock:
+                if len(self._staff_cache) >= 128:
+                    expired = [k for k, v in self._staff_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        self._staff_cache.pop(k, None)
+                    if len(self._staff_cache) >= 128:
+                        oldest = min(self._staff_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._staff_cache.pop(oldest, None)
+                self._staff_cache[cache_key] = (cache_now + 300.0, dict(result))
+            return result
+
+        res, _ = self._staff_sf.run(cache_key, _fetch)
+        return dict(res)
 
     @staticmethod
     def _extract_marker_pair(
@@ -2918,70 +3076,94 @@ class MovieBoxEngine:
             if cached is not None and cached[0] > now:
                 return [dict(item) for item in cached[1]]
 
-        subs: List[Dict[str, Any]] = []
-        seen_urls = set()
+        def _fetch_subs() -> List[Dict[str, Any]]:
+            now_inner = time.monotonic()
+            with self._meta_cache_lock:
+                cached_inner = self._subtitle_cache.get(cache_key)
+                if cached_inner is not None and cached_inner[0] > now_inner:
+                    return [dict(item) for item in cached_inner[1]]
 
-        if not stream_id:
-            with self._stream_cache_lock:
-                cached_sid = self._stream_id_cache.get((str(subject_id), int(season), int(episode)))
-                if cached_sid is not None and cached_sid[0] > now:
-                    stream_id = cached_sid[1]
+            subs: List[Dict[str, Any]] = []
+            seen_urls = set()
+            resolved_stream_id = stream_id
 
-        if not stream_id and not self._is_native_region_blocked():
-            try:
-                native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
-                raw_streams = self.api_request("GET", native_url).get("data", {}).get("streams", [])
-                if raw_streams and raw_streams[0].get("id"):
-                    stream_id = str(raw_streams[0]["id"])
-            except Exception:
-                pass
+            if not resolved_stream_id:
+                with self._stream_cache_lock:
+                    cached_sid = self._stream_id_cache.get((str(subject_id), int(season), int(episode)))
+                    if cached_sid is not None and cached_sid[0] > now_inner:
+                        resolved_stream_id = cached_sid[1]
 
-        def _add_sub(item: Dict[str, Any]):
-            u = item.get("url")
-            if u and u not in seen_urls:
-                seen_urls.add(u)
-                subs.append({
-                    "id": str(item.get("id", "")),
-                    "language": item.get("lanName") or item.get("language") or "English",
-                    "code": item.get("lan", ""),
-                    "url": u,
-                    "size": item.get("size")
-                })
-
-        if not self._is_native_region_blocked():
-            if stream_id:
+            if not resolved_stream_id and not self._is_native_region_blocked():
                 try:
-                    url = f"/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId={subject_id}&streamId={stream_id}"
-                    data = self.api_request("GET", url).get("data", {})
-                    captions = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
-                    for s in captions:
-                        if isinstance(s, dict):
-                            _add_sub(s)
+                    native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
+                    raw_streams = self.api_request("GET", native_url).get("data", {}).get("streams", [])
+                    if raw_streams and raw_streams[0].get("id"):
+                        resolved_stream_id = str(raw_streams[0]["id"])
                 except Exception:
                     pass
 
-            try:
-                res_id = stream_id or "0"
-                url = f"/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={subject_id}&resourceId={res_id}&episode={episode}"
-                data = self.api_request("GET", url).get("data", {})
-                ext = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
-                for s in ext:
-                    if isinstance(s, dict):
-                        _add_sub(s)
-            except Exception:
-                pass
+            def _add_sub(item: Dict[str, Any]):
+                u = item.get("url")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    subs.append({
+                        "id": str(item.get("id", "")),
+                        "language": item.get("lanName") or item.get("language") or "English",
+                        "code": item.get("lan", ""),
+                        "url": u,
+                        "size": item.get("size")
+                    })
 
-        cache_now = time.monotonic()
-        with self._meta_cache_lock:
-            if len(self._subtitle_cache) >= 256:
-                expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
-                for k in expired:
-                    self._subtitle_cache.pop(k, None)
+            if not self._is_native_region_blocked():
+                def _fetch_stream_caps() -> List[Dict[str, Any]]:
+                    if not resolved_stream_id:
+                        return []
+                    try:
+                        url = f"/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId={subject_id}&streamId={resolved_stream_id}"
+                        data = self.api_request("GET", url).get("data", {})
+                        caps = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                        return [s for s in caps if isinstance(s, dict)]
+                    except Exception:
+                        return []
+
+                def _fetch_ext_caps() -> List[Dict[str, Any]]:
+                    try:
+                        res_id = resolved_stream_id or "0"
+                        url = f"/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId={subject_id}&resourceId={res_id}&episode={episode}"
+                        data = self.api_request("GET", url).get("data", {})
+                        ext = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                        return [s for s in ext if isinstance(s, dict)]
+                    except Exception:
+                        return []
+
+                executor = getattr(self, "_shared_executor", None)
+                if resolved_stream_id and executor is not None:
+                    f_stream = executor.submit(_fetch_stream_caps)
+                    f_ext = executor.submit(_fetch_ext_caps)
+                    for s in f_stream.result():
+                        _add_sub(s)
+                    for s in f_ext.result():
+                        _add_sub(s)
+                else:
+                    for s in _fetch_stream_caps():
+                        _add_sub(s)
+                    for s in _fetch_ext_caps():
+                        _add_sub(s)
+
+            cache_now = time.monotonic()
+            with self._meta_cache_lock:
                 if len(self._subtitle_cache) >= 256:
-                    oldest = min(self._subtitle_cache.items(), key=lambda kv: kv[1][0])[0]
-                    self._subtitle_cache.pop(oldest, None)
-            self._subtitle_cache[cache_key] = (cache_now + self._SUBTITLE_CACHE_TTL_SEC, [dict(item) for item in subs])
-        return subs
+                    expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        self._subtitle_cache.pop(k, None)
+                    if len(self._subtitle_cache) >= 256:
+                        oldest = min(self._subtitle_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._subtitle_cache.pop(oldest, None)
+                self._subtitle_cache[cache_key] = (cache_now + self._SUBTITLE_CACHE_TTL_SEC, [dict(item) for item in subs])
+            return subs
+
+        res, _ = self._subtitle_sf.run(cache_key, _fetch_subs)
+        return [dict(item) for item in res]
 
 _DEFAULT_ENGINE = MovieBoxEngine.get_instance()
 engine = _DEFAULT_ENGINE
@@ -3670,15 +3852,42 @@ class MovieRuntimeBatchRequest(BaseModel):
     items: List[MovieRuntimeLookupItem] = Field(min_length=1, max_length=20)
 
 
+_DETAIL_ENCODED_CACHE: Dict[Tuple[str, bool], Tuple[float, bytes, bytes]] = {}
+_DETAIL_ENCODED_LOCK = threading.Lock()
+
+
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
 def get_detail(
     subject_id: str,
+    request: Request,
     response: Response,
     background_tasks: BackgroundTasks,
     fast: bool = Query(default=False),
 ):
     clean_id = security.validate_subject_id(subject_id)
-    details = _get_engine().get_details(clean_id)
+    eng = _get_engine()
+    enc_key = (clean_id, bool(fast))
+    now_mono = time.monotonic()
+
+    # Fast-path: if engine's _detail_cache is still fresh and we already pre-encoded bytes for this key,
+    # return pre-gzipped/raw JSON directly without re-copying dicts, running jsonable_encoder, or re-gzipping.
+    with eng._meta_cache_lock:
+        raw_cached = eng._detail_cache.get(clean_id)
+        detail_expires_at = raw_cached[0] if raw_cached is not None else 0.0
+    if detail_expires_at > now_mono:
+        with _DETAIL_ENCODED_LOCK:
+            enc_hit = _DETAIL_ENCODED_CACHE.get(enc_key)
+        if enc_hit is not None and enc_hit[0] == detail_expires_at:
+            _, raw_bytes, gz_bytes = enc_hit
+            accept_enc = request.headers.get("accept-encoding", "")
+            headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+            if gz_bytes and "gzip" in accept_enc.lower():
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
+                return Response(content=gz_bytes, media_type="application/json", headers=headers)
+            return Response(content=raw_bytes, media_type="application/json", headers=headers)
+
+    details = eng.get_details(clean_id)
     if not fast and isinstance(details, dict) and details.get("subject_type") == 1:
         raw_dur = _coerce_int(details.get("duration"))
         if raw_dur is None or raw_dur <= 0:
@@ -3698,9 +3907,27 @@ def get_detail(
                     details["duration"] = runtime_min * 60
             except Exception:
                 pass
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
+
     if isinstance(details, dict):
         background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, details)
+        raw_bytes, gz_bytes = _preencode_json_bytes(details)
+        with eng._meta_cache_lock:
+            refreshed = eng._detail_cache.get(clean_id)
+            refreshed_exp = refreshed[0] if refreshed is not None else 0.0
+        if refreshed_exp > time.monotonic():
+            with _DETAIL_ENCODED_LOCK:
+                if len(_DETAIL_ENCODED_CACHE) >= 256:
+                    _DETAIL_ENCODED_CACHE.clear()
+                _DETAIL_ENCODED_CACHE[enc_key] = (refreshed_exp, raw_bytes, gz_bytes)
+        accept_enc = request.headers.get("accept-encoding", "")
+        headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+        if gz_bytes and "gzip" in accept_enc.lower():
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+            return Response(content=gz_bytes, media_type="application/json", headers=headers)
+        return Response(content=raw_bytes, media_type="application/json", headers=headers)
+
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     return details
 
 
@@ -4487,10 +4714,13 @@ def _fetch_filter_catalogue(
         validated_classify or "",
     )
     now_mono = time.monotonic()
+    stale_fallback: Optional[Dict[str, Any]] = None
     with current_engine._catalogue_cache_lock:
         cached_cat = current_engine._catalogue_cache.get(cache_key)
-        if cached_cat is not None and cached_cat[0] > now_mono:
-            return dict(cached_cat[1])
+        if cached_cat is not None:
+            if cached_cat[0] > now_mono:
+                return dict(cached_cat[1])
+            stale_fallback = cached_cat[1]
 
     def _post_filter(req_payload: Dict[str, Any]) -> Dict[str, Any]:
         last_status: Optional[int] = None
@@ -4520,71 +4750,93 @@ def _fetch_filter_catalogue(
             raise HTTPException(status_code=502, detail=f"Upstream filter returned HTTP {last_status}")
         raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
 
-    data = _post_filter(payload)
-    raw = data.get("items") or data.get("subjects") or []
-    if not raw and channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
-        fallback_payload = dict(payload)
-        fallback_payload["genre"] = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
-        try:
-            fallback_data = _post_filter(fallback_payload)
-            if fallback_data.get("items") or fallback_data.get("subjects"):
-                data = fallback_data
-                raw = data.get("items") or data.get("subjects") or []
-        except Exception:
-            pass
-    deduped_items = []
-    seen_ids = set()
-    for s in raw:
-        if not isinstance(s, dict):
-            continue
-        raw_sid = s.get("subjectId") or s.get("subject_id")
-        sid_str = str(raw_sid).strip() if raw_sid is not None else ""
-        if not sid_str or sid_str == "0" or sid_str.lower() == "none" or sid_str in seen_ids:
-            continue
-        seen_ids.add(sid_str)
-        cover_raw = s.get("cover")
-        cover_url = cover_raw.get("url") if isinstance(cover_raw, dict) else (cover_raw if isinstance(cover_raw, str) else None)
-        item_dict: Dict[str, Any] = {
-            "title": s.get("title"),
-            "subject_id": sid_str,
-            "subject_type": s.get("subjectType"),
-            "detail_path": s.get("detailPath"),
-            "cover": cover_url,
-            "stills": MovieBoxEngine._normalize_image_meta(s.get("stills"), include_dimensions=False),
-            "rating": s.get("imdbRatingValue"),
-            "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
-            "release_date": s.get("releaseDate"),
-            "duration": s.get("duration"),
-            "language": s.get("language"),
-            "genre": s.get("genre"),
-            "country": s.get("countryName"),
-        }
-        if s.get("description"):
-            item_dict["description"] = s.get("description")
-        raw_imdb = s.get("imdbId") or s.get("imdb_id")
-        if raw_imdb:
-            item_dict["imdb_id"] = raw_imdb
-        deduped_items.append(item_dict)
-    response_body = {
-        "page": page,
-        "per_page": per_page,
-        "total": data.get("pager", {}).get("totalCount") or len(deduped_items),
-        "filters_applied": {
-            "channel_id": channel_id,
-            "sort": validated_sort,
-            "genre": validated_genre,
-            "country": validated_country,
-            "year": validated_year,
-            "classify": validated_classify,
-        },
-        "items": deduped_items,
-    }
-    if deduped_items:
+    def _compute_catalogue() -> Dict[str, Any]:
+        now_inner = time.monotonic()
         with current_engine._catalogue_cache_lock:
-            if len(current_engine._catalogue_cache) >= 200:
-                current_engine._catalogue_cache.clear()
-            current_engine._catalogue_cache[cache_key] = (time.monotonic() + 60.0, dict(response_body))
-    return response_body
+            cached_inner = current_engine._catalogue_cache.get(cache_key)
+            if cached_inner is not None and cached_inner[0] > now_inner:
+                return dict(cached_inner[1])
+
+        try:
+            data = _post_filter(payload)
+        except HTTPException:
+            if stale_fallback is not None:
+                return dict(stale_fallback)
+            raise
+
+        raw = data.get("items") or data.get("subjects") or []
+        if not raw and channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
+            fallback_payload = dict(payload)
+            fallback_payload["genre"] = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
+            try:
+                fallback_data = _post_filter(fallback_payload)
+                if fallback_data.get("items") or fallback_data.get("subjects"):
+                    data = fallback_data
+                    raw = data.get("items") or data.get("subjects") or []
+            except Exception:
+                pass
+        deduped_items = []
+        seen_ids = set()
+        for s in raw:
+            if not isinstance(s, dict):
+                continue
+            raw_sid = s.get("subjectId") or s.get("subject_id")
+            sid_str = str(raw_sid).strip() if raw_sid is not None else ""
+            if not sid_str or sid_str == "0" or sid_str.lower() == "none" or sid_str in seen_ids:
+                continue
+            seen_ids.add(sid_str)
+            cover_raw = s.get("cover")
+            cover_url = cover_raw.get("url") if isinstance(cover_raw, dict) else (cover_raw if isinstance(cover_raw, str) else None)
+            item_dict: Dict[str, Any] = {
+                "title": s.get("title"),
+                "subject_id": sid_str,
+                "subject_type": s.get("subjectType"),
+                "detail_path": s.get("detailPath"),
+                "cover": cover_url,
+                "stills": MovieBoxEngine._normalize_image_meta(s.get("stills"), include_dimensions=False),
+                "rating": s.get("imdbRatingValue"),
+                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+                "release_date": s.get("releaseDate"),
+                "duration": s.get("duration"),
+                "language": s.get("language"),
+                "genre": s.get("genre"),
+                "country": s.get("countryName"),
+            }
+            if s.get("description"):
+                item_dict["description"] = s.get("description")
+            raw_imdb = s.get("imdbId") or s.get("imdb_id")
+            if raw_imdb:
+                item_dict["imdb_id"] = raw_imdb
+            deduped_items.append(item_dict)
+        response_body = {
+            "page": page,
+            "per_page": per_page,
+            "total": data.get("pager", {}).get("totalCount") or len(deduped_items),
+            "filters_applied": {
+                "channel_id": channel_id,
+                "sort": validated_sort,
+                "genre": validated_genre,
+                "country": validated_country,
+                "year": validated_year,
+                "classify": validated_classify,
+            },
+            "items": deduped_items,
+        }
+        if deduped_items:
+            cache_now = time.monotonic()
+            with current_engine._catalogue_cache_lock:
+                if len(current_engine._catalogue_cache) >= 200:
+                    expired = [k for k, v in current_engine._catalogue_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        current_engine._catalogue_cache.pop(k, None)
+                    if len(current_engine._catalogue_cache) >= 200:
+                        oldest = min(current_engine._catalogue_cache.items(), key=lambda kv: kv[1][0])[0]
+                        current_engine._catalogue_cache.pop(oldest, None)
+                current_engine._catalogue_cache[cache_key] = (cache_now + 120.0, dict(response_body))
+        return response_body
+
+    res, _ = current_engine._catalogue_sf.run(cache_key, _compute_catalogue)
+    return dict(res)
 
 
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
@@ -4714,12 +4966,25 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
     return raw_home
 
 
-_HOME_FILTERED_CACHE: Dict[Tuple[int, Optional[str]], Dict[str, Any]] = {}
+_HOME_FILTERED_CACHE: Dict[Tuple[int, Optional[str]], Tuple[Dict[str, Any], bytes, bytes]] = {}
 _HOME_INDEXED_IDS: set = set()
 
 
+def _preencode_json_bytes(payload: Any) -> Tuple[bytes, bytes]:
+    import gzip as _gzip
+
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    gz = _gzip.compress(raw, compresslevel=4) if len(raw) >= 2048 else b""
+    return raw, gz
+
+
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
-def get_home(response: Response, background_tasks: BackgroundTasks, kind: Optional[str] = Query(None, max_length=16)):
+def get_home(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    kind: Optional[str] = Query(None, max_length=16),
+):
     normalized_kind: Optional[str] = None
     if kind is not None and kind.strip():
         clean_kind = kind.strip().lower()
@@ -4727,22 +4992,33 @@ def get_home(response: Response, background_tasks: BackgroundTasks, kind: Option
             raise HTTPException(status_code=400, detail="kind must be 'movie' or 'tv'")
         normalized_kind = clean_kind
 
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     raw_home = _get_home_payload_cached(_get_engine())
     raw_id = id(raw_home)
     cache_key = (raw_id, normalized_kind)
-    filtered = _HOME_FILTERED_CACHE.get(cache_key)
-    if filtered is None:
+    entry = _HOME_FILTERED_CACHE.get(cache_key)
+    if entry is None:
         if len(_HOME_FILTERED_CACHE) >= 12:
             _HOME_FILTERED_CACHE.clear()
         filtered = _filter_home_payload(raw_home, kind=normalized_kind)
-        _HOME_FILTERED_CACHE[cache_key] = filtered
+        raw_bytes, gz_bytes = _preencode_json_bytes(filtered)
+        entry = (filtered, raw_bytes, gz_bytes)
+        _HOME_FILTERED_CACHE[cache_key] = entry
+    else:
+        filtered, raw_bytes, gz_bytes = entry
+
     if normalized_kind is None and raw_id not in _HOME_INDEXED_IDS:
         if len(_HOME_INDEXED_IDS) >= 16:
             _HOME_INDEXED_IDS.clear()
         _HOME_INDEXED_IDS.add(raw_id)
         background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
-    return filtered
+
+    accept_enc = request.headers.get("accept-encoding", "")
+    headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+    if gz_bytes and "gzip" in accept_enc.lower():
+        headers["Content-Encoding"] = "gzip"
+        headers["Vary"] = "Accept-Encoding"
+        return Response(content=gz_bytes, media_type="application/json", headers=headers)
+    return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
 
 @app.get("/notices", dependencies=[Depends(security.require_api_auth)])

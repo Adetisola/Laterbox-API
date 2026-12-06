@@ -8,7 +8,6 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import jwt
 from fastapi import HTTPException, Request, Response
 
 
@@ -21,9 +20,20 @@ def _get_httpx():
     return mod
 
 
+def _get_jwt():
+    mod = globals().get("jwt")
+    if mod is None:
+        import jwt as _jwt
+        globals()["jwt"] = _jwt
+        return _jwt
+    return mod
+
+
 def __getattr__(name: str):
     if name == "httpx":
         return _get_httpx()
+    if name == "jwt":
+        return _get_jwt()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -33,8 +43,12 @@ _JWKS_TTL_SECONDS = 3600.0
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
 
 _jwks_lock = threading.Lock()
+_jwks_refresh_lock = threading.Lock()
 _jwks_cache: Optional[Dict[str, Any]] = None
 _jwks_fetched_at: float = 0.0
+_jwks_parsed_source_id: int = 0
+_jwks_parsed_keys: Dict[str, Any] = {}
+_jwks_http_client: Any = None
 
 _guest_rate_lock = threading.Lock()
 _guest_rate_buckets: Dict[str, List[float]] = {}
@@ -201,24 +215,40 @@ def get_cors_origins() -> List[str]:
 
 
 def reset_jwks_cache() -> None:
-    global _jwks_cache, _jwks_fetched_at
+    global _jwks_cache, _jwks_fetched_at, _jwks_parsed_source_id, _jwks_parsed_keys
     with _jwks_lock:
         _jwks_cache = None
         _jwks_fetched_at = 0.0
+        _jwks_parsed_source_id = 0
+        _jwks_parsed_keys = {}
+
+
+def _get_jwks_http_client():
+    global _jwks_http_client
+    client = _jwks_http_client
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    with _jwks_lock:
+        client = _jwks_http_client
+        if client is None or getattr(client, "is_closed", False):
+            hx = _get_httpx()
+            client = hx.Client(timeout=5.0)
+            _jwks_http_client = client
+        return client
 
 
 def _fetch_appcheck_jwks() -> Dict[str, Any]:
-    with _get_httpx().Client(timeout=5.0) as client:
-        resp = client.get(APPCHECK_JWKS_URL)
-        resp.raise_for_status()
-        payload = resp.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
-            raise ValueError("Invalid App Check JWKS payload")
-        return payload
+    client = _get_jwks_http_client()
+    resp = client.get(APPCHECK_JWKS_URL)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+        raise ValueError("Invalid App Check JWKS payload")
+    return payload
 
 
 def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
-    global _jwks_cache, _jwks_fetched_at
+    global _jwks_cache, _jwks_fetched_at, _jwks_parsed_source_id, _jwks_parsed_keys
     now = time.monotonic()
     with _jwks_lock:
         if (
@@ -234,11 +264,46 @@ def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
         ):
             return _jwks_cache
 
-    fresh = _fetch_appcheck_jwks()
+    # Single-flight JWKS refresh so concurrent cold requests don't stampede Google's JWKS endpoint.
+    with _jwks_refresh_lock:
+        now = time.monotonic()
+        with _jwks_lock:
+            if (
+                not force_refresh
+                and _jwks_cache is not None
+                and (now - _jwks_fetched_at) < _JWKS_TTL_SECONDS
+            ):
+                return _jwks_cache
+            if (
+                force_refresh
+                and _jwks_cache is not None
+                and (now - _jwks_fetched_at) < _JWKS_MIN_REFRESH_INTERVAL_SECONDS
+            ):
+                return _jwks_cache
+
+        fresh = _fetch_appcheck_jwks()
+        with _jwks_lock:
+            _jwks_cache = fresh
+            _jwks_fetched_at = time.monotonic()
+            _jwks_parsed_source_id = 0
+            _jwks_parsed_keys = {}
+        return fresh
+
+
+def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
+    global _jwks_parsed_source_id, _jwks_parsed_keys
+    src_id = id(jwks_data)
     with _jwks_lock:
-        _jwks_cache = fresh
-        _jwks_fetched_at = time.monotonic()
-    return fresh
+        if _jwks_parsed_source_id == src_id and _jwks_parsed_keys:
+            return _jwks_parsed_keys
+
+    jwt_mod = _get_jwt()
+    jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
+    parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
+    with _jwks_lock:
+        _jwks_parsed_source_id = src_id
+        _jwks_parsed_keys = parsed
+    return parsed
 
 
 def verify_app_check_token(
@@ -248,9 +313,10 @@ def verify_app_check_token(
 ) -> Dict[str, Any]:
     if not token:
         raise ValueError("Missing App Check token")
+    jwt_mod = _get_jwt()
     try:
-        header = jwt.get_unverified_header(token)
-    except jwt.PyJWTError as exc:
+        header = jwt_mod.get_unverified_header(token)
+    except jwt_mod.PyJWTError as exc:
         raise ValueError(f"Malformed App Check header: {exc}") from exc
 
     alg = header.get("alg")
@@ -261,17 +327,15 @@ def verify_app_check_token(
         raise ValueError("App Check token missing kid")
 
     jwks_data = _get_jwks(force_refresh=False)
-    jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
-    signing_key = next((k for k in jwk_set.keys if k.key_id == kid), None)
+    signing_key = _get_parsed_signing_keys(jwks_data).get(kid)
     if signing_key is None:
         jwks_data = _get_jwks(force_refresh=True)
-        jwk_set = jwt.PyJWKSet.from_dict(jwks_data)
-        signing_key = next((k for k in jwk_set.keys if k.key_id == kid), None)
+        signing_key = _get_parsed_signing_keys(jwks_data).get(kid)
     if signing_key is None:
         raise ValueError("Unknown App Check signing key")
 
     try:
-        claims = jwt.decode(
+        claims = jwt_mod.decode(
             token,
             signing_key.key,
             algorithms=["RS256"],
@@ -280,7 +344,7 @@ def verify_app_check_token(
             options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             leeway=30,
         )
-    except jwt.PyJWTError as exc:
+    except jwt_mod.PyJWTError as exc:
         raise ValueError(f"App Check verification failed: {exc}") from exc
 
     iat = claims.get("iat")

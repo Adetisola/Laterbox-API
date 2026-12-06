@@ -459,27 +459,59 @@ class FirestoreNotificationsRepository:
         skipped = 0
         per_day: Dict[str, Dict[str, Any]] = {}
 
+        # Pre-filter invalid timestamps and in-memory/intra-batch duplicates before touching Firestore.
+        candidates: List[Tuple[NotificationEventInput, int, Any]] = []
+        batch_seen_ids: set[str] = set()
         for ev in events:
             effective_ts = _normalize_event_ts(ev.timestampMs, current_ms)
             if effective_ts is None:
+                skipped += 1
+                continue
+            if ev.eventId in batch_seen_ids:
                 skipped += 1
                 continue
             with self._lock:
                 if ev.eventId in self._seen_cache:
                     skipped += 1
                     continue
+            batch_seen_ids.add(ev.eventId)
+            candidates.append((ev, effective_ts, dedup_col.document(ev.eventId)))
 
-            dedup_ref = dedup_col.document(ev.eventId)
-            try:
-                dedup_ref.create({"createdAtMs": current_ms, "expireAt": expire_dt})
-            except Exception as exc:
-                if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+        # Use batched get_all + WriteBatch when available to reduce O(N) Firestore RPCs to 2 RPCs.
+        new_candidates: List[Tuple[NotificationEventInput, int]] = []
+        if candidates and hasattr(db, "get_all") and hasattr(db, "batch"):
+            refs = [ref for _, _, ref in candidates]
+            existing_ids: set[str] = set()
+            for snap in db.get_all(refs):
+                if getattr(snap, "exists", False):
+                    existing_ids.add(str(getattr(snap, "id", "")))
+            write_batch = db.batch()
+            batch_writes = 0
+            for ev, effective_ts, dedup_ref in candidates:
+                if ev.eventId in existing_ids:
                     with self._lock:
                         self._seen_cache[ev.eventId] = current_ms
                     skipped += 1
                     continue
-                raise
+                write_batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                batch_writes += 1
+                new_candidates.append((ev, effective_ts))
+            if batch_writes > 0:
+                write_batch.commit()
+        else:
+            for ev, effective_ts, dedup_ref in candidates:
+                try:
+                    dedup_ref.create({"createdAtMs": current_ms, "expireAt": expire_dt})
+                except Exception as exc:
+                    if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+                        with self._lock:
+                            self._seen_cache[ev.eventId] = current_ms
+                        skipped += 1
+                        continue
+                    raise
+                new_candidates.append((ev, effective_ts))
 
+        for ev, effective_ts in new_candidates:
             with self._lock:
                 if len(self._seen_cache) > 10_000:
                     self._seen_cache.clear()

@@ -523,7 +523,8 @@ def _build_gemini_payload(
 async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     remote_cfg = None
     try:
-        remote_cfg = config_service.get_published_policy_cached().config
+        policy_rec = await asyncio.to_thread(config_service.get_published_policy_cached)
+        remote_cfg = policy_rec.config
     except Exception:
         remote_cfg = None
 
@@ -558,7 +559,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         (m.text for m in reversed(request.messages) if m.role == "user"),
         "",
     )
-    catalog_context = _maybe_fetch_catalog_context(
+    catalog_context = await asyncio.to_thread(
+        _maybe_fetch_catalog_context,
         last_user_prompt,
         runtime_snapshot=request.runtimeSnapshot,
         remote_config=remote_cfg,
@@ -592,7 +594,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     import time as _time
 
     gw = get_model_gateway()
-    gw_policy = gw.get_policy()
+    gw_policy = await asyncio.to_thread(gw.get_policy)
     if gw_policy.globalPaused:
         yield _format_sse_event(
             "response_error",
@@ -616,6 +618,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
     accumulated_raw: List[str] = []
     sent_display_len = 0
+    pending_tail = ""
+    actions_tag_seen = False
     grounding_sources: List[Dict[str, str]] = []
     seen_urls: set[str] = set()
     finish_reason: Optional[str] = None
@@ -733,23 +737,28 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                             )
                             if delta_text:
                                 accumulated_raw.append(delta_text)
-                                current_full = "".join(accumulated_raw)
-                                # Avoid flashing trailing [ACTIONS]...[/ACTIONS] markup live
-                                open_match = _ACTIONS_OPEN_RE.search(current_full)
-                                visible_end = open_match.start() if open_match else -1
-                                safe_slice_end = visible_end if visible_end >= 0 else len(current_full)
-                                # Also hold back a partial "[ACT" prefix right at the tail
-                                if visible_end < 0:
-                                    last_bracket = current_full.rfind("[")
-                                    if last_bracket >= 0:
-                                        tail = current_full[last_bracket:]
-                                        if len(tail) <= len("[actions]") and "[actions]".startswith(tail.lower()):
-                                            safe_slice_end = last_bracket
-                                if safe_slice_end > sent_display_len:
-                                    new_chunk = redact_sensitive_text(current_full[sent_display_len:safe_slice_end], api_key)
-                                    sent_display_len = safe_slice_end
-                                    if new_chunk:
-                                        yield _format_sse_event("text_delta", {"chunk": new_chunk})
+                                # Scan only the small unsent tail (O(1) per token instead of O(N^2) full-string join + regex)
+                                pending_tail = (pending_tail + delta_text) if "pending_tail" in locals() else delta_text
+                                if not actions_tag_seen:
+                                    open_match = _ACTIONS_OPEN_RE.search(pending_tail)
+                                    if open_match:
+                                        actions_tag_seen = True
+                                        emit_part = pending_tail[:open_match.start()]
+                                        pending_tail = ""
+                                    else:
+                                        safe_cut = len(pending_tail)
+                                        last_bracket = pending_tail.rfind("[")
+                                        if last_bracket >= 0:
+                                            tail_suffix = pending_tail[last_bracket:]
+                                            if len(tail_suffix) <= len("[actions]") and "[actions]".startswith(tail_suffix.lower()):
+                                                safe_cut = last_bracket
+                                        emit_part = pending_tail[:safe_cut]
+                                        pending_tail = pending_tail[safe_cut:]
+                                    if emit_part:
+                                        sent_display_len += len(emit_part)
+                                        new_chunk = redact_sensitive_text(emit_part, api_key)
+                                        if new_chunk:
+                                            yield _format_sse_event("text_delta", {"chunk": new_chunk})
 
                         succeeded = True
                         break

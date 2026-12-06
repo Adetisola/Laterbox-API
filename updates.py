@@ -17,7 +17,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 import security
@@ -34,9 +33,20 @@ def _get_httpx():
     return mod
 
 
+def _get_jwt():
+    mod = globals().get("jwt")
+    if mod is None:
+        import jwt as _jwt
+        globals()["jwt"] = _jwt
+        return _jwt
+    return mod
+
+
 def __getattr__(name: str):
     if name == "httpx":
         return _get_httpx()
+    if name == "jwt":
+        return _get_jwt()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 router = APIRouter(prefix="/updates/laterbox", tags=["updates"])
@@ -246,7 +256,7 @@ def _mint_github_app_jwt(app_id: str, private_key_pem: str) -> str:
         "iss": app_id,
     }
     try:
-        return jwt.encode(payload, private_key_pem, algorithm="RS256")
+        return _get_jwt().encode(payload, private_key_pem, algorithm="RS256")
     except Exception as exc:
         logger.warning("Failed to sign GitHub App JWT: %s", type(exc).__name__)
         raise _UpdateUpstreamError(

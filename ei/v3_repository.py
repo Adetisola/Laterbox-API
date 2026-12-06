@@ -1540,11 +1540,26 @@ class EiV3Repository:
                 changed_records[(sid, canonical_id)] = merged.model_copy(deep=True)
                 removed_records.discard((sid, canonical_id))
                 upserted += 1
-                self._catalog_shards = shards
-                self._rebuild_catalog_indexes_locked()
+                # Incremental O(1) index update so intra-batch dedup stays accurate without O(N*M) full rebuilds.
+                if merged.imdbId:
+                    self._ext_id_to_canonical[f"imdb:{merged.imdbId.strip().lower()}"] = canonical_id
+                if merged.tmdbId:
+                    self._ext_id_to_canonical[f"tmdb:{merged.tmdbId.strip().lower()}"] = canonical_id
+                if merged.mediaKey:
+                    self._provider_to_canonical[merged.mediaKey] = canonical_id
+                for pval in merged.providers.values():
+                    self._provider_to_canonical[f"{pval.providerId}:{pval.providerItemId}"] = canonical_id
+                if merged.releaseYear:
+                    norm = merged.normalizedTitle or _catalog_norm_title(merged.title)
+                    ctype = (merged.contentType or merged.format or "movie").lower()
+                    if norm:
+                        self._title_year_to_canonical[f"{ctype}:{norm}:{merged.releaseYear}"] = canonical_id
 
             if not dirty_shards:
                 return 0
+            self._catalog_shards = shards
+            if removed_records:
+                self._rebuild_catalog_indexes_locked()
             shards_snapshot = {k: v.model_copy(deep=True) for k, v in shards.items()}
 
         # Perform Firestore network I/O OUTSIDE self._lock
