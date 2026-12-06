@@ -1010,10 +1010,10 @@ class EiV3Repository:
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
                 self._cache_hits += 1
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return dict(self._catalog_shards)
             if now < self._catalog_quota_backoff_until:
                 self._cache_hits += 1
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return dict(self._catalog_shards)
             self._cache_misses += 1
 
         db = self._require_db()
@@ -1021,7 +1021,7 @@ class EiV3Repository:
             with self._lock:
                 self._catalog_cache_exp = now + CATALOG_CACHE_TTL_SEC
                 self._rebuild_catalog_indexes_locked()
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return dict(self._catalog_shards)
 
         refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
         try:
@@ -1064,7 +1064,7 @@ class EiV3Repository:
                 self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 self._catalog_quota_backoff_until = 0.0
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return dict(self._catalog_shards)
         except Exception as exc:
             if _is_quota_or_rate_error(exc):
                 with self._lock:
@@ -1074,7 +1074,7 @@ class EiV3Repository:
             logger.warning("Failed loading catalog shards: %s", type(exc).__name__)
             with self._lock:
                 self._rebuild_catalog_indexes_locked()
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return dict(self._catalog_shards)
 
     def resolve_canonical_id(self, key_or_id: str) -> Optional[str]:
         clean = (key_or_id or "").strip()
@@ -1452,7 +1452,23 @@ class EiV3Repository:
         upserted = 0
 
         with self._lock:
-            shards = {k: v.model_copy(deep=True) for k, v in (self._catalog_shards or shards).items()}
+            shards = dict(self._catalog_shards or shards)
+            cloned_shards: Set[str] = set()
+
+            def _cow_shard(target_sid: str) -> CatalogShardV3:
+                cur = shards.get(target_sid)
+                if cur is None:
+                    fresh = CatalogShardV3(shardId=target_sid)
+                    shards[target_sid] = fresh
+                    cloned_shards.add(target_sid)
+                    return fresh
+                if target_sid in cloned_shards:
+                    return cur
+                cloned = cur.model_copy(update={"records": dict(cur.records)})
+                shards[target_sid] = cloned
+                cloned_shards.add(target_sid)
+                return cloned
+
             for rec in records:
                 # Resolve existing canonical identity deterministically
                 target_cid: Optional[str] = None
@@ -1498,13 +1514,15 @@ class EiV3Repository:
                     continue
 
                 sid = _shard_id_for_media_key(canonical_id)
-                shard = shards.get(sid) or CatalogShardV3(shardId=sid)
-                existing = shard.records.get(canonical_id)
+                cur_shard = shards.get(sid)
+                existing = cur_shard.records.get(canonical_id) if cur_shard is not None else None
 
                 # Clean up upgraded weak ID or legacy non-canonical duplicate keyed by raw mediaKey
                 for weak_key in {k for k in (target_cid, rec.mediaKey) if k and k != canonical_id}:
-                    for old_sid, old_shard in shards.items():
-                        if weak_key in old_shard.records:
+                    for old_sid in list(shards.keys()):
+                        old_shard_ro = shards[old_sid]
+                        if weak_key in old_shard_ro.records:
+                            old_shard = _cow_shard(old_sid)
                             legacy = old_shard.records.pop(weak_key)
                             if existing is None:
                                 existing = legacy
@@ -1526,18 +1544,19 @@ class EiV3Repository:
                     and existing.hydrationStatus == merged.hydrationStatus
                     and existing.enrichmentStatus == merged.enrichmentStatus
                     and existing.available == merged.available
-                    and canonical_id in shard.records
+                    and cur_shard is not None
+                    and canonical_id in cur_shard.records
                 ):
                     continue
 
+                shard = _cow_shard(sid)
                 shard.records[canonical_id] = merged
                 shard.version += 1
                 shard.updatedAtMs = now_ms
                 shard.migratedToPerRecordDocs = True
                 shard.recordCount = len(shard.records)
-                shards[sid] = shard
                 dirty_shards.add(sid)
-                changed_records[(sid, canonical_id)] = merged.model_copy(deep=True)
+                changed_records[(sid, canonical_id)] = merged
                 removed_records.discard((sid, canonical_id))
                 upserted += 1
                 # Incremental O(1) index update so intra-batch dedup stays accurate without O(N*M) full rebuilds.
@@ -1560,7 +1579,7 @@ class EiV3Repository:
             self._catalog_shards = shards
             if removed_records:
                 self._rebuild_catalog_indexes_locked()
-            shards_snapshot = {k: v.model_copy(deep=True) for k, v in shards.items()}
+            shards_snapshot = shards
 
         # Perform Firestore network I/O OUTSIDE self._lock
         db = self._require_db()
@@ -1596,11 +1615,9 @@ class EiV3Repository:
 
         with self._lock:
             self._fs_writes += writes_done
-            self._catalog_shards = shards_snapshot
-            self._rebuild_catalog_indexes_locked()
             now_after = time.monotonic()
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
-            self._serving_pool_records = [r.model_copy(deep=True) for r in pool_records]
+            self._serving_pool_records = list(pool_records)
             self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
         return upserted
 
@@ -1768,13 +1785,14 @@ class EiV3Repository:
         kept_records: List[CatalogRecordV3] = []
         total_bytes = 256
         for rec in selected:
-            copy_rec = rec.model_copy(deep=True)
-            if copy_rec.embedding256:
-                copy_rec.embedding256 = [round(float(v), 4) for v in copy_rec.embedding256]
+            if rec.embedding256:
+                copy_rec = rec.model_copy(update={"embedding256": [round(float(v), 4) for v in rec.embedding256]})
+            else:
+                copy_rec = rec
             item_dict = copy_rec.model_dump(mode="json", exclude_none=True)
             item_bytes = len(_json.dumps(item_dict, separators=(",", ":")).encode("utf-8"))
             if total_bytes + item_bytes > max_bytes and copy_rec.embedding256:
-                copy_rec.embedding256 = None
+                copy_rec = copy_rec.model_copy(update={"embedding256": None})
                 item_dict = copy_rec.model_dump(mode="json", exclude_none=True)
                 item_bytes = len(_json.dumps(item_dict, separators=(",", ":")).encode("utf-8"))
             if total_bytes + item_bytes > max_bytes:

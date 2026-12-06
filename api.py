@@ -151,7 +151,25 @@ app.add_middleware(
         "X-Laterbox-Version-Name",
     ],
 )
-app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
+class _SelectiveGZipMiddleware:
+    """Delegates to GZipMiddleware except for pre-compressed/binary-heavy audio endpoints (e.g. TTS)."""
+
+    _SKIP_PREFIXES = ("/api/assistant/tts",)
+
+    def __init__(self, asgi_app: Any, minimum_size: int = 2048, compresslevel: int = 4) -> None:
+        self.app = asgi_app
+        self._gzip = GZipMiddleware(asgi_app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=2048, compresslevel=4)
 
 
 _MAINTENANCE_EXEMPT_EXACT = {
@@ -215,6 +233,7 @@ class _LaterboxRequestMiddleware:
 
         diag_enabled = os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes")
         cpu_start = time.process_time() if diag_enabled else 0.0
+        resp_cpu_ms = 0.0
 
         set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
         route_token = set_route_ctx(f"{method} {path or 'unmatched'}")
@@ -223,6 +242,7 @@ class _LaterboxRequestMiddleware:
         req_id_bytes = req_id.encode("latin-1")
 
         async def send_with_headers(message: Dict[str, Any]) -> None:
+            nonlocal resp_cpu_ms
             if message.get("type") == "http.response.start":
                 headers = list(message.get("headers") or ())
                 existing = {k.lower() for k, _ in headers}
@@ -234,8 +254,8 @@ class _LaterboxRequestMiddleware:
                 if isinstance(state, dict) and state.get("legacy_auth_deprecated") and b"deprecation" not in existing:
                     headers.append((b"deprecation", b"true"))
                 if diag_enabled and b"x-laterbox-cpu-ms" not in existing:
-                    cpu_ms = (time.process_time() - cpu_start) * 1000.0
-                    headers.append((b"x-laterbox-cpu-ms", f"{cpu_ms:.2f}".encode("latin-1")))
+                    resp_cpu_ms = (time.process_time() - cpu_start) * 1000.0
+                    headers.append((b"x-laterbox-cpu-ms", f"{resp_cpu_ms:.2f}".encode("latin-1")))
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -272,6 +292,18 @@ class _LaterboxRequestMiddleware:
 
             await self.app(scope, receive, send_with_headers)
         finally:
+            if diag_enabled:
+                total_cpu_ms = (time.process_time() - cpu_start) * 1000.0
+                bg_cpu_ms = max(0.0, total_cpu_ms - resp_cpu_ms)
+                if bg_cpu_ms >= 1.0:
+                    logger.info(
+                        "[diag] %s %s resp_cpu_ms=%.2f bg_cpu_ms=%.2f total_cpu_ms=%.2f",
+                        method,
+                        path,
+                        resp_cpu_ms,
+                        bg_cpu_ms,
+                        total_cpu_ms,
+                    )
             _REQUEST_ID_CTX.reset(ctx_token)
             reset_route_ctx(route_token)
 
