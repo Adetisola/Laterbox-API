@@ -1011,3 +1011,91 @@ def test_updates_latest_supports_specific_tag_query(monkeypatch):
 
     missing = client.get("/updates/laterbox/latest?tag=v9.9.9", headers={"X-API-Key": "test-key"})
     assert missing.status_code == 404
+
+
+def test_internal_channel_resolves_staging_prerelease_debug_manifest_and_download_url(monkeypatch):
+    updates.reset_update_caches()
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("GITHUB_RELEASE_TOKEN", "valid-pat")
+
+    debug_manifest_payload = {
+        "schema_version": 1,
+        "channel": "internal",
+        "application_id": "com.laterbox.app.debug",
+        "version_code": 1015,
+        "version_name": "1.0.96-debug.1015",
+        "tag_name": "debug-1015-bb67a45",
+        "signing_cert_sha256": "6863568751e20eead8576f692b0b891026581ef7fa59ac588a112f013b136756",
+    }
+    delta_manifest_payload = {
+        "schemaVersion": 1,
+        "targetVersion": "1.0.96-debug.1015",
+        "targetVersionCode": 1015,
+        "patches": [],
+    }
+
+    def handler(req: httpx.Request):
+        url = str(req.url)
+        if url.endswith("/repos/Adetisola/Laterbox-Dist-Staging/releases?per_page=10"):
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 1, "tag_name": "draft-1", "draft": True, "prerelease": True, "assets": []},
+                    {
+                        "id": 2,
+                        "tag_name": "debug-1015-bb67a45",
+                        "name": "Laterbox Debug 1.0.96-debug.1015",
+                        "draft": False,
+                        "prerelease": True,
+                        "assets": [
+                            {"id": 8801, "name": "Laterbox-Debug-ARM64.apk", "size": 63902826},
+                            {"id": 8802, "name": "debug-manifest.json", "size": 800, "updated_at": "2026-12-06T14:17:00Z"},
+                            {"id": 8803, "name": "delta-manifest.json", "size": 400, "updated_at": "2026-12-06T14:17:00Z"},
+                        ],
+                    },
+                ],
+                request=req,
+            )
+        if url.endswith("/repos/Adetisola/Laterbox-Dist-Staging/releases/assets/8802"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/debug-manifest-1015"}, request=req)
+        if url.endswith("/repos/Adetisola/Laterbox-Dist-Staging/releases/assets/8803"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/delta-manifest-1015"}, request=req)
+        if url.endswith("/repos/Adetisola/Laterbox-Dist-Staging/releases/assets/8801"):
+            return httpx.Response(302, headers={"Location": "https://objects.githubusercontent.com/Laterbox-Debug-ARM64.apk"}, request=req)
+        if url == "https://objects.githubusercontent.com/debug-manifest-1015":
+            return httpx.Response(200, json=debug_manifest_payload, request=req)
+        if url == "https://objects.githubusercontent.com/delta-manifest-1015":
+            return httpx.Response(200, json=delta_manifest_payload, request=req)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    class _FakeGitHubClient:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def request(self, method, url, headers=None, **kwargs):
+            return handler(httpx.Request(method, url, headers=headers))
+        def get(self, url, headers=None, **kwargs):
+            return self.request("GET", url, headers=headers)
+
+    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient())
+    client = TestClient(api.app)
+
+    bad_ch = client.get("/updates/laterbox/latest?channel=beta", headers={"X-API-Key": "test-key"})
+    assert bad_ch.status_code == 400
+
+    res = client.get("/updates/laterbox/latest?channel=internal", headers={"X-API-Key": "test-key"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["repo"] == "Adetisola/Laterbox-Dist-Staging"
+    assert body["channel"] == "internal"
+    assert body["prerelease"] is True
+    assert body["tag_name"] == "debug-1015-bb67a45"
+    assert body["debug_manifest"]["version_code"] == 1015
+    assert body["delta_manifest"]["targetVersionCode"] == 1015
+    assert body["assets"][0]["download_path"] == "/updates/laterbox/assets/8801/download-url?channel=internal"
+
+    dl = client.get("/updates/laterbox/assets/8801/download-url?channel=internal", headers={"X-API-Key": "test-key"})
+    assert dl.status_code == 200
+    assert dl.json()["download_url"] == "https://objects.githubusercontent.com/Laterbox-Debug-ARM64.apk"
+

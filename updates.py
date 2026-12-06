@@ -159,8 +159,27 @@ def reset_update_caches() -> None:
         _rate_limit_until_by_repo.clear()
 
 
-def _get_repo_slug() -> str:
-    raw = os.environ.get("LATERBOX_GITHUB_REPO", _DEFAULT_REPO).strip() or _DEFAULT_REPO
+_DEFAULT_DEBUG_REPO = "Adetisola/Laterbox-Dist-Staging"
+_ALLOWED_CHANNELS = {"public", "internal"}
+
+
+def _normalize_channel(channel: Optional[str]) -> str:
+    clean = (channel or "public").strip().lower() or "public"
+    if clean not in _ALLOWED_CHANNELS:
+        raise _UpdateUpstreamError(
+            400,
+            "invalid_channel",
+            "Invalid channel parameter. Expected 'public' or 'internal'.",
+        )
+    return clean
+
+
+def _get_repo_slug(channel: str = "public") -> str:
+    clean_channel = _normalize_channel(channel)
+    if clean_channel == "internal":
+        raw = os.environ.get("LATERBOX_DEBUG_GITHUB_REPO", _DEFAULT_DEBUG_REPO).strip() or _DEFAULT_DEBUG_REPO
+    else:
+        raw = os.environ.get("LATERBOX_GITHUB_REPO", _DEFAULT_REPO).strip() or _DEFAULT_REPO
     if not _REPO_RE.match(raw):
         raise _UpdateUpstreamError(
             500,
@@ -687,8 +706,10 @@ def _fetch_delta_manifest_for_asset(
             return None, "Manifest JSON is not an object"
         if require_target_version and not parsed.get("targetVersion"):
             return None, "delta-manifest.json is missing required fields"
-        if not require_target_version and not (parsed.get("versionCode") or parsed.get("targetVersionCode")):
-            return None, "release-manifest.json is missing versionCode"
+        if not require_target_version and not (
+            parsed.get("versionCode") or parsed.get("targetVersionCode") or parsed.get("version_code")
+        ):
+            return None, "manifest.json is missing versionCode"
 
         with _state_lock:
             _manifest_cache[asset_id] = {
@@ -716,6 +737,7 @@ def _normalize_release_payload(
     release_json: Dict[str, Any],
     *,
     force_refresh_manifest: bool = False,
+    channel: str = "public",
 ) -> Dict[str, Any]:
     if not isinstance(release_json, dict):
         raise _UpdateUpstreamError(
@@ -745,6 +767,9 @@ def _normalize_release_payload(
     normalized_assets: List[Dict[str, Any]] = []
     manifest_asset_id: Optional[int] = None
     manifest_asset_updated_at: Optional[str] = None
+    debug_manifest_asset_id: Optional[int] = None
+    debug_manifest_updated_at: Optional[str] = None
+    channel_suffix = "?channel=internal" if channel == "internal" else ""
 
     for item in raw_assets:
         if not isinstance(item, dict):
@@ -755,17 +780,22 @@ def _normalize_release_payload(
         content_type = str(item.get("content_type") or "application/octet-stream")
         if not isinstance(asset_id, int) or asset_id <= 0 or not name:
             continue
-        if name.lower() == "delta-manifest.json":
+        lower_name = name.lower()
+        if lower_name == "delta-manifest.json":
             manifest_asset_id = asset_id
             raw_updated = str(item.get("updated_at") or "").strip()
             manifest_asset_updated_at = raw_updated or None
+        elif lower_name == "debug-manifest.json":
+            debug_manifest_asset_id = asset_id
+            raw_updated = str(item.get("updated_at") or "").strip()
+            debug_manifest_updated_at = raw_updated or None
         normalized_assets.append(
             {
                 "id": asset_id,
                 "name": name,
                 "size": size,
                 "content_type": content_type,
-                "download_path": f"/updates/laterbox/assets/{asset_id}/download-url",
+                "download_path": f"/updates/laterbox/assets/{asset_id}/download-url{channel_suffix}",
             }
         )
 
@@ -779,8 +809,19 @@ def _normalize_release_payload(
             force_refresh=force_refresh_manifest,
         )
 
+    debug_manifest: Optional[Dict[str, Any]] = None
+    if debug_manifest_asset_id is not None:
+        debug_manifest, _ = _fetch_delta_manifest_for_asset(
+            repo,
+            debug_manifest_asset_id,
+            asset_updated_at=debug_manifest_updated_at,
+            force_refresh=force_refresh_manifest,
+            require_target_version=False,
+        )
+
     payload: Dict[str, Any] = {
         "repo": repo,
+        "channel": channel,
         "release_id": release_json.get("id"),
         "tag_name": tag_name,
         "version": _clean_version(tag_name),
@@ -793,6 +834,8 @@ def _normalize_release_payload(
         "assets": normalized_assets,
         "delta_manifest": delta_manifest,
     }
+    if debug_manifest is not None:
+        payload["debug_manifest"] = debug_manifest
     if delta_manifest_error:
         payload["delta_manifest_error"] = delta_manifest_error
     return payload
@@ -806,6 +849,8 @@ def _get_latest_release_cached(
     force_refresh: bool = False,
     *,
     tag: Optional[str] = None,
+    channel: str = "public",
+    include_prereleases: bool = False,
 ) -> Tuple[Dict[str, Any], str]:
     cache_ttl = _float_env("LATERBOX_RELEASE_CACHE_TTL_SEC", _DEFAULT_CACHE_TTL_SEC, 5.0, 3600.0)
     manual_cooldown = _float_env(
@@ -821,7 +866,12 @@ def _get_latest_release_cached(
         604800.0,
     )
     clean_tag = (tag or "").strip() or None
-    cache_key = f"{repo}::tag::{clean_tag}" if clean_tag else repo
+    if clean_tag:
+        cache_key = f"{repo}::tag::{clean_tag}"
+    elif include_prereleases:
+        cache_key = f"{repo}::prereleases"
+    else:
+        cache_key = repo
 
     now = time.monotonic()
     with _state_lock:
@@ -862,11 +912,13 @@ def _get_latest_release_cached(
         if cached_etag:
             extra_headers["If-None-Match"] = cached_etag
 
-        url = (
-            f"{_GITHUB_API_BASE}/repos/{repo}/releases/tags/{clean_tag}"
-            if clean_tag
-            else f"{_GITHUB_API_BASE}/repos/{repo}/releases/latest"
-        )
+        if clean_tag:
+            url = f"{_GITHUB_API_BASE}/repos/{repo}/releases/tags/{clean_tag}"
+        elif include_prereleases:
+            url = f"{_GITHUB_API_BASE}/repos/{repo}/releases?per_page=10"
+        else:
+            url = f"{_GITHUB_API_BASE}/repos/{repo}/releases/latest"
+
         try:
             resp = _github_request("GET", url, repo=repo, extra_headers=extra_headers)
         except _UpdateUpstreamError as exc:
@@ -931,7 +983,7 @@ def _get_latest_release_cached(
             )
 
         try:
-            release_json = resp.json()
+            raw_json = resp.json()
         except Exception as exc:
             raise _UpdateUpstreamError(
                 502,
@@ -939,10 +991,39 @@ def _get_latest_release_cached(
                 "GitHub release response contained invalid JSON.",
             ) from exc
 
+        if include_prereleases and not clean_tag:
+            if not isinstance(raw_json, list):
+                raise _UpdateUpstreamError(
+                    502,
+                    "invalid_release_metadata",
+                    "GitHub releases list response was not an array.",
+                )
+            non_drafts = [r for r in raw_json if isinstance(r, dict) and not r.get("draft", False)]
+            release_json = next(
+                (
+                    r
+                    for r in non_drafts
+                    if any(
+                        isinstance(a, dict) and str(a.get("name") or "") == "debug-manifest.json"
+                        for a in (r.get("assets") or [])
+                    )
+                ),
+                non_drafts[0] if non_drafts else None,
+            )
+            if release_json is None:
+                raise _UpdateUpstreamError(
+                    404,
+                    "release_not_found",
+                    "No published staging releases found in repository.",
+                )
+        else:
+            release_json = raw_json
+
         normalized = _normalize_release_payload(
             repo,
             release_json,
             force_refresh_manifest=force_refresh,
+            channel=channel,
         )
         etag = resp.headers.get("ETag", "").strip() or None
         with _state_lock:
@@ -983,17 +1064,27 @@ def get_latest_release(
     response: Response,
     refresh: bool = Query(False),
     tag: Optional[str] = Query(None),
+    channel: str = Query("public"),
 ):
     clean_tag = (tag or "").strip() or None
     if clean_tag is not None and not _RELEASE_TAG_RE.fullmatch(clean_tag):
         raise HTTPException(status_code=400, detail="Invalid release tag parameter.")
-    repo = _get_repo_slug()
-    cache_key = f"{repo}::tag::{clean_tag}" if clean_tag else repo
     try:
+        clean_channel = _normalize_channel(channel)
+        repo = _get_repo_slug(clean_channel)
+        include_prereleases = clean_channel == "internal"
+        if clean_tag:
+            cache_key = f"{repo}::tag::{clean_tag}"
+        elif include_prereleases:
+            cache_key = f"{repo}::prereleases"
+        else:
+            cache_key = repo
         payload, cache_status = _get_latest_release_cached(
             repo,
             force_refresh=refresh,
             tag=clean_tag,
+            channel=clean_channel,
+            include_prereleases=include_prereleases,
         )
     except _UpdateUpstreamError as exc:
         raise exc.to_http_exception() from exc
@@ -1016,12 +1107,14 @@ def get_latest_release(
 def get_release_asset_download_url(
     asset_id: int,
     response: Response,
+    channel: str = Query("public"),
 ):
     if asset_id <= 0:
         raise HTTPException(status_code=400, detail="Invalid asset_id")
 
-    repo = _get_repo_slug()
     try:
+        clean_channel = _normalize_channel(channel)
+        repo = _get_repo_slug(clean_channel)
         signed_url = _resolve_asset_redirect_url(repo, asset_id)
     except _UpdateUpstreamError as exc:
         raise exc.to_http_exception() from exc
