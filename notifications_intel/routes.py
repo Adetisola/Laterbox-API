@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import security
 from config import auth as config_auth
@@ -21,7 +21,18 @@ admin_router = APIRouter(prefix="/config/v1/admin/notifications", tags=["notific
 
 
 @ingest_router.post("/events", dependencies=[Depends(security.require_api_auth)])
-def post_notification_events(body: NotificationEventsIngestRequest):
+def post_notification_events(body: NotificationEventsIngestRequest, request: Request):
+    import os
+    allow_internal = os.getenv("LATERBOX_ALLOW_INTERNAL_ANALYTICS", "").strip().lower() in ("1", "true", "yes")
+    channel = (request.headers.get("x-laterbox-channel") or "").strip().lower()
+    pkg = (request.headers.get("x-laterbox-package") or "").strip().lower()
+    if not allow_internal and (channel in ("internal", "staging", "debug") or pkg.endswith(".debug")):
+        return {
+            "acceptedCount": 0,
+            "skippedDuplicates": 0,
+            "ignored": True,
+            "reason": "non_public_channel",
+        }
     analytics_ctl = config_service.get_authoritative_analytics_control_for_ingest()
     notif_ctl = config_service.get_notifications_control_if_configured()
     if not analytics_ctl.collectionEnabled:

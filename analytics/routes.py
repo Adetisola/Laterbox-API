@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import logging
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import security
 from analytics.models import AnalyticsIngestRequest, AnalyticsRange
@@ -17,8 +18,26 @@ ingest_router = APIRouter(prefix="/analytics/v1", tags=["analytics"])
 admin_router = APIRouter(prefix="/config/v1/admin/analytics", tags=["analytics-admin"])
 
 
+def _is_non_public_debug_client(request: Request | None) -> bool:
+    if request is None:
+        return False
+    if os.getenv("LATERBOX_ALLOW_INTERNAL_ANALYTICS", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    channel = (request.headers.get("x-laterbox-channel") or "").strip().lower()
+    pkg = (request.headers.get("x-laterbox-package") or "").strip().lower()
+    return channel in ("internal", "staging", "debug") or pkg.endswith(".debug")
+
+
 @ingest_router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
-def post_analytics_ingest(body: AnalyticsIngestRequest):
+def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
+    if _is_non_public_debug_client(request):
+        return {
+            "acceptedCount": 0,
+            "skippedDuplicates": 0,
+            "liveUpdated": 0,
+            "ignored": True,
+            "reason": "non_public_channel",
+        }
     ctl = config_service.get_authoritative_analytics_control_for_ingest()
     if not ctl.collectionEnabled:
         return {
