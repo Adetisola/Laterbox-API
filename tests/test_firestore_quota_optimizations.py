@@ -257,6 +257,7 @@ def test_config_service_cold_start_429_circuit_breaker_stops_repeated_reads(monk
         assert fake.reads == 1
     finally:
         config_service.set_config_repository_for_testing(None)
+        reset_firestore_telemetry_for_testing()
 
 
 def test_ei_v3_cold_start_429_circuit_breaker_stops_repeated_shard_scans():
@@ -438,5 +439,106 @@ def test_analytics_batch_merges_multiple_same_day_daily_writes_into_one():
     assert getattr(ev_inc, "value", ev_inc) == 10
     screen_inc = daily_payload["screens"]["inbox"]
     assert getattr(screen_inc, "value", screen_inc) == 10
+
+
+def test_shared_firestore_quota_breaker_short_circuits_analytics_notifications_and_ei_v3_with_429(monkeypatch):
+    from unittest.mock import MagicMock
+
+    reset_firestore_telemetry_for_testing()
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("LATERBOX_FIRESTORE_QUOTA_BACKOFF_SEC", "120")
+
+    class ResourceExhausted(Exception):
+        pass
+
+    analytics_repo = MagicMock()
+    analytics_repo.ingest_events.side_effect = ResourceExhausted("429 Quota exceeded")
+    notif_repo = MagicMock()
+    ei_repo = MagicMock()
+
+    monkeypatch.setattr("analytics.routes.get_analytics_repository", lambda: analytics_repo)
+    monkeypatch.setattr("notifications_intel.routes.get_notifications_repository", lambda: notif_repo)
+    monkeypatch.setattr("ei.v3_routes.get_ei_v3_repository", lambda: ei_repo)
+
+    client = TestClient(api.app)
+    headers = {"X-API-Key": "test-key", "X-Laterbox-Install-Id": "inst_breaker_1"}
+
+    try:
+        # 1. First analytics ingest hits Firestore quota error -> trips shared breaker and returns 429 + Retry-After
+        r1 = client.post(
+            "/analytics/v1/ingest",
+            headers=headers,
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_quota_001",
+                        "installId": "inst_breaker_1",
+                        "sessionId": "sess_quota_1",
+                        "eventType": "screen_viewed",
+                        "screenId": "inbox",
+                        "timestampMs": 1765000000000,
+                        "versionName": "1.0.96",
+                        "versionCode": 96,
+                    }
+                ]
+            },
+        )
+        assert r1.status_code == 429
+        assert int(r1.headers.get("Retry-After", "0")) > 0
+        assert r1.json()["detail"]["code"] == "firestore_quota_exceeded"
+        assert analytics_repo.ingest_events.call_count == 1
+
+        # 2. Subsequent analytics ingest, notifications ingest, and EI v3 calls short-circuit with ZERO Firestore calls!
+        r2 = client.post(
+            "/analytics/v1/ingest",
+            headers=headers,
+            json={
+                "events": [
+                    {
+                        "eventId": "ev_quota_002",
+                        "installId": "inst_breaker_1",
+                        "sessionId": "sess_quota_1",
+                        "eventType": "screen_viewed",
+                        "screenId": "inbox",
+                        "timestampMs": 1765000001000,
+                        "versionName": "1.0.96",
+                        "versionCode": 96,
+                    }
+                ]
+            },
+        )
+        assert r2.status_code == 429
+        assert analytics_repo.ingest_events.call_count == 1  # ZERO additional Firestore calls
+
+        r3 = client.post(
+            "/notifications/v1/events",
+            headers=headers,
+            json={
+                "events": [
+                    {
+                        "eventId": "nev_quota_001",
+                        "installId": "inst_breaker_1",
+                        "domain": "reminders",
+                        "category": "smart_reminder",
+                        "tier": 2,
+                        "outcome": "posted",
+                        "timestampMs": 1765000002000,
+                    }
+                ]
+            },
+        )
+        assert r3.status_code == 429
+        assert notif_repo.ingest_events.call_count == 0
+
+        r4 = client.get("/ei/v3/consent", headers=headers)
+        assert r4.status_code == 429
+        assert ei_repo.get_consent.call_count == 0
+
+        snap = get_firestore_telemetry_snapshot()
+        assert snap["quotaBreakerActive"] is True
+        assert snap["totals"]["breakerShortCircuits"] >= 3
+    finally:
+        reset_firestore_telemetry_for_testing()
+
 
 

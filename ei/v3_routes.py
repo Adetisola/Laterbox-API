@@ -40,9 +40,37 @@ router = APIRouter(prefix="/ei/v3", tags=["experience-intelligence-v3"])
 
 @contextmanager
 def _translate_v3_persistence_errors() -> Iterator[None]:
+    from firestore_telemetry import (
+        get_firestore_quota_retry_after,
+        is_firestore_quota_error,
+        trip_firestore_quota_breaker,
+    )
+
+    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "firestore_quota_exceeded",
+                "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
+                "retry_after_seconds": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
         yield
     except EiPersistenceError as exc:
+        if is_firestore_quota_error(exc):
+            backoff = trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3")
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
         raise HTTPException(
             status_code=503,
             detail={

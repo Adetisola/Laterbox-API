@@ -1079,13 +1079,20 @@ def get_latest_release(
             cache_key = f"{repo}::prereleases"
         else:
             cache_key = repo
-        payload, cache_status = _get_latest_release_cached(
-            repo,
-            force_refresh=refresh,
-            tag=clean_tag,
-            channel=clean_channel,
-            include_prereleases=include_prereleases,
-        )
+        if include_prereleases:
+            payload, cache_status = _get_latest_release_cached(
+                repo,
+                force_refresh=refresh,
+                tag=clean_tag,
+                channel=clean_channel,
+                include_prereleases=True,
+            )
+        else:
+            payload, cache_status = _get_latest_release_cached(
+                repo,
+                force_refresh=refresh,
+                tag=clean_tag,
+            )
     except _UpdateUpstreamError as exc:
         raise exc.to_http_exception() from exc
 

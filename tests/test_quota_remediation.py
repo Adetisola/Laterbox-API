@@ -293,3 +293,6 @@ def test_notifications_repo_uses_configured_database_id_and_routes_surface_503(m
         assert resp.json()["detail"]["code"] == "firestore_quota_exceeded"
     finally:
         api.app.dependency_overrides.clear()
+        from firestore_telemetry import reset_firestore_quota_breaker
+
+        reset_firestore_quota_breaker()

@@ -104,6 +104,9 @@ def reset_config_cache() -> None:
         _published_cache = None
         _published_failure_backoff_until = 0.0
         _policy_refresh_inflight = False
+    from firestore_telemetry import reset_firestore_quota_breaker
+
+    reset_firestore_quota_breaker()
 
 
 def get_config_repository() -> ConfigRepositoryProtocol:
@@ -132,7 +135,12 @@ def get_published_cached(
     ttl_override_sec: Optional[float] = None,
     allow_stale_fallback: bool = True,
 ) -> Tuple[PublishedConfigRecord, str]:
-    from firestore_telemetry import record_firestore_op
+    from firestore_telemetry import (
+        get_firestore_quota_retry_after,
+        is_firestore_quota_error,
+        record_firestore_op,
+        trip_firestore_quota_breaker,
+    )
 
     default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 1.0, 3600.0)
     cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, ttl_override_sec)
@@ -150,7 +158,9 @@ def get_published_cached(
                 cache_status="hit",
             )
             return cached["record"], "hit"
-        if not force_refresh and failure_backoff_sec > 0.0 and now < _published_failure_backoff_until:
+        if not force_refresh and failure_backoff_sec > 0.0 and (
+            now < _published_failure_backoff_until or get_firestore_quota_retry_after() > 0
+        ):
             record_firestore_op(
                 repository="config",
                 collection="config_published",
@@ -177,7 +187,9 @@ def get_published_cached(
                     cache_status="hit",
                 )
                 return inner_cached["record"], "hit"
-            if not force_refresh and failure_backoff_sec > 0.0 and inner_now < _published_failure_backoff_until:
+            if not force_refresh and failure_backoff_sec > 0.0 and (
+                inner_now < _published_failure_backoff_until or get_firestore_quota_retry_after() > 0
+            ):
                 if allow_stale_fallback and inner_cached and (inner_now - inner_cached["fetched_at"]) <= stale_max:
                     return inner_cached["record"], "stale"
                 raise HTTPException(
@@ -198,6 +210,8 @@ def get_published_cached(
             if exc.status_code in (429, 502, 503, 504) and failure_backoff_sec > 0.0:
                 with _state_lock:
                     _published_failure_backoff_until = time.monotonic() + failure_backoff_sec
+            if exc.status_code == 429 or is_firestore_quota_error(exc) or "quota" in str(exc.detail).lower():
+                trip_firestore_quota_breaker(repository="config", collection="config_published")
             if allow_stale_fallback and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
                 logger.warning("Serving stale cached remote config after repository HTTP error")
                 return inner_cached["record"], "stale"
@@ -206,6 +220,8 @@ def get_published_cached(
             if failure_backoff_sec > 0.0:
                 with _state_lock:
                     _published_failure_backoff_until = time.monotonic() + failure_backoff_sec
+            if is_firestore_quota_error(exc):
+                trip_firestore_quota_breaker(repository="config", collection="config_published")
             if allow_stale_fallback and inner_cached and (time.monotonic() - inner_cached["fetched_at"]) <= stale_max:
                 logger.warning("Serving stale cached remote config after upstream failure: %s", type(exc).__name__)
                 return inner_cached["record"], "stale"
