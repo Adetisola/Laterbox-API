@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled
+
 import copy
 import logging
 import os
@@ -136,6 +138,7 @@ class NotificationsRepositoryProtocol(Protocol):
     def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]: ...
 
 
+@profiled('notifications.aggregate')
 def _build_overview_from_daily_docs(
     range_key: NotificationsRange,
     day_keys: List[str],
@@ -330,6 +333,7 @@ class InMemoryNotificationsRepository:
         self._dedup_events: Dict[str, int] = {}
         self._daily_docs: Dict[str, Dict[str, Any]] = {}
 
+    @profiled('notifications.ingest')
     def ingest_events(self, events: List[NotificationEventInput], now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         accepted = 0
@@ -391,6 +395,7 @@ class InMemoryNotificationsRepository:
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
+    @profiled('notifications.overview')
     def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
@@ -452,6 +457,7 @@ class FirestoreNotificationsRepository:
             self._client = None
             self._cached_db_id = None
 
+    @profiled('notifications.ingest')
     def ingest_events(self, events: List[NotificationEventInput], now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         fb_firestore = _get_fb_firestore()
@@ -620,6 +626,7 @@ class FirestoreNotificationsRepository:
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
+    @profiled('notifications.overview')
     def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]:
         if now_ms is None:
             with self._overview_lock:

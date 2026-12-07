@@ -10,6 +10,8 @@ Uses:
 
 from __future__ import annotations
 
+from observability.profiler import profiled
+
 import hashlib
 import json
 import logging
@@ -74,6 +76,7 @@ class _GeminiHomepagePlan(BaseModel):
     surpriseReason: str = Field(default="", max_length=220)
 
 
+@profiled('recommendation.match_dimensions')
 def _matched_dimensions_for_record(
     rec: CatalogRecordV3,
     profile: Optional[Any],
@@ -110,6 +113,7 @@ def _matched_dimensions_for_record(
     return list(dict.fromkeys(dims))[:10]
 
 
+@profiled('recommendation.rail_item')
 def _to_rail_item(
     rec: CatalogRecordV3,
     *,
@@ -161,6 +165,7 @@ def _to_rail_item(
     )
 
 
+@profiled('recommendation.nonpersonalized')
 def _build_non_personalized_composition(
     scope_key: str,
     records: List[CatalogRecordV3],
@@ -248,6 +253,7 @@ _NON_PERS_CACHE: Dict[Tuple[str, bool, str], Tuple[HomepageCompositionV3, float]
 _NON_PERS_CACHE_TTL_SEC = 120.0
 
 
+@profiled('recommendation.cache')
 def _get_or_build_non_personalized_cached(
     *,
     repo: Any,
@@ -284,6 +290,7 @@ def _get_or_build_non_personalized_cached(
     return comp
 
 
+@profiled('recommendation.compose')
 async def compose_homepage_v3(
     scope_key: str,
     req: ComposeRequestV3,

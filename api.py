@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from observability.profiler import profiled_route, profiled, stage, submit_with_context, record_event, capturing
+
 import base64
 import hashlib
 import hmac
@@ -20,6 +22,8 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from starlette.middleware.gzip import GZipResponder
+from starlette.datastructures import Headers
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -86,6 +90,28 @@ def _current_request_id() -> str:
     return secrets.token_hex(4)
 
 
+def _profiled_upstream_call(fn, url, **kwargs):
+    if not capturing():
+        return fn(url, **kwargs)
+    start = time.perf_counter_ns()
+    result = None
+    error = None
+    try:
+        result = fn(url, **kwargs)
+        return result
+    except Exception as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        # hostname only: no userinfo, path or query.
+        try:
+            host = urlsplit(url).hostname or "unknown"
+            record_event("upstream", host=host[:120], status=getattr(result, "status_code", None),
+                         wall_ns=time.perf_counter_ns() - start, error=error)
+        except Exception:
+            pass
+
+
 def _sanitized_host(url: str) -> str:
     try:
         return urlsplit(url).netloc or "unknown"
@@ -105,10 +131,17 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 _DISABLE_DOCS = security.is_truthy_env("MOVIEBOX_DISABLE_DOCS", default=False)
 
+class _ProfiledJSONResponse(JSONResponse):
+    @profiled("response.json_render")
+    def render(self, content):
+        return super().render(content)
+
+
 app = FastAPI(
     title="MovieBox 1080p API",
     description="REST API for MovieBox with 1080p Stream & Subtitle Extraction",
     version="2.5.0",
+    default_response_class=_ProfiledJSONResponse,
     docs_url=None if _DISABLE_DOCS else "/docs",
     redoc_url=None if _DISABLE_DOCS else "/redoc",
     openapi_url=None if _DISABLE_DOCS else "/openapi.json",
@@ -151,6 +184,12 @@ app.add_middleware(
         "X-Laterbox-Version-Name",
     ],
 )
+class _ProfiledGZipResponder(GZipResponder):
+    @profiled("response.gzip_middleware")
+    def apply_compression(self, body, *, more_body):
+        return super().apply_compression(body, more_body=more_body)
+
+
 class _SelectiveGZipMiddleware:
     """Delegates to GZipMiddleware except for pre-compressed/binary-heavy audio endpoints (e.g. TTS)."""
 
@@ -166,6 +205,13 @@ class _SelectiveGZipMiddleware:
             if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
                 await self.app(scope, receive, send)
                 return
+        if (capturing() and scope.get("type") == "http"
+                and hasattr(GZipResponder, "apply_compression")
+                and "gzip" in Headers(scope=scope).get("Accept-Encoding", "")):
+            responder = _ProfiledGZipResponder(self.app, self._gzip.minimum_size,
+                                              compresslevel=self._gzip.compresslevel)
+            await responder(scope, receive, send)
+            return
         await self._gzip(scope, receive, send)
 
 
@@ -309,6 +355,10 @@ class _LaterboxRequestMiddleware:
 
 
 app.add_middleware(_LaterboxRequestMiddleware)
+from observability.profiler import ProfilingMiddleware
+from observability.routes import router as observability_router
+app.add_middleware(ProfilingMiddleware)
+app.include_router(observability_router)
 
 
 app.include_router(updates.router)
@@ -671,18 +721,20 @@ class MovieBoxEngine:
     def _is_curl_cffi_session(self, sess: Any) -> bool:
         return self.http_backend == "curl_cffi" and type(sess).__module__.startswith("curl_cffi")
 
+    @profiled('upstream.http_get')
     def _http_get(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None):
         sess = self.session
         try:
-            return sess.get(url, headers=headers, timeout=timeout)
+            return _profiled_upstream_call(sess.get, url, headers=headers, timeout=timeout)
         except Exception as exc:
             if not self._is_curl_cffi_session(sess):
                 raise
             logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
             self._prefer_httpx = True
             self.reset_session()
-            return self.session.get(url, headers=headers, timeout=timeout)
+            return _profiled_upstream_call(self.session.get, url, headers=headers, timeout=timeout)
 
+    @profiled('upstream.http_post')
     def _http_post(
         self,
         url: str,
@@ -695,8 +747,8 @@ class MovieBoxEngine:
         sess = self.session
         try:
             if json is not None:
-                return sess.post(url, headers=headers, json=json, timeout=timeout)
-            return sess.post(url, headers=headers, data=data, timeout=timeout)
+                return _profiled_upstream_call(sess.post, url, headers=headers, json=json, timeout=timeout)
+            return _profiled_upstream_call(sess.post, url, headers=headers, data=data, timeout=timeout)
         except Exception as exc:
             if not self._is_curl_cffi_session(sess):
                 raise
@@ -704,8 +756,8 @@ class MovieBoxEngine:
             self._prefer_httpx = True
             self.reset_session()
             if json is not None:
-                return self.session.post(url, headers=headers, json=json, timeout=timeout)
-            return self.session.post(url, headers=headers, data=data, timeout=timeout)
+                return _profiled_upstream_call(self.session.post, url, headers=headers, json=json, timeout=timeout)
+            return _profiled_upstream_call(self.session.post, url, headers=headers, data=data, timeout=timeout)
 
     @property
     def session(self):
@@ -1449,6 +1501,7 @@ class MovieBoxEngine:
             self._mark_native_region_blocked()
         raise HTTPException(status_code=502, detail=f"All v4 native hosts failed (status={last_status})")
 
+    @profiled('catalogue.search_normalize')
     def _normalize_search_items(self, raw_items: Any) -> List[Dict[str, Any]]:
         if not isinstance(raw_items, list):
             return []
@@ -1713,6 +1766,7 @@ class MovieBoxEngine:
         res, _ = self._detail_sf.run(sid, lambda: self._get_details_uncached(sid))
         return dict(res)
 
+    @profiled('catalogue.detail')
     def _get_details_uncached(self, subject_id: str) -> Dict[str, Any]:
         now = time.monotonic()
         with self._meta_cache_lock:
@@ -1736,17 +1790,17 @@ class MovieBoxEngine:
 
         executor = getattr(self, "_shared_executor", None)
         if executor is not None:
-            native_future = executor.submit(_fetch_native_detail)
-            h5_detail_future = executor.submit(self._fetch_h5_detail, subject_id)
-            h5_related_future = executor.submit(self._fetch_h5_related, subject_id)
+            native_future = submit_with_context(executor, _fetch_native_detail)
+            h5_detail_future = submit_with_context(executor, self._fetch_h5_detail, subject_id)
+            h5_related_future = submit_with_context(executor, self._fetch_h5_related, subject_id)
             native_data, native_error = native_future.result()
             h5_data = h5_detail_future.result()
             raw_related = h5_related_future.result()
         else:
             with ThreadPoolExecutor(max_workers=3) as detail_pool:
-                native_future = detail_pool.submit(_fetch_native_detail)
-                h5_detail_future = detail_pool.submit(self._fetch_h5_detail, subject_id)
-                h5_related_future = detail_pool.submit(self._fetch_h5_related, subject_id)
+                native_future = submit_with_context(detail_pool, _fetch_native_detail)
+                h5_detail_future = submit_with_context(detail_pool, self._fetch_h5_detail, subject_id)
+                h5_related_future = submit_with_context(detail_pool, self._fetch_h5_related, subject_id)
                 native_data, native_error = native_future.result()
                 h5_data = h5_detail_future.result()
                 raw_related = h5_related_future.result()
@@ -1933,6 +1987,7 @@ class MovieBoxEngine:
         res, _ = self._episodes_sf.run(sid, lambda: self._get_episodes_uncached(sid))
         return [dict(item) for item in res]
 
+    @profiled('catalogue.episodes')
     def _get_episodes_uncached(self, subject_id: str) -> List[Dict[str, Any]]:
         now = time.monotonic()
         with self._meta_cache_lock:
@@ -2232,6 +2287,7 @@ class MovieBoxEngine:
             use_cache=False,
         )
 
+    @profiled('stream.resolve')
     def _get_streams_uncached(
         self,
         subject_id: str,
@@ -3134,8 +3190,8 @@ class MovieBoxEngine:
 
                 executor = getattr(self, "_shared_executor", None)
                 if resolved_stream_id and executor is not None:
-                    f_stream = executor.submit(_fetch_stream_caps)
-                    f_ext = executor.submit(_fetch_ext_caps)
+                    f_stream = submit_with_context(executor, _fetch_stream_caps)
+                    f_ext = submit_with_context(executor, _fetch_ext_caps)
                     for s in f_stream.result():
                         _add_sub(s)
                     for s in f_ext.result():
@@ -3171,6 +3227,7 @@ def _get_engine() -> MovieBoxEngine:
     return MovieBoxEngine.get_instance()
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def dashboard():
     docs_link = "" if _DISABLE_DOCS else ' <a href="/docs">API Docs</a>'
     return HTMLResponse(
@@ -3179,11 +3236,13 @@ async def dashboard():
     )
 
 @app.get("/health")
+@profiled_route('endpoint')
 def health():
     return {"status": "ok"}
 
 
 @app.get("/diagnostics/egress", dependencies=[Depends(security.require_diagnostics_auth)])
+@profiled_route('endpoint')
 def diagnostics_egress(probe: bool = False):
     """Disabled by default unless MOVIEBOX_ENABLE_DIAGNOSTICS=1 and valid token provided.
     Never exposes credentials."""
@@ -3206,6 +3265,7 @@ def diagnostics_egress(probe: bool = False):
 
 
 @app.get("/search", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def search(
     response: Response,
     background_tasks: BackgroundTasks,
@@ -3220,6 +3280,7 @@ def search(
 
 
 @app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def search_suggest(response: Response, q: str = Query(..., min_length=1, max_length=120)):
     current_engine = _get_engine()
     norm_q = re.sub(r"\s+", " ", q).strip().lower()
@@ -3332,6 +3393,7 @@ _DETAIL_ENCODED_LOCK = threading.Lock()
 
 
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_detail(
     subject_id: str,
     request: Request,
@@ -3407,6 +3469,7 @@ def get_detail(
 
 
 @app.get("/share/v1/title/{subject_id}", dependencies=[Depends(security.require_website_metadata_auth)])
+@profiled_route('endpoint')
 def get_share_title_metadata(
     subject_id: str,
     provider: Optional[str] = Query(None, max_length=32),
@@ -3526,6 +3589,7 @@ def get_share_title_metadata(
 
 
 @app.post("/movies/metadata/runtimes", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_movie_runtimes(body: MovieRuntimeBatchRequest):
     import metadata_enrichment
 
@@ -3535,6 +3599,7 @@ def post_movie_runtimes(body: MovieRuntimeBatchRequest):
 
 
 @app.get("/episodes/{subject_id}", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_episodes(subject_id: str, response: Response):
     clean_id = security.validate_subject_id(subject_id)
     response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
@@ -3542,6 +3607,7 @@ def get_episodes(subject_id: str, response: Response):
 
 
 @app.get("/episodes/{subject_id}/sizes", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_episode_sizes(
     subject_id: str,
     response: Response,
@@ -3567,6 +3633,7 @@ def get_episode_sizes(
 
 
 @app.get("/episodes/{subject_id}/metadata", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_episode_metadata(
     subject_id: str,
     response: Response,
@@ -3592,6 +3659,7 @@ def get_episode_metadata(
 
 
 @app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_staff_titles(
     staff_id: str,
     response: Response,
@@ -3604,6 +3672,7 @@ def get_staff_titles(
 
 
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_streams(
     subject_id: str,
     response: Response,
@@ -3667,6 +3736,7 @@ def get_streams(
 
 
 @app.get("/api/stream/{subject_id}/captions", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_captions(
     subject_id: str,
     response: Response,
@@ -4019,6 +4089,7 @@ def _resolve_home_subject_id(*sources: Optional[Dict[str, Any]]) -> str:
     return ""
 
 
+@profiled('catalogue.home_projection')
 def _filter_home_payload(raw_payload: Dict[str, Any], kind: Optional[str] = None) -> Dict[str, Any]:
     data = raw_payload.get("data")
     if not isinstance(data, dict):
@@ -4136,6 +4207,7 @@ def raw_sid_check(sid_raw: Any) -> bool:
     return sid_raw is not None
 
 
+@profiled('catalogue.filter')
 def _fetch_filter_catalogue(
     *,
     channel_id: int,
@@ -4341,6 +4413,7 @@ def _serve_catalogue_channel(
 
 
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_movies(
     response: Response,
     background_tasks: BackgroundTasks,
@@ -4356,6 +4429,7 @@ def get_movies(
 
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_tv_series(
     response: Response,
     background_tasks: BackgroundTasks,
@@ -4370,6 +4444,7 @@ def get_tv_series(
     return _serve_catalogue_channel(2, response, background_tasks, page, per_page, sort, genre, country, year, classify)
 
 
+@profiled('catalogue.home_fetch')
 def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:
     eng = current_engine or _get_engine()
     now_mono = time.monotonic()
@@ -4450,15 +4525,19 @@ _HOME_INDEXED_IDS: "_OrderedDict[int, Dict[str, Any]]" = _OrderedDict()
 _HOME_CACHE_LOCK = threading.Lock()
 
 
+@profiled('response.preencode')
 def _preencode_json_bytes(payload: Any) -> Tuple[bytes, bytes]:
     import gzip as _gzip
 
-    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    gz = _gzip.compress(raw, compresslevel=4) if len(raw) >= 2048 else b""
+    with stage("response.json_encode"):
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    with stage("response.gzip"):
+        gz = _gzip.compress(raw, compresslevel=4) if len(raw) >= 2048 else b""
     return raw, gz
 
 
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_home(
     request: Request,
     response: Response,
@@ -4514,6 +4593,7 @@ def get_home(
 
 
 @app.get("/notices", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_notices(
     request: Request,
     response: Response,

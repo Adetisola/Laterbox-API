@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import os
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
@@ -81,6 +83,7 @@ def _translate_v3_persistence_errors() -> Iterator[None]:
 
 
 @router.get("/consent", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_consent_v3(request: Request) -> ConsentStateV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -88,6 +91,7 @@ def get_consent_v3(request: Request) -> ConsentStateV3:
 
 
 @router.post("/consent", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def update_consent_v3(request: Request, body: ConsentUpdateRequestV3) -> ConsentResponseV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -103,6 +107,7 @@ def update_consent_v3(request: Request, body: ConsentUpdateRequestV3) -> Consent
 
 
 @router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_ingest_v3(request: Request, body: IngestBatchRequestV3) -> IngestBatchResponseV3:
     """Fast decoupled behavioural event ingestion: validates, enforces consent, deduplicates, persists, marks dirty."""
     identity = security.resolve_ei_identity(request)
@@ -139,6 +144,7 @@ def post_ingest_v3(request: Request, body: IngestBatchRequestV3) -> IngestBatchR
 
 
 @router.get("/understanding", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_understanding_v3(request: Request) -> UnderstandingResponseV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -163,6 +169,7 @@ def get_understanding_v3(request: Request) -> UnderstandingResponseV3:
 
 
 @router.post("/understanding/refresh", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def refresh_understanding_v3(
     request: Request,
     body: UnderstandingRefreshRequestV3,
@@ -196,6 +203,7 @@ async def refresh_understanding_v3(
 
 
 @router.post("/compose", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeResponseV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -203,6 +211,7 @@ async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeRe
 
 
 @router.post("/catalog/resolve", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_catalog_resolve_v3(request: Request, body: CatalogBatchResolveRequestV3) -> CatalogBatchResolveResponseV3:
     _ = security.resolve_ei_identity(request)
     clean_keys = [k.strip() for k in body.keys[:60] if k and k.strip()]
@@ -222,6 +231,7 @@ def post_catalog_resolve_v3(request: Request, body: CatalogBatchResolveRequestV3
 
 
 @router.post("/feedback", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> FeedbackBatchResponseV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -245,6 +255,7 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
 
 
 @router.get("/metrics", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_metrics_v3(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -253,6 +264,7 @@ def get_metrics_v3(request: Request) -> Dict[str, Any]:
 
 
 @router.delete("/account/data", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
@@ -260,6 +272,7 @@ def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
 
 
 @router.post("/internal/cron")
+@profiled_route('endpoint')
 async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
     """Protected bounded cron sweep for catalog ingestion, hydration, enrichment, embeddings, and stream checks."""
     import secrets
@@ -282,6 +295,7 @@ async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
 
 
 @router.post("/admin/catalog/sync")
+@profiled_route('endpoint')
 async def post_admin_catalog_sync_v3(
     body: Optional[AdminCatalogSyncRequestV3] = None,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -292,6 +306,7 @@ async def post_admin_catalog_sync_v3(
 
 
 @router.get("/admin/catalog/status")
+@profiled_route('endpoint')
 def get_admin_catalog_status_v3(
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
@@ -305,6 +320,7 @@ def get_admin_catalog_status_v3(
 
 
 @router.post("/admin/catalog/migrate")
+@profiled_route('endpoint')
 def post_admin_catalog_migrate_v3(
     maxShards: int = 8,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),

@@ -9,6 +9,8 @@ Preserves strict Firestore read/write quota discipline:
 
 from __future__ import annotations
 
+from observability.profiler import profiled
+
 import hashlib
 import logging
 import os
@@ -372,6 +374,7 @@ class EiV3Repository:
     # Behavioural Event Ingestion (Idempotent + Partial Batch Ack + Dirty Flags)
     # ------------------------------------------------------------------
 
+    @profiled('ei.ingest')
     def ingest_events(
         self,
         scope_key: str,
@@ -671,6 +674,7 @@ class EiV3Repository:
     # Feedback & Evaluation Loop (Idempotent + Pre-Aggregated Metrics)
     # ------------------------------------------------------------------
 
+    @profiled('ei.feedback')
     def ingest_feedback(
         self,
         scope_key: str,
@@ -831,6 +835,7 @@ class EiV3Repository:
     # Sharded Canonical Content Intelligence Index (8 Shards)
     # ------------------------------------------------------------------
 
+    @profiled('index.rebuild')
     def _rebuild_catalog_indexes_locked(self) -> None:
         prov_map: Dict[str, str] = {}
         ext_map: Dict[str, str] = {}
@@ -1005,6 +1010,7 @@ class EiV3Repository:
             logger.debug("Point catalog fetch failed for %s: %s", clean_cid, type(exc).__name__)
         return None
 
+    @profiled('index.load_shards')
     def _load_catalog_shards(self) -> Dict[str, CatalogShardV3]:
         from firestore_telemetry import (
             get_firestore_quota_retry_after,
@@ -1273,6 +1279,7 @@ class EiV3Repository:
         return merged
 
     @classmethod
+    @profiled('index.merge_record')
     def _merge_catalog_records(
         cls,
         existing: Optional[CatalogRecordV3],
@@ -1485,6 +1492,7 @@ class EiV3Repository:
                 return False
         return True
 
+    @profiled('index.upsert')
     def upsert_catalog_records(self, records: Sequence[CatalogRecordV3]) -> int:
         """Upserts deduplicated canonical catalog items using per-title docs and lightweight shard manifests without holding lock across DB I/O."""
         if not records:
@@ -1800,6 +1808,7 @@ class EiV3Repository:
             return rec_copy
 
     @staticmethod
+    @profiled('index.serving_pool_build')
     def _build_serving_pool_payload(
         shards: Dict[str, CatalogShardV3],
         *,
@@ -1854,6 +1863,7 @@ class EiV3Repository:
         }
         return kept_records, payload
 
+    @profiled('index.serving_pool_read')
     def get_catalog_serving_pool(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
         """Returns compact serving catalog candidates via 1-read persisted pool doc (no 8-shard full scan)."""
         from firestore_telemetry import record_firestore_op

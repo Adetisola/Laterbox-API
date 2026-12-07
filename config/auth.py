@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import base64
 from datetime import timedelta
 import json
@@ -217,6 +219,7 @@ def revoke_admin_sessions(uid: str) -> None:
     fb_auth_mod.revoke_refresh_tokens(uid, app=app)
 
 
+@profiled_route('auth.require')
 def require_admin_auth(request: Request) -> AdminPrincipal:
     """
     Independently authenticates and authorizes an administrator via Firebase ID token

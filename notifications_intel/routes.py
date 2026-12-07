@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -21,6 +23,7 @@ admin_router = APIRouter(prefix="/config/v1/admin/notifications", tags=["notific
 
 
 @ingest_router.post("/events", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_notification_events(body: NotificationEventsIngestRequest, request: Request):
     from analytics.routes import _is_non_public_debug_client
     from firestore_telemetry import raise_if_firestore_quota_active, translate_firestore_http_errors
@@ -67,6 +70,7 @@ def post_notification_events(body: NotificationEventsIngestRequest, request: Req
 
 
 @admin_router.get("/overview")
+@profiled_route('endpoint')
 def get_admin_notifications_overview(
     range: NotificationsRange = Query(default="7d"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
