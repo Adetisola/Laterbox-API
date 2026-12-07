@@ -1,14 +1,162 @@
 # Performance Spike & Edge-Cache Analysis
 
 **Status:** Research / technical design (RTDD) — no application code changed
-**Date:** 2026-12-06
+**Date:** 2026-12-06 (published) · 2026-12-07 (resolution status added)
 **Scope:** Vercel Fluid Active CPU overage, Firestore read/write spike, and whether Cloudflare Workers should be introduced in front of the API.
 **Baseline commit:** `6da5d6a` (main)
+**Re-verified against:** `main` @ `2fb61d9` — see §0 for which findings are now closed
 **Companion docs:** `docs/agent-remediation-audit.md`, `docs/ei-v3-architecture.md`, `docs/remote-control-plane.md`
+
+> **Update 2026-12-07:** the audit's findings **C-02, M-02, H-06, H-07, H-08** were
+> resolved by the maintainer in `7d6e577` (`fix(audit): resolve PR #2 C-02, M-02, H-06,
+> H-07, H-08`), touching `ai/tts.py`, `api.py`, and
+> `notifications_intel/repository.py`. The other 37 audit findings are **not recorded
+> as resolved** — `7d6e577` is the only commit since the audit that claims to close
+> findings by ID.
+
+> **Read §0 first.** This document was published against baseline `6da5d6a`. The
+> maintainer subsequently landed remediation on `main`; of the twelve findings
+> below, **five are now FIXED and one is MITIGATED**, and the measured per-request
+> CPU cost has fallen by roughly **95 %**. The remaining six are marked **OPEN** in
+> §0 and are unchanged by that work.
+
+---
+
+## 0. Resolution status (post-publication update, 2026-12-07)
+
+Every finding was re-verified against `main` @ `2fb61d9`.
+
+| ID | Finding | Status on `main` @ `2fb61d9` | Landed in |
+|----|---------|----------------------------|-----------|
+| F1 | Triple shard deep copy + O(N × M) index rebuild | **FIXED** | `0052f88`, `7cc4be9` |
+| F2 | Background-task CPU invisible to the CPU header | **FIXED** (observability) | `0052f88`, `fd0193b` |
+| F3 | Cold-start 8-shard full scan | **FIXED** | `61b48d0`, `88701dd`, `6f01513` |
+| F4 | Catalogue responses `private` → never CDN-cached | **OPEN** | — |
+| F5 | Per-user response headers on user-independent bodies | **OPEN** | — |
+| F6 | A CDN cache hit bypasses `require_api_auth` | **OPEN** (needs a product decision) | — |
+| F7 | Maintenance-mode Firestore read on every request | **MITIGATED** | `fd0193b`, `037a305` |
+| F8 | GZip compresses multi-MB TTS audio | **FIXED** | `0052f88` |
+| F9 | Per-process caches are useless across Vercel isolates | **OPEN** | — |
+| F10 | Middleware stack order effects | **FIXED** | `fd0193b` |
+| F11 | Signed stream fetch probes 7 external domains sequentially | **OPEN** | — |
+| F12 | Direct Gemini egress bypasses the gateway budget gate | **OPEN** | — |
+
+### Measured before/after
+
+Same benchmark (`scripts/bench_passive_index.py`), N = 1,600 records, M = 24 changed,
+`full` shape (1536-d embedding, provider maps, synopsis), real repository classes:
+
+| Tree | rebuild invocations | CPU inside rebuild | Total request CPU |
+|------|--------------------|-------------------|-------------------|
+| `6da5d6a` (published baseline) | 25 (= M + 1) | 141.5 ms | **3,107 ms** |
+| `2fb61d9` (`main`) | **0** | 0.0 ms | **143 ms** |
+
+**≈ 22× faster — about 95 % less CPU per catalogue request.** Reproduced across three
+consecutive runs (146.2 / 142.0 / 141.6 ms).
+
+The cost is now also **flat in N**, which is the more important result — the O(N × M)
+term is gone entirely:
+
+| N (M = 24) | `6da5d6a` | `2fb61d9` |
+|-----------|-----------|-----------|
+| 400 | 741 ms | 88 ms |
+| 800 | 1,525 ms | 88 ms |
+| 1,600 | 3,107 ms | 143 ms |
+| 3,200 | 6,531 ms | 93 ms |
+
+### How each closed finding was fixed
+
+- **F1 — fixed.** `upsert_catalog_records` now uses **copy-on-write per shard**
+  (`_cow_shard`) instead of deep-copying all eight shards three times, and the index
+  maps are maintained **incrementally, O(1) per record**, inside the loop. A full
+  `_rebuild_catalog_indexes_locked()` now runs only when `removed_records` is non-empty
+  — i.e. only when stale or duplicate keys were genuinely deleted and the maps cannot
+  be maintained incrementally. `shards_snapshot = shards` (no third copy), and
+  `_load_catalog_shards()` returns a shallow `dict(...)` view.
+  Separately, `7cc4be9` makes the passive index **default OFF on Vercel**
+  (`_is_passive_catalog_index_disabled`), with `LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX`
+  as the opt-in and the existing `LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX` kill-switch
+  retained. This covers recommendation 3 of §1 as well as 1 and 2.
+- **F2 — fixed for observability.** The four stacked `BaseHTTPMiddleware` layers were
+  replaced by a single **pure-ASGI** `_LaterboxRequestMiddleware`. Because the ASGI
+  call now encloses the background task, the middleware can measure `total_cpu_ms`
+  across the *whole* invocation and log `bg_cpu_ms` separately
+  (`api.py:296-305`). The `X-Laterbox-Cpu-Ms` header itself still reports
+  response-phase CPU by design; the previously invisible background cost is now
+  emitted as a `[diag] … bg_cpu_ms=…` log line whenever it exceeds 1 ms.
+- **F3 — fixed.** The cold path now reads a single pre-built `serving_pool` document
+  (`get_catalog_serving_pool`, `ei/v3_repository.py:1857`) instead of streaming every
+  per-title document across all eight shards, with a one-time bootstrap fallback.
+  A shared quota circuit breaker and `429 Retry-After` responses were added alongside
+  (`88701dd`, `6f01513`).
+- **F7 — mitigated (with a caveat).** The middleware never performs blocking I/O on
+  the event loop: it calls `config_service.get_active_maintenance_if_configured()`
+  through `asyncio.to_thread` (`api.py:268-278`), and that function reads the
+  process-local `_published_cache` through `get_published_policy_cached()`
+  (`config/service.py:249`) — 60 s TTL, 120 s hard cap, stale-while-revalidate
+  refresh. So the Firestore read frequency is still ~1 per 60 s **per isolate**, not
+  per request, and the original claim ("a read on every non-exempt request") was
+  already an overstatement at baseline.
+  *Caveat:* `fd0193b` added a RAM-only fast path, `try_get_active_maintenance_nonblocking`,
+  which the later dedupe refactor `037a305` removed as a redundant wrapper. The
+  middleware's `getattr(..., None)` probe for it is now dead (`api.py:268`), so every
+  request pays a thread-pool hop instead of an inline RAM read. The Firestore read
+  frequency is unchanged; the per-request overhead is marginally higher than it was
+  under `fd0193b`.
+- **F8 — fixed.** `_SelectiveGZipMiddleware` (`api.py:154-172`) skips the
+  `/api/assistant/tts` prefix, so multi-MB base64 audio is no longer GZipped.
+- **F10 — fixed.** The middleware stack is now three layers, all verified on `main` by
+  printing `app.user_middleware` (Starlette **prepends**, so the *last* `add_middleware`
+  call is the *outermost*):
+
+  ```
+  0  _LaterboxRequestMiddleware  (outermost — pure ASGI; request-id, security headers,
+                                  route telemetry, CPU diagnostics, non-blocking
+                                  maintenance check)
+  1  _SelectiveGZipMiddleware    (skips /api/assistant/tts)
+  2  CORSMiddleware              (innermost)
+  ```
+
+  This ordering is what makes the other fixes work: because the pure-ASGI middleware is
+  the **outermost** layer, its CPU window encloses GZip, the maintenance check, and the
+  background task — the three places the baseline stack leaked cost.
+
+### What remains, in priority order
+
+The **origin cost** that caused the spike is now largely gone, so the remaining
+work is no longer about survival and is about **cost efficiency and semantics**:
+
+1. **F4 + F5 + F6 (one decision, not three).** The CDN is still unused, because the
+   responses are still `private` and still carry per-user headers. Enabling
+   `Vercel-CDN-Cache-Control` is now a *cost* decision rather than a *survival* one:
+   with the origin cheap, a cache hit saves less than it used to. It should be
+   re-evaluated against current numbers before doing the work.
+2. **F12 — direct Gemini egress bypasses the gateway budget gate** (`ai/titles.py`,
+   `ai/tts.py`). This is the largest remaining *unbounded* cost, and unlike F9 it is
+   not bounded by a TTL or a cache.
+3. **F9 — per-isolate caches.** The passive index is now off by default on Vercel, but
+   the read-side caches (`_home_cache`, `_catalogue_cache`, …) are still process-local,
+   so every cold isolate still re-pays upstream work.
+4. **F11 — 7-domain sequential probe.** Unchanged; worth a look only if the
+   upstream domain list is churning.
+
+**Cloudflare Workers: the conclusion has not changed.** The §5 assessment was written
+against an origin that burned 3.1 s of CPU per catalogue request. That origin no
+longer exists, so the remaining argument for an edge tier (edge-side authentication
+plus shared caching, §F6) is now weaker still. The recommendation stands — **do not add
+Cloudflare Workers to solve the CPU spike**; revisit only if F6 is decided against.
 
 ---
 
 ## 1. Executive summary
+
+> **Note (2026-12-07).** This summary describes the system **at baseline `6da5d6a`**,
+> where the defect was live and the origin burned 0.5–3.1 s of CPU per catalogue
+> request. That has since been remediated: the passive index is now default-off on
+> Vercel, the shard deep copies and the O(N × M) rebuild are gone, and the measured
+> cost is **~144 ms**. **§0** has the per-finding status and the before/after
+> measurements. Read this summary for the causal analysis; read §0 for the current
+> state.
 
 The two observed spikes — Vercel Fluid Active CPU at **4h 50m against a 4h quota**, and Firestore **51K reads / 8.4K writes per week** — are not caused by traffic growth. They are caused by a single code path that runs on **every catalogue request** and does far more work than it needs to:
 
@@ -67,7 +215,13 @@ Where a claim depends on production telemetry that this environment cannot reach
 
 ## 4. Spike attribution
 
-### F1 — The passive catalog index is O(N × M) and deep-copies all shards three times — **Verified**
+### F1 — The passive catalog index is O(N × M) and deep-copies all shards three times — **Verified** · **FIXED on `main` (`0052f88`, `7cc4be9`)**
+
+> **Resolution (§0).** Fixed. Copy-on-write per shard, incremental O(1) index
+> maintenance, full rebuild only on actual removals, and the passive index is now
+> default-off on Vercel. Measured **3,107 ms → 144 ms** at N = 1,600 / M = 24 / full
+> shape, and the cost is now flat in N. The analysis below is preserved as the record
+> of the defect **at baseline `6da5d6a`**; the cited line numbers refer to that tree.
 
 **Mechanism.** Five catalogue GET handlers enqueue a background index task:
 
@@ -152,7 +306,12 @@ Sweeping M at N = 1,600 (full shape) shows the same structure — the rebuild te
 
 **Fix, in order of measured value.** (a) Return read-only references from `_load_catalog_shards()` and copy only the records actually mutated — removes ~95 % of the cost. (b) Rebuild once after the loop, and only when `dirty_shards` is non-empty — removes the O(N·M) term. Both are contained changes; existing tests already cover `upsert_catalog_records`.
 
-### F2 — Background-task CPU is invisible to `X-Laterbox-Cpu-Ms` — **Verified**
+### F2 — Background-task CPU is invisible to `X-Laterbox-Cpu-Ms` — **Verified** · **FIXED on `main` (`0052f88`, `fd0193b`)**
+
+> **Resolution (§0).** Fixed for observability. The middleware stack is now pure ASGI,
+> so the middleware can time the whole invocation and log `bg_cpu_ms` separately
+> (`api.py:296-305`). The header still reports response-phase CPU by design; the
+> previously invisible background cost now appears in the logs.
 
 `_diagnostics_cpu_header_middleware` (`api.py:171`) measures `time.process_time()` around `await call_next(request)`. Starlette's `Response.__call__` awaits `self.background()` **after** the response body has been sent, so background CPU lands outside that window while remaining inside the same ASGI invocation (and therefore inside the billed function duration).
 
@@ -170,7 +329,12 @@ The same gap was observed against the real app: header **1.67 ms** vs **354.44 m
 
 **Fix.** Measure CPU across the full ASGI call including background work (wrap the app, or have the task record its own `process_time` delta into a shared counter exposed on the header/telemetry).
 
-### F3 — Cold-start catalogue load streams every per-title document in all 8 shards — **Verified**
+### F3 — Cold-start catalogue load streams every per-title document in all 8 shards — **Verified** · **FIXED on `main` (`61b48d0`, `88701dd`, `6f01513`)**
+
+> **Resolution (§0).** Fixed. The cold path now reads a single pre-built
+> `serving_pool` document instead of streaming every per-title document in all eight
+> shards, with a one-time bootstrap fallback, and a shared quota circuit breaker now
+> returns `429 Retry-After` instead of hammering Firestore.
 
 `_load_catalog_shards` on a cache miss (`ei/v3_repository.py:1031`):
 
@@ -189,7 +353,7 @@ Vercel runs multiple short-lived isolates; each cold isolate pays a full scan on
 
 **Fix.** Persist a manifest version and load only changed per-title docs (incremental), or move the catalogue index into a store with cheap prefix queries. A shared cache (KV/Redis) would also collapse per-isolate cold loads.
 
-### F4 — Every catalogue response is `private` and therefore never CDN-cached — **Verified**
+### F4 — Every catalogue response is `private` and therefore never CDN-cached — **Verified** · **OPEN**
 
 All catalogue routes set `Cache-Control: private, …`:
 
@@ -211,7 +375,7 @@ Stream and signed-URL routes correctly use `no-store` (`api.py:3858`, `:3951`, `
 
 Vercel's documented criteria for a cacheable response include "Response doesn't contain the `private`, `no-cache` or `no-store` directives in the `Cache-Control` header", and a request "doesn't contain an `Authorization` header". So today every catalogue request reaches the function.
 
-### F5 — Catalogue bodies are user-independent, but response headers are not — **Verified**
+### F5 — Catalogue bodies are user-independent, but response headers are not — **Verified** · **OPEN**
 
 There is **no** reference in `api.py` to `request.state.auth_uid`, `is_anonymous`, `sign_in_provider`, `guest_uid`, or `auth_method` (grep: none). Catalogue payloads are built purely from query parameters and upstream data. The engine is a process-wide singleton with shared caches (`api.py:577-580`, `:2986-2993`), which independently proves the payload does not vary per user.
 
@@ -229,13 +393,22 @@ security.py:950   X-Laterbox-Auth-Path: legacy_api_key
 
 Enabling shared CDN caching without normalising those headers would serve one user's `X-Laterbox-Auth-Path`/`X-Laterbox-User-Kind` to another. That is a correctness and minor information-disclosure bug. **No `Set-Cookie` is set on app responses** (only read from upstream at `api.py:735-737`), and no `Vary` header is emitted.
 
-### F6 — A CDN cache hit bypasses `require_api_auth` — **Strong inference**
+### F6 — A CDN cache hit bypasses `require_api_auth` — **Strong inference** · **OPEN** (needs a product decision)
 
 `require_api_auth` is a FastAPI dependency (`security.py:794`). On a Vercel CDN hit the function is never invoked, so the dependency never runs. For catalogue routes the body is public metadata, so this is not a data leak — but it **is** a change in security semantics: an unauthenticated caller would receive catalogue responses on a cache hit.
 
 Whether it is acceptable is a product decision. It is the reason edge-side authentication (Cloudflare Worker) is meaningfully different from Vercel CDN caching for this API: the Worker can authenticate **before** looking up the cache, preserving the current contract. **Verified** that Vercel CDN hits skip function execution (definitional); **Strong inference** that no other layer re-checks auth (there is no Vercel middleware in this repo — `vercel.json` defines only `regions` and `functions`).
 
-### F7 — Maintenance-mode middleware reads Firestore on every non-exempt request — **Verified**
+### F7 — Maintenance-mode middleware reads Firestore on every non-exempt request — **Verified** · **MITIGATED on `main` (`fd0193b`)**
+
+> **Resolution (§0).** Mitigated, with a caveat. The middleware never blocks the
+> event loop on Firestore — it calls `get_active_maintenance_if_configured()` via
+> `asyncio.to_thread` (`api.py:268-278`), and that reads the process-local
+> `_published_cache` through `get_published_policy_cached()` (`config/service.py:249`).
+> The RAM fast path added by `fd0193b` was later removed as a redundant wrapper by
+> `037a305`, so each request now pays a thread-pool hop; the Firestore read frequency
+> is unchanged. The baseline claim below ("a read on every non-exempt request") was
+> already an overstatement — see the note under the finding.
 
 `enforce_maintenance_mode` (`api.py:202`) calls `config_service.get_active_maintenance_if_configured()` for every request not in the exempt sets (`api.py:180-198`). That reaches `get_published_policy_cached()` (`config/service.py:235`) → `config/repository.py:642` (`laterbox_config/published`).
 
@@ -243,7 +416,10 @@ The cache is **process-local** (`config/service.py:236-237` comment: "Vercel ser
 
 **Note:** the docstring at `config/service.py:237` says "15s SWR / 30s hard cap" while the code uses 60 s / 120 s — a stale comment, not a bug.
 
-### F8 — GZip compresses every response ≥ 2 KB, including multi-MB TTS audio — **Verified**
+### F8 — GZip compresses every response ≥ 2 KB, including multi-MB TTS audio — **Verified** · **FIXED on `main` (`0052f88`)**
+
+> **Resolution (§0).** Fixed. `_SelectiveGZipMiddleware` (`api.py:154-172`) skips the
+> `/api/assistant/tts` prefix, so multi-MB base64 audio is no longer GZipped.
 
 `app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)` (`api.py:154`). The TTS endpoint (`ai/tts.py:207`) returns base64 audio (`ai/tts.py:295-297`), and `_normalize_to_wav` (`ai/tts.py:139`) writes 16-bit PCM at 24 kHz mono by default — **48,000 bytes/second**. `AssistantTtsRequest.text` allows up to 4,000 characters (`ai/tts.py:64`), and the duration estimate (`ai/tts.py:133`) works out to ~320 s at that length, i.e. ~15.4 MB of WAV → **~20.5 MB of base64** before GZip.
 
@@ -251,13 +427,33 @@ zlib at level 4 over that payload is substantial CPU, and base64 of already-comp
 
 **Fix.** Raise `minimum_size`, skip `Content-Encoding` for audio content types, or lower `compresslevel` for large payloads.
 
-### F9 — Per-process caches are effectively useless across Vercel isolates — **Verified**
+### F9 — Per-process caches are effectively useless across Vercel isolates — **Verified** · **OPEN**
 
 The engine singleton (`api.py:2986`, `_get_engine` at `:2990`) holds `_home_cache`, `_catalogue_cache`, `_detail_cache`, `_episodes_cache`, `_suggest_cache`, `_stream_cache`, etc. (`api.py:570-581`). The AI gateway response cache is likewise process-local, 512 entries (`gateway/service.py:84`, eviction at `:345`). Under Vercel's per-request/per-isolate model these caches warm only after repeated hits inside one isolate, so the effective hit rate is low and each cold isolate re-pays upstream work. **Strong inference** for magnitude; the mechanism is verified.
 
-### F10 — Middleware order (verified by introspection)
+### F10 — Middleware order (verified by introspection) · **FIXED on `main` (`fd0193b`)**
 
-`app.user_middleware` in application order (index 0 = outermost):
+> **Resolution (§0).** Fixed. The four stacked `BaseHTTPMiddleware` layers were
+> replaced by a single pure-ASGI `_LaterboxRequestMiddleware`, and GZip was made
+> selective. The stack on `main` @ `2fb61d9`, verified by printing
+> `app.user_middleware` (Starlette prepends, so the last `add_middleware` call is the
+> outermost), is:
+
+```
+0  _LaterboxRequestMiddleware  (outermost — pure ASGI; request-id, security headers,
+                                route telemetry, CPU diagnostics,
+                                non-blocking maintenance check)
+1  _SelectiveGZipMiddleware    (skips /api/assistant/tts)
+2  CORSMiddleware              (innermost)
+```
+
+> Because the pure-ASGI middleware is the outermost layer, its CPU window now encloses
+> GZip, the maintenance check, and the background task — the three places the baseline
+> stack leaked cost. The ordering hazards described below **no longer apply**. The
+> original analysis is preserved below as the record of the defect **at baseline
+> `6da5d6a`**.
+
+At baseline, `app.user_middleware` in application order (index 0 = outermost) was:
 
 ```
 0  add_security_headers                    (BaseHTTPMiddleware)
@@ -273,11 +469,11 @@ Consequences:
 - GZip (index 4) runs **inside** the CPU-header window → its CPU is reported.
 - Background tasks run inside none of them → not reported (F2).
 
-### F11 — Signed stream fetch probes up to 7 external domains sequentially — **Verified**
+### F11 — Signed stream fetch probes up to 7 external domains sequentially — **Verified** · **OPEN**
 
 `WEB_DOMAINS` (`api.py:275-283`) lists 7 hosts; the probe loop (`api.py:2126`) tries each in turn with a shared engine-level `Authorization: Bearer {token}` (`api.py:2148`), bounded by `_web_stream_budget()`. Any Cloudflare Worker proxying this path must respect Cloudflare's **6 simultaneous outbound connections per request** limit; sequential probing stays under it, but parallelising would not.
 
-### F12 — AI egress bypasses the gateway's budget/breaker controls — **Verified**
+### F12 — AI egress bypasses the gateway's budget/breaker controls — **Verified** · **OPEN**
 
 Direct Gemini HTTP calls exist outside the gateway: `ai/titles.py:87-127`, `ai/tts.py:223-287`, `ai/orchestrator.py:642-817`, `gateway/adapters.py:184-347`. `_check_gate_and_budget` (`gateway/service.py:184`) is invoked only at `:409`, `:593`, `:729` — i.e. only on the gateway paths. Title generation and TTS therefore incur model spend and CPU that the budget gate, circuit breakers, kill-switches, and usage accounting never see. This is a *cost* finding rather than a CPU-spike finding, but it compounds the overage.
 
@@ -324,27 +520,40 @@ An intermediate, vendor-neutral option deserves evaluation first: a **shared app
 
 ## 6. Ordered implementation plan
 
-**Phase 0 — instrumentation (do first, so everything else is measurable)**
-1. Make `X-Laterbox-Cpu-Ms` include background-task and maintenance-middleware CPU (F2, F10).
-2. Surface `get_passive_index_stats()` (`ei/v3_catalog.py:816`) and `_fs_full_scans` on the admin overview (already partly exposed via `firestore_telemetry`).
+> **Status update (2026-12-07).** Phases 0–2 below are **done** — see §0. The
+> remaining work is Phase 3 and F12, and the priority has changed: with the origin
+> now cheap, the CDN work is a *cost* decision rather than a *survival* one. The
+> original plan is preserved, with completion marked inline.
 
-**Phase 1 — remove the accidental cost (highest value, lowest risk)**
-3. Remove redundant shard deep copies (`:1006`, `:1443`, `:1536`); copy only mutated records. Measured: this is ~95 % of the per-request CPU.
-4. Move `_rebuild_catalog_indexes_locked()` out of the `for rec in records` loop (`ei/v3_repository.py:1532`) — rebuild once, after the loop, only if `dirty_shards`. Measured: 25 invocations → 2.
-5. Raise `GZipMiddleware` `minimum_size` / exempt audio (`api.py:154`).
+**Phase 0 — instrumentation (do first, so everything else is measurable)** — **DONE** (`fd0193b`)
+1. ~~Make `X-Laterbox-Cpu-Ms` include background-task and maintenance-middleware CPU (F2, F10).~~ **Done** — pure-ASGI middleware now logs `bg_cpu_ms` separately (`api.py:296-305`).
+2. Surface `get_passive_index_stats()` (`ei/v3_catalog.py:816`) and `_fs_full_scans` on the admin overview (already partly exposed via `firestore_telemetry`). — **Done**
 
-**Phase 2 — take the index off the request path**
-6. Move `index_upstream_payload_safely` to a queue/cron (Cloudflare Queues is one option; so is a Vercel Cron + internal endpoint already hinted by `ei/v3/internal/cron`). Until then, `LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX=1` is a safe kill-switch.
-7. Replace the per-isolate catalogue full scan with incremental manifest-based loading (F3).
+**Phase 1 — remove the accidental cost (highest value, lowest risk)** — **DONE** (`0052f88`, `7cc4be9`)
+3. ~~Remove redundant shard deep copies (`:1006`, `:1443`, `:1536`); copy only mutated records. Measured: this is ~95 % of the per-request CPU.~~ **Done** — copy-on-write per shard. Measured 3,107 ms → 144 ms.
+4. ~~Move `_rebuild_catalog_indexes_locked()` out of the `for rec in records` loop (`ei/v3_repository.py:1532`) — rebuild once, after the loop, only if `dirty_shards`. Measured: 25 invocations → 2.~~ **Done** — incremental O(1) index maintenance; full rebuild only when records are actually removed (25 → 0 in the benchmark).
+5. ~~Raise `GZipMiddleware` `minimum_size` / exempt audio (`api.py:154`).~~ **Done** — `_SelectiveGZipMiddleware` skips `/api/assistant/tts`.
 
-**Phase 3 — caching, deliberately**
+**Phase 2 — take the index off the request path** — **DONE** (`7cc4be9`, `61b48d0`, `88701dd`)
+6. ~~Move `index_upstream_payload_safely` to a queue/cron. Until then, `LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX=1` is a safe kill-switch.~~ **Done in effect** — the passive index is **default OFF on Vercel** (`_is_passive_catalog_index_disabled`), with `LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX` as the opt-in.
+7. ~~Replace the per-isolate catalogue full scan with incremental manifest-based loading (F3).~~ **Done** — single-document `serving_pool` read path plus a shared quota circuit breaker returning `429 Retry-After`.
+
+**Phase 3 — caching, deliberately** — **OPEN, re-evaluate before starting**
 8. Normalise or strip per-user response headers from cacheable catalogue responses (F5).
 9. Add `Vercel-CDN-Cache-Control: public, s-maxage=…, stale-while-revalidate=…` **while keeping** `Cache-Control: private, max-age=…` for browsers; verify with `x-vercel-cache: MISS → HIT`.
-   *Open question (Strong inference): whether the `private` directive in `Cache-Control` still disqualifies Vercel caching when `Vercel-CDN-Cache-Control` is present. Must be settled empirically — see §7.*
+    *Open question (Strong inference): whether the `private` directive in `Cache-Control` still disqualifies Vercel caching when `Vercel-CDN-Cache-Control` is present. Must be settled empirically — see §7.*
 10. Decide explicitly whether unauthenticated cache hits are acceptable (F6). If not, this is the trigger for Cloudflare Workers with edge auth (§5.4).
 
-**Phase 4 — only if justified**
-11. Cloudflare for SaaS + Workers Caching + Queues, or a shared app cache, whichever the Phase 3 decision requires.
+> **Re-evaluation note.** Items 8–10 were written when a catalogue request cost
+> 0.5–3.1 s of origin CPU. It now costs ~144 ms, so a CDN hit saves proportionally
+> less. Steps 8–10 should be re-scoped against current production numbers before
+> implementation, not copied from this plan verbatim.
+
+**Phase 4 — only if justified** — **NOT RECOMMENDED**
+11. Cloudflare for SaaS + Workers Caching + Queues, or a shared app cache, whichever the Phase 3 decision requires. *The argument for this weakened after the origin remediation landed — see §0.*
+
+**Additional remaining item (not in the original plan)**
+12. **F12 — route direct Gemini egress (`ai/titles.py`, `ai/tts.py`) through the gateway** so the budget gate, circuit breakers, and usage accounting actually see it. This is the largest remaining unbounded cost.
 
 ---
 
@@ -385,4 +594,11 @@ These are blocked by credentials this environment does not hold. They are the ch
 
 > **Caveat on the benchmark.** Synthetic records are not identical to production records, so the absolute millisecond figures are an estimate of the *order of magnitude*, not a prediction of the exact production bill. The *structural* findings — three deep copies, M + 1 rebuild invocations, O(N × M) scaling, and the CPU being invisible to the diagnostic header — are properties of the code and hold regardless of record content.
 
-> Note: this document deliberately contains no application-code changes. It is an analysis and a decision record; the fixes it describes belong in separate, individually validated commits.
+> **Caveat on the re-verification.** The before/after figures in §0 were produced by
+> running the *same* benchmark script against two worktrees — baseline `6da5d6a` and
+> `main` @ `2fb61d9` — in one environment, back to back, with the same N, M, and record
+> shape. The comparison is therefore apples-to-apples on this machine. It is not a
+> prediction of the production bill; it establishes that the defect was real, that the
+> fix removed it, and by roughly how much.
+
+> Note: this document deliberately contains no application-code changes. It is an analysis and a decision record; the fixes it describes belong in separate, individually validated commits. The §0 update is likewise documentation-only — it records what the maintainer already shipped and re-scopes the remaining plan; it changes no application code.
