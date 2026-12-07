@@ -557,12 +557,16 @@ def _make_web_service_header(
     query: str = "",
     secret: str = "test-web-service-secret",
     timestamp: int | None = None,
-    nonce: str = "testnonce0123456789abcdef",
+    nonce: str | None = None,
     body: str | None = None,
     tamper: bool = False,
 ) -> str:
     """Builds an X-Laterbox-Web-Service header matching the website signer."""
+    import secrets as _secrets
+
     ts = timestamp if timestamp is not None else int(time.time())
+    if nonce is None:
+        nonce = _secrets.token_hex(16)
     body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest() if body else ""
     canonical = "\n".join(
         [
@@ -817,6 +821,304 @@ def test_website_hmac_missing_secret_not_exempt(monkeypatch):
                 "X-API-Key": "test-key",
                 "X-Laterbox-Client": "web",
                 "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_different_subject_id_invalidates_signature(monkeypatch):
+    """A valid signature for one subject ID cannot be reused for another."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header_123 = _make_web_service_header("GET", "/detail/12345")
+        resp = client.get(
+            "/detail/67890",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header_123,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+
+        header_678 = _make_web_service_header("GET", "/detail/67890")
+        resp2 = client.get(
+            "/detail/67890",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header_678,
+            },
+        )
+        assert resp2.status_code != 426, f"Expected not-426, got {resp2.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_modified_query_parameter_invalidates(monkeypatch):
+    """Changing a query parameter invalidates the signature."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header_apple = _make_web_service_header(
+            "GET", "/search", query="q=apple"
+        )
+        resp = client.get(
+            "/search?q=banana",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header_apple,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+
+        header_banana = _make_web_service_header("GET", "/search", query="q=banana")
+        resp2 = client.get(
+            "/search?q=banana",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header_banana,
+            },
+        )
+        assert resp2.status_code != 426, f"Expected not-426, got {resp2.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_reordered_query_parameters_still_valid(monkeypatch):
+    """Reordered query parameters canonicalize to the same signature."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header(
+            "GET", "/movies", query="a=1&b=2"
+        )
+        resp = client.get(
+            "/movies?b=2&a=1",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code != 426, f"Expected not-426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_duplicate_query_parameters(monkeypatch):
+    """Duplicate query parameters are handled deterministically."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header(
+            "GET", "/search", query="a=1&a=2"
+        )
+        resp = client.get(
+            "/search?a=1&a=2",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code != 426, f"Expected not-426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_future_timestamp_rejected(monkeypatch):
+    """Signatures with timestamps too far in the future are rejected."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        future_ts = int(time.time()) + 120
+        header = _make_web_service_header("GET", "/home", timestamp=future_ts)
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_malformed_timestamp_rejected(monkeypatch):
+    """Malformed timestamps are rejected."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = "v1=notatime.testnonce0123456789abcdef." + "a" * 64
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_malformed_nonce_rejected(monkeypatch):
+    """Malformed nonces are rejected."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        ts = int(time.time())
+        header = f"v1={ts}.." + "a" * 64
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_replayed_nonce_rejected(monkeypatch):
+    """A previously used nonce is rejected (replay protection)."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        ts = int(time.time())
+        nonce = "replay-test-nonce-1234567890"
+        body_hash = ""  # Empty body, matching website signer's hashBody(null) = ""
+        canonical = "\n".join(
+            ["v1", "GET", "/home", "", str(ts), nonce, body_hash]
+        )
+        sig = hmac_mod.new(
+            "test-web-service-secret".encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        header = f"v1={ts}.{nonce}.{sig}"
+
+        resp1 = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp1.status_code != 426, f"First request: expected not-426, got {resp1.status_code}"
+
+        resp2 = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp2.status_code == 426, f"Replay: expected 426, got {resp2.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_modified_body_invalidates(monkeypatch):
+    """Modifying the request body invalidates the signature (body hash mismatch)."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        body_a = '{"url":"https://x.com/user/status/123"}'
+        header_a = _make_web_service_header(
+            "POST", "/api/inbox/resolve/twitter", body=body_a
+        )
+        body_b = '{"url":"https://x.com/user/status/999"}'
+        resp = client.post(
+            "/api/inbox/resolve/twitter",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header_a,
+                "Content-Type": "application/json",
+            },
+            content=body_b,
+        )
+        assert resp.status_code == 426, f"Body mismatch: expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_unapproved_route_no_exemption(monkeypatch):
+    """Valid HMAC on an unapproved route does not grant version exemption."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header("GET", "/config/v1/admin/overview")
+        resp = client.get(
+            "/config/v1/admin/overview",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code != 426, f"Expected not-426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_forged_client_header_no_exemption(monkeypatch):
+    """Forged X-Laterbox-Client: web without valid HMAC gets no exemption."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
             },
         )
         assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"

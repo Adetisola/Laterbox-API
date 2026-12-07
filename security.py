@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import HTTPException, Request, Response
 
@@ -252,10 +253,61 @@ def _canonicalize_query(query: str) -> str:
 
 
 def _hash_body(body_bytes: Optional[bytes]) -> str:
-    """Returns lowercase hex SHA-256 of request body bytes, or empty string."""
+    """Returns lowercase hex SHA-256 of request body bytes.
+
+    Empty or missing bodies are represented as an empty string, matching
+    the website signer's hashBody() which returns "" for null/empty bodies.
+    """
     if not body_bytes:
         return ""
     return hashlib.sha256(body_bytes).hexdigest()
+
+
+class NonceStore:
+    """Abstract interface for nonce replay-protection storage.
+
+    Production deployments on Vercel/serverless should use a shared store
+    (e.g. Firestore or Redis) so that nonce rejection works across
+    function instances. This base class documents the required contract.
+    """
+
+    def record_if_absent(self, nonce: str, ttl_seconds: int) -> bool:
+        """Atomically records a nonce if it has not been seen before.
+
+        Returns True if the nonce was recorded (first sighting), False if
+        the nonce was already present (replay attempt).
+        """
+        raise NotImplementedError
+
+
+class InMemoryNonceStore(NonceStore):
+    """Thread-safe in-memory nonce store with TTL-based expiration.
+
+    Suitable for single-instance deployments and testing. Not safe for
+    multi-instance/serverless production use because nonces are not
+    shared across processes.
+    """
+
+    def __init__(self) -> None:
+        self._nonces: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def record_if_absent(self, nonce: str, ttl_seconds: int) -> bool:
+        now = time.time()
+        with self._lock:
+            # Prune expired entries
+            expired = [k for k, v in self._nonces.items() if v <= now]
+            for k in expired:
+                del self._nonces[k]
+            if nonce in self._nonces:
+                return False
+            self._nonces[nonce] = now + ttl_seconds
+            return True
+
+
+# Module-level nonce store. Replace with a shared-store implementation
+# (e.g. Firestore-backed) for multi-instance production deployments.
+nonce_store: NonceStore = InMemoryNonceStore()
 
 
 def _verify_web_service_request(
@@ -299,25 +351,30 @@ def _verify_web_service_request(
     if abs(now - timestamp) > WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS:
         return False
 
-    # Rebuild the canonical string from the actual request.
-    route = request.scope.get("route")
-    route_path = getattr(route, "path", None) if route else None
-    if not isinstance(route_path, str) or not route_path.strip():
+    # Replay protection: atomically record the nonce. Reject if already seen.
+    if not nonce_store.record_if_absent(nonce, WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS):
         return False
-    path_template = route_path.strip()
+
+    # Rebuild the canonical string from the actual request.
+    # Use the actual URL pathname (e.g. /detail/12345), NOT the route
+    # template (/detail/{subject_id}), so signatures bind to specific
+    # resources and cannot be replayed across different IDs.
+    actual_path = request.url.path or ""
+    if not actual_path:
+        return False
 
     raw_query = str(request.url.query) if request.url.query else ""
     canonical_query = _canonicalize_query(raw_query)
 
-    # Body hash: require_api_auth is sync, so we cannot read the request body
-    # here. Body hash verification is deferred; the signer still sends it and
-    # a future async verifier can enforce it. For now we accept any body_hash
-    # value in the signature (the signature binds method/path/query/ts/nonce).
-    body_hash = ""
+    # Body hash verification: the middleware caches the raw body on
+    # request.state._raw_body so it can be hashed here and still be
+    # available to downstream route handlers.
+    body_bytes = getattr(request.state, "_raw_body", None)
+    body_hash = _hash_body(body_bytes)
 
     canonical = _build_web_service_canonical(
         request.method,
-        path_template,
+        actual_path,
         canonical_query,
         timestamp,
         nonce,
