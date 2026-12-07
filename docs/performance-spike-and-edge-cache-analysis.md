@@ -16,9 +16,13 @@
 
 > **Read §0 first.** This document was published against baseline `6da5d6a`. The
 > maintainer subsequently landed remediation on `main`; of the twelve findings
-> below, **five are now FIXED and one is MITIGATED**, and the measured per-request
-> CPU cost has fallen by roughly **95 %**. The remaining six are marked **OPEN** in
-> §0 and are unchanged by that work.
+> below, **four are FIXED, one is FIXED for CPU but carries three reproduced
+> correctness gaps, and one is MITIGATED**. The measured per-request CPU cost has
+> fallen by roughly **95 %**. The remaining six are marked **OPEN** in §0 and are
+> unchanged by that work.
+>
+> **Read the "Correctness gaps in the F1 fix" subsection of §0 before switching the
+> passive catalogue index back on.**
 
 ---
 
@@ -28,9 +32,9 @@ Every finding was re-verified against `main` @ `2fb61d9`.
 
 | ID | Finding | Status on `main` @ `2fb61d9` | Landed in |
 |----|---------|----------------------------|-----------|
-| F1 | Triple shard deep copy + O(N × M) index rebuild | **FIXED** | `0052f88`, `7cc4be9` |
+| F1 | Triple shard deep copy + O(N × M) index rebuild | **FIXED for CPU** — but the replacement index maintenance has 3 correctness gaps (see below) | `0052f88`, `7cc4be9` |
 | F2 | Background-task CPU invisible to the CPU header | **FIXED** (observability) | `0052f88`, `fd0193b` |
-| F3 | Cold-start 8-shard full scan | **FIXED** | `61b48d0`, `88701dd`, `6f01513` |
+| F3 | Cold-start 8-shard catalog scan | **FIXED** | `61b48d0`, `88701dd`, `6f01513` |
 | F4 | Catalogue responses `private` → never CDN-cached | **OPEN** | — |
 | F5 | Per-user response headers on user-independent bodies | **OPEN** | — |
 | F6 | A CDN cache hit bypasses `require_api_auth` | **OPEN** (needs a product decision) | — |
@@ -66,7 +70,7 @@ term is gone entirely:
 
 ### How each closed finding was fixed
 
-- **F1 — fixed.** `upsert_catalog_records` now uses **copy-on-write per shard**
+- **F1 — fixed for CPU.** `upsert_catalog_records` now uses **copy-on-write per shard**
   (`_cow_shard`) instead of deep-copying all eight shards three times, and the index
   maps are maintained **incrementally, O(1) per record**, inside the loop. A full
   `_rebuild_catalog_indexes_locked()` now runs only when `removed_records` is non-empty
@@ -121,23 +125,85 @@ term is gone entirely:
   the **outermost** layer, its CPU window encloses GZip, the maintenance check, and the
   background task — the three places the baseline stack leaked cost.
 
+### Correctness gaps in the F1 fix — reproduced, not inferred
+
+The performance fix is real and the numbers above are solid. But the fix did not just
+*move* the rebuild — it **replaced** it with incremental, O(1) index maintenance, and
+that replacement is not equivalent to the rebuild it replaced. Three gaps were found
+and **independently reproduced** against `main` @ `2fb61d9` with
+`scripts/verify_catalog_index_regressions.py` (added with this update; exits non-zero
+on failure). The same gaps are reported independently in PR #4 as R1/R2.
+
+| # | Gap | Reproduced symptom |
+|---|-----|--------------------|
+| R1 | `_providers_substantively_equal` (`ei/v3_repository.py:1458-1486`) compares 12 provider fields but **not `detailPath` or `dubs`** — both exist on `ProviderPresenceV3` (`ei/v3_models.py:290,301`) and `_merge_provider_presence` updates both (`:1255-1262`). | An upsert that changes *only* `detailPath` or *only* `dubs` returns **0** and the stored record keeps the old value. The update is **silently discarded**. |
+| R2 | The incremental rule (`ei/v3_repository.py:1607-1618`) emits only `rec.mediaKey` and `f"{pval.providerId}:{pval.providerItemId}"`. The full rebuild (`:834-860`) emits **five** forms. | For one record the rebuild produces 5 provider-map keys and the incremental path produces 3. **`pval.mediaKey`** and the **colon-containing provider map key** are never produced by the incremental path. |
+| R2b | The incremental path only ever *adds* keys; it never removes them. | After a record's `mediaKey` changes, the **old key still resolves** and the new key is **never added**. |
+
+Reproduction output on `main` @ `2fb61d9`:
+
+```
+R1 — provider-only update changing detailPath / dubs is discarded
+  detailPath  upsert returned 0 (expected 1); stored detailPath='/movie/old' (expected '/movie/new') -> FAIL
+  dubs        upsert returned 0 (expected 1); stored dubs=[] (expected [{'lang': 'en'}]) -> FAIL
+
+R2 — incremental provider->canonical map differs from a full rebuild
+  rebuild produces 5 key(s): ['PROV_MK', 'REC_MK', 'imdb:ITEM9', 'imdb:tt9', 'moviebox:TITLE1']
+  incremental produces 3 key(s): ['REC_MK', 'imdb:ITEM9', 'moviebox:TITLE1']
+  MISSING after incremental update: 'PROV_MK' -> 'moviebox:1'
+  MISSING after incremental update: 'imdb:tt9' -> 'moviebox:1'
+  -> FAIL
+
+R2b — obsolete lookup keys are not removed on update
+  stale key 'REC_MK' still present: True
+  new key 'REC_MK_RENAMED' present: False
+  -> FAIL
+```
+
+One nuance on R2: the rebuild's `f"{rec.providerId}:{rec.titleId}"` form *appears* in
+the incremental map, but only **incidentally** — `CatalogRecordV3`'s
+`_populate_canonical_defaults` validator (`ei/v3_models.py:392-424`) synthesises a
+provider entry for the record's own `providerId`, and the incremental loop then
+derives the same string from that entry. It is a different mechanism, and it does not
+hold when `titleId` changes without the provider entry changing.
+
+**Practical impact.** A provider-only update is dropped (R1), so catalogue records
+keep stale `detailPath` and dub lists; and two classes of provider lookup stop
+resolving after an incremental upsert (R2), while stale lookups keep resolving and
+can point at a record that no longer owns the key (R2b). These are correctness
+regressions introduced by the performance fix, so they belong at the **top** of the
+remaining work — ahead of the caching and cost items below.
+
+**Conservative interim option.** A single rebuild per batch (not per record) restores
+index equivalence at O(N) per batch instead of O(N × M), which still captures almost
+all of the measured win: the deep copies were ~95 % of the cost, and the rebuild term
+was ~5 %. The remaining risk is that the passive index is **default off on Vercel**
+(`7cc4be9`), so the catalogue may not be repopulated or reconciled by the incremental
+path at all until it is switched back on.
+
 ### What remains, in priority order
 
 The **origin cost** that caused the spike is now largely gone, so the remaining
-work is no longer about survival and is about **cost efficiency and semantics**:
+work is no longer about survival and is about **correctness and cost efficiency**:
 
-1. **F4 + F5 + F6 (one decision, not three).** The CDN is still unused, because the
+1. **R1 + R2 + R2b — correctness regressions introduced by the F1 fix.** Reproduced
+   above and covered by `scripts/verify_catalog_index_regressions.py`. These are
+   **correctness** bugs, not optimisation opportunities, and they outrank everything
+   else on this list: a provider update is silently dropped, provider lookups stop
+   resolving, and stale lookups keep resolving. Fix R1 and R2 with regression tests
+   before switching the passive index back on.
+2. **F4 + F5 + F6 (one decision, not three).** The CDN is still unused, because the
    responses are still `private` and still carry per-user headers. Enabling
    `Vercel-CDN-Cache-Control` is now a *cost* decision rather than a *survival* one:
    with the origin cheap, a cache hit saves less than it used to. It should be
    re-evaluated against current numbers before doing the work.
-2. **F12 — direct Gemini egress bypasses the gateway budget gate** (`ai/titles.py`,
+3. **F12 — direct Gemini egress bypasses the gateway budget gate** (`ai/titles.py`,
    `ai/tts.py`). This is the largest remaining *unbounded* cost, and unlike F9 it is
    not bounded by a TTL or a cache.
-3. **F9 — per-isolate caches.** The passive index is now off by default on Vercel, but
+4. **F9 — per-isolate caches.** The passive index is now off by default on Vercel, but
    the read-side caches (`_home_cache`, `_catalogue_cache`, …) are still process-local,
    so every cold isolate still re-pays upstream work.
-4. **F11 — 7-domain sequential probe.** Unchanged; worth a look only if the
+5. **F11 — 7-domain sequential probe.** Unchanged; worth a look only if the
    upstream domain list is churning.
 
 **Cloudflare Workers: the conclusion has not changed.** The §5 assessment was written
@@ -215,13 +281,19 @@ Where a claim depends on production telemetry that this environment cannot reach
 
 ## 4. Spike attribution
 
-### F1 — The passive catalog index is O(N × M) and deep-copies all shards three times — **Verified** · **FIXED on `main` (`0052f88`, `7cc4be9`)**
+### F1 — The passive catalog index is O(N × M) and deep-copies all shards three times — **Verified** · **CPU FIXED on `main` (`0052f88`, `7cc4be9`)**, with 3 correctness gaps in the replacement index maintenance
 
-> **Resolution (§0).** Fixed. Copy-on-write per shard, incremental O(1) index
-> maintenance, full rebuild only on actual removals, and the passive index is now
-> default-off on Vercel. Measured **3,107 ms → 144 ms** at N = 1,600 / M = 24 / full
-> shape, and the cost is now flat in N. The analysis below is preserved as the record
-> of the defect **at baseline `6da5d6a`**; the cited line numbers refer to that tree.
+> **Resolution (§0).** The CPU defect is fixed: copy-on-write per shard, incremental
+> O(1) index maintenance, full rebuild only on actual removals, and the passive index
+> is now default-off on Vercel. Measured **3,107 ms → 143 ms** at
+> N = 1,600 / M = 24 / full shape, and the cost is now flat in N.
+>
+> **However**, the incremental index maintenance is *not* equivalent to the rebuild it
+> replaced, and a provider-field comparison drops two fields. Three gaps (R1, R2, R2b)
+> were reproduced against `main` @ `2fb61d9` — see "Correctness gaps in the F1 fix"
+> in §0. Treat F1 as **closed for performance, open for correctness**.
+> The analysis below is preserved as the record of the defect **at baseline `6da5d6a`**;
+> the cited line numbers refer to that tree.
 
 **Mechanism.** Five catalogue GET handlers enqueue a background index task:
 
@@ -552,8 +624,17 @@ An intermediate, vendor-neutral option deserves evaluation first: a **shared app
 **Phase 4 — only if justified** — **NOT RECOMMENDED**
 11. Cloudflare for SaaS + Workers Caching + Queues, or a shared app cache, whichever the Phase 3 decision requires. *The argument for this weakened after the origin remediation landed — see §0.*
 
-**Additional remaining item (not in the original plan)**
+**Additional remaining items (not in the original plan)**
 12. **F12 — route direct Gemini egress (`ai/titles.py`, `ai/tts.py`) through the gateway** so the budget gate, circuit breakers, and usage accounting actually see it. This is the largest remaining unbounded cost.
+13. **R1 + R2 + R2b — correctness gaps in the F1 fix** (see §0). Highest priority,
+    because they are correctness regressions, not optimisation opportunities:
+    - R1: `_providers_substantively_equal` ignores `detailPath` and `dubs`, so provider-only updates are silently discarded.
+    - R2: the incremental index update does not produce the same lookup keys as the full rebuild (`pval.mediaKey` and colon-containing provider map keys are missing).
+    - R2b: obsolete lookup keys are never removed.
+    Regression gate: `python scripts/verify_catalog_index_regressions.py` (exits non-zero
+    on failure). Interim mitigation: one rebuild per batch instead of one per record —
+    O(N) per batch rather than O(N × M), which still captures most of the measured win
+    because the deep copies were ~95 % of the cost.
 
 ---
 
