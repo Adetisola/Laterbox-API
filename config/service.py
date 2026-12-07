@@ -468,6 +468,19 @@ def get_admin_overview() -> Dict[str, Any]:
     audit_events = repo.list_audit_events(limit=10)
     diff_pending = compute_config_diff(published.config, draft.config)
     enabled_features = sum(1 for v in published.config.features.values() if v)
+    maint = published.config.maintenance
+    maint_active_now = bool(
+        maint.enabled
+        and maint.mode in ("partial", "full")
+        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
+    )
+    active_announcements = sum(
+        1
+        for ann in published.config.announcements
+        if ann.enabled and is_notice_active_at(ann.starts_at, ann.ends_at, ann.expires_at)
+    )
+    intel = published.config.intelligence
+    notif = published.config.notifications
     return {
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "publishedRevision": published.revision,
@@ -475,13 +488,28 @@ def get_admin_overview() -> Dict[str, Any]:
         "publishedByEmail": published.publishedByEmail,
         "publishedSummary": published.summary,
         "draftBaseRevision": draft.baseRevision,
+        "draftIsStale": draft.baseRevision != published.revision,
         "draftUpdatedAt": draft.updatedAt,
         "draftUpdatedByEmail": draft.updatedByEmail,
         "hasUnpublishedChanges": len(diff_pending) > 0,
         "pendingDiff": diff_pending,
-        "maintenance": published.config.maintenance.model_dump(mode="json"),
+        "maintenance": maint.model_dump(mode="json"),
+        "maintenanceActiveNow": maint_active_now,
         "versionPolicy": published.config.versionPolicy.model_dump(mode="json"),
         "analytics": published.config.analytics.model_dump(mode="json"),
+        "activeAnnouncementCount": active_announcements,
+        "totalAnnouncementCount": len(published.config.announcements),
+        "intelligenceSummary": {
+            "globalPaused": bool(intel.globalPaused),
+            "pausedReason": intel.pausedReason,
+            "eiV3Enabled": bool(intel.eiV3Enabled),
+            "disabledModelCount": len(intel.disabledModels),
+        },
+        "notificationsSummary": {
+            "globalPaused": bool(notif.globalPaused),
+            "pausedReason": notif.pausedReason,
+            "moviesTvNotificationsEnabled": bool(notif.moviesTvNotificationsEnabled),
+        },
         "enabledFeatureCount": enabled_features,
         "totalFeatureCount": len(ALLOWLISTED_FEATURE_SPECS),
         "recentAudit": [ev.model_dump(mode="json") for ev in audit_events],
