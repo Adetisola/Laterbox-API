@@ -822,11 +822,39 @@ def get_passive_index_stats() -> Dict[str, Any]:
         }
 
 
+def _is_passive_catalog_index_disabled() -> bool:
+    if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    # On serverless (Vercel), process-local RAM caches/cooldowns are cold on every new lambda,
+    # so passive indexing on /home, /movies, /search, /detail triggers 1,600+ Firestore reads
+    # and dozens of redundant writes per cold start. Default OFF on Vercel unless explicitly opted in.
+    is_serverless = bool(
+        os.environ.get("VERCEL", "").strip()
+        or os.environ.get("VERCEL_ENV", "").strip()
+    )
+    if is_serverless:
+        explicit_enable = os.environ.get("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if not explicit_enable:
+            return True
+    return False
+
+
 def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
     """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
     global _passive_index_skipped_count
-    if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
+    if _is_passive_catalog_index_disabled():
         return 0
+    try:
+        from firestore_telemetry import get_firestore_quota_retry_after
+
+        if get_firestore_quota_retry_after() > 0:
+            return 0
+    except Exception:
+        pass
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
         if not records:

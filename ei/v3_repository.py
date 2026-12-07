@@ -1006,12 +1006,18 @@ class EiV3Repository:
         return None
 
     def _load_catalog_shards(self) -> Dict[str, CatalogShardV3]:
+        from firestore_telemetry import (
+            get_firestore_quota_retry_after,
+            record_firestore_op,
+            trip_firestore_quota_breaker,
+        )
+
         now = time.monotonic()
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
                 self._cache_hits += 1
                 return dict(self._catalog_shards)
-            if now < self._catalog_quota_backoff_until:
+            if now < self._catalog_quota_backoff_until or get_firestore_quota_retry_after() > 0:
                 self._cache_hits += 1
                 return dict(self._catalog_shards)
             self._cache_misses += 1
@@ -1057,8 +1063,15 @@ class EiV3Repository:
                     shard_obj.canonicalIds = list(shard_obj.records.keys())
                 loaded_shards[sid] = shard_obj
 
+            total_reads = len(refs) + extra_reads
+            record_firestore_op(
+                repository="ei_v3",
+                collection="ei_v3_catalog_shards",
+                op_type="full_scan",
+                count=total_reads,
+            )
             with self._lock:
-                self._fs_reads += len(refs) + extra_reads
+                self._fs_reads += total_reads
                 self._fs_full_scans += 1
                 self._catalog_shards = loaded_shards
                 self._rebuild_catalog_indexes_locked()
@@ -1067,6 +1080,7 @@ class EiV3Repository:
                 return dict(self._catalog_shards)
         except Exception as exc:
             if _is_quota_or_rate_error(exc):
+                trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3_catalog_shards")
                 with self._lock:
                     self._fs_quota_errors += 1
                     self._catalog_cache_exp = time.monotonic() + 120.0
@@ -1440,6 +1454,37 @@ class EiV3Repository:
             "records": {},
         }
 
+    @staticmethod
+    def _providers_substantively_equal(
+        existing: Dict[str, ProviderPresenceV3],
+        merged: Dict[str, ProviderPresenceV3],
+        *,
+        verified_ttl_ms: int = 86_400_000,
+    ) -> bool:
+        """Compares provider presence maps while ignoring volatile lastVerifiedAtMs jitter (<24h)."""
+        if existing.keys() != merged.keys():
+            return False
+        for pid, ex in existing.items():
+            mg = merged[pid]
+            if (
+                ex.providerId != mg.providerId
+                or ex.providerItemId != mg.providerItemId
+                or ex.mediaKey != mg.mediaKey
+                or ex.catalogAvailable != mg.catalogAvailable
+                or ex.providerAvailable != mg.providerAvailable
+                or ex.streamStatus != mg.streamStatus
+                or ex.streamVerifiedAtMs != mg.streamVerifiedAtMs
+                or ex.metadataVersion != mg.metadataVersion
+                or ex.availabilityVersion != mg.availabilityVersion
+                or ex.lastPlaybackSuccessAtMs != mg.lastPlaybackSuccessAtMs
+                or ex.lastPlaybackFailureAtMs != mg.lastPlaybackFailureAtMs
+                or ex.lastFailureCategory != mg.lastFailureCategory
+            ):
+                return False
+            if abs(int(mg.lastVerifiedAtMs or 0) - int(ex.lastVerifiedAtMs or 0)) >= verified_ttl_ms:
+                return False
+        return True
+
     def upsert_catalog_records(self, records: Sequence[CatalogRecordV3]) -> int:
         """Upserts deduplicated canonical catalog items using per-title docs and lightweight shard manifests without holding lock across DB I/O."""
         if not records:
@@ -1540,7 +1585,7 @@ class EiV3Repository:
                     existing is not None
                     and existing.metadataVersion == merged.metadataVersion
                     and existing.embedding256 == merged.embedding256
-                    and existing.providers == merged.providers
+                    and self._providers_substantively_equal(existing.providers, merged.providers)
                     and existing.hydrationStatus == merged.hydrationStatus
                     and existing.enrichmentStatus == merged.enrichmentStatus
                     and existing.available == merged.available

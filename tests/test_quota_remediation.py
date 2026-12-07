@@ -296,3 +296,60 @@ def test_notifications_repo_uses_configured_database_id_and_routes_surface_503(m
         from firestore_telemetry import reset_firestore_quota_breaker
 
         reset_firestore_quota_breaker()
+
+
+def test_passive_catalog_index_disabled_by_default_on_vercel_serverless(monkeypatch):
+    from ei import v3_catalog
+
+    v3_catalog.reset_passive_index_cooldown_for_testing()
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", raising=False)
+    monkeypatch.delenv("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", raising=False)
+
+    called = {"count": 0}
+
+    class _BoomRepo:
+        def upsert_catalog_records(self, records):
+            called["count"] += 1
+            return len(records)
+
+    monkeypatch.setattr(v3_catalog, "get_ei_v3_repository", lambda: _BoomRepo())
+    payload = {"items": [{"subjectId": "mb_999", "title": "Cold Start Test", "subjectType": 1}]}
+    assert v3_catalog.index_upstream_payload_safely(payload) == 0
+    assert called["count"] == 0
+
+    # Explicit opt-in re-enables it
+    monkeypatch.setenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "1")
+    assert v3_catalog.index_upstream_payload_safely(payload) == 1
+    assert called["count"] == 1
+
+
+def test_upsert_catalog_records_skips_write_on_volatile_last_verified_churn():
+    from ei.v3_models import CatalogRecordV3, ProviderPresenceV3
+    from ei.v3_repository import EiV3Repository
+
+    repo = EiV3Repository()
+    base = CatalogRecordV3(
+        canonicalId="moviebox:mb_1234",
+        mediaKey="moviebox:mb_1234",
+        providerId="moviebox",
+        titleId="mb_1234",
+        title="Stable Title",
+        contentType="movie",
+        format="movie",
+        providers={
+            "moviebox": ProviderPresenceV3(
+                providerId="moviebox",
+                providerItemId="mb_1234",
+                mediaKey="moviebox:mb_1234",
+                lastVerifiedAtMs=1_700_000_000_000,
+            )
+        },
+    )
+    assert repo.upsert_catalog_records([base]) == 1
+
+    # Re-upserting the exact same title with only a newer lastVerifiedAtMs (<24h) must be a no-op (0 writes)
+    same_with_newer_ts = base.model_copy(deep=True)
+    same_with_newer_ts.providers["moviebox"].lastVerifiedAtMs = 1_700_000_060_000
+    assert repo.upsert_catalog_records([same_with_newer_ts]) == 0
+
