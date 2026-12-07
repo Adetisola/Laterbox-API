@@ -26,15 +26,6 @@ UiSurface = Literal[
     "archive",
     "assistant",
 ]
-AllowedDestination = Literal[
-    "movies",
-    "downloads",
-    "collections",
-    "inbox",
-    "archive",
-    "assistant",
-    "settings",
-]
 AllowedRailId = Literal[
     "continue_watching",
     "watchlist",

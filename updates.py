@@ -6,7 +6,6 @@ import base64
 from datetime import datetime
 import hashlib
 import hmac
-import json
 import logging
 import os
 import random

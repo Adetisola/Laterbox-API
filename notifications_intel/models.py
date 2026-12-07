@@ -37,16 +37,6 @@ ALLOWED_NOTIFICATION_DOMAINS = {
     "system",
 }
 
-ALLOWED_NOTIFICATION_OUTCOMES = {
-    "evaluated",
-    "scheduled",
-    "posted",
-    "opened",
-    "dismissed",
-    "actioned",
-    "suppressed",
-}
-
 ALLOWED_SUPPRESSION_REASONS = {
     "fatigue_cap",
     "daily_cap",

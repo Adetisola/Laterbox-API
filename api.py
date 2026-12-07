@@ -3218,532 +3218,11 @@ def _get_engine() -> MovieBoxEngine:
 
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(security.require_api_auth)])
 async def dashboard():
-    html_content = """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MovieBox API</title>
-    <style>
-        :root {
-            --bg: #09090b;
-            --surface: #121215;
-            --surface-hover: #18181b;
-            --border: #27272a;
-            --text: #fafafa;
-            --text-dim: #71717a;
-            --accent: #3b82f6;
-            --accent-soft: rgba(59, 130, 246, 0.12);
-            --green: #10b981;
-            --green-soft: rgba(16, 185, 129, 0.12);
-            --radius: 8px;
-            --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-        }
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body {
-            background: var(--bg);
-            color: var(--text);
-            font-family: var(--sans);
-            font-size: 14px;
-            line-height: 1.5;
-            padding: 32px 20px;
-        }
-        .wrap {
-            max-width: 980px;
-            margin: 0 auto;
-            display: flex;
-            flex-direction: column;
-            gap: 28px;
-        }
-        header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding-bottom: 20px;
-            border-bottom: 1px solid var(--border);
-        }
-        .brand {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .brand h1 {
-            font-size: 18px;
-            font-weight: 600;
-            letter-spacing: -0.3px;
-        }
-        .pill {
-            font-size: 11px;
-            font-family: var(--mono);
-            padding: 2px 7px;
-            border-radius: 4px;
-            background: var(--border);
-            color: var(--text-dim);
-        }
-        .pill.active {
-            background: var(--green-soft);
-            color: var(--green);
-        }
-        .section-title {
-            font-size: 13px;
-            text-transform: uppercase;
-            letter-spacing: 0.6px;
-            color: var(--text-dim);
-            margin-bottom: 12px;
-            font-weight: 600;
-        }
-        .box {
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            padding: 18px;
-        }
-        .search-bar {
-            display: flex;
-            gap: 8px;
-            position: relative;
-        }
-        .input-text {
-            flex: 1;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            color: var(--text);
-            padding: 10px 14px;
-            border-radius: var(--radius);
-            font-size: 14px;
-            font-family: inherit;
-            outline: none;
-        }
-        .input-text:focus {
-            border-color: var(--accent);
-        }
-        .input-num {
-            width: 80px;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            color: var(--text);
-            padding: 10px 12px;
-            border-radius: var(--radius);
-            font-size: 14px;
-            outline: none;
-        }
-        .btn-action {
-            background: var(--text);
-            color: var(--bg);
-            border: none;
-            padding: 10px 18px;
-            border-radius: var(--radius);
-            font-size: 13px;
-            font-weight: 600;
-            cursor: pointer;
-            white-space: nowrap;
-        }
-        .btn-action:hover {
-            opacity: 0.9;
-        }
-        .btn-ghost {
-            background: transparent;
-            color: var(--text);
-            border: 1px solid var(--border);
-            padding: 6px 12px;
-            border-radius: 6px;
-            font-size: 12px;
-            font-weight: 500;
-            cursor: pointer;
-            text-decoration: none;
-            display: inline-flex;
-            align-items: center;
-        }
-        .btn-ghost:hover {
-            background: var(--surface-hover);
-        }
-        .dropdown {
-            position: absolute;
-            top: 100%;
-            left: 0;
-            right: 0;
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            margin-top: 4px;
-            max-height: 240px;
-            overflow-y: auto;
-            z-index: 50;
-            display: none;
-        }
-        .dropdown-item {
-            padding: 10px 14px;
-            cursor: pointer;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            border-bottom: 1px solid #1c1c20;
-        }
-        .dropdown-item:hover {
-            background: var(--surface-hover);
-        }
-        .media-row {
-            display: flex;
-            gap: 14px;
-            align-items: center;
-            margin-top: 16px;
-            padding-top: 16px;
-            border-top: 1px solid var(--border);
-        }
-        .media-poster {
-            width: 44px;
-            height: 62px;
-            border-radius: 4px;
-            object-fit: cover;
-            background: var(--border);
-        }
-        .stream-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 12px 14px;
-            border-bottom: 1px solid var(--border);
-            font-size: 13px;
-        }
-        .stream-row:last-child {
-            border-bottom: none;
-        }
-        .stream-spec {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .stream-badge {
-            font-family: var(--mono);
-            font-weight: 600;
-            font-size: 11px;
-            padding: 2px 6px;
-            border-radius: 4px;
-            background: var(--accent-soft);
-            color: var(--accent);
-        }
-        .stream-badge.hd {
-            background: var(--green-soft);
-            color: var(--green);
-        }
-        .video-box {
-            display: none;
-            flex-direction: column;
-            gap: 10px;
-            margin-top: 16px;
-        }
-        video {
-            width: 100%;
-            max-height: 480px;
-            background: #000;
-            border-radius: var(--radius);
-            border: 1px solid var(--border);
-        }
-        .endpoint-table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        .endpoint-table th, .endpoint-table td {
-            padding: 12px 14px;
-            text-align: left;
-            border-bottom: 1px solid var(--border);
-            font-size: 13px;
-        }
-        .endpoint-table tr:last-child td {
-            border-bottom: none;
-        }
-        .endpoint-method {
-            font-family: var(--mono);
-            font-size: 11px;
-            font-weight: 700;
-            color: var(--accent);
-        }
-        .endpoint-path {
-            font-family: var(--mono);
-            color: var(--text);
-        }
-    </style>
-</head>
-<body>
-    <div class="wrap">
-        <header>
-            <div class="brand">
-                <h1>MovieBox API</h1>
-                <span class="pill">v2.5.0</span>
-                <span class="pill active">1080p Online</span>
-            </div>
-            <div>
-                __DOCS_BUTTON__
-            </div>
-        </header>
-
-        <div>
-            <div class="section-title">Stream & Subtitle Resolver</div>
-            <div class="box">
-                <div class="search-bar">
-                    <input type="text" id="searchInput" class="input-text" placeholder="Search title or paste Subject ID (e.g. Avatar, 8906247916759695608)..." autocomplete="off">
-                    <input type="number" id="seasonInput" class="input-num" placeholder="S" title="Season" value="0">
-                    <input type="number" id="episodeInput" class="input-num" placeholder="E" title="Episode" value="0">
-                    <button class="btn-action" onclick="resolveStreams()">Resolve</button>
-                    <div id="dropdownList" class="dropdown"></div>
-                </div>
-
-                <div id="mediaHeader" style="display: none;" class="media-row">
-                    <img id="mediaPoster" class="media-poster">
-                    <div>
-                        <div id="mediaTitle" style="font-weight: 600; font-size: 15px;"></div>
-                        <div id="mediaMeta" style="font-size: 12px; color: var(--text-dim); margin-top: 2px;"></div>
-                    </div>
-                </div>
-
-                <div class="video-box" id="playerContainer">
-                    <video id="player" controls playsinline></video>
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span id="playerStatus" style="font-size: 12px; color: var(--text-dim); font-family: var(--mono);"></span>
-                        <select id="subPicker" onchange="switchSubtitle(this.value)" class="input-text" style="max-width: 220px; padding: 6px 10px; font-size: 12px;">
-                            <option value="">Subtitles Off</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div id="streamList" style="margin-top: 14px;"></div>
-            </div>
-        </div>
-
-        <div>
-            <div class="section-title">Endpoints (Click Test to Open Raw JSON)</div>
-            <div class="box" style="padding: 0;">
-                <table class="endpoint-table">
-                    <thead>
-                        <tr style="color: var(--text-dim); font-size: 11px; text-transform: uppercase;">
-                            <th style="width: 70px;">Method</th>
-                            <th>Endpoint Path</th>
-                            <th>Description</th>
-                            <th style="width: 110px; text-align: right;">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill" style="margin-right: 6px;">Movie</span>/api/stream/8906247916759695608</td>
-                            <td style="color: var(--text-dim);">Movie Streams 1080p, 720p, 480p (Avatar)</td>
-                            <td style="text-align: right;"><a href="/api/stream/8906247916759695608" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill" style="margin-right: 6px;">Movie</span>/api/stream/8906247916759695608/captions</td>
-                            <td style="color: var(--text-dim);">Movie Subtitle Tracks .srt (Avatar)</td>
-                            <td style="text-align: right;"><a href="/api/stream/8906247916759695608/captions" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill active" style="margin-right: 6px;">Series</span>/episodes/6207982430134357800</td>
-                            <td style="color: var(--text-dim);">TV Seasons & Episode Counts (Breaking Bad)</td>
-                            <td style="text-align: right;"><a href="/episodes/6207982430134357800" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill active" style="margin-right: 6px;">Series</span>/api/stream/6207982430134357800?se=1&ep=1</td>
-                            <td style="color: var(--text-dim);">TV Episode Stream: Season 1, Episode 1</td>
-                            <td style="text-align: right;"><a href="/api/stream/6207982430134357800?se=1&ep=1" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill active" style="margin-right: 6px;">Series</span>/api/stream/6207982430134357800?se=1&ep=2</td>
-                            <td style="color: var(--text-dim);">TV Episode Stream: Season 1, Episode 2</td>
-                            <td style="text-align: right;"><a href="/api/stream/6207982430134357800?se=1&ep=2" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path"><span class="pill active" style="margin-right: 6px;">Series</span>/api/stream/6207982430134357800/captions?se=1&ep=1</td>
-                            <td style="color: var(--text-dim);">TV Episode Subtitles: Season 1, Episode 1</td>
-                            <td style="text-align: right;"><a href="/api/stream/6207982430134357800/captions?se=1&ep=1" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/search?q=Avatar</td>
-                            <td style="color: var(--text-dim);">Search catalog with metadata & IDs</td>
-                            <td style="text-align: right;"><a href="/search?q=Avatar" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/search/suggest?q=Avatar</td>
-                            <td style="color: var(--text-dim);">Real-time search autocomplete suggestions</td>
-                            <td style="text-align: right;"><a href="/search/suggest?q=Avatar" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/detail/8906247916759695608</td>
-                            <td style="color: var(--text-dim);">Deep metadata, audio dubs, and plot summary</td>
-                            <td style="text-align: right;"><a href="/detail/8906247916759695608" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/movies?page=1</td>
-                            <td style="color: var(--text-dim);">Paginated movie feed</td>
-                            <td style="text-align: right;"><a href="/movies?page=1" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/tv-series?page=1</td>
-                            <td style="color: var(--text-dim);">Paginated TV series feed</td>
-                            <td style="text-align: right;"><a href="/tv-series?page=1" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                        <tr>
-                            <td><span class="endpoint-method">GET</span></td>
-                            <td class="endpoint-path">/home</td>
-                            <td style="color: var(--text-dim);">Banners, hot sections, and operating feeds</td>
-                            <td style="text-align: right;"><a href="/home" target="_blank" class="btn-ghost">Test</a></td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </div>
-
-    <script>
-        let searchTimer = null;
-        let activeSubjectId = "";
-        const searchInput = document.getElementById("searchInput");
-        const dropdownList = document.getElementById("dropdownList");
-
-        searchInput.addEventListener("input", (e) => {
-            clearTimeout(searchTimer);
-            const val = e.target.value.trim();
-            if (val.length < 2) {
-                dropdownList.style.display = "none";
-                return;
-            }
-            if (/^\\d{15,}$/.test(val)) {
-                activeSubjectId = val;
-                dropdownList.style.display = "none";
-                return;
-            }
-            searchTimer = setTimeout(async () => {
-                try {
-                    const res = await fetch(`/search/suggest?q=${encodeURIComponent(val)}`);
-                    const data = await res.json();
-                    const list = data.suggestions || [];
-                    if (!list.length) {
-                        dropdownList.style.display = "none";
-                        return;
-                    }
-                    dropdownList.innerHTML = list.map(item => `
-                        <div class="dropdown-item" onclick="selectItem('${item.subject_id}', '${item.title.replace(/'/g, "\\\\'")}')">
-                            <span style="font-weight: 500;">${item.title}</span>
-                            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-dim);">${item.subject_id}</span>
-                        </div>
-                    `).join("");
-                    dropdownList.style.display = "block";
-                } catch (err) {}
-            }, 200);
-        });
-
-        function selectItem(id, title) {
-            activeSubjectId = id;
-            searchInput.value = title;
-            dropdownList.style.display = "none";
-            resolveStreams();
-        }
-
-        async function resolveStreams() {
-            const val = searchInput.value.trim();
-            const subjectId = /^\\d{15,}$/.test(val) ? val : (activeSubjectId || val);
-            const se = parseInt(document.getElementById("seasonInput").value) || 0;
-            const ep = parseInt(document.getElementById("episodeInput").value) || 0;
-
-            if (!subjectId) {
-                alert("Please enter a title or Subject ID");
-                return;
-            }
-
-            const streamList = document.getElementById("streamList");
-            streamList.innerHTML = '<div style="padding: 12px; color: var(--text-dim); font-size: 13px;">Resolving streams...</div>';
-
-            try {
-                const [streamRes, capRes, detailRes] = await Promise.all([
-                    fetch(`/api/stream/${subjectId}?se=${se}&ep=${ep}`).then(r => r.json()),
-                    fetch(`/api/stream/${subjectId}/captions?se=${se}&ep=${ep}`).then(r => r.json()),
-                    fetch(`/detail/${subjectId}`).then(r => r.json()).catch(() => null)
-                ]);
-
-                if (detailRes && detailRes.title) {
-                    document.getElementById("mediaHeader").style.display = "flex";
-                    document.getElementById("mediaTitle").textContent = `${detailRes.title} (${detailRes.type})`;
-                    document.getElementById("mediaMeta").textContent = `${detailRes.release_date || ""} • IMDb: ${detailRes.imdb_rating || "N/A"} • ${detailRes.genre || ""}`;
-                    if (detailRes.cover) {
-                        const p = document.getElementById("mediaPoster");
-                        p.src = detailRes.cover;
-                        p.style.display = "block";
-                    }
-                }
-
-                const streams = streamRes.streams || [];
-                if (!streams.length) {
-                    streamList.innerHTML = '<div style="padding: 12px; color: var(--text-dim); font-size: 13px;">No streams found for this request.</div>';
-                    return;
-                }
-
-                streamList.innerHTML = streams.map((s, idx) => `
-                    <div class="stream-row">
-                        <div class="stream-spec">
-                            <span class="stream-badge ${s.quality.includes('1080') ? 'hd' : ''}">${s.quality}</span>
-                            <span style="font-weight: 500;">${s.format}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.size_mb ? s.size_mb + ' MB' : 'DASH Master'}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.codec || ''}</span>
-                        </div>
-                        <div style="display: flex; gap: 6px;">
-                            <button class="btn-ghost" onclick="play('${encodeURIComponent(JSON.stringify(s))}')">Play</button>
-                            <a class="btn-ghost" href="${s.url}" target="_blank">Open Raw</a>
-                            <button class="btn-ghost" onclick="copyUrl('${s.url}')">Copy</button>
-                        </div>
-                    </div>
-                `).join("");
-
-                const subs = capRes.captions || [];
-                const subPicker = document.getElementById("subPicker");
-                subPicker.innerHTML = '<option value="">Subtitles Off</option>' + subs.map(sub => `
-                    <option value="${sub.url}">${sub.language}</option>
-                `).join("");
-
-            } catch (err) {
-                streamList.innerHTML = `<div style="padding: 12px; color: #ef4444; font-size: 13px;">Failed: ${err.message}</div>`;
-            }
-        }
-
-        function play(encoded) {
-            const stream = JSON.parse(decodeURIComponent(encoded));
-            const player = document.getElementById("player");
-            const container = document.getElementById("playerContainer");
-            container.style.display = "flex";
-            document.getElementById("playerStatus").textContent = `Playing: ${stream.quality} ${stream.format}`;
-            player.src = stream.url;
-            player.play().catch(() => {});
-        }
-
-        function copyUrl(url) {
-            navigator.clipboard.writeText(url).then(() => alert("Stream URL copied to clipboard!"));
-        }
-
-        function switchSubtitle(url) {
-            const player = document.getElementById("player");
-            player.querySelectorAll("track").forEach(t => t.remove());
-            if (!url) return;
-            const t = document.createElement("track");
-            t.kind = "captions";
-            t.label = "Selected";
-            t.srclang = "en";
-            t.src = url;
-            t.default = true;
-            player.appendChild(t);
-        }
-    </script>
-</body>
-</html>
-"""
-    docs_button = "" if _DISABLE_DOCS else '<a class="btn-ghost" href="/docs" target="_blank">Swagger Docs</a>'
-    return HTMLResponse(content=html_content.replace("__DOCS_BUTTON__", docs_button))
+    docs_link = "" if _DISABLE_DOCS else ' <a href="/docs">API Docs</a>'
+    return HTMLResponse(
+        content=f"<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'><title>Laterbox API</title></head>"
+        f"<body><h1>Laterbox API</h1><p>Status: Online.{docs_link}</p></body></html>"
+    )
 
 @app.get("/health")
 def health():
@@ -4728,7 +4207,6 @@ def _fetch_filter_catalogue(
     if channel_id == 1 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
         upstream_genre = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
 
-    url = f"{API_BASE}/subject/filter"
     payload: Dict[str, Any] = {
         "channelId": channel_id,
         "sort": validated_sort,
@@ -4881,6 +4359,33 @@ def _fetch_filter_catalogue(
     return dict(res)
 
 
+def _serve_catalogue_channel(
+    channel_id: int,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    page: int,
+    per_page: int,
+    sort: str,
+    genre: Optional[str],
+    country: Optional[str],
+    year: Optional[str],
+    classify: Optional[str],
+) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
+    payload = _fetch_filter_catalogue(
+        channel_id=channel_id,
+        page=page,
+        per_page=per_page,
+        sort=sort,
+        genre=genre,
+        country=country,
+        year=year,
+        classify=classify,
+    )
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
+    return payload
+
+
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
 def get_movies(
     response: Response,
@@ -4893,19 +4398,7 @@ def get_movies(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    payload = _fetch_filter_catalogue(
-        channel_id=1,
-        page=page,
-        per_page=per_page,
-        sort=sort,
-        genre=genre,
-        country=country,
-        year=year,
-        classify=classify,
-    )
-    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
-    return payload
+    return _serve_catalogue_channel(1, response, background_tasks, page, per_page, sort, genre, country, year, classify)
 
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
@@ -4920,19 +4413,7 @@ def get_tv_series(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    payload = _fetch_filter_catalogue(
-        channel_id=2,
-        page=page,
-        per_page=per_page,
-        sort=sort,
-        genre=genre,
-        country=country,
-        year=year,
-        classify=classify,
-    )
-    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
-    return payload
+    return _serve_catalogue_channel(2, response, background_tasks, page, per_page, sort, genre, country, year, classify)
 
 
 def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:

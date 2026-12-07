@@ -90,6 +90,30 @@ def _etag_matches(if_none_match: Optional[str], current_etag: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _serve_etag_cached(
+    request: Request,
+    response: Response,
+    builder,
+    version_code: Optional[int],
+    capabilities: Optional[str],
+    refresh: bool,
+):
+    payload, etag, cache_status = builder(
+        client_version_code=version_code,
+        client_capabilities=_parse_capabilities_param(capabilities),
+        force_refresh=refresh,
+    )
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-cache",
+        "X-Laterbox-Config-Cache": cache_status,
+    }
+    response.headers.update(headers)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return payload
+
+
 @router.get("/published", dependencies=[Depends(security.require_api_auth)])
 def get_published_config(
     request: Request,
@@ -100,27 +124,9 @@ def get_published_config(
     refresh: bool = Query(default=False),
 ):
     _ = versionName  # Recorded/accepted for forward compatibility without polluting caches
-    parsed_caps = _parse_capabilities_param(capabilities)
-    payload, etag, cache_status = config_service.build_client_published_payload(
-        client_version_code=versionCode,
-        client_capabilities=parsed_caps,
-        force_refresh=refresh,
+    return _serve_etag_cached(
+        request, response, config_service.build_client_published_payload, versionCode, capabilities, refresh
     )
-
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
-    response.headers["X-Laterbox-Config-Cache"] = cache_status
-
-    if _etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(
-            status_code=304,
-            headers={
-                "ETag": etag,
-                "Cache-Control": "private, no-cache",
-                "X-Laterbox-Config-Cache": cache_status,
-            },
-        )
-    return payload
 
 
 @router.get("/notices", dependencies=[Depends(security.require_api_auth)])
@@ -133,25 +139,9 @@ def get_published_notices(
     refresh: bool = Query(default=False),
 ):
     _ = versionName
-    parsed_caps = _parse_capabilities_param(capabilities)
-    payload, etag, cache_status = config_service.build_client_notices_payload(
-        client_version_code=versionCode,
-        client_capabilities=parsed_caps,
-        force_refresh=refresh,
+    return _serve_etag_cached(
+        request, response, config_service.build_client_notices_payload, versionCode, capabilities, refresh
     )
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
-    response.headers["X-Laterbox-Config-Cache"] = cache_status
-    if _etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(
-            status_code=304,
-            headers={
-                "ETag": etag,
-                "Cache-Control": "private, no-cache",
-                "X-Laterbox-Config-Cache": cache_status,
-            },
-        )
-    return payload
 
 
 @router.get("/capabilities", dependencies=[Depends(security.require_api_auth)])

@@ -127,10 +127,6 @@ class ModelGateway:
     def _current_month_key() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m")
 
-    def register_adapter(self, provider_id: str, adapter: ProviderAdapter) -> None:
-        with self._lock:
-            self._adapters[provider_id] = adapter
-
     def get_policy(self) -> GatewayRuntimeConfig:
         if self._policy_loader is not None:
             try:

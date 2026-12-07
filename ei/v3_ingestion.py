@@ -82,10 +82,6 @@ class _ProviderCircuitState:
         with self._lock:
             return time.monotonic() < self.cooldown_until_mono
 
-    def cooldown_remaining_sec(self) -> float:
-        with self._lock:
-            return max(0.0, self.cooldown_until_mono - time.monotonic())
-
     def record_success(self) -> None:
         with self._lock:
             self.consecutive_failures = 0

@@ -260,20 +260,6 @@ EUROPEAN_COUNTRY_CODES = {
     "BE", "PL", "IE", "PT", "CH", "AT", "CZ", "GR", "RO", "HU", "IS",
 }
 
-ALL_CINEMA_INDUSTRY_CLUSTERS = {
-    "NOLLYWOOD",
-    "HOLLYWOOD",
-    "BOLLYWOOD",
-    "KOREAN_CINEMA",
-    "K_DRAMA",
-    "JAPANESE_CINEMA",
-    "ANIME",
-    "CHINESE_CINEMA",
-    "TURKISH_DRAMA",
-    "EUROPEAN_CINEMA",
-    "OTHER_REGIONAL_CINEMA",
-}
-
 # Primary domestic language(s) per production country, used ONLY to detect dub-language conflicts
 # (never to fabricate an unverified original language unless explicit cues agree).
 _COUNTRY_DOMESTIC_LANGUAGES: Dict[str, set[str]] = {

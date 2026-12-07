@@ -516,39 +516,6 @@ def get_admin_overview() -> Dict[str, Any]:
     }
 
 
-def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[MaintenanceConfig]]:
-    """Fast-path maintenance lookup strictly from RAM without blocking the ASGI event loop.
-    Returns (True, maint_or_none) if answered without I/O, or (False, None) if a cache miss
-    requires calling get_active_maintenance_if_configured() on a worker thread."""
-    if not _is_repo_configured_fast():
-        return True, None
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
-    if policy_ttl <= 0.0:
-        return False, None
-    hard_ttl = max(
-        policy_ttl,
-        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 120.0, 1.0, 600.0),
-    )
-    now = time.monotonic()
-    with _state_lock:
-        cached = _published_cache
-    if cached is None:
-        return False, None
-    age = now - cached["fetched_at"]
-    if age > hard_ttl:
-        return False, None
-    if age >= policy_ttl:
-        _trigger_policy_swr_refresh()
-    maint = cached["record"].config.maintenance
-    if (
-        maint.enabled
-        and maint.mode in ("partial", "full")
-        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
-    ):
-        return True, maint
-    return True, None
-
-
 def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
     """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
     if not _is_repo_configured_fast():

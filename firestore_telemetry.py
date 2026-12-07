@@ -37,10 +37,6 @@ def reset_route_context(token: contextvars.Token[str]) -> None:
     _route_ctx.reset(token)
 
 
-def get_route_context() -> str:
-    return _route_ctx.get()
-
-
 def is_firestore_quota_error(exc: Optional[BaseException]) -> bool:
     """Returns True if exc (or its __cause__) indicates Firestore 429 / ResourceExhausted quota exhaustion."""
     cur: Optional[BaseException] = exc
