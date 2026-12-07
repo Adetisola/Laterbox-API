@@ -7,6 +7,8 @@ media bytes.
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import html
 import json
 import logging
@@ -553,6 +555,7 @@ def _select_best_youtube_match(
 
 
 @router.post("/resolve/twitter", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def resolve_twitter(body: ResolveUrlRequest, response: Response) -> Dict[str, Any]:
     _, path = _normalize_http_url(body.url, _TWITTER_HOSTS, "X/Twitter")
     match = _TWEET_ID_RE.search(path)
@@ -635,6 +638,7 @@ def resolve_twitter(body: ResolveUrlRequest, response: Response) -> Dict[str, An
 
 
 @router.post("/resolve/instagram", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def resolve_instagram(body: ResolveUrlRequest, response: Response) -> Dict[str, Any]:
     _, path = _normalize_http_url(body.url, _INSTAGRAM_HOSTS, "Instagram")
     match = _IG_SHORTCODE_RE.search(path)
@@ -683,6 +687,7 @@ def resolve_instagram(body: ResolveUrlRequest, response: Response) -> Dict[str, 
 
 
 @router.get("/download/instagram", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def download_instagram_proxy(
     url: str = Query(..., min_length=10, max_length=4096),
 ):
@@ -693,6 +698,7 @@ async def download_instagram_proxy(
 
 
 @router.post("/resolve/spotify", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, Any]:
     clean_url, path = _normalize_http_url(body.url, _SPOTIFY_HOSTS, "Spotify")
     match = _SPOTIFY_TRACK_RE.search(path)

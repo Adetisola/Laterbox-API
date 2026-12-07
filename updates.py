@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import base64
 from datetime import datetime
 import hashlib
@@ -1027,6 +1029,7 @@ def _require_invalidation_auth(request: Request, body_bytes: bytes) -> None:
 
 
 @router.get("/latest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_latest_release(
     response: Response,
     refresh: bool = Query(False),
@@ -1078,6 +1081,7 @@ def get_latest_release(
 
 
 @router.get("/assets/{asset_id}/download-url", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_release_asset_download_url(
     asset_id: int,
     response: Response,
@@ -1103,6 +1107,7 @@ def get_release_asset_download_url(
 
 
 @router.post("/cache/invalidate")
+@profiled_route('endpoint')
 async def invalidate_update_cache(request: Request):
     body_bytes = await request.body()
     _require_invalidation_auth(request, body_bytes)

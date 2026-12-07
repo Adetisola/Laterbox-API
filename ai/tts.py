@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
+from observability.profiler import profiled
+
 import base64
 from collections import OrderedDict
 import hashlib
@@ -145,6 +149,7 @@ def _estimate_duration_ms(text: str, speed: float) -> int:
     return max(350, int((word_count / (2.5 * safe_speed)) * 1000))
 
 
+@profiled('tts.wav')
 def _normalize_to_wav(raw_bytes: bytes, mime_type: str, text: str, speed: float) -> Tuple[bytes, str, int]:
     lower_mime = (mime_type or "").lower()
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
@@ -176,6 +181,7 @@ def _normalize_to_wav(raw_bytes: bytes, mime_type: str, text: str, speed: float)
     return raw_bytes, mime_type or "audio/wav", _estimate_duration_ms(text, speed)
 
 
+@profiled('tts.decode')
 def _extract_audio_from_gemini_payload(data: Dict[str, Any]) -> Optional[Tuple[bytes, str]]:
     candidates = data.get("candidates")
     if not isinstance(candidates, list):
@@ -214,6 +220,7 @@ def _cache_key(text: str, voice: str, speed: float, models: Tuple[str, ...] = ()
 
 
 @router.post("/api/assistant/tts", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_assistant_tts(body: AssistantTtsRequest):
     normalized_text = (body.text or "").strip()
     if not normalized_text:

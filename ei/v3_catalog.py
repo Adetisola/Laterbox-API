@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled, stage
+
 import hashlib
 import logging
 import math
@@ -377,6 +379,7 @@ def compute_canonical_id(
     return ""
 
 
+@profiled('index.normalize')
 def normalize_subject_to_catalog_record(
     raw: Dict[str, Any],
     *,
@@ -725,6 +728,7 @@ def normalize_subject_to_catalog_record(
     )
 
 
+@profiled('index.extract')
 def extract_catalog_records_from_payload(
     payload: Any,
     *,
@@ -843,6 +847,7 @@ def _is_passive_catalog_index_disabled() -> bool:
     return False
 
 
+@profiled('index.passive')
 def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
     """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
     global _passive_index_skipped_count
@@ -915,6 +920,7 @@ def build_catalog_embedding_text(record: CatalogRecordV3) -> str:
     return "\n".join(parts)
 
 
+@profiled('index.embedding_backfill')
 async def backfill_catalog_embeddings(
     *,
     max_items: int = 8,
@@ -1001,6 +1007,7 @@ async def backfill_catalog_embeddings(
     return len(updated)
 
 
+@profiled("recommendation.cosine_similarity")
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -1082,6 +1089,7 @@ def _tokenize_profile_keywords(
     return weights
 
 
+@profiled("recommendation.retrieve_candidates")
 async def retrieve_candidates_for_user(
     profile: Optional[UserUnderstandingProfileV3],
     *,
@@ -1201,120 +1209,121 @@ async def retrieve_candidates_for_user(
                 except Exception as exc:
                     logger.debug("Query semantic embedding fallback to lexical: %s", type(exc).__name__)
 
-    scored: List[Tuple[float, CatalogRecordV3]] = []
-    for rec in source_records:
-        if rec.canonicalId in excl or rec.mediaKey in excl:
-            continue
-        if any(p.mediaKey in excl for p in rec.providers.values()):
-            continue
-        if format_filter and rec.contentType != format_filter:
-            continue
-
-        eligible, avail_tier = is_record_eligible_for_recommendation(
-            rec,
-            allow_unknown_stream_status=allow_unknown,
-        )
-        if not eligible:
-            continue
-
-        rec_tokens: Set[str] = set()
-        for field_text in (
-            rec.title,
-            rec.synopsis,
-            " ".join(rec.genres),
-            " ".join(rec.themes),
-            " ".join(rec.narrativeCharacteristics),
-            " ".join(rec.keywords),
-            " ".join(rec.directors),
-            " ".join(rec.creators),
-            " ".join(rec.cast),
-            rec.franchiseStem,
-            rec.originalLanguageName,
-            rec.originalLanguageCode,
-            " ".join(rec.productionCountries),
-        ):
-            if field_text:
-                rec_tokens.update(_TOKEN_RE.findall(field_text.lower()))
-
-        lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights)
-        negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens)
-        if rec.canonicalId in neg_title_penalties:
-            negative_penalty += neg_title_penalties[rec.canonicalId]
-        elif rec.mediaKey in neg_title_penalties:
-            negative_penalty += neg_title_penalties[rec.mediaKey]
-
-        regional_bonus = 0.0
-        if profile is not None:
-            if rec.originalLanguageCode:
-                orig_entry = profile.originalLanguagePreferences.get(rec.originalLanguageCode.lower())
-                if orig_entry and orig_entry.weight > 0:
-                    regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
-                elif orig_entry and orig_entry.weight < 0:
-                    negative_penalty += abs(orig_entry.weight) * 0.35
-            for pc in rec.productionCountries:
-                pc_entry = profile.productionCountryPreferences.get(pc.upper())
-                if pc_entry and pc_entry.weight > 0:
-                    regional_bonus += min(1.8, pc_entry.weight * 0.4)
-            for cl in rec.cinemaIndustryClusters:
-                cl_entry = profile.cinemaIndustryPreferences.get(cl.upper())
-                if cl_entry and cl_entry.weight > 0:
-                    regional_bonus += min(2.4, cl_entry.weight * 0.65)
-            # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
-            if rec.audioLanguages and profile.audioTrackPreferences:
-                for al in rec.audioLanguages:
-                    if al.lower() in profile.audioTrackPreferences:
-                        regional_bonus += min(0.35, profile.audioTrackPreferences[al.lower()] * 0.1)
-                        break
-
-        semantic_sim = (
-            cosine_similarity(q_vec, rec.embedding256)
-            if (q_vec and rec.embedding256)
-            else 0.0
-        )
-        pop_norm = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
-        rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
-        avail_bonus = 0.65 if avail_tier == 2 else 0.0
-        hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
-
-        total = (
-            lexical_score * 1.4
-            + regional_bonus * 1.35
-            + semantic_sim * 3.0
-            + pop_norm
-            + rating_norm
-            + avail_bonus
-            + hyd_bonus
-            + rec.metadataConfidence * 0.3
-            - negative_penalty * 1.8
-        )
-        scored.append((total, rec))
-
-    scored.sort(
-        key=lambda pair: (
-            pair[0],
-            pair[1].popularityScore,
-            pair[1].imdbRating or 0.0,
-        ),
-        reverse=True,
-    )
-
-    selected: List[CatalogRecordV3] = []
-    franchise_counts: Dict[str, int] = {}
-    deferred: List[CatalogRecordV3] = []
-    for _, rec in scored:
-        fstem = rec.franchiseStem.strip().lower()
-        if fstem:
-            cnt = franchise_counts.get(fstem, 0)
-            if cnt >= 2:
-                deferred.append(rec)
+    with stage("recommendation.score_and_select"):
+        scored: List[Tuple[float, CatalogRecordV3]] = []
+        for rec in source_records:
+            if rec.canonicalId in excl or rec.mediaKey in excl:
                 continue
-            franchise_counts[fstem] = cnt + 1
-        selected.append(rec)
-        if len(selected) >= limit:
-            break
-    if len(selected) < limit and deferred:
-        for rec in deferred:
+            if any(p.mediaKey in excl for p in rec.providers.values()):
+                continue
+            if format_filter and rec.contentType != format_filter:
+                continue
+
+            eligible, avail_tier = is_record_eligible_for_recommendation(
+                rec,
+                allow_unknown_stream_status=allow_unknown,
+            )
+            if not eligible:
+                continue
+
+            rec_tokens: Set[str] = set()
+            for field_text in (
+                rec.title,
+                rec.synopsis,
+                " ".join(rec.genres),
+                " ".join(rec.themes),
+                " ".join(rec.narrativeCharacteristics),
+                " ".join(rec.keywords),
+                " ".join(rec.directors),
+                " ".join(rec.creators),
+                " ".join(rec.cast),
+                rec.franchiseStem,
+                rec.originalLanguageName,
+                rec.originalLanguageCode,
+                " ".join(rec.productionCountries),
+            ):
+                if field_text:
+                    rec_tokens.update(_TOKEN_RE.findall(field_text.lower()))
+
+            lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights)
+            negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens)
+            if rec.canonicalId in neg_title_penalties:
+                negative_penalty += neg_title_penalties[rec.canonicalId]
+            elif rec.mediaKey in neg_title_penalties:
+                negative_penalty += neg_title_penalties[rec.mediaKey]
+
+            regional_bonus = 0.0
+            if profile is not None:
+                if rec.originalLanguageCode:
+                    orig_entry = profile.originalLanguagePreferences.get(rec.originalLanguageCode.lower())
+                    if orig_entry and orig_entry.weight > 0:
+                        regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
+                    elif orig_entry and orig_entry.weight < 0:
+                        negative_penalty += abs(orig_entry.weight) * 0.35
+                for pc in rec.productionCountries:
+                    pc_entry = profile.productionCountryPreferences.get(pc.upper())
+                    if pc_entry and pc_entry.weight > 0:
+                        regional_bonus += min(1.8, pc_entry.weight * 0.4)
+                for cl in rec.cinemaIndustryClusters:
+                    cl_entry = profile.cinemaIndustryPreferences.get(cl.upper())
+                    if cl_entry and cl_entry.weight > 0:
+                        regional_bonus += min(2.4, cl_entry.weight * 0.65)
+                # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
+                if rec.audioLanguages and profile.audioTrackPreferences:
+                    for al in rec.audioLanguages:
+                        if al.lower() in profile.audioTrackPreferences:
+                            regional_bonus += min(0.35, profile.audioTrackPreferences[al.lower()] * 0.1)
+                            break
+
+            semantic_sim = (
+                cosine_similarity(q_vec, rec.embedding256)
+                if (q_vec and rec.embedding256)
+                else 0.0
+            )
+            pop_norm = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
+            rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
+            avail_bonus = 0.65 if avail_tier == 2 else 0.0
+            hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
+
+            total = (
+                lexical_score * 1.4
+                + regional_bonus * 1.35
+                + semantic_sim * 3.0
+                + pop_norm
+                + rating_norm
+                + avail_bonus
+                + hyd_bonus
+                + rec.metadataConfidence * 0.3
+                - negative_penalty * 1.8
+            )
+            scored.append((total, rec))
+
+        scored.sort(
+            key=lambda pair: (
+                pair[0],
+                pair[1].popularityScore,
+                pair[1].imdbRating or 0.0,
+            ),
+            reverse=True,
+        )
+
+        selected: List[CatalogRecordV3] = []
+        franchise_counts: Dict[str, int] = {}
+        deferred: List[CatalogRecordV3] = []
+        for _, rec in scored:
+            fstem = rec.franchiseStem.strip().lower()
+            if fstem:
+                cnt = franchise_counts.get(fstem, 0)
+                if cnt >= 2:
+                    deferred.append(rec)
+                    continue
+                franchise_counts[fstem] = cnt + 1
             selected.append(rec)
             if len(selected) >= limit:
                 break
+        if len(selected) < limit and deferred:
+            for rec in deferred:
+                selected.append(rec)
+                if len(selected) >= limit:
+                    break
     return selected, used_embeddings

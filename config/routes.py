@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import logging
 from typing import Any, Dict, Optional, Set
 
@@ -115,6 +117,7 @@ def _serve_etag_cached(
 
 
 @router.get("/published", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_published_config(
     request: Request,
     response: Response,
@@ -130,6 +133,7 @@ def get_published_config(
 
 
 @router.get("/notices", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_published_notices(
     request: Request,
     response: Response,
@@ -145,6 +149,7 @@ def get_published_notices(
 
 
 @router.get("/capabilities", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_capabilities_catalog():
     return config_service.get_capabilities_catalog()
 
@@ -155,6 +160,7 @@ def get_capabilities_catalog():
 
 
 @router.post("/admin/session")
+@profiled_route('endpoint')
 def create_admin_session(request: Request, body: SessionCreateRequest):
     ip = request.client.host if request.client else "unknown"
     config_auth.check_rate_limit(f"admin_login:{ip}", max_requests=15, window_seconds=300.0)
@@ -175,12 +181,14 @@ def create_admin_session(request: Request, body: SessionCreateRequest):
 
 
 @router.post("/admin/session/revoke")
+@profiled_route('endpoint')
 def revoke_admin_session(principal: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     config_auth.revoke_admin_sessions(principal.uid)
     return {"status": "ok", "revoked": True}
 
 
 @router.get("/admin/me")
+@profiled_route('endpoint')
 def get_admin_me(principal: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return {
         "uid": principal.uid,
@@ -191,11 +199,13 @@ def get_admin_me(principal: AdminPrincipal = Depends(config_auth.require_admin_a
 
 
 @router.get("/admin/overview")
+@profiled_route('endpoint')
 def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return _run_admin_op("loading overview", config_service.get_admin_overview)
 
 
 @router.get("/admin/releases")
+@profiled_route('endpoint')
 def list_admin_releases(
     refresh: bool = Query(default=False),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -214,11 +224,13 @@ def list_admin_releases(
 
 
 @router.get("/admin/capabilities")
+@profiled_route('endpoint')
 def get_admin_capabilities(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return config_service.get_capabilities_catalog()
 
 
 @router.get("/admin/published")
+@profiled_route('endpoint')
 def get_admin_published(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return _run_admin_op(
         "loading published configuration",
@@ -227,6 +239,7 @@ def get_admin_published(_: AdminPrincipal = Depends(config_auth.require_admin_au
 
 
 @router.get("/admin/draft")
+@profiled_route('endpoint')
 def get_admin_draft(_: AdminPrincipal = Depends(config_auth.require_admin_auth)):
     return _run_admin_op(
         "loading draft configuration",
@@ -235,6 +248,7 @@ def get_admin_draft(_: AdminPrincipal = Depends(config_auth.require_admin_auth))
 
 
 @router.put("/admin/draft")
+@profiled_route('endpoint')
 def put_admin_draft(
     body: DraftSaveRequest,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -246,6 +260,7 @@ def put_admin_draft(
 
 
 @router.post("/admin/draft/validate")
+@profiled_route('endpoint')
 def validate_admin_draft(
     body: DraftSaveRequest,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -257,6 +272,7 @@ def validate_admin_draft(
 
 
 @router.post("/admin/publish")
+@profiled_route('endpoint')
 def publish_admin_draft(
     body: PublishRequest,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -275,6 +291,7 @@ def publish_admin_draft(
 
 
 @router.get("/admin/revisions")
+@profiled_route('endpoint')
 def list_admin_revisions(
     limit: int = Query(default=30, ge=1, le=100),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -286,6 +303,7 @@ def list_admin_revisions(
 
 
 @router.get("/admin/revisions/{revision}")
+@profiled_route('endpoint')
 def get_admin_revision(
     revision: int,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -297,6 +315,7 @@ def get_admin_revision(
 
 
 @router.post("/admin/rollback")
+@profiled_route('endpoint')
 def rollback_admin_revision(
     body: RollbackRequest,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -313,6 +332,7 @@ def rollback_admin_revision(
 
 
 @router.get("/admin/audit")
+@profiled_route('endpoint')
 def list_admin_audit(
     limit: int = Query(default=50, ge=1, le=200),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -324,6 +344,7 @@ def list_admin_audit(
 
 
 @router.post("/admin/hero-assets")
+@profiled_route('endpoint')
 async def upload_hero_asset(
     request: Request,
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
@@ -376,6 +397,7 @@ async def upload_hero_asset(
 
 
 @router.get("/assets/{asset_id}")
+@profiled_route('endpoint')
 def get_hero_asset(asset_id: str):
     import re
 

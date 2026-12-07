@@ -1,6 +1,10 @@
 """Access control, validation, and operational hardening for MovieBox API."""
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
+from observability.profiler import profiled
+
 import os
 import re
 import secrets
@@ -237,6 +241,7 @@ def _get_jwks_http_client():
         return client
 
 
+@profiled('auth.jwks_fetch')
 def _fetch_appcheck_jwks() -> Dict[str, Any]:
     client = _get_jwks_http_client()
     resp = client.get(APPCHECK_JWKS_URL)
@@ -247,6 +252,7 @@ def _fetch_appcheck_jwks() -> Dict[str, Any]:
     return payload
 
 
+@profiled('auth.jwks')
 def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
     global _jwks_cache, _jwks_fetched_at, _jwks_parsed_source_id, _jwks_parsed_keys
     now = time.monotonic()
@@ -290,6 +296,7 @@ def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
         return fresh
 
 
+@profiled('auth.signing_keys')
 def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
     global _jwks_parsed_source_id, _jwks_parsed_keys
     src_id = id(jwks_data)
@@ -306,6 +313,7 @@ def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
     return parsed
 
 
+@profiled('auth.appcheck')
 def verify_app_check_token(
     token: str,
     project_number: str,
@@ -413,6 +421,7 @@ def _parse_client_version_code(request: Request) -> tuple[Optional[int], str]:
     return parsed, "present"
 
 
+@profiled_route('auth.require')
 def enforce_minimum_app_version(request: Request) -> None:
     """
     Enforces or monitors the administrator-published minimum supported Android version
@@ -674,6 +683,7 @@ def _parse_install_id_header(request: Request) -> Optional[str]:
     return None
 
 
+@profiled('auth.firebase_id')
 def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[bool]) -> Dict[str, Any]:
     from config import auth as config_auth
 
@@ -855,6 +865,7 @@ def resolve_ei_identity(request: Request, *, require_account: bool = False) -> E
     )
 
 
+@profiled_route('auth.require')
 def require_api_auth(request: Request, response: Response) -> None:
     """
     Enforces Firebase App Check (primary verified Android path), optional signed-in Laterbox

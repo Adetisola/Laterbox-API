@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -25,6 +27,7 @@ class TitleGenerateRequest(BaseModel):
 
 
 @router.get("/health")
+@profiled_route('endpoint')
 def get_ai_health():
     manifest = capability_manifest.get_default_manifest()
     gw = get_model_gateway()
@@ -41,6 +44,7 @@ def get_ai_health():
 
 
 @router.get("/capabilities/manifest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_capability_manifest(
     clientHash: Optional[str] = Query(default=None, max_length=128),
     clientVersion: Optional[int] = Query(default=None, ge=1),
@@ -66,6 +70,7 @@ def get_capability_manifest(
 
 
 @router.post("/capabilities/evaluate", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def evaluate_runtime_capabilities(
     snapshot: capability_manifest.RuntimeCapabilitySnapshot,
 ):
@@ -82,6 +87,7 @@ def evaluate_runtime_capabilities(
 
 
 @router.post("/titles/generate", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_generate_title(body: TitleGenerateRequest):
     title, source = titles.generate_conversation_title(
         first_user_message=body.firstUserMessage,
@@ -92,11 +98,13 @@ def post_generate_title(body: TitleGenerateRequest):
 
 
 @router.post("/digest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_generate_digest(body: digest_transcribe.DigestRequest):
     return await digest_transcribe.generate_digest_copy(body)
 
 
 @router.post("/transcribe", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_transcribe_audio(body: digest_transcribe.TranscribeRequest):
     try:
         return await digest_transcribe.transcribe_speech_audio(body)
@@ -111,6 +119,7 @@ async def post_transcribe_audio(body: digest_transcribe.TranscribeRequest):
 
 
 @router.post("/chat/stream", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_chat_stream(body: orchestrator.ChatStreamRequest):
     return StreamingResponse(
         orchestrator.stream_chat_events(body),
@@ -124,6 +133,7 @@ async def post_chat_stream(body: orchestrator.ChatStreamRequest):
 
 
 @router.post("/chat/action-result", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_chat_action_result(body: orchestrator.ActionResultReport):
     return orchestrator.record_action_result(body)
 

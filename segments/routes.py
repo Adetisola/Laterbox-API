@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -18,6 +20,7 @@ router = APIRouter(prefix="/api", tags=["segments"])
     dependencies=[Depends(security.require_api_auth)],
     response_model=SegmentsResponse,
 )
+@profiled_route('endpoint')
 def get_playback_segments(
     subject_id: str,
     response: Response,

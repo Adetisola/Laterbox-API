@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import submit_with_context
+
 import asyncio
 import json
 import logging
@@ -471,7 +473,7 @@ def _maybe_fetch_catalog_context(
     if tasks:
         results_by_key: Dict[str, List[str]] = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-            futs = {pool.submit(fn): key for key, fn in tasks}
+            futs = {submit_with_context(pool, fn): key for key, fn in tasks}
             try:
                 for fut in as_completed(futs, timeout=1.6):
                     key = futs[fut]

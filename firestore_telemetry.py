@@ -117,6 +117,8 @@ def record_firestore_op(
     op_label = (op_type or "unknown")[:24]
     cache_label = (cache_status or "na")[:16]
     key = (r_label, repo_label, col_label, op_label, cache_label)
+    from observability.profiler import record_firestore
+    record_firestore(repo_label, col_label, op_label, count, cache_label)
 
     with _lock:
         if op_label in ("point_read", "batch_read", "query", "transaction"):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import os
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -29,6 +31,7 @@ def _is_non_public_debug_client(request: Request | None) -> bool:
 
 
 @ingest_router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
     if _is_non_public_debug_client(request):
         return {
@@ -65,6 +68,7 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
 
 
 @admin_router.get("/overview")
+@profiled_route('endpoint')
 def get_admin_analytics_overview(
     range: AnalyticsRange = Query(default="4d"),
     refresh: bool = Query(default=False),

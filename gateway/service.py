@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled, record_event
+
 import asyncio
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -177,6 +179,7 @@ class ModelGateway:
                 self._async_semaphores[key] = sem
             return sem
 
+    @profiled('ai.budget_gate')
     def _check_gate_and_budget(self, options: GatewayRequestOptions, policy: GatewayRuntimeConfig) -> None:
         if policy.globalPaused:
             raise GatewayError(
@@ -238,6 +241,8 @@ class ModelGateway:
         output_tokens: int,
         cached_tokens: int,
     ) -> float:
+        record_event("ai_success", model=model[:120], task=task[:64], latency_ms=latency_ms,
+                     input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens)
         cost = estimate_cost_usd(
             model,
             input_tokens=input_tokens,
@@ -278,6 +283,7 @@ class ModelGateway:
         return cost
 
     def _record_failure(self, model: Optional[str], err: GatewayError, policy: GatewayRuntimeConfig) -> None:
+        record_event("ai_failure", model=(model or "unknown")[:120], error_kind=err.kind.value)
         now = time.monotonic()
         with self._lock:
             key = err.kind.value
@@ -316,6 +322,7 @@ class ModelGateway:
                 if fails >= policy.circuitFailureThreshold or err.kind == GatewayErrorKind.AUTH_FAILED:
                     self._model_open_until[model] = now + policy.circuitCooldownSec
 
+    @profiled('ai.cache_get')
     def _cache_get(self, key: Optional[str]) -> Optional[Any]:
         if not key:
             return None
@@ -332,6 +339,7 @@ class ModelGateway:
             self._cache_hits += 1
             return value
 
+    @profiled('ai.cache_put')
     def _cache_put(self, key: Optional[str], ttl_sec: float, value: Any) -> None:
         if not key or ttl_sec <= 0.0:
             return
@@ -377,6 +385,7 @@ class ModelGateway:
                 if self._inflight.get(dedupe_key) is fut:
                     self._inflight.pop(dedupe_key, None)
 
+    @profiled('ai.generate_structured')
     async def generate_structured(
         self,
         *,
@@ -695,6 +704,7 @@ class ModelGateway:
 
         return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
 
+    @profiled('ai.embed')
     async def embed_text(
         self,
         *,

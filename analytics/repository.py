@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled
+
 import logging
 import os
 import threading
@@ -332,6 +334,7 @@ class InMemoryAnalyticsRepository:
             d_bucket["enforcementChecks"][clean] = d_bucket["enforcementChecks"].get(clean, 0) + 1
             h_bucket["enforcementChecks"][clean] = h_bucket["enforcementChecks"].get(clean, 0) + 1
 
+    @profiled('analytics.ingest')
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
         accepted = 0
@@ -471,6 +474,7 @@ class InMemoryAnalyticsRepository:
             "liveUpdated": live_updated,
         }
 
+    @profiled('analytics.overview')
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
@@ -671,6 +675,7 @@ class InMemoryAnalyticsRepository:
         )
 
 
+@profiled('analytics.format_overview')
 def _format_overview_response(
     *,
     range_key: AnalyticsRange,
@@ -1067,6 +1072,7 @@ class FirestoreAnalyticsRepository:
             )
             worker.start()
 
+    @profiled('analytics.daily_delta')
     def _build_daily_increment_payload(self, ev: AnalyticsEventInput, effective_ts: int) -> Dict[str, Any]:
         fb_firestore = _get_fb_firestore()
         day = _day_key(effective_ts)
@@ -1121,6 +1127,7 @@ class FirestoreAnalyticsRepository:
         payload["hourly"] = {hr: hourly_entry}
         return payload
 
+    @profiled('analytics.ingest')
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         db = self._db()
@@ -1517,6 +1524,7 @@ class FirestoreAnalyticsRepository:
             query = query.limit(limit)
         return query.stream()
 
+    @profiled('analytics.overview')
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
         from firestore_telemetry import record_firestore_op
 

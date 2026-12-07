@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled_route
+
 import threading
 import time
 from contextlib import contextmanager
@@ -51,6 +53,7 @@ def _translate_persistence_errors() -> Iterator[None]:
 
 
 @router.post("/signals/batch", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_signals_batch(
     request: Request,
     body: SignalBatchPushRequest,
@@ -87,6 +90,7 @@ async def post_signals_batch(
 
 
 @router.get("/understanding/profile", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_understanding_profile(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
@@ -101,6 +105,7 @@ def get_understanding_profile(request: Request) -> Dict[str, Any]:
 
 
 @router.post("/understanding/refresh", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_understanding_refresh(
     request: Request,
     body: UnderstandingRefreshRequest,
@@ -121,6 +126,7 @@ async def post_understanding_refresh(
 
 
 @router.post("/media/analyze", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_media_analyze(body: MediaAnalyzeRequest) -> MediaAnalyzeResponse:
     with _translate_persistence_errors():
         return await media_understanding.analyze_media_batch(
@@ -131,6 +137,7 @@ async def post_media_analyze(body: MediaAnalyzeRequest) -> MediaAnalyzeResponse:
 
 
 @router.get("/media/profile/{media_key}", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_media_profile_by_key(media_key: str) -> Dict[str, Any]:
     clean = (media_key or "").strip()
     if not clean or len(clean) > 160:
@@ -145,6 +152,7 @@ def get_media_profile_by_key(media_key: str) -> Dict[str, Any]:
 
 
 @router.post("/recommendations", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_recommendations_v2(
     request: Request,
     body: RecommendationRequestV2,
@@ -155,6 +163,7 @@ async def post_recommendations_v2(
 
 
 @router.post("/sync/push", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_sync_push(
     request: Request,
     body: AccountSyncPushRequest,
@@ -192,6 +201,7 @@ async def post_sync_push(
 
 
 @router.get("/sync/pull", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def get_sync_pull(
     request: Request,
     sinceMs: int = Query(default=0, ge=0),
@@ -232,6 +242,7 @@ def get_sync_pull(
 
 
 @router.post("/sync/link-guest", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 async def post_sync_link_guest(
     request: Request,
     body: LinkGuestRequest,
@@ -280,6 +291,7 @@ async def post_sync_link_guest(
 
 
 @router.delete("/account/data", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
@@ -288,6 +300,7 @@ def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
 
 
 @router.post("/assistant/context", dependencies=[Depends(security.require_api_auth)])
+@profiled_route('endpoint')
 def post_assistant_context(
     request: Request,
     body: AssistantEiContextRequest,
@@ -314,6 +327,7 @@ _ADMIN_EI_OVERVIEW_CACHE_TTL_SEC = 60.0
 
 
 @admin_router.get("/overview")
+@profiled_route('endpoint')
 def get_admin_ei_overview(
     refresh: int = Query(default=0, ge=0, le=1),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),

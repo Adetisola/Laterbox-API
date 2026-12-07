@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from observability.profiler import profiled
+
 import hashlib
 import json
 import logging
@@ -96,6 +98,7 @@ def _float_env(name: str, default: float, min_val: float, max_val: float) -> flo
         return default
 
 
+@profiled('policy.cache')
 def get_published_cached(
     *,
     force_refresh: bool = False,
@@ -246,6 +249,7 @@ def _trigger_policy_swr_refresh() -> None:
     worker.start()
 
 
+@profiled('policy.get')
 def get_published_policy_cached() -> PublishedConfigRecord:
     # Instance-local cache only (Vercel serverless workers do not share in-memory caches).
     # Keep default TTLs tight (15s SWR / 30s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
@@ -421,6 +425,7 @@ def rollback_revision(
     return published
 
 
+@profiled('admin.overview')
 def get_admin_overview() -> Dict[str, Any]:
     repo = get_config_repository()
     published, _ = get_published_cached()
