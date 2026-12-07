@@ -263,7 +263,15 @@ def test_admin_endpoints_enforce_firebase_admin_claims_distinct_from_appcheck(mo
     )
     ok = client.get("/config/v1/admin/overview", headers={"X-Firebase-Session": "valid-cookie"})
     assert ok.status_code == 200
-    assert ok.json()["publishedRevision"] == 0
+    body = ok.json()
+    assert body["publishedRevision"] == 0
+    assert body["maintenanceActiveNow"] is False
+    assert body["draftIsStale"] is False
+    assert body["activeAnnouncementCount"] == 0
+    assert body["totalAnnouncementCount"] == 0
+    assert body["intelligenceSummary"]["globalPaused"] is False
+    assert body["intelligenceSummary"]["eiV3Enabled"] is True
+    assert body["notificationsSummary"]["globalPaused"] is False
 
 
 def test_admin_draft_validate_publish_rollback_and_cache_invalidation(monkeypatch):
