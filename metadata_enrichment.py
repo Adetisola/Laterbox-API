@@ -153,6 +153,32 @@ def _tmdb_request_args(api_key: str) -> tuple[Dict[str, str], Dict[str, str]]:
     return {"Accept": "application/json"}, {"api_key": clean}
 
 
+def _default_http_client() -> httpx.Client:
+    return _get_httpx().Client(timeout=5.0, follow_redirects=True)
+
+
+def _tmdb_find_id_by_imdb(
+    client: httpx.Client,
+    headers: Dict[str, str],
+    base_params: Dict[str, Any],
+    imdb_id: str,
+    media_kind: str,
+) -> Optional[int]:
+    resp = client.get(
+        f"{_TMDB_API_BASE}/find/{imdb_id}",
+        headers=headers,
+        params={**base_params, "external_source": "imdb_id"},
+    )
+    if resp.status_code != 200 or not resp.content:
+        return None
+    bucket = (resp.json() or {}).get("tv_results" if media_kind == "tv" else "movie_results") or []
+    if bucket and isinstance(bucket[0], dict):
+        raw_id = bucket[0].get("id")
+        if isinstance(raw_id, int) and raw_id > 0:
+            return raw_id
+    return None
+
+
 def _fetch_tmdb_season_episodes(
     client: httpx.Client,
     imdb_id: str,
@@ -165,15 +191,7 @@ def _fetch_tmdb_season_episodes(
 
     headers, base_params = _tmdb_request_args(tmdb_key)
     if tmdb_id is None and cached_ids is None:
-        find_params = {**base_params, "external_source": "imdb_id"}
-        resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
-        if resp.status_code == 200:
-            data = resp.json() if resp.content else {}
-            tv_results = data.get("tv_results") or []
-            if tv_results and isinstance(tv_results[0], dict):
-                raw_id = tv_results[0].get("id")
-                if isinstance(raw_id, int) and raw_id > 0:
-                    tmdb_id = raw_id
+        tmdb_id = _tmdb_find_id_by_imdb(client, headers, base_params, imdb_id, "tv")
         _cache_set(
             _imdb_lookup_cache,
             id_cache_key,
@@ -408,15 +426,7 @@ def _lookup_tmdb_movie_runtime(
             raw_cached = cached.get("tmdb_id")
             resolved_tmdb_id = raw_cached if isinstance(raw_cached, int) and raw_cached > 0 else None
         else:
-            find_params = {**base_params, "external_source": "imdb_id"}
-            resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
-            if resp.status_code == 200:
-                data = resp.json() if resp.content else {}
-                movie_results = data.get("movie_results") or []
-                if movie_results and isinstance(movie_results[0], dict):
-                    raw_id = movie_results[0].get("id")
-                    if isinstance(raw_id, int) and raw_id > 0:
-                        resolved_tmdb_id = raw_id
+            resolved_tmdb_id = _tmdb_find_id_by_imdb(client, headers, base_params, imdb_id, "movie")
             _cache_set(
                 _imdb_lookup_cache,
                 id_cache_key,
@@ -634,20 +644,12 @@ def resolve_tmdb_origin_metadata(
 
     out: Dict[str, Any] = {}
     try:
-        def _default_client() -> httpx.Client:
-            return _get_httpx().Client(timeout=5.0, follow_redirects=True)
-
-        factory = http_client_factory or _default_client
+        factory = http_client_factory or _default_http_client
         headers, base_params = _tmdb_request_args(tmdb_key)
         with factory() as client:
             resolved_id = valid_tmdb
             if not resolved_id and norm_imdb:
-                r = client.get(f"{_TMDB_API_BASE}/find/{norm_imdb}", headers=headers, params={**base_params, "external_source": "imdb_id"})
-                if r.status_code == 200 and r.content:
-                    data = r.json()
-                    bucket = data.get("tv_results" if media_kind == "tv" else "movie_results") or []
-                    if bucket and isinstance(bucket[0], dict) and isinstance(bucket[0].get("id"), int):
-                        resolved_id = bucket[0]["id"]
+                resolved_id = _tmdb_find_id_by_imdb(client, headers, base_params, norm_imdb, media_kind)
             if not resolved_id and norm_title:
                 search_params = {**base_params, "query": title.strip()}
                 if valid_year:
@@ -753,10 +755,7 @@ def resolve_imdb_id_for_title(
 
     if not resolved_imdb and mtype == "tv":
         try:
-            def _default_client() -> httpx.Client:
-                return _get_httpx().Client(timeout=5.0, follow_redirects=True)
-
-            factory = http_client_factory or _default_client
+            factory = http_client_factory or _default_http_client
             with factory() as client:
                 resp = client.get(
                     f"{_TVMAZE_API_BASE}/singlesearch/shows",
