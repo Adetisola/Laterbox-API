@@ -57,49 +57,9 @@ _segment_cache: Dict[Tuple[Any, ...], Tuple[float, SegmentsResponse]] = {}
 _circuit_breaker = ProviderCircuitBreaker(failure_threshold=3, open_duration_sec=60.0)
 
 
-class _Flight:
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: Any = None
-        self.error: Optional[BaseException] = None
+from singleflight import SingleFlight
 
-
-class _SingleFlight:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._flights: Dict[Tuple[Any, ...], _Flight] = {}
-
-    def run(self, key: Tuple[Any, ...], fn: Callable[[], SegmentsResponse]) -> SegmentsResponse:
-        with self._lock:
-            existing = self._flights.get(key)
-            if existing is None:
-                flight = _Flight()
-                self._flights[key] = flight
-                leader = True
-            else:
-                flight = existing
-                leader = False
-
-        if not leader:
-            flight.event.wait()
-            if flight.error is not None:
-                raise flight.error
-            return flight.result
-
-        try:
-            flight.result = fn()
-            return flight.result
-        except BaseException as exc:
-            flight.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._flights.get(key) is flight:
-                    del self._flights[key]
-            flight.event.set()
-
-
-_single_flight = _SingleFlight()
+_single_flight = SingleFlight()
 
 
 def reset_segment_resolver_state() -> None:

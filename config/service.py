@@ -36,50 +36,10 @@ from config.validation import compute_config_diff, filter_config_for_client, is_
 logger = logging.getLogger("laterbox_config_service")
 
 
-class _Flight:
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: Any = None
-        self.error: Optional[BaseException] = None
-
-
-class _SingleFlight:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._flights: Dict[str, _Flight] = {}
-
-    def do(self, key: str, fn):
-        with self._lock:
-            existing = self._flights.get(key)
-            if existing is None:
-                flight = _Flight()
-                self._flights[key] = flight
-                is_leader = True
-            else:
-                flight = existing
-                is_leader = False
-
-        if not is_leader:
-            flight.event.wait()
-            if flight.error is not None:
-                raise flight.error
-            return flight.result
-
-        try:
-            flight.result = fn()
-            return flight.result
-        except BaseException as exc:
-            flight.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._flights.get(key) is flight:
-                    del self._flights[key]
-            flight.event.set()
-
+from singleflight import SingleFlight
 
 _state_lock = threading.RLock()
-_single_flight = _SingleFlight()
+_single_flight = SingleFlight()
 _repo_override: Optional[ConfigRepositoryProtocol] = None
 _default_firestore_repo: Optional[FirestoreConfigRepository] = None
 _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}

@@ -22,34 +22,18 @@ admin_router = APIRouter(prefix="/config/v1/admin/notifications", tags=["notific
 
 @ingest_router.post("/events", dependencies=[Depends(security.require_api_auth)])
 def post_notification_events(body: NotificationEventsIngestRequest, request: Request):
-    import os
-    allow_internal = os.getenv("LATERBOX_ALLOW_INTERNAL_ANALYTICS", "").strip().lower() in ("1", "true", "yes")
-    channel = (request.headers.get("x-laterbox-channel") or "").strip().lower()
-    pkg = (request.headers.get("x-laterbox-package") or "").strip().lower()
-    if not allow_internal and (channel in ("internal", "staging", "debug") or pkg.endswith(".debug")):
+    from analytics.routes import _is_non_public_debug_client
+    from firestore_telemetry import raise_if_firestore_quota_active, translate_firestore_http_errors
+
+    if _is_non_public_debug_client(request):
         return {
             "acceptedCount": 0,
             "skippedDuplicates": 0,
             "ignored": True,
             "reason": "non_public_channel",
         }
-    from firestore_telemetry import (
-        get_firestore_quota_retry_after,
-        is_firestore_quota_error,
-        trip_firestore_quota_breaker,
-    )
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Firebase Firestore quota is currently exhausted.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    raise_if_firestore_quota_active(status_code=429)
 
     analytics_ctl = config_service.get_authoritative_analytics_control_for_ingest()
     notif_ctl = config_service.get_notifications_control_if_configured()
@@ -63,31 +47,16 @@ def post_notification_events(body: NotificationEventsIngestRequest, request: Req
         }
 
     repo = get_notifications_repository()
-    try:
+    with translate_firestore_http_errors(
+        repository="notifications_intel",
+        collection="notifications_events",
+        unavailable_code="notifications_unavailable",
+        unavailable_message="Notification Intelligence store is temporarily unavailable.",
+        log=logger,
+        log_action="ingesting notification events",
+        quota_status=429,
+    ):
         result = repo.ingest_events(body.events)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        name = type(exc).__name__
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="notifications_intel", collection="notifications_events")
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Firebase Firestore quota is currently exhausted.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        logger.warning("Failed ingesting notification events: %s", name)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "notifications_unavailable",
-                "message": "Notification Intelligence store is temporarily unavailable.",
-            },
-        ) from exc
     return {
         **result,
         "paused": False,
@@ -102,35 +71,20 @@ def get_admin_notifications_overview(
     range: NotificationsRange = Query(default="7d"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
+    from firestore_telemetry import translate_firestore_http_errors
 
     notif_ctl = config_service.get_notifications_control_if_configured()
     repo = get_notifications_repository()
-    try:
+    with translate_firestore_http_errors(
+        repository="notifications_intel",
+        collection="notifications_overview",
+        unavailable_code="notifications_unavailable",
+        unavailable_message="Notification Intelligence store is temporarily unavailable.",
+        log=logger,
+        log_action="loading notification intelligence overview",
+        quota_status=503,
+    ):
         overview = repo.get_overview(range_key=range)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        name = type(exc).__name__
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="notifications_intel", collection="notifications_overview")
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Firebase Firestore quota is currently exhausted.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        logger.warning("Failed loading notification intelligence overview: %s", name)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "notifications_unavailable",
-                "message": "Notification Intelligence store is temporarily unavailable.",
-            },
-        ) from exc
     overview["globalPaused"] = bool(notif_ctl.globalPaused)
     overview["pausedReason"] = notif_ctl.pausedReason
     overview["policy"] = notif_ctl.model_dump(mode="json")

@@ -38,23 +38,9 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
             "ignored": True,
             "reason": "non_public_channel",
         }
-    from firestore_telemetry import (
-        get_firestore_quota_retry_after,
-        is_firestore_quota_error,
-        trip_firestore_quota_breaker,
-    )
+    from firestore_telemetry import raise_if_firestore_quota_active, translate_firestore_http_errors
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Firebase Firestore quota is currently exhausted.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    raise_if_firestore_quota_active(status_code=429)
 
     ctl = config_service.get_authoritative_analytics_control_for_ingest()
     if not ctl.collectionEnabled:
@@ -66,31 +52,16 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
             "collectionEnabled": False,
         }
     repo = get_analytics_repository()
-    try:
+    with translate_firestore_http_errors(
+        repository="analytics",
+        collection="analytics_ingest",
+        unavailable_code="analytics_unavailable",
+        unavailable_message="Analytics store is temporarily unavailable.",
+        log=logger,
+        log_action="ingesting analytics events",
+        quota_status=429,
+    ):
         return repo.ingest_events(body.events)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        name = type(exc).__name__
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="analytics", collection="analytics_ingest")
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Firebase Firestore quota is currently exhausted.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        logger.warning("Failed ingesting analytics events: %s", name)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "analytics_unavailable",
-                "message": "Analytics store is temporarily unavailable.",
-            },
-        ) from exc
 
 
 @admin_router.get("/overview")
@@ -99,7 +70,7 @@ def get_admin_analytics_overview(
     refresh: bool = Query(default=False),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
+    from firestore_telemetry import translate_firestore_http_errors
 
     ctl = config_service.get_analytics_control_if_configured()
     vp = config_service.get_enforcement_version_policy_if_configured()
@@ -109,31 +80,16 @@ def get_admin_analytics_overview(
         else "disabled"
     )
     repo = get_analytics_repository()
-    try:
+    with translate_firestore_http_errors(
+        repository="analytics",
+        collection="analytics_overview",
+        unavailable_code="analytics_unavailable",
+        unavailable_message="Analytics store is temporarily unavailable.",
+        log=logger,
+        log_action="loading analytics overview",
+        quota_status=503,
+    ):
         overview = repo.get_overview(range_key=range, force_refresh=refresh)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        name = type(exc).__name__
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="analytics", collection="analytics_overview")
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Firebase Firestore quota is currently exhausted.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        logger.warning("Failed loading analytics overview: %s", name)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "analytics_unavailable",
-                "message": "Analytics store is temporarily unavailable.",
-            },
-        ) from exc
     overview["collectionEnabled"] = bool(ctl.collectionEnabled)
     overview["pausedReason"] = ctl.pausedReason
     if isinstance(overview.get("versionEnforcementSummary"), dict):

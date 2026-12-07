@@ -391,47 +391,14 @@ class FirestoreEiRepository:
 
     @staticmethod
     def _configure_rest_transport(client: Any) -> Any:
-        mode = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
-        if mode == "grpc":
-            return client
-        firestore_v1, gapic_client, fs_rest = _get_firestore_v1_modules()
-        if (
-            firestore_v1 is None
-            or gapic_client is None
-            or fs_rest is None
-            or not isinstance(client, firestore_v1.Client)
-        ):
-            return client
-        try:
-            credentials = getattr(client, "_credentials", None)
-            target = getattr(client, "_target", None)
-            if credentials is None or not target:
-                return client
-            transport = fs_rest.FirestoreRestTransport(
-                host=target,
-                credentials=credentials,
-            )
-            orig_request = transport._session.request
+        from firestore_telemetry import configure_firestore_rest_transport
 
-            def _bounded_request(method: str, url: str, **kwargs: Any) -> Any:
-                req_timeout = kwargs.get("timeout")
-                try:
-                    numeric_timeout = float(req_timeout) if req_timeout is not None else None
-                except (TypeError, ValueError):
-                    numeric_timeout = None
-                if numeric_timeout is None or numeric_timeout > _FIRESTORE_RPC_TIMEOUT_SEC:
-                    kwargs["timeout"] = _FIRESTORE_RPC_TIMEOUT_SEC
-                return orig_request(method, url, **kwargs)
-
-            transport._session.request = _bounded_request
-            client._transport = transport
-            client._firestore_api_internal = gapic_client.FirestoreClient(  # type: ignore[attr-defined]
-                transport=transport,
-                client_options=getattr(client, "_client_options", None),
-            )
-        except Exception as exc:
-            logger.warning("Falling back to default Firestore transport: %s", type(exc).__name__)
-        return client
+        return configure_firestore_rest_transport(
+            client,
+            v1_modules_loader=_get_firestore_v1_modules,
+            rpc_timeout_sec=_FIRESTORE_RPC_TIMEOUT_SEC,
+            log=logger,
+        )
 
     def _reset_client(self) -> None:
         if self._db_override is not None:

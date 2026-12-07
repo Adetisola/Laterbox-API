@@ -5,7 +5,9 @@ Never records user identifiers, tokens, query parameters, or raw payloads.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import logging
 import os
 import threading
 import time
@@ -176,3 +178,109 @@ def reset_firestore_telemetry_for_testing() -> None:
         _quota_breaker_until = 0.0
         for k in _totals:
             _totals[k] = 0
+
+
+def configure_firestore_rest_transport(
+    client: Any,
+    *,
+    v1_modules_loader: Any,
+    rpc_timeout_sec: float,
+    log: logging.Logger,
+) -> Any:
+    """Switch Firestore client to REST transport with bounded per-RPC timeout unless gRPC is forced."""
+    mode = os.environ.get("LATERBOX_FIRESTORE_TRANSPORT", "rest").strip().lower()
+    if mode == "grpc":
+        return client
+    firestore_v1, gapic_client, fs_rest = v1_modules_loader()
+    if (
+        firestore_v1 is None
+        or gapic_client is None
+        or fs_rest is None
+        or not isinstance(client, firestore_v1.Client)
+    ):
+        return client
+    try:
+        credentials = getattr(client, "_credentials", None)
+        target = getattr(client, "_target", None)
+        if credentials is None or not target:
+            return client
+        transport = fs_rest.FirestoreRestTransport(host=target, credentials=credentials)
+        orig_request = transport._session.request
+
+        def _bounded_request(method: str, url: str, **kwargs: Any) -> Any:
+            req_timeout = kwargs.get("timeout")
+            try:
+                numeric_timeout = float(req_timeout) if req_timeout is not None else None
+            except (TypeError, ValueError):
+                numeric_timeout = None
+            if numeric_timeout is None or numeric_timeout > rpc_timeout_sec:
+                kwargs["timeout"] = rpc_timeout_sec
+            return orig_request(method, url, **kwargs)
+
+        transport._session.request = _bounded_request
+        client._transport = transport
+        client._firestore_api_internal = gapic_client.FirestoreClient(  # type: ignore[attr-defined]
+            transport=transport,
+            client_options=getattr(client, "_client_options", None),
+        )
+    except Exception as exc:
+        log.warning("Falling back to default Firestore transport: %s", type(exc).__name__)
+    return client
+
+
+def raise_if_firestore_quota_active(status_code: int = 429) -> None:
+    """Short-circuit with HTTPException if the Firestore quota breaker is currently active."""
+    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+    if retry_after > 0:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=status_code,
+            detail={
+                "code": "firestore_quota_exceeded",
+                "message": "Firebase Firestore quota is currently exhausted.",
+                "retry_after_seconds": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+@contextlib.contextmanager
+def translate_firestore_http_errors(
+    *,
+    repository: str,
+    collection: str,
+    unavailable_code: str,
+    unavailable_message: str,
+    log: logging.Logger,
+    log_action: str,
+    quota_status: int = 429,
+):
+    """Translate Firestore quota/runtime failures into consistent HTTPException responses."""
+    from fastapi import HTTPException
+
+    try:
+        yield
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if is_firestore_quota_error(exc):
+            backoff = trip_firestore_quota_breaker(repository=repository, collection=collection)
+            raise HTTPException(
+                status_code=quota_status,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
+        log.warning("Failed %s: %s", log_action, type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": unavailable_code,
+                "message": unavailable_message,
+            },
+        ) from exc
+

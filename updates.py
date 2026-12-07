@@ -102,51 +102,9 @@ class _UpdateUpstreamError(Exception):
         )
 
 
-class _FlightEntry:
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: Any = None
-        self.error: Optional[BaseException] = None
+from singleflight import SingleFlight
 
-
-class _SingleFlight:
-    """Deduplicates concurrent upstream requests on the same key."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._flights: Dict[str, _FlightEntry] = {}
-
-    def do(self, key: str, fn: Callable[[], Any]) -> Any:
-        with self._lock:
-            existing = self._flights.get(key)
-            if existing is None:
-                entry = _FlightEntry()
-                self._flights[key] = entry
-                is_leader = True
-            else:
-                entry = existing
-                is_leader = False
-
-        if not is_leader:
-            entry.event.wait()
-            if entry.error is not None:
-                raise entry.error
-            return entry.result
-
-        try:
-            entry.result = fn()
-            return entry.result
-        except BaseException as exc:
-            entry.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._flights.get(key) is entry:
-                    del self._flights[key]
-            entry.event.set()
-
-
-_single_flight = _SingleFlight()
+_single_flight = SingleFlight()
 _state_lock = threading.Lock()
 
 _installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}

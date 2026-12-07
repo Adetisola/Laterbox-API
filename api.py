@@ -567,59 +567,13 @@ def _episode_sizes_concurrency() -> int:
     return _int_env("MOVIEBOX_EPISODE_SIZES_CONCURRENCY", default=2, minimum=1, maximum=4)
 
 
-class _SingleFlightGroup:
+from singleflight import SingleFlight
+
+
+class _SingleFlightGroup(SingleFlight):
     """Coalesces concurrent identical in-process lookups into one upstream execution."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._inflight: Dict[Any, Dict[str, Any]] = {}
-
-    def run(self, key: Any, fn: Callable[[], Any]) -> Tuple[Any, bool]:
-        with self._lock:
-            entry = self._inflight.get(key)
-            if entry is None:
-                entry = {
-                    "done": False,
-                    "cond": threading.Condition(self._lock),
-                    "result": None,
-                    "error": None,
-                    "fatal": False,
-                }
-                self._inflight[key] = entry
-                is_leader = True
-            else:
-                is_leader = False
-                while not entry["done"]:
-                    entry["cond"].wait()
-                if entry["fatal"]:
-                    raise RuntimeError("upstream worker aborted")
-                if entry["error"] is not None:
-                    raise entry["error"]
-                return entry["result"], True
-
-        if is_leader:
-            try:
-                res = fn()
-                with self._lock:
-                    entry["result"] = res
-                    entry["done"] = True
-                    self._inflight.pop(key, None)
-                    entry["cond"].notify_all()
-                return res, False
-            except Exception as exc:
-                with self._lock:
-                    entry["error"] = exc
-                    entry["done"] = True
-                    self._inflight.pop(key, None)
-                    entry["cond"].notify_all()
-                raise
-            except BaseException:
-                with self._lock:
-                    entry["fatal"] = True
-                    entry["done"] = True
-                    self._inflight.pop(key, None)
-                    entry["cond"].notify_all()
-                raise
+    run = SingleFlight.do_with_dedup
 
 
 class MovieBoxEngine:
