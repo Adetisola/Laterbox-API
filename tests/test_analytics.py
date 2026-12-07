@@ -892,9 +892,95 @@ def test_analytics_multi_hour_session_active_buckets_cold_start_and_sanity_valid
         labels = [pt["bucketLabel"] for pt in sanitized["trend"]]
         assert "13:00" not in labels
         assert any("Excluding contradictory analytics bucket 13:00" in rec.message for rec in caplog.records)
+        assert sanitized["dataQuality"]["droppedContradictoryBuckets"] == 1
     finally:
         api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
         set_analytics_repository_for_testing(None)
+
+
+def test_analytics_derived_kpis_other_versions_and_data_quality(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+
+    now_ms = int(time.time() * 1000)
+    repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
+    set_analytics_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: AdminPrincipal(
+            uid="admin_1", email="admin@laterbox.app", auth_time=0
+        )
+
+        # Ingest 10 distinct versions (top 8 shown + 2 accounted for in otherVersionsCount)
+        events = []
+        for idx in range(10):
+            events.append(
+                {
+                    "eventId": f"ev_ver_{idx:04d}",
+                    "eventType": "app_session_started",
+                    "installId": f"inst_ver_{idx:04d}",
+                    "sessionId": f"sess_ver_{idx:04d}",
+                    "versionCode": 100 + idx,
+                    "versionName": f"1.0.{100 + idx}",
+                    "timestampMs": now_ms - (idx * 1000),
+                }
+            )
+        # Add 20 screen views and 2 errors on inst_ver_0000
+        for s_idx in range(20):
+            events.append(
+                {
+                    "eventId": f"ev_scr_{s_idx:04d}",
+                    "eventType": "screen_viewed",
+                    "installId": "inst_ver_0000",
+                    "sessionId": "sess_ver_0000",
+                    "versionCode": 100,
+                    "versionName": "1.0.100",
+                    "screenId": "movies",
+                    "timestampMs": now_ms - 500,
+                }
+            )
+        for e_idx in range(2):
+            events.append(
+                {
+                    "eventId": f"ev_err_{e_idx:04d}",
+                    "eventType": "app_error_observed",
+                    "installId": "inst_ver_0000",
+                    "sessionId": "sess_ver_0000",
+                    "versionCode": 100,
+                    "versionName": "1.0.100",
+                    "errorCategory": "network_timeout",
+                    "timestampMs": now_ms - 250,
+                }
+            )
+
+        res = client.post("/analytics/v1/ingest", headers={"X-API-Key": "test-key"}, json={"events": events})
+        assert res.status_code == 200
+        assert res.json()["acceptedCount"] == 32
+
+        ov = client.get("/config/v1/admin/analytics/overview?range=7d").json()
+        assert len(ov["versionDistribution"]) == 8
+        assert ov["otherVersionsCount"] == 2
+        assert ov["otherVersionsSharePercent"] == 20.0
+        assert ov["kpis"]["stickinessPercent"] == 100.0
+        assert ov["kpis"]["screensPerSession"] == 2.0
+        assert ov["kpis"]["errorRatePercent"] == round((2 / 32) * 100.0, 2)
+        assert ov["kpis"]["peakSessionsActive"] == 10
+
+        dq = ov["dataQuality"]
+        assert dq["windowSemantics"] == "utc_calendar_days"
+        assert dq["versionCoveragePercent"] == 100.0
+        assert dq["missingVersionInstalls"] == 0
+        assert dq["droppedContradictoryBuckets"] == 0
+        assert dq["truncated"] == {"liveSessions": False, "installs": False, "sessionWindows": False}
+
+        ov24 = client.get("/config/v1/admin/analytics/overview?range=24h&refresh=true").json()
+        assert ov24["dataQuality"]["windowSemantics"] == "rolling_24h_hourly"
+        assert ov24["dataQuality"]["cacheStatus"] == "bypass"
+    finally:
+        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
+        set_analytics_repository_for_testing(None)
+
 
 
 

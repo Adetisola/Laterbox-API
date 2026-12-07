@@ -212,9 +212,12 @@ def _finalize_trend_with_session_sanity(
     session_windows: List[Dict[str, Any]],
     *,
     has_prior_session_before_range: bool = False,
+    diagnostics: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     result: List[Dict[str, Any]] = []
     seen_preceding_start = has_prior_session_before_range
+    dropped_count = 0
+    backfilled_count = 0
 
     for item in raw_buckets:
         b_start = int(item["startMs"])
@@ -244,12 +247,14 @@ def _finalize_trend_with_session_sanity(
                     screen_cnt,
                 )
                 sessions_active = 1
+                backfilled_count += 1
             else:
                 logger.warning(
                     "Excluding contradictory analytics bucket %s (%d screens opened, 0 active sessions, no preceding app_session_started).",
                     item["bucketLabel"],
                     screen_cnt,
                 )
+                dropped_count += 1
                 continue
 
         result.append(
@@ -263,6 +268,9 @@ def _finalize_trend_with_session_sanity(
                 "featureUses": int(item.get("featureUses", 0) or 0),
             }
         )
+    if diagnostics is not None:
+        diagnostics["droppedContradictoryBuckets"] = dropped_count
+        diagnostics["backfilledSessionBuckets"] = backfilled_count
     return result
 
 
@@ -623,11 +631,15 @@ class InMemoryAnalyticsRepository:
                 for dk, db in self._daily.items()
                 if dk < (target_days[0] if target_days else "")
             )
+            trend_diagnostics: Dict[str, int] = {}
             trend = _finalize_trend_with_session_sanity(
                 raw_trend,
                 windows,
                 has_prior_session_before_range=has_prior_session,
+                diagnostics=trend_diagnostics,
             )
+            window_start_iso = raw_trend[0]["timestampIso"] if raw_trend else now_dt.isoformat().replace("+00:00", "Z")
+            install_cutoff_iso = datetime.fromtimestamp(range_cutoff / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
         return _format_overview_response(
             range_key=range_key,
@@ -653,6 +665,10 @@ class InMemoryAnalyticsRepository:
             version_entries=version_entries,
             missing_version_install_count=missing_version_install_count,
             trend=trend,
+            window_start_iso=window_start_iso,
+            install_cutoff_iso=install_cutoff_iso,
+            cache_status="bypass" if force_refresh else "miss",
+            trend_diagnostics=trend_diagnostics,
         )
 
 
@@ -682,6 +698,11 @@ def _format_overview_response(
     missing_version_install_count: int,
     trend: List[Dict[str, Any]],
     enforcement_mode: str = "disabled",
+    window_start_iso: Optional[str] = None,
+    install_cutoff_iso: Optional[str] = None,
+    cache_status: str = "miss",
+    truncated: Optional[Dict[str, bool]] = None,
+    trend_diagnostics: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -712,7 +733,19 @@ def _format_overview_response(
             }
         )
     known_ver_installs = sum(int(entry.get("count", 0)) for entry in version_entries.values())
-    total_period_installs = (known_ver_installs + missing_version_install_count) or 1
+    raw_period_installs = known_ver_installs + missing_version_install_count
+    total_period_installs = raw_period_installs or 1
+    sorted_versions = sorted(
+        version_entries.values(),
+        key=lambda e: (-int(e["count"]), str(e["label"])),
+    )
+    top_versions = sorted_versions[:8]
+    other_versions_count = sum(int(e["count"]) for e in sorted_versions[8:])
+    other_versions_share = (
+        round((other_versions_count / total_period_installs) * 100.0, 1)
+        if other_versions_count > 0
+        else 0.0
+    )
     version_distribution = [
         {
             "label": entry["label"],
@@ -721,14 +754,27 @@ def _format_overview_response(
             "count": int(entry["count"]),
             "sharePercent": round((int(entry["count"]) / total_period_installs) * 100.0, 1),
         }
-        for entry in sorted(
-            version_entries.values(),
-            key=lambda e: (-int(e["count"]), str(e["label"])),
-        )[:8]
+        for entry in top_versions
     ]
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    stickiness_percent = round((dau / mau) * 100.0, 1) if mau > 0 else None
+    screens_per_session = round(total_screen_views / total_sessions, 2) if total_sessions > 0 else None
+    error_rate_percent = round((total_errors / total_events) * 100.0, 2) if total_events > 0 else 0.0
+    peak_sessions_active = max((int(b.get("sessionsActive", 0) or 0) for b in trend), default=0)
+    version_coverage_percent = (
+        round((known_ver_installs / raw_period_installs) * 100.0, 1)
+        if raw_period_installs > 0
+        else 100.0
+    )
+    diag = trend_diagnostics or {}
+    trunc = truncated or {
+        "liveSessions": False,
+        "installs": False,
+        "sessionWindows": False,
+    }
     return {
         "range": range_key,
-        "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
+        "generatedAt": now_iso,
         "collectionEnabled": True,
         "pausedReason": "",
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60000,
@@ -740,6 +786,8 @@ def _format_overview_response(
             "deletion is not confirmed unless Blaze billing and Firestore TTL policies are enabled."
         ),
         "missingVersionInstallCount": missing_version_install_count,
+        "otherVersionsCount": other_versions_count,
+        "otherVersionsSharePercent": other_versions_share,
         "kpis": {
             "liveActiveSessions": live_active_sessions,
             "liveActiveInstalls": live_active_installs,
@@ -754,6 +802,31 @@ def _format_overview_response(
             "totalScreenViews": total_screen_views,
             "totalFeatureUses": total_feature_uses,
             "totalErrorEvents": total_errors,
+            "stickinessPercent": stickiness_percent,
+            "screensPerSession": screens_per_session,
+            "errorRatePercent": error_rate_percent,
+            "peakSessionsActive": peak_sessions_active,
+        },
+        "dataQuality": {
+            "cacheStatus": cache_status,
+            "windowSemantics": "rolling_24h_hourly" if range_key == "24h" else "utc_calendar_days",
+            "windowStartIso": window_start_iso or now_iso,
+            "windowEndIso": now_iso,
+            "installCutoffIso": install_cutoff_iso or now_iso,
+            "truncated": {
+                "liveSessions": bool(trunc.get("liveSessions", False)),
+                "installs": bool(trunc.get("installs", False)),
+                "sessionWindows": bool(trunc.get("sessionWindows", False)),
+            },
+            "limits": {
+                "liveSessions": 500,
+                "installs": 2000,
+                "sessionWindows": 2000,
+            },
+            "droppedContradictoryBuckets": int(diag.get("droppedContradictoryBuckets", 0)),
+            "backfilledSessionBuckets": int(diag.get("backfilledSessionBuckets", 0)),
+            "versionCoveragePercent": version_coverage_percent,
+            "missingVersionInstalls": missing_version_install_count,
         },
         "trend": trend,
         "topScreens": top_screens,
@@ -1463,7 +1536,10 @@ class FirestoreAnalyticsRepository:
                             op_type="cache_hit",
                             cache_status="hit",
                         )
-                        return payload
+                        hit_payload = dict(payload)
+                        if isinstance(hit_payload.get("dataQuality"), dict):
+                            hit_payload["dataQuality"] = {**hit_payload["dataQuality"], "cacheStatus": "hit"}
+                        return hit_payload
                     self._overview_cache.pop(str(range_key), None)
                 self._overview_cache_misses += 1
                 record_firestore_op(
@@ -1671,8 +1747,11 @@ class FirestoreAnalyticsRepository:
             if window_read_count:
                 record_firestore_op(repository="analytics", collection="analytics_session_windows", op_type="query", count=window_read_count)
 
-            has_prior_session = False
-            if range_key == "24h" and raw_trend:
+            has_prior_session = any(
+                bool(w.get("hasExplicitStart", False)) and int(w.get("startMs", 0) or 0) < earliest_start_ms
+                for w in window_docs
+            )
+            if not has_prior_session and range_key == "24h" and raw_trend:
                 earliest_dt = datetime.fromtimestamp(earliest_start_ms / 1000.0, tz=timezone.utc)
                 earliest_day = earliest_dt.strftime("%Y-%m-%d")
                 raw_earliest_doc = docs_by_day.get(earliest_day) or {}
@@ -1682,11 +1761,15 @@ class FirestoreAnalyticsRepository:
                         has_prior_session = True
                         break
 
+            trend_diagnostics: Dict[str, int] = {}
             trend = _finalize_trend_with_session_sanity(
                 raw_trend,
                 window_docs,
                 has_prior_session_before_range=has_prior_session,
+                diagnostics=trend_diagnostics,
             )
+            window_start_iso = raw_trend[0]["timestampIso"] if raw_trend else now_dt.isoformat().replace("+00:00", "Z")
+            install_cutoff_iso = datetime.fromtimestamp(range_cutoff / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
             result = _format_overview_response(
                 range_key=range_key,
@@ -1712,6 +1795,15 @@ class FirestoreAnalyticsRepository:
                 version_entries=version_entries,
                 missing_version_install_count=missing_version_install_count,
                 trend=trend,
+                window_start_iso=window_start_iso,
+                install_cutoff_iso=install_cutoff_iso,
+                cache_status="bypass" if force_refresh else "miss",
+                truncated={
+                    "liveSessions": live_read_count >= 500,
+                    "installs": install_read_count >= 2000,
+                    "sessionWindows": window_read_count >= 2000,
+                },
+                trend_diagnostics=trend_diagnostics,
             )
             if now_ms is None:
                 with self._overview_lock:
