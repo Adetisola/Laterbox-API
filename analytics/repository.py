@@ -269,7 +269,9 @@ def _finalize_trend_with_session_sanity(
 class AnalyticsRepositoryProtocol(Protocol):
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]: ...
-    def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None: ...
+    def record_version_enforcement_check(
+        self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
+    ) -> None: ...
 
 
 class InMemoryAnalyticsRepository:
@@ -312,18 +314,33 @@ class InMemoryAnalyticsRepository:
         for sid in [k for k, v in self._live_sessions.items() if v.get("lastHeartbeatAtMs", 0) < stale_session_cutoff]:
             del self._live_sessions[sid]
 
-    def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None:
+    def record_version_enforcement_check(
+        self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
+    ) -> None:
         clean = str(outcome or "").strip()
-        if clean not in ("supported", "below_minimum", "missing_version", "malformed_version", "blocked"):
+        if clean not in (
+            "supported",
+            "below_minimum",
+            "missing_version",
+            "malformed_version",
+            "blocked",
+            "web_exempt",
+        ):
             return
         current_ms = now_ms if now_ms is not None else self._clock_ms()
         day = _day_key(current_ms)
         hour = _hour_key(current_ms)
+        kind = client_kind or "android"
         with self._lock:
             d_bucket = self._daily.setdefault(day, _new_rollup_bucket())
             h_bucket = self._hourly.setdefault(hour, _new_rollup_bucket())
-            d_bucket["enforcementChecks"][clean] = d_bucket["enforcementChecks"].get(clean, 0) + 1
-            h_bucket["enforcementChecks"][clean] = h_bucket["enforcementChecks"].get(clean, 0) + 1
+            kind_key = f"{kind}:{clean}"
+            d_bucket["enforcementChecks"][kind_key] = (
+                d_bucket["enforcementChecks"].get(kind_key, 0) + 1
+            )
+            h_bucket["enforcementChecks"][kind_key] = (
+                h_bucket["enforcementChecks"].get(kind_key, 0) + 1
+            )
 
     def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
@@ -973,16 +990,26 @@ class FirestoreAnalyticsRepository:
                 self._reset_db_client()
                 logger.warning("Version-enforcement telemetry flush failed: %s", type(exc).__name__)
 
-    def record_version_enforcement_check(self, outcome: str, *, now_ms: Optional[int] = None) -> None:
+    def record_version_enforcement_check(
+        self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
+    ) -> None:
         clean = str(outcome or "").strip()
-        if clean not in ("supported", "below_minimum", "missing_version", "malformed_version", "blocked"):
+        if clean not in (
+            "supported",
+            "below_minimum",
+            "missing_version",
+            "malformed_version",
+            "blocked",
+            "web_exempt",
+        ):
             return
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         day = _day_key(current_ms)
         hr = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc).strftime("%H")
+        kind = client_kind or "android"
         should_spawn = False
         with self._enforcement_lock:
-            key = (day, hr, clean)
+            key = (day, hr, kind, clean)
             self._pending_enforcement[key] = self._pending_enforcement.get(key, 0) + 1
             if not self._enforcement_flush_inflight:
                 self._enforcement_flush_inflight = True

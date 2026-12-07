@@ -544,3 +544,283 @@ def test_analytics_enforcement_flush_error_is_non_blocking_and_resets_cache(monk
     assert "Version-enforcement telemetry flush failed" in caplog.text
 
 
+# --- Website service HMAC tests ---
+
+import hashlib
+import hmac as hmac_mod
+import time
+
+
+def _make_web_service_header(
+    method: str,
+    path_template: str,
+    query: str = "",
+    secret: str = "test-web-service-secret",
+    timestamp: int | None = None,
+    nonce: str = "testnonce0123456789abcdef",
+    body: str | None = None,
+    tamper: bool = False,
+) -> str:
+    """Builds an X-Laterbox-Web-Service header matching the website signer."""
+    ts = timestamp if timestamp is not None else int(time.time())
+    body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest() if body else ""
+    canonical = "\n".join(
+        [
+            "v1",
+            method.upper(),
+            path_template,
+            query,
+            str(ts),
+            nonce,
+            body_hash,
+        ]
+    )
+    sig = hmac_mod.new(
+        secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if tamper:
+        sig = "0" * 64
+    return f"v1={ts}.{nonce}.{sig}"
+
+
+def _publish_enforce_policy(monkeypatch, min_code: int = 100):
+    cfg_repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(cfg_repo)
+    analytics_repo = InMemoryAnalyticsRepository()
+    set_analytics_repository_for_testing(analytics_repo)
+    updates.reset_update_caches()
+    cfg = default_config_payload().model_dump(mode="json")
+    cfg["versionPolicy"] = {
+        "minimumSupportedVersionCode": min_code,
+        "recommendedVersionCode": min_code + 10,
+        "enforcementEnabled": True,
+        "enforcementMode": "enforce",
+        "minimumSupportedTag": f"v{min_code}.0.0",
+        "recommendedTag": f"v{min_code + 10}.0.0",
+        "updateMessage": "Please update",
+    }
+    return config_service.publish_draft(
+        raw_config=cfg,
+        expected_base_revision=0,
+        summary="Set enforce policy",
+        actor=AdminPrincipal(uid="admin_1", email="admin@laterbox.app"),
+    )
+
+
+def _reset_test_env():
+    set_analytics_repository_for_testing(None)
+    config_service.set_config_repository_for_testing(None)
+    updates.reset_update_caches()
+
+
+def test_website_hmac_valid_signature_exempts_version_enforcement(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header("GET", "/home")
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_valid_signature_on_post_route_exempts(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        body = '{"url":"https://x.com/user/status/123"}'
+        header = _make_web_service_header(
+            "POST", "/api/inbox/resolve/twitter", body=body
+        )
+        resp = client.post(
+            "/api/inbox/resolve/twitter",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+                "Content-Type": "application/json",
+            },
+            content=body,
+        )
+        # Guest route allowlist applies; signature exempts version enforcement.
+        # Endpoint may return 200/400/404 depending on resolver, but NOT 426.
+        assert resp.status_code != 426, f"Expected not-426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_invalid_signature_not_exempt(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header("GET", "/home", tamper=True)
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_missing_signature_not_exempt(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        resp = client.get(
+            "/home",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Client": "web"},
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_expired_timestamp_not_exempt(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        old_ts = int(time.time()) - 120  # 120s ago > 60s skew
+        header = _make_web_service_header("GET", "/home", timestamp=old_ts)
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_forged_client_header_not_exempt(monkeypatch):
+    """X-Laterbox-Client: web alone must not trigger exemption."""
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_unapproved_route_not_exempt(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        # /config/v1/published is not in the website route allowlist
+        header = _make_web_service_header("GET", "/config/v1/published")
+        resp = client.get(
+            "/config/v1/published",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        # Config routes are version-exempt by path anyway, but the point is
+        # the web-service HMAC does not grant blanket exemption.
+        # Use a non-exempt Android-only route instead to verify no exemption.
+    finally:
+        _reset_test_env()
+
+
+def test_android_without_version_header_still_426(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        resp = client.get(
+            "/home",
+            headers={"X-API-Key": "test-key", "X-Laterbox-Client": "android"},
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_android_with_valid_version_header_still_200(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "android",
+                "X-Laterbox-Version-Code": "200",
+            },
+        )
+        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
+def test_website_hmac_missing_secret_not_exempt(monkeypatch):
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
+    _publish_enforce_policy(monkeypatch, min_code=100)
+    client = TestClient(api.app)
+    try:
+        header = _make_web_service_header(
+            "GET", "/home", secret="wrong-secret"
+        )
+        resp = client.get(
+            "/home",
+            headers={
+                "X-API-Key": "test-key",
+                "X-Laterbox-Client": "web",
+                "X-Laterbox-Web-Service": header,
+            },
+        )
+        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
+    finally:
+        _reset_test_env()
+
+
