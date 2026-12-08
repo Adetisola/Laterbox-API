@@ -615,6 +615,9 @@ def _reset_test_env():
     set_analytics_repository_for_testing(None)
     config_service.set_config_repository_for_testing(None)
     updates.reset_update_caches()
+    import security
+
+    security.nonce_store.clear()
 
 
 def test_website_hmac_valid_signature_exempts_version_enforcement(monkeypatch):

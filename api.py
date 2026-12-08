@@ -291,10 +291,18 @@ class _LaterboxRequestMiddleware:
                     return
 
             # Cache raw request body for HMAC body-hash verification.
-            # The wrapped receive collects body chunks and stores the
-            # complete body on scope state so downstream dependencies
-            # (e.g. require_api_auth) can hash it without re-reading.
-            _body_chunks: list = []
+            # Initialize to empty bytes; the wrapped receive appends body
+            # chunks as they arrive. For GET/bodyless requests this stays
+            # empty, matching the website signer's empty body hash.
+            _body_chunks: list = [b""]
+
+            # Set raw body upfront so it exists even if receive() is never
+            # called (e.g. GET requests with no body).
+            state = scope.get("state")
+            if not isinstance(state, dict):
+                state = {}
+                scope["state"] = state
+            state["_raw_body"] = b""
 
             async def _body_caching_receive():
                 message = await receive()

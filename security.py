@@ -304,6 +304,11 @@ class InMemoryNonceStore(NonceStore):
             self._nonces[nonce] = now + ttl_seconds
             return True
 
+    def clear(self) -> None:
+        """Remove all recorded nonces (for testing)."""
+        with self._lock:
+            self._nonces.clear()
+
 
 # Module-level nonce store. Replace with a shared-store implementation
 # (e.g. Firestore-backed) for multi-instance production deployments.
@@ -351,10 +356,6 @@ def _verify_web_service_request(
     if abs(now - timestamp) > WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS:
         return False
 
-    # Replay protection: atomically record the nonce. Reject if already seen.
-    if not nonce_store.record_if_absent(nonce, WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS):
-        return False
-
     # Rebuild the canonical string from the actual request.
     # Use the actual URL pathname (e.g. /detail/12345), NOT the route
     # template (/detail/{subject_id}), so signatures bind to specific
@@ -369,7 +370,10 @@ def _verify_web_service_request(
     # Body hash verification: the middleware caches the raw body on
     # request.state._raw_body so it can be hashed here and still be
     # available to downstream route handlers.
+    # Missing or unavailable body state fails closed for signed requests.
     body_bytes = getattr(request.state, "_raw_body", None)
+    if body_bytes is None:
+        return False
     body_hash = _hash_body(body_bytes)
 
     canonical = _build_web_service_canonical(
@@ -387,7 +391,16 @@ def _verify_web_service_request(
         hashlib.sha256,
     ).hexdigest()
 
-    return secrets.compare_digest(expected, signature)
+    if not secrets.compare_digest(expected, signature):
+        return False
+
+    # Replay protection: atomically record the nonce ONLY after all
+    # verification checks have passed. An invalid signature must not
+    # consume a nonce.
+    if not nonce_store.record_if_absent(nonce, WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS):
+        return False
+
+    return True
 
 
 DEFAULT_PUBLIC_SITE_URL = "https://laterbox.xyz"

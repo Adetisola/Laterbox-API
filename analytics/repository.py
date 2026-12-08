@@ -149,6 +149,18 @@ def _merge_nested_counts(dest: Dict[str, int], src: Dict[str, Any]) -> None:
         dest[str(k)] = dest.get(str(k), 0) + int(v or 0)
 
 
+def _merge_enforcement_counts(dest: Dict[str, int], src: Dict[str, Any]) -> None:
+    """Merge enforcement check counts, stripping the kind: prefix.
+
+    enforcementChecks keys are stored as "kind:clean" (e.g. "android:below_minimum")
+    to support the client_kind dimension. This function aggregates them into
+    plain clean keys (e.g. "below_minimum") for the overview endpoint.
+    """
+    for k, v in (src or {}).items():
+        clean = str(k).split(":", 1)[1] if ":" in str(k) else str(k)
+        dest[clean] = dest.get(clean, 0) + int(v or 0)
+
+
 def _merge_perf_counts(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any]) -> None:
     for m_name, m_val in (src or {}).items():
         if not isinstance(m_val, dict):
@@ -582,7 +594,7 @@ class InMemoryAnalyticsRepository:
                     _merge_nested_counts(feature_totals, hb.get("features") or {})
                     _merge_nested_counts(error_totals, hb.get("errors") or {})
                     _merge_perf_counts(perf_totals, hb.get("perf") or {})
-                    _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
+                    _merge_enforcement_counts(enforcement_totals, hb.get("enforcementChecks") or {})
                     raw_trend.append(
                         {
                             "bucketLabel": dt.strftime("%H:00"),
@@ -611,7 +623,7 @@ class InMemoryAnalyticsRepository:
                     _merge_nested_counts(feature_totals, b.get("features") or {})
                     _merge_nested_counts(error_totals, b.get("errors") or {})
                     _merge_perf_counts(perf_totals, b.get("perf") or {})
-                    _merge_nested_counts(enforcement_totals, b.get("enforcementChecks") or {})
+                    _merge_enforcement_counts(enforcement_totals, b.get("enforcementChecks") or {})
                     raw_trend.append(
                         {
                             "bucketLabel": day[5:],
@@ -881,7 +893,7 @@ class FirestoreAnalyticsRepository:
         self._cached_db: Any = None
         self._cached_db_id: Optional[str] = None
         self._enforcement_lock = threading.Lock()
-        self._pending_enforcement: Dict[tuple[str, str, str], int] = {}
+        self._pending_enforcement: Dict[tuple[str, str, str, str], int] = {}
         self._enforcement_flush_inflight = False
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
@@ -970,14 +982,15 @@ class FirestoreAnalyticsRepository:
                 db = self._db()
                 daily_col = db.collection(f"{self._prefix}_analytics_daily")
                 by_day: Dict[str, Dict[str, Any]] = {}
-                for (day, hr, clean), delta in batch.items():
+                for (day, hr, kind, clean), delta in batch.items():
+                    kind_key = f"{kind}:{clean}"
                     doc_payload = by_day.setdefault(
                         day,
                         {"day": day, "enforcementChecks": {}, "hourly": {}},
                     )
-                    doc_payload["enforcementChecks"][clean] = inc(delta)
+                    doc_payload["enforcementChecks"][kind_key] = inc(delta)
                     hr_map = doc_payload["hourly"].setdefault(hr, {"enforcementChecks": {}})
-                    hr_map["enforcementChecks"][clean] = inc(delta)
+                    hr_map["enforcementChecks"][kind_key] = inc(delta)
 
                 for day, payload in by_day.items():
                     doc_ref = daily_col.document(day)
@@ -1641,7 +1654,7 @@ class FirestoreAnalyticsRepository:
                     _merge_nested_counts(feature_totals, hb.get("features") or {})
                     _merge_nested_counts(error_totals, hb.get("errors") or {})
                     _merge_perf_counts(perf_totals, hb.get("perf") or {})
-                    _merge_nested_counts(enforcement_totals, hb.get("enforcementChecks") or {})
+                    _merge_enforcement_counts(enforcement_totals, hb.get("enforcementChecks") or {})
                     raw_trend.append(
                         {
                             "bucketLabel": dt.strftime("%H:00"),
