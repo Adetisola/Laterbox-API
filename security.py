@@ -9,7 +9,7 @@ import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, quote, urlencode
 
 from fastapi import HTTPException, Request, Response
 
@@ -245,11 +245,10 @@ def _canonicalize_query(query: str) -> str:
     """
     if not query or not query.strip():
         return ""
-    from urllib.parse import parse_qsl, urlencode
 
     pairs = parse_qsl(query, keep_blank_values=True)
     pairs.sort(key=lambda kv: (kv[0], kv[1]))
-    return urlencode(pairs)
+    return urlencode(pairs, quote_via=quote)
 
 
 def _hash_body(body_bytes: Optional[bytes]) -> str:
