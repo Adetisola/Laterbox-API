@@ -248,7 +248,9 @@ def _canonicalize_query(query: str) -> str:
 
     pairs = parse_qsl(query, keep_blank_values=True)
     pairs.sort(key=lambda kv: (kv[0], kv[1]))
-    return urlencode(pairs, quote_via=quote)
+    return urlencode(
+        pairs, quote_via=lambda s, safe="", encoding=None, errors=None: quote(s, safe="!'()*")
+    )
 
 
 def _hash_body(body_bytes: Optional[bytes]) -> str:
