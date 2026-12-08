@@ -1,12 +1,15 @@
 """Access control, validation, and operational hardening for MovieBox API."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, quote, urlencode
 
 from fastapi import HTTPException, Request, Response
 
@@ -168,6 +171,237 @@ def get_allowed_appcheck_app_ids() -> Set[str]:
     if not raw:
         return set()
     return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def get_website_service_key() -> Optional[str]:
+    """Returns the shared HMAC secret for website-to-backend request signing.
+
+    Returns None when not configured; callers treat an unset key as
+    "unverified website" rather than failing closed globally.
+    """
+    val = os.environ.get("LATERBOX_WEB_SERVICE_KEY", "").strip()
+    return val or None
+
+
+WEBSITE_SERVICE_HEADER = "X-Laterbox-Web-Service"
+WEBSITE_SERVICE_PROTOCOL = "v1"
+WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS = 60
+
+# Exact method + route-template allowlist for website compatibility exemption.
+# Only these routes may be exempted from Android version enforcement when a
+# verified website-service signature is presented. No prefix matching.
+WEBSITE_ROUTE_ALLOWLIST: Set[Tuple[str, str]] = {
+    ("GET", "/home"),
+    ("GET", "/movies"),
+    ("GET", "/tv-series"),
+    ("GET", "/search"),
+    ("GET", "/search/suggest"),
+    ("GET", "/detail/{subject_id}"),
+    ("GET", "/api/stream/{subject_id}"),
+    ("GET", "/api/stream/{subject_id}/captions"),
+    ("POST", "/api/inbox/resolve/twitter"),
+    ("POST", "/api/inbox/resolve/instagram"),
+    ("POST", "/api/inbox/resolve/spotify"),
+}
+
+
+def _build_web_service_canonical(
+    method: str,
+    path_template: str,
+    canonical_query: str,
+    timestamp: int,
+    nonce: str,
+    body_hash: str,
+) -> str:
+    """Builds the canonical request string for website-service HMAC.
+
+    Must match the website signer exactly (LF-joined):
+      v1
+      <METHOD>
+      <PATH_TEMPLATE>
+      <CANONICAL_QUERY>
+      <TIMESTAMP>
+      <NONCE>
+      <BODY_HASH>
+    """
+    return "\n".join(
+        [
+            WEBSITE_SERVICE_PROTOCOL,
+            method.upper(),
+            path_template,
+            canonical_query,
+            str(timestamp),
+            nonce,
+            body_hash,
+        ]
+    )
+
+
+def _canonicalize_query(query: str) -> str:
+    """Canonicalizes a query string for HMAC signing.
+
+    Keys and values are percent-encoded, sorted by key then value,
+    and joined with &. Empty string when no query parameters.
+    """
+    if not query or not query.strip():
+        return ""
+
+    pairs = parse_qsl(query, keep_blank_values=True)
+    pairs.sort(key=lambda kv: (kv[0], kv[1]))
+    return urlencode(
+        pairs, quote_via=lambda s, safe="", encoding=None, errors=None: quote(s, safe="!'()*")
+    )
+
+
+def _hash_body(body_bytes: Optional[bytes]) -> str:
+    """Returns lowercase hex SHA-256 of request body bytes.
+
+    Empty or missing bodies are represented as an empty string, matching
+    the website signer's hashBody() which returns "" for null/empty bodies.
+    """
+    if not body_bytes:
+        return ""
+    return hashlib.sha256(body_bytes).hexdigest()
+
+
+class NonceStore:
+    """Abstract interface for nonce replay-protection storage.
+
+    Production deployments on Vercel/serverless should use a shared store
+    (e.g. Firestore or Redis) so that nonce rejection works across
+    function instances. This base class documents the required contract.
+    """
+
+    def record_if_absent(self, nonce: str, ttl_seconds: int) -> bool:
+        """Atomically records a nonce if it has not been seen before.
+
+        Returns True if the nonce was recorded (first sighting), False if
+        the nonce was already present (replay attempt).
+        """
+        raise NotImplementedError
+
+
+class InMemoryNonceStore(NonceStore):
+    """Thread-safe in-memory nonce store with TTL-based expiration.
+
+    Suitable for single-instance deployments and testing. Not safe for
+    multi-instance/serverless production use because nonces are not
+    shared across processes.
+    """
+
+    def __init__(self) -> None:
+        self._nonces: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def record_if_absent(self, nonce: str, ttl_seconds: int) -> bool:
+        now = time.time()
+        with self._lock:
+            # Prune expired entries
+            expired = [k for k, v in self._nonces.items() if v <= now]
+            for k in expired:
+                del self._nonces[k]
+            if nonce in self._nonces:
+                return False
+            self._nonces[nonce] = now + ttl_seconds
+            return True
+
+    def clear(self) -> None:
+        """Remove all recorded nonces (for testing)."""
+        with self._lock:
+            self._nonces.clear()
+
+
+# Module-level nonce store. Replace with a shared-store implementation
+# (e.g. Firestore-backed) for multi-instance production deployments.
+nonce_store: NonceStore = InMemoryNonceStore()
+
+
+def _verify_web_service_request(
+    request: Request,
+    website_service_key: Optional[str],
+) -> bool:
+    """Verifies the X-Laterbox-Web-Service HMAC signature on a request.
+
+    Returns True when the signature is valid, the timestamp is within the
+    allowed clock skew, and the key is configured. Returns False otherwise.
+    Never raises — failures simply mean "unverified website".
+    """
+    if not website_service_key:
+        return False
+
+    header_value = request.headers.get(WEBSITE_SERVICE_HEADER, "").strip()
+    if not header_value:
+        return False
+
+    if not header_value.startswith(f"{WEBSITE_SERVICE_PROTOCOL}="):
+        return False
+
+    payload = header_value[len(f"{WEBSITE_SERVICE_PROTOCOL}="):]
+    parts = payload.split(".")
+    if len(parts) != 3:
+        return False
+
+    timestamp_str, nonce, signature = parts
+    if not timestamp_str or not nonce or not signature:
+        return False
+
+    try:
+        timestamp = int(timestamp_str)
+    except ValueError:
+        return False
+
+    if timestamp <= 0:
+        return False
+
+    now = int(time.time())
+    if abs(now - timestamp) > WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS:
+        return False
+
+    # Rebuild the canonical string from the actual request.
+    # Use the actual URL pathname (e.g. /detail/12345), NOT the route
+    # template (/detail/{subject_id}), so signatures bind to specific
+    # resources and cannot be replayed across different IDs.
+    actual_path = request.url.path or ""
+    if not actual_path:
+        return False
+
+    raw_query = str(request.url.query) if request.url.query else ""
+    canonical_query = _canonicalize_query(raw_query)
+
+    # Body hash verification: the middleware caches the raw body on
+    # request.state._raw_body so it can be hashed here and still be
+    # available to downstream route handlers.
+    # Missing or unavailable body state fails closed for signed requests.
+    body_bytes = getattr(request.state, "_raw_body", None)
+    if body_bytes is None:
+        return False
+    body_hash = _hash_body(body_bytes)
+
+    canonical = _build_web_service_canonical(
+        request.method,
+        actual_path,
+        canonical_query,
+        timestamp,
+        nonce,
+        body_hash,
+    )
+
+    expected = hmac.new(
+        website_service_key.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not secrets.compare_digest(expected, signature):
+        return False
+
+    # Replay protection: atomically record the nonce ONLY after all
+    # verification checks have passed. An invalid signature must not
+    # consume a nonce.
+    if not nonce_store.record_if_absent(nonce, WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS):
+        return False
+
+    return True
 
 
 DEFAULT_PUBLIC_SITE_URL = "https://laterbox.xyz"
@@ -453,7 +687,9 @@ def enforce_minimum_app_version(request: Request) -> None:
             try:
                 from analytics.repository import get_analytics_repository
 
-                get_analytics_repository().record_version_enforcement_check(outcome)
+                get_analytics_repository().record_version_enforcement_check(
+                    outcome, client_kind="android"
+                )
             except Exception:
                 pass
         return
@@ -467,8 +703,8 @@ def enforce_minimum_app_version(request: Request) -> None:
             from analytics.repository import get_analytics_repository
 
             repo = get_analytics_repository()
-            repo.record_version_enforcement_check(outcome)
-            repo.record_version_enforcement_check("blocked")
+            repo.record_version_enforcement_check(outcome, client_kind="android")
+            repo.record_version_enforcement_check("blocked", client_kind="android")
         except Exception:
             pass
 
@@ -855,6 +1091,46 @@ def resolve_ei_identity(request: Request, *, require_account: bool = False) -> E
     )
 
 
+def _enforce_or_exempt_website(
+    request: Request, website_service_key: Optional[str]
+) -> None:
+    """Enforces version policy unless this is a verified website request
+    on an allowlisted route, in which case version enforcement is exempted.
+
+    Firebase authentication must have already succeeded before this is called.
+    The HMAC signature only controls the version-enforcement exemption; it
+    does not create a user identity or bypass any auth check.
+    """
+    route_path = _resolve_request_route_template(request)
+    method = request.method.upper()
+
+    if _verify_web_service_request(request, website_service_key):
+        if (method, route_path) in WEBSITE_ROUTE_ALLOWLIST:
+            request.state.web_service_verified = True
+            request.state.client_platform = "web"
+            # Record website exemption in analytics (no client-kind pollution
+            # of Android version metrics).
+            try:
+                from config import service as config_service
+
+                analytics_enabled = bool(
+                    config_service.get_analytics_control_if_configured().collectionEnabled
+                )
+                if analytics_enabled:
+                    from analytics.repository import get_analytics_repository
+
+                    get_analytics_repository().record_version_enforcement_check(
+                        "web_exempt", client_kind="web"
+                    )
+            except Exception:
+                pass
+            return
+
+    request.state.web_service_verified = False
+    request.state.client_platform = "android"
+    enforce_minimum_app_version(request)
+
+
 def require_api_auth(request: Request, response: Response) -> None:
     """
     Enforces Firebase App Check (primary verified Android path), optional signed-in Laterbox
@@ -885,6 +1161,7 @@ def require_api_auth(request: Request, response: Response) -> None:
     user_auth_token = request.headers.get("x-laterbox-user-token", "").strip()
     guest_auth_token = request.headers.get("x-firebase-auth", "").strip()
     legacy_token = _extract_presented_token(request)
+    website_service_key = get_website_service_key()
 
     # Open dev mode only when neither auth nor key/project verifier is configured/required
     if (
@@ -896,7 +1173,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         and not user_auth_token
         and not guest_auth_token
     ):
-        enforce_minimum_app_version(request)
+        _enforce_or_exempt_website(request, website_service_key)
         return
 
     # 1. Primary Play Integrity / App Check path (strict: never silently downgrade on failure)
@@ -930,7 +1207,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.auth_method = "appcheck"
         request.state.legacy_auth_deprecated = False
         response.headers["X-Laterbox-Auth-Path"] = "appcheck"
-        enforce_minimum_app_version(request)
+        _enforce_or_exempt_website(request, website_service_key)
         return
 
     # 2. Signed-in Laterbox User Account path (non-anonymous Firebase ID token)
@@ -955,7 +1232,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.auth_method = "firebase_account"
         request.state.legacy_auth_deprecated = False
         response.headers["X-Laterbox-Auth-Path"] = "firebase_account"
-        enforce_minimum_app_version(request)
+        _enforce_or_exempt_website(request, website_service_key)
         return
 
     # 3. Alternative Firebase Anonymous Guest Auth path (explicit endpoint allowlist + quotas)
@@ -996,7 +1273,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.legacy_auth_deprecated = False
         response.headers["X-Laterbox-Auth-Path"] = "firebase_guest"
         response.headers["X-Laterbox-User-Kind"] = "guest"
-        enforce_minimum_app_version(request)
+        _enforce_or_exempt_website(request, website_service_key)
         return
 
     # 4. Legacy static API key fallback (only when permitted)
@@ -1012,7 +1289,7 @@ def require_api_auth(request: Request, response: Response) -> None:
         request.state.legacy_auth_deprecated = True
         response.headers["Deprecation"] = "true"
         response.headers["X-Laterbox-Auth-Path"] = "legacy_api_key"
-        enforce_minimum_app_version(request)
+        _enforce_or_exempt_website(request, website_service_key)
         return
 
     raise HTTPException(status_code=401, detail="Unauthorized")
