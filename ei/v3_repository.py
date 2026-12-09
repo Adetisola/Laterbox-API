@@ -1258,6 +1258,32 @@ class EiV3Repository:
             merged.lastFailureCategory = incoming.lastFailureCategory or merged.lastFailureCategory
         return merged
 
+    @staticmethod
+    def _providers_semantically_equal(
+        a: Dict[str, ProviderPresenceV3],
+        b: Dict[str, ProviderPresenceV3],
+    ) -> bool:
+        """Compares provider presence maps while ignoring volatile lastVerifiedAtMs timestamp ticks."""
+        if a.keys() != b.keys():
+            return False
+        for pid, pa in a.items():
+            pb = b[pid]
+            if (
+                pa.providerId != pb.providerId
+                or pa.providerItemId != pb.providerItemId
+                or pa.mediaKey != pb.mediaKey
+                or pa.detailPath != pb.detailPath
+                or pa.catalogAvailable != pb.catalogAvailable
+                or pa.providerAvailable != pb.providerAvailable
+                or pa.metadataVersion != pb.metadataVersion
+                or pa.dubs != pb.dubs
+                or pa.streamStatus != pb.streamStatus
+                or pa.availabilityVersion != pb.availabilityVersion
+                or pa.lastFailureCategory != pb.lastFailureCategory
+            ):
+                return False
+        return True
+
     @classmethod
     def _merge_catalog_records(
         cls,
@@ -1540,7 +1566,7 @@ class EiV3Repository:
                     existing is not None
                     and existing.metadataVersion == merged.metadataVersion
                     and existing.embedding256 == merged.embedding256
-                    and existing.providers == merged.providers
+                    and self._providers_semantically_equal(existing.providers, merged.providers)
                     and existing.hydrationStatus == merged.hydrationStatus
                     and existing.enrichmentStatus == merged.enrichmentStatus
                     and existing.available == merged.available
@@ -1691,12 +1717,18 @@ class EiV3Repository:
         cid = rec.canonicalId or rec.mediaKey
         sid = _shard_id_for_media_key(cid)
 
-        pres = rec.providers.get(provider_id) or ProviderPresenceV3(
+        existing_pres = rec.providers.get(provider_id)
+        pres = existing_pres or ProviderPresenceV3(
             providerId=provider_id,
             providerItemId=provider_item_id,
             mediaKey=pkey,
         )
         pres = pres.model_copy(deep=True)
+        prev_status = pres.streamStatus
+        prev_avail = pres.providerAvailable
+        prev_failure = pres.lastFailureCategory
+        prev_verified_at = pres.streamVerifiedAtMs or pres.lastVerifiedAtMs
+
         pres.lastVerifiedAtMs = now_ms
         pres.availabilityVersion += 1
         if playable is True:
@@ -1714,6 +1746,17 @@ class EiV3Repository:
             # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
             pres.lastPlaybackFailureAtMs = now_ms
             pres.lastFailureCategory = (failure_category or "transient")[:64]
+
+        # Avoid rewriting Firestore on every playback when stream status is unchanged within 6h.
+        if (
+            existing_pres is not None
+            and pres.streamStatus == prev_status
+            and pres.providerAvailable == prev_avail
+            and pres.lastFailureCategory == prev_failure
+            and prev_verified_at > 0
+            and (now_ms - prev_verified_at) < 21_600_000
+        ):
+            return rec.model_copy(deep=True)
         rec.providers[provider_id] = pres
         rec.available = any(
             p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"

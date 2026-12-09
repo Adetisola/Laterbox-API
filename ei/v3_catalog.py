@@ -827,6 +827,8 @@ def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox"
     global _passive_index_skipped_count
     if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
         return 0
+    if os.environ.get("VERCEL", "").strip() and os.environ.get("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() not in ("1", "true", "yes"):
+        return 0
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
         if not records:

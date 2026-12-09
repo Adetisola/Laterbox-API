@@ -967,12 +967,26 @@ class FirestoreAnalyticsRepository:
             return txn.run(fn)
         return fn(txn)
 
-    def flush_version_enforcement_checks(self) -> None:
+    def flush_version_enforcement_checks(self, *, delay_sec: float = 0.0) -> None:
+        from firestore_telemetry import (
+            get_firestore_quota_retry_after,
+            is_firestore_quota_error,
+            record_firestore_op,
+            trip_firestore_quota_breaker,
+        )
+
+        if delay_sec > 0.0:
+            time.sleep(delay_sec)
         fb_firestore = _get_fb_firestore()
         inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
         while True:
             with self._enforcement_lock:
                 if not self._pending_enforcement:
+                    self._enforcement_flush_inflight = False
+                    return
+                if get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+                    # Quota breaker is open; drop best-effort enforcement telemetry instead of hammering Firestore.
+                    self._pending_enforcement.clear()
                     self._enforcement_flush_inflight = False
                     return
                 batch = dict(self._pending_enforcement)
@@ -998,8 +1012,12 @@ class FirestoreAnalyticsRepository:
                         doc_ref.set(payload, merge=True, timeout=3.0)
                     except TypeError:
                         doc_ref.set(payload, merge=True)
+                    self._fs_writes += 1
+                    record_firestore_op(repository="analytics", collection="analytics_daily", op_type="write", count=1)
             except Exception as exc:
                 # Best-effort telemetry counter; never fail or block live API traffic.
+                if is_firestore_quota_error(exc):
+                    trip_firestore_quota_breaker(repository="analytics", collection="analytics_daily")
                 self._reset_db_client()
                 logger.warning("Version-enforcement telemetry flush failed: %s", type(exc).__name__)
 
@@ -1020,6 +1038,10 @@ class FirestoreAnalyticsRepository:
         day = _day_key(current_ms)
         hr = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc).strftime("%H")
         kind = client_kind or "android"
+        try:
+            flush_delay = max(0.0, float(os.environ.get("LATERBOX_ENFORCEMENT_FLUSH_INTERVAL_SEC", "30.0") or 30.0))
+        except ValueError:
+            flush_delay = 30.0
         should_spawn = False
         with self._enforcement_lock:
             key = (day, hr, kind, clean)
@@ -1030,6 +1052,7 @@ class FirestoreAnalyticsRepository:
         if should_spawn:
             worker = threading.Thread(
                 target=self.flush_version_enforcement_checks,
+                kwargs={"delay_sec": flush_delay},
                 name="laterbox-enforcement-flush",
                 daemon=True,
             )
@@ -1196,6 +1219,8 @@ class FirestoreAnalyticsRepository:
 
             daily_ops: Dict[str, List[Dict[str, Any]]] = {}
             pending_ops: List[tuple[str, Any, Dict[str, Any], bool]] = []
+            inst_dirty_ids: set[str] = set()
+            win_dirty_sids: set[str] = set()
             live_dirty_sids: set[str] = set()
             for ev, effective_ts in candidate_events:
                 is_heartbeat = ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES
@@ -1216,7 +1241,17 @@ class FirestoreAnalyticsRepository:
                     candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
                     new_last_activity = max(prev_last_activity, candidate_activity)
                     should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
-                    if should_advance_seen or new_last_activity > prev_last_activity:
+                    # Skip redundant install-doc writes when day/version/activity-presence are unchanged within 10 minutes.
+                    meaningful_inst_change = (
+                        not existing_inst
+                        or existing_inst.get("lastDay") != day
+                        or existing_inst.get("versionCode") != ev.versionCode
+                        or existing_inst.get("versionName") != ev.versionName
+                        or (prev_last_activity == 0 and new_last_activity > 0)
+                        or (effective_ts - prev_last_seen) >= 600_000
+                        or (new_last_activity - prev_last_activity) >= 600_000
+                    )
+                    if (should_advance_seen or new_last_activity > prev_last_activity) and meaningful_inst_change:
                         inst_payload: Dict[str, Any] = {
                             "installId": ev.installId,
                             "lastActivityAtMs": new_last_activity,
@@ -1232,10 +1267,11 @@ class FirestoreAnalyticsRepository:
                             })
                         existing_inst = {**existing_inst, **inst_payload}
                         existing_inst_by_id[ev.installId] = existing_inst
+                        inst_dirty_ids.add(ev.installId)
 
                     if ev.eventType in SESSION_WINDOW_EVENT_TYPES:
                         existing_win = existing_win_by_sid.get(ev.sessionId, {})
-                        existing_win_by_sid[ev.sessionId] = _compute_session_window_state(
+                        new_win = _compute_session_window_state(
                             existing_win,
                             session_id=ev.sessionId,
                             install_id=ev.installId,
@@ -1243,6 +1279,16 @@ class FirestoreAnalyticsRepository:
                             effective_ts=effective_ts,
                             expire_dt=expire_dt,
                         )
+                        prev_win_last = int(existing_win.get("lastEventMs", 0) or 0)
+                        meaningful_win_change = (
+                            not existing_win
+                            or bool(existing_win.get("ended", False)) != bool(new_win.get("ended", False))
+                            or bool(existing_win.get("hasExplicitStart", False)) != bool(new_win.get("hasExplicitStart", False))
+                            or (int(new_win.get("lastEventMs", 0) or 0) - prev_win_last) >= 120_000
+                        )
+                        if meaningful_win_change:
+                            existing_win_by_sid[ev.sessionId] = new_win
+                            win_dirty_sids.add(ev.sessionId)
 
                 if ev.sessionId in live_refs:
                     existing_sess = existing_live_by_sid.get(ev.sessionId, {})
@@ -1313,10 +1359,12 @@ class FirestoreAnalyticsRepository:
                     for p in payloads:
                         _merge_nested_increments(merged_daily, p)
                     pending_ops.append(("set", d_ref, merged_daily, True))
-            for iid, inst_payload in existing_inst_by_id.items():
+            for iid in inst_dirty_ids:
+                inst_payload = existing_inst_by_id.get(iid)
                 if inst_payload:
                     pending_ops.append(("set", inst_refs[iid], inst_payload, True))
-            for sid, win_payload in existing_win_by_sid.items():
+            for sid in win_dirty_sids:
+                win_payload = existing_win_by_sid.get(sid)
                 if win_payload:
                     pending_ops.append(("set", win_refs[sid], win_payload, True))
             for sid in live_dirty_sids:

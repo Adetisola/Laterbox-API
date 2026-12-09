@@ -1108,20 +1108,23 @@ def _enforce_or_exempt_website(
         if (method, route_path) in WEBSITE_ROUTE_ALLOWLIST:
             request.state.web_service_verified = True
             request.state.client_platform = "web"
-            # Record website exemption in analytics (no client-kind pollution
-            # of Android version metrics).
+            # Record website exemption in analytics ONLY when version enforcement is active
+            # (matches Android enforce_minimum_app_version, which skips writes when mode == "off").
             try:
                 from config import service as config_service
 
-                analytics_enabled = bool(
-                    config_service.get_analytics_control_if_configured().collectionEnabled
-                )
-                if analytics_enabled:
-                    from analytics.repository import get_analytics_repository
-
-                    get_analytics_repository().record_version_enforcement_check(
-                        "web_exempt", client_kind="web"
+                policy = config_service.get_version_policy_if_configured()
+                mode = (getattr(policy, "mode", "off") or "off").strip().lower()
+                if mode == "monitor":
+                    analytics_enabled = bool(
+                        config_service.get_analytics_control_if_configured().collectionEnabled
                     )
+                    if analytics_enabled:
+                        from analytics.repository import get_analytics_repository
+
+                        get_analytics_repository().record_version_enforcement_check(
+                            "web_exempt", client_kind="web"
+                        )
             except Exception:
                 pass
             return
