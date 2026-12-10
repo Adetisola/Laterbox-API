@@ -312,13 +312,13 @@ def _sanitize_catalog_attr(value: Any) -> str:
     return re.sub(r"[\r\n\t]+", " ", str(value or "")).strip().replace('"', "'")
 
 
-def _maybe_fetch_catalog_context(
+def _fetch_catalog_context_with_sources(
     last_user_prompt: str,
     *,
     runtime_snapshot: Optional[capability_manifest.RuntimeCapabilitySnapshot] = None,
     remote_config: Optional[config_models.ConfigPayload] = None,
-) -> str:
-    """Safely inspect active catalog items matching a recommendation/search prompt without failing the chat."""
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Safely inspect active catalog items matching a media/action prompt and return (context_block, structured_sources)."""
     features = dict(remote_config.features) if remote_config and remote_config.features else {}
     maint = remote_config.maintenance if remote_config else None
     online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
@@ -329,7 +329,7 @@ def _maybe_fetch_catalog_context(
         runtime_snapshot.moviesTvEnabled is not False if runtime_snapshot is not None else True
     )
     if services_paused or not movies_tv_on:
-        return ""
+        return "", []
 
     moviebox_on = (features.get("provider_moviebox_enabled") is not False) and (
         runtime_snapshot.providerMovieboxEnabled is not False if runtime_snapshot is not None else True
@@ -341,17 +341,28 @@ def _maybe_fetch_catalog_context(
         runtime_snapshot.providerTvmazeEnabled is not False if runtime_snapshot is not None else True
     )
     if not (moviebox_on or ia_on or tvmaze_on):
-        return ""
+        return "", []
 
     lower = (last_user_prompt or "").lower()
-    triggers = ("movie", "series", "show", "watch", "recommend", "film", "stream", "catalog", "similar")
+    triggers = (
+        "movie", "series", "show", "watch", "recommend", "film", "stream",
+        "catalog", "similar", "play", "download", "open", "episode", "season",
+        "watchlist", "[attached titles]"
+    )
     if not any(t in lower for t in triggers):
-        return ""
-    # Extract 1-3 meaningful search tokens
-    stop = {"movie", "movies", "series", "shows", "show", "watch", "recommend", "something", "about", "laterbox", "with", "like", "good", "best", "find"}
-    tokens = [tok for tok in re.split(r"[^a-z0-9]+", lower) if len(tok) >= 3 and tok not in stop][:3]
+        return "", []
+
+    # Strip structured footer lines when extracting search query tokens
+    query_source = lower.split("[attached titles]")[0].split("[referenced saved links]")[0]
+    stop = {
+        "movie", "movies", "series", "shows", "show", "watch", "recommend",
+        "something", "about", "laterbox", "with", "like", "good", "best", "find",
+        "play", "open", "download", "please", "want", "from", "this", "that",
+        "watchlist", "episode", "season", "details", "should", "tell"
+    }
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", query_source) if len(tok) >= 3 and tok not in stop][:3]
     if not tokens:
-        return ""
+        return "", []
     query = " ".join(tokens)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -359,8 +370,9 @@ def _maybe_fetch_catalog_context(
     lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
     hx = _get_httpx()
 
-    def _fetch_moviebox() -> List[str]:
-        out: List[str] = []
+    def _fetch_moviebox() -> Tuple[List[str], List[Dict[str, Any]]]:
+        out_lines: List[str] = []
+        out_sources: List[Dict[str, Any]] = []
         try:
             import api as main_api
 
@@ -376,16 +388,35 @@ def _maybe_fetch_catalog_context(
                     if not sid or not title:
                         continue
                     release = _sanitize_catalog_attr(item.get("releaseDate"))[:4]
-                    stype = "TV Series" if str(item.get("subjectType") or "") == "2" else "Movie"
-                    out.append(
+                    is_series = str(item.get("subjectType") or "") == "2"
+                    stype = "TV Series" if is_series else "Movie"
+                    cover = item.get("cover")
+                    poster = ""
+                    if isinstance(cover, dict):
+                        poster = str(cover.get("url") or "").strip()
+                    elif isinstance(cover, str):
+                        poster = cover.strip()
+                    if not poster:
+                        poster = str(item.get("poster") or item.get("posterUrl") or "").strip()
+                    out_lines.append(
                         f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"'
                     )
+                    out_sources.append({
+                        "kind": "title",
+                        "providerId": "moviebox",
+                        "titleId": sid,
+                        "title": title,
+                        "year": release or None,
+                        "mediaKind": "tv_series" if is_series else "movie",
+                        "posterUrl": poster or None,
+                    })
         except Exception:
             pass
-        return out
+        return out_lines, out_sources
 
-    def _fetch_ia() -> List[str]:
-        out: List[str] = []
+    def _fetch_ia() -> Tuple[List[str], List[Dict[str, Any]]]:
+        out_lines: List[str] = []
+        out_sources: List[Dict[str, Any]] = []
         try:
             ia_query = (
                 "(collection:feature_films OR collection:film_noir OR collection:sci_fi_horror "
@@ -423,15 +454,25 @@ def _maybe_fetch_catalog_context(
                             if isinstance(raw_year, list):
                                 raw_year = raw_year[0] if raw_year else ""
                             year = _sanitize_catalog_attr(raw_year)[:4]
-                            out.append(
+                            out_lines.append(
                                 f'- providerId="ia" titleId="{ident}" type="Movie" title="{title}" year="{year}"'
                             )
+                            out_sources.append({
+                                "kind": "title",
+                                "providerId": "ia",
+                                "titleId": ident,
+                                "title": title,
+                                "year": year or None,
+                                "mediaKind": "movie",
+                                "posterUrl": f"https://archive.org/services/img/{ident}",
+                            })
         except Exception:
             pass
-        return out
+        return out_lines, out_sources
 
-    def _fetch_tvmaze() -> List[str]:
-        out: List[str] = []
+    def _fetch_tvmaze() -> Tuple[List[str], List[Dict[str, Any]]]:
+        out_lines: List[str] = []
+        out_sources: List[Dict[str, Any]] = []
         try:
             with hx.Client(timeout=1.4) as client:
                 resp = client.get(
@@ -453,12 +494,25 @@ def _maybe_fetch_catalog_context(
                             if not show_id or not name:
                                 continue
                             premiered = _sanitize_catalog_attr(show.get("premiered"))[:4]
-                            out.append(
+                            img = show.get("image")
+                            poster = ""
+                            if isinstance(img, dict):
+                                poster = str(img.get("medium") or img.get("original") or "").strip()
+                            out_lines.append(
                                 f'- providerId="tvmaze" titleId="{show_id}" type="TV Series" title="{name}" year="{premiered}"'
                             )
+                            out_sources.append({
+                                "kind": "title",
+                                "providerId": "tvmaze",
+                                "titleId": show_id,
+                                "title": name,
+                                "year": premiered or None,
+                                "mediaKind": "tv_series",
+                                "posterUrl": poster or None,
+                            })
         except Exception:
             pass
-        return out
+        return out_lines, out_sources
 
     tasks = []
     if moviebox_on:
@@ -468,8 +522,9 @@ def _maybe_fetch_catalog_context(
     if tvmaze_on:
         tasks.append(("tv", _fetch_tvmaze))
 
+    catalog_sources: List[Dict[str, Any]] = []
     if tasks:
-        results_by_key: Dict[str, List[str]] = {}
+        results_by_key: Dict[str, Tuple[List[str], List[Dict[str, Any]]]] = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             futs = {pool.submit(fn): key for key, fn in tasks}
             try:
@@ -478,13 +533,29 @@ def _maybe_fetch_catalog_context(
                     try:
                         results_by_key[key] = fut.result()
                     except Exception:
-                        results_by_key[key] = []
+                        results_by_key[key] = ([], [])
             except Exception:
                 pass
         for key, _ in tasks:
-            lines.extend(results_by_key.get(key, []))
+            res_lines, res_sources = results_by_key.get(key, ([], []))
+            lines.extend(res_lines)
+            catalog_sources.extend(res_sources)
 
-    return "\n".join(lines) if len(lines) > 1 else ""
+    return ("\n".join(lines) if len(lines) > 1 else ""), catalog_sources[:6]
+
+
+def _maybe_fetch_catalog_context(
+    last_user_prompt: str,
+    *,
+    runtime_snapshot: Optional[capability_manifest.RuntimeCapabilitySnapshot] = None,
+    remote_config: Optional[config_models.ConfigPayload] = None,
+) -> str:
+    context_text, _ = _fetch_catalog_context_with_sources(
+        last_user_prompt,
+        runtime_snapshot=runtime_snapshot,
+        remote_config=remote_config,
+    )
+    return context_text
 
 
 def get_gemini_chat_model_candidates() -> List[str]:
@@ -559,8 +630,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         (m.text for m in reversed(request.messages) if m.role == "user"),
         "",
     )
-    catalog_context = await asyncio.to_thread(
-        _maybe_fetch_catalog_context,
+    catalog_context, catalog_sources = await asyncio.to_thread(
+        _fetch_catalog_context_with_sources,
         last_user_prompt,
         runtime_snapshot=request.runtimeSnapshot,
         remote_config=remote_cfg,
@@ -858,6 +929,39 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                     {"action": action, "category": category},
                 )
 
+        # Assemble provenance-verified Sources: only include catalog titles that were actually
+        # referenced in the response or proposed actions, plus verified web grounding sources.
+        display_lower = (display_text or "").lower()
+        action_title_ids = {
+            str(a.get("titleId") or "").strip()
+            for a in parsed_actions
+            if isinstance(a, dict) and a.get("titleId")
+        }
+        verified_sources: List[Dict[str, Any]] = []
+        seen_source_keys: set[str] = set()
+        for src in catalog_sources:
+            tid = str(src.get("titleId") or "").strip()
+            tname = str(src.get("title") or "").strip()
+            if not tid or not tname:
+                continue
+            if tid in action_title_ids or tname.lower() in display_lower:
+                skey = f"title:{src.get('providerId')}:{tid}"
+                if skey not in seen_source_keys:
+                    seen_source_keys.add(skey)
+                    verified_sources.append(src)
+        for web in grounding_sources[:5]:
+            url = str(web.get("url") or "").strip()
+            if not url:
+                continue
+            skey = f"link:{url}"
+            if skey not in seen_source_keys:
+                seen_source_keys.add(skey)
+                verified_sources.append({
+                    "kind": "link",
+                    "title": str(web.get("title") or url).strip(),
+                    "url": url,
+                })
+
         yield _format_sse_event(
             "response_complete",
             {
@@ -866,6 +970,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                 "actions": parsed_actions,
                 "webGrounded": len(grounding_sources) > 0,
                 "groundingSources": grounding_sources[:5],
+                "sources": verified_sources[:8],
             },
         )
     except _get_httpx().TimeoutException:
