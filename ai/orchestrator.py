@@ -347,48 +347,92 @@ def _fetch_catalog_context_with_sources(
     triggers = (
         "movie", "series", "show", "watch", "recommend", "film", "stream",
         "catalog", "similar", "play", "download", "open", "episode", "season",
-        "watchlist", "[attached titles]"
+        "watchlist", "watching", "stopped", "stop", "resume", "continue",
+        "latest", "cast", "about", "[attached titles]"
     )
     if not any(t in lower for t in triggers):
         return "", []
 
-    # Strip structured footer lines when extracting search query tokens
+    # Strip structured footer lines and conversational wrappers when extracting search query
     query_source = lower.split("[attached titles]")[0].split("[referenced saved links]")[0]
+    query_source = re.sub(r"\bseason\s+\d+\b", " ", query_source)
+    query_source = re.sub(r"\bepisode\s+\d+\b", " ", query_source)
+    query_source = re.sub(r"\bs\d+e\d+\b", " ", query_source)
     stop = {
-        "movie", "movies", "series", "shows", "show", "watch", "recommend",
-        "something", "about", "laterbox", "with", "like", "good", "best", "find",
-        "play", "open", "download", "please", "want", "from", "this", "that",
-        "watchlist", "episode", "season", "details", "should", "tell"
+        "movie", "movies", "series", "shows", "show", "watch", "watching",
+        "recommend", "something", "about", "laterbox", "with", "like", "good",
+        "best", "find", "play", "open", "download", "please", "want", "from",
+        "this", "that", "watchlist", "episode", "episodes", "season", "seasons",
+        "details", "should", "tell", "where", "did", "stop", "stopped", "resume",
+        "continue", "latest", "newest", "last", "first", "can", "you", "for",
+        "me", "my", "on", "in", "of", "to", "a", "an", "is", "are", "was", "were"
     }
-    tokens = [tok for tok in re.split(r"[^a-z0-9]+", query_source) if len(tok) >= 3 and tok not in stop][:3]
-    if not tokens:
+    raw_tokens = [tok for tok in re.split(r"[^a-z0-9]+", query_source) if tok]
+    filtered_tokens = [tok for tok in raw_tokens if tok not in stop and len(tok) >= 2]
+    if not filtered_tokens:
         return "", []
+    tokens = filtered_tokens[:5]
     query = " ".join(tokens)
+
+    def _norm_title(t: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", (t or "").lower())).strip()
+
+    norm_query = _norm_title(query)
+    norm_query_no_the = re.sub(r"^the\s+", "", norm_query).strip()
+
+    def _score_candidate(title: str, rating_raw: Any = None) -> float:
+        nt = _norm_title(title)
+        nt_no_the = re.sub(r"^the\s+", "", nt).strip()
+        score = 0.0
+        if nt == norm_query or (norm_query_no_the and nt_no_the == norm_query_no_the):
+            score += 100.0
+        elif nt.startswith(norm_query) or (norm_query_no_the and nt_no_the.startswith(norm_query_no_the)):
+            score += 65.0
+        elif norm_query in nt or (norm_query_no_the and norm_query_no_the in nt_no_the):
+            score += 40.0
+        else:
+            q_set = set(norm_query.split())
+            t_set = set(nt.split())
+            if q_set and t_set:
+                score += 30.0 * (len(q_set & t_set) / float(len(q_set)))
+        try:
+            rating_val = float(str(rating_raw or "").strip())
+            if 0.0 < rating_val <= 10.0:
+                score += min(rating_val, 10.0)
+        except Exception:
+            pass
+        return score
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    lines = [f'Active Catalogue Search Snapshot for "{query}" (use ONLY for exact IDs if suggesting in-app links):']
     hx = _get_httpx()
 
-    def _fetch_moviebox() -> Tuple[List[str], List[Dict[str, Any]]]:
-        out_lines: List[str] = []
-        out_sources: List[Dict[str, Any]] = []
+    def _fetch_moviebox() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        scored_items: List[Tuple[float, Dict[str, Any]]] = []
         try:
             import api as main_api
 
             engine = main_api._get_engine()
-            raw = engine.search(query=query, page=1, per_page=3)
-            items = raw.get("items") if isinstance(raw, dict) else None
+            raw = engine.search(query=query, page=1, per_page=8)
+            # api.py engine.search() returns List[Dict] with snake_case keys; also support legacy {"items": [...]}
+            if isinstance(raw, list):
+                items = raw
+            elif isinstance(raw, dict):
+                items = raw.get("items") or raw.get("list") or []
+            else:
+                items = []
             if isinstance(items, list):
-                for item in items[:3]:
+                for item in items[:8]:
                     if not isinstance(item, dict):
                         continue
-                    sid = _sanitize_catalog_attr(item.get("subjectId"))
+                    sid = _sanitize_catalog_attr(item.get("subject_id") or item.get("subjectId") or item.get("id"))
                     title = _sanitize_catalog_attr(item.get("title"))
                     if not sid or not title:
                         continue
-                    release = _sanitize_catalog_attr(item.get("releaseDate"))[:4]
-                    is_series = str(item.get("subjectType") or "") == "2"
+                    release = _sanitize_catalog_attr(item.get("release_date") or item.get("releaseDate"))[:4]
+                    raw_stype = str(item.get("subject_type") or item.get("subjectType") or "").strip()
+                    raw_type_label = str(item.get("type") or "").strip().lower()
+                    is_series = raw_stype == "2" or raw_type_label in ("series", "tv", "tv_series", "tv series")
                     stype = "TV Series" if is_series else "Movie"
                     cover = item.get("cover")
                     poster = ""
@@ -398,24 +442,29 @@ def _fetch_catalog_context_with_sources(
                         poster = cover.strip()
                     if not poster:
                         poster = str(item.get("poster") or item.get("posterUrl") or "").strip()
-                    out_lines.append(
-                        f'- providerId="moviebox" titleId="{sid}" type="{stype}" title="{title}" year="{release}"'
-                    )
-                    out_sources.append({
-                        "kind": "title",
-                        "providerId": "moviebox",
-                        "titleId": sid,
-                        "title": title,
-                        "year": release or None,
-                        "mediaKind": "tv_series" if is_series else "movie",
-                        "posterUrl": poster or None,
-                    })
+                    rating_raw = item.get("imdb_rating") or item.get("imdbRatingValue") or item.get("rating")
+                    sc = _score_candidate(title, rating_raw)
+                    scored_items.append((
+                        sc,
+                        {
+                            "kind": "title",
+                            "providerId": "moviebox",
+                            "titleId": sid,
+                            "title": title,
+                            "year": release or None,
+                            "mediaKind": "tv_series" if is_series else "movie",
+                            "typeLabel": stype,
+                            "posterUrl": poster or None,
+                            "score": sc,
+                        },
+                    ))
         except Exception:
             pass
-        return out_lines, out_sources
+        scored_items.sort(key=lambda pair: pair[0], reverse=True)
+        top_sources = [entry for _, entry in scored_items[:5]]
+        return top_sources, top_sources
 
-    def _fetch_ia() -> Tuple[List[str], List[Dict[str, Any]]]:
-        out_lines: List[str] = []
+    def _fetch_ia() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         out_sources: List[Dict[str, Any]] = []
         try:
             ia_query = (
@@ -454,9 +503,6 @@ def _fetch_catalog_context_with_sources(
                             if isinstance(raw_year, list):
                                 raw_year = raw_year[0] if raw_year else ""
                             year = _sanitize_catalog_attr(raw_year)[:4]
-                            out_lines.append(
-                                f'- providerId="ia" titleId="{ident}" type="Movie" title="{title}" year="{year}"'
-                            )
                             out_sources.append({
                                 "kind": "title",
                                 "providerId": "ia",
@@ -464,84 +510,83 @@ def _fetch_catalog_context_with_sources(
                                 "title": title,
                                 "year": year or None,
                                 "mediaKind": "movie",
+                                "typeLabel": "Movie",
                                 "posterUrl": f"https://archive.org/services/img/{ident}",
+                                "score": _score_candidate(title),
                             })
         except Exception:
             pass
-        return out_lines, out_sources
+        return out_sources, out_sources
 
-    def _fetch_tvmaze() -> Tuple[List[str], List[Dict[str, Any]]]:
-        out_lines: List[str] = []
-        out_sources: List[Dict[str, Any]] = []
-        try:
-            with hx.Client(timeout=1.4) as client:
-                resp = client.get(
-                    "https://api.tvmaze.com/search/shows",
-                    params={"q": query},
-                    headers={"User-Agent": "LaterboxAPI/1.0"},
-                )
-                if resp.status_code < 400:
-                    entries = resp.json()
-                    if isinstance(entries, list):
-                        for entry in entries[:3]:
-                            if not isinstance(entry, dict):
-                                continue
-                            show = entry.get("show")
-                            if not isinstance(show, dict):
-                                continue
-                            show_id = _sanitize_catalog_attr(show.get("id"))
-                            name = _sanitize_catalog_attr(show.get("name"))
-                            if not show_id or not name:
-                                continue
-                            premiered = _sanitize_catalog_attr(show.get("premiered"))[:4]
-                            img = show.get("image")
-                            poster = ""
-                            if isinstance(img, dict):
-                                poster = str(img.get("medium") or img.get("original") or "").strip()
-                            out_lines.append(
-                                f'- providerId="tvmaze" titleId="{show_id}" type="TV Series" title="{name}" year="{premiered}"'
-                            )
-                            out_sources.append({
-                                "kind": "title",
-                                "providerId": "tvmaze",
-                                "titleId": show_id,
-                                "title": name,
-                                "year": premiered or None,
-                                "mediaKind": "tv_series",
-                                "posterUrl": poster or None,
-                            })
-        except Exception:
-            pass
-        return out_lines, out_sources
+    mb_sources: List[Dict[str, Any]] = []
+    ia_sources: List[Dict[str, Any]] = []
 
     tasks = []
     if moviebox_on:
         tasks.append(("mb", _fetch_moviebox))
     if ia_on:
         tasks.append(("ia", _fetch_ia))
-    if tvmaze_on:
-        tasks.append(("tv", _fetch_tvmaze))
 
-    catalog_sources: List[Dict[str, Any]] = []
     if tasks:
-        results_by_key: Dict[str, Tuple[List[str], List[Dict[str, Any]]]] = {}
+        results_by_key: Dict[str, List[Dict[str, Any]]] = {}
         with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             futs = {pool.submit(fn): key for key, fn in tasks}
             try:
-                for fut in as_completed(futs, timeout=1.6):
+                for fut in as_completed(futs, timeout=2.8):
                     key = futs[fut]
                     try:
-                        results_by_key[key] = fut.result()
+                        _, res_sources = fut.result()
+                        results_by_key[key] = res_sources
                     except Exception:
-                        results_by_key[key] = ([], [])
+                        results_by_key[key] = []
             except Exception:
                 pass
-        for key, _ in tasks:
-            res_lines, res_sources = results_by_key.get(key, ([], []))
-            lines.extend(res_lines)
-            catalog_sources.extend(res_sources)
+        mb_sources = results_by_key.get("mb", [])
+        ia_sources = results_by_key.get("ia", [])
 
-    return ("\n".join(lines) if len(lines) > 1 else ""), catalog_sources[:6]
+    # MovieBox is the primary source of truth for playable/downloadable titles.
+    # Secondary metadata providers (TVmaze/TMDB) must never replace MovieBox destinations.
+    primary_sources = mb_sources if mb_sources else (ia_sources if ia_sources else [])
+    if not primary_sources:
+        return "", []
+
+    confidence_tag = ""
+    if len(primary_sources) == 1 and primary_sources[0].get("score", 0.0) >= 65.0:
+        confidence_tag = "[HIGH_CONFIDENCE_MATCH]"
+    elif len(primary_sources) >= 2:
+        top_score = float(primary_sources[0].get("score", 0.0))
+        second_score = float(primary_sources[1].get("score", 0.0))
+        if top_score >= 100.0 and (top_score - second_score) >= 20.0:
+            confidence_tag = "[HIGH_CONFIDENCE_MATCH]"
+        elif top_score >= 65.0 and second_score >= 65.0 and abs(top_score - second_score) < 20.0:
+            confidence_tag = "[AMBIGUOUS_MATCHES]"
+
+    header = f'Active MovieBox Catalogue Search Snapshot for "{query}"'
+    if confidence_tag:
+        header = f"{header} {confidence_tag}"
+    lines = [f"{header} (use ONLY these exact providerId and titleId values for in-app actions):"]
+
+    clean_sources: List[Dict[str, Any]] = []
+    for src in primary_sources[:5]:
+        pid = src["providerId"]
+        tid = src["titleId"]
+        title = src["title"]
+        stype = src.get("typeLabel") or ("TV Series" if src.get("mediaKind") == "tv_series" else "Movie")
+        year = src.get("year") or ""
+        lines.append(
+            f'- providerId="{pid}" titleId="{tid}" type="{stype}" title="{title}" year="{year}"'
+        )
+        clean_sources.append({
+            "kind": "title",
+            "providerId": pid,
+            "titleId": tid,
+            "title": title,
+            "year": src.get("year"),
+            "mediaKind": src.get("mediaKind"),
+            "posterUrl": src.get("posterUrl"),
+        })
+
+    return ("\n".join(lines) if len(lines) > 1 else ""), clean_sources[:6]
 
 
 def _maybe_fetch_catalog_context(
