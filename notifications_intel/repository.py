@@ -304,16 +304,47 @@ def _build_overview_from_daily_docs(
     avg_relevance = round((relevance_sum_scaled / 1000.0) / relevance_count, 3) if relevance_count > 0 else None
     avg_fatigue = round((fatigue_sum_scaled / 1000.0) / fatigue_count, 3) if fatigue_count > 0 else None
 
+    domain_suppressed_sum = sum(int(d.get("suppressed", 0) or 0) for d in by_domain)
+    unengaged_count = max(0, totals["posted"] - totals["opened"] - totals["actioned"] - totals["dismissed"])
+
     return {
         "range": range_key,
         "generatedAt": now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "totals": {
             **totals,
+            "unengaged": unengaged_count,
             "openRate": _safe_rate(engaged, totals["posted"]),
             "dismissalRate": _safe_rate(totals["dismissed"], totals["posted"]),
             "suppressionRate": _safe_rate(totals["suppressed"], decision_denom),
             "avgRelevanceScore": avg_relevance,
             "avgFatigueScore": avg_fatigue,
+        },
+        "funnel": {
+            "evaluated": totals["evaluated"],
+            "scheduled": totals["scheduled"],
+            "posted": totals["posted"],
+            "opened": totals["opened"],
+            "actioned": totals["actioned"],
+            "dismissed": totals["dismissed"],
+            "unengaged": unengaged_count,
+            "suppressed": totals["suppressed"],
+        },
+        "reconciliation": {
+            "countingUnit": "deduplicated_notification_events",
+            "globalSuppressed": totals["suppressed"],
+            "domainSuppressedSum": domain_suppressed_sum,
+            "reconciled": totals["suppressed"] == domain_suppressed_sum,
+        },
+        "effectivePolicy": {
+            "independentCategoryBudgets": True,
+            "dailyMoviesTvCap": 2,
+            "dailyInboxCap": 2,
+            "globalAntiBurstSeconds": 7200,
+            "moviesSpacingSeconds": 14400,
+            "inboxSpacingSeconds": 21600,
+            "sameTitleCooldownSeconds": 64800,
+            "minRelevanceThreshold": 0.42,
+            "fatigueCooldownMultiplier": 1.25,
         },
         "byDomain": by_domain,
         "byCategory": by_category[:25],

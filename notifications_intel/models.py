@@ -50,20 +50,42 @@ ALLOWED_NOTIFICATION_OUTCOMES = {
 ALLOWED_SUPPRESSION_REASONS = {
     "fatigue_cap",
     "daily_cap",
+    "category_daily_cap",
     "spacing_cooldown",
+    "category_spacing_cooldown",
+    "global_anti_burst",
     "entity_cooldown",
     "quiet_hours",
     "low_relevance",
     "already_completed",
     "muted_or_hidden",
     "permission_denied",
+    "os_permission_denied",
+    "channel_disabled",
+    "user_toggle_disabled",
+    "admin_disabled",
+    "missing_push_token",
     "global_paused",
     "feature_disabled",
     "domain_disabled",
     "timing_deferred",
+    "candidate_expired",
     "duplicate_recent",
     "stale_candidate",
     "none",
+}
+
+ALLOWED_ACTION_TYPES = {
+    "body_tap",
+    "play",
+    "open_title",
+    "add_to_watchlist",
+    "remind_later",
+    "remind_when_available",
+    "open_link",
+    "not_interested",
+    "explicit_dismiss",
+    "system_dismiss",
 }
 
 RETENTION_DAYS = 90
@@ -84,6 +106,7 @@ class NotificationEventInput(BaseModel):
     tier: Literal[1, 2, 3]
     outcome: NotificationOutcome
     suppressionReason: Optional[str] = Field(default=None, max_length=48)
+    actionType: Optional[str] = Field(default=None, max_length=48)
     relevanceScore: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     fatigueScore: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     localHour: Optional[int] = Field(default=None, ge=0, le=23)
