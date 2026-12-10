@@ -330,6 +330,14 @@ class InMemoryAnalyticsRepository:
         self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
     ) -> None:
         clean = str(outcome or "").strip()
+        # Serverless: a sleeping daemon flush thread keeps the invocation billed, and the
+        # counter is best-effort. Skip on Vercel unless explicitly enabled or while quota is blown.
+        if os.environ.get("VERCEL") and not os.environ.get("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
+            return
+        from firestore_telemetry import get_firestore_quota_retry_after as _qra
+
+        if _qra(record_short_circuit=True) > 0:
+            return
         if clean not in (
             "supported",
             "below_minimum",

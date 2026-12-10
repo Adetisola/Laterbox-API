@@ -825,6 +825,10 @@ class FirestoreEiRepository:
         if db is None:
             return self._fallback.save_media_profile(profile)
         stored = profile.model_copy(deep=True)
+        from firestore_telemetry import get_firestore_quota_retry_after
+
+        if get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+            return self._fallback.save_media_profile(stored)
         try:
             self._media_col(db).document(_safe_doc_id(stored.mediaKey)).set(stored.model_dump(mode="json"))
             with self._cache_lock:

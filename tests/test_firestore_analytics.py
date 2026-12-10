@@ -481,6 +481,7 @@ def test_firestore_repo_writes_nested_maps_reads_legacy_dotted_and_24h_cross_mid
 
 
 def test_version_enforcement_check_does_not_block_when_firestore_write_stalls(monkeypatch):
+    monkeypatch.delenv("VERCEL", raising=False)
     stored: Dict[str, Dict[str, Any]] = {}
     write_started = time.monotonic()
 

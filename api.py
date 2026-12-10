@@ -38,6 +38,8 @@ from ei import v3_ingestion as ei_v3_ingestion
 from ei import v3_routes as ei_v3_routes
 
 logger = logging.getLogger("moviebox_api")
+for _noisy in ("httpx", "httpcore", "hpack", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 _REQUEST_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("moviebox_request_id", default=None)
 
 
@@ -657,7 +659,7 @@ class MovieBoxEngine:
     _DETAIL_CACHE_TTL_SEC = 180.0
     _EPISODES_CACHE_TTL_SEC = 180.0
     _SUGGEST_CACHE_TTL_SEC = 60.0
-    _SUBTITLE_CACHE_TTL_SEC = 300.0
+    _SUBTITLE_CACHE_TTL_SEC = 1800.0
     _SIZES_CACHE_TTL_SEC = 300.0
     _NATIVE_REGION_BLOCK_TTL_SEC = 900.0
     _NATIVE_STUB_COOLDOWN_SEC = 900.0
@@ -4275,7 +4277,8 @@ def get_captions(
         clean_dub_id = security.validate_subject_id(dub_subject_id)
         if clean_dub_id != clean_id:
             subs = current_engine.get_subtitles(clean_dub_id, stream_id=None, season=se, episode=ep)
-    response.headers["Cache-Control"] = "no-store"
+    # Subtitle URLs are stable; let clients/CDN reuse non-empty results to avoid upstream fan-out.
+    response.headers["Cache-Control"] = "private, max-age=900" if subs else "no-store"
     return {
         "subject_id": clean_id,
         "season": se,
