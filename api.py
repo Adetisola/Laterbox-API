@@ -2593,7 +2593,7 @@ class MovieBoxEngine:
                         type(exc).__name__,
                     )
 
-        if not self._is_native_region_blocked() and time.monotonic() >= self._native_stub_cooldown_until:
+        if not self._is_native_region_blocked() and time.monotonic() >= self._native_stub_cooldown_until and not streams:
             try:
                 use_monkeypatched_api = "api_request" in self.__dict__
                 native_host_used = NATIVE_API_BASE
