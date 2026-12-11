@@ -827,7 +827,10 @@ def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox"
     global _passive_index_skipped_count
     if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
         return 0
-    if os.environ.get("VERCEL", "").strip() and os.environ.get("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() not in ("1", "true", "yes"):
+    if os.environ.get("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() not in ("1", "true", "yes"):
+        # Default off: passive catalog indexing burns CPU on every catalogue request
+        # (deep-copying all shards, streaming subcollections, writing to Firestore).
+        # Opt in explicitly via LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX=1.
         return 0
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
