@@ -1191,6 +1191,7 @@ class FirestoreAnalyticsRepository:
             unique_live_sids = sorted({
                 ev.sessionId
                 for ev, ts in candidate_events
+                if ev.eventType not in HEARTBEAT_ONLY_EVENT_TYPES
                 if not ev.isOfflineReplay and (current_ms - ts) <= LIVE_SESSION_WINDOW_MS and ev.eventType in SESSION_WINDOW_EVENT_TYPES
             })
 
