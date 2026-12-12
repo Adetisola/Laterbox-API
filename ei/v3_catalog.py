@@ -6,6 +6,8 @@ import hashlib
 import logging
 import math
 import os
+
+from runtime_env import env_flag
 import re
 import threading
 import time
@@ -825,9 +827,12 @@ def get_passive_index_stats() -> Dict[str, Any]:
 def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox") -> int:
     """Non-blocking background helper hooked into /home, /movies, /tv-series, /search, /detail."""
     global _passive_index_skipped_count
-    if os.environ.get("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() in ("1", "true", "yes"):
+    # Hard-disable override wins; otherwise indexing is strictly opt-in everywhere so
+    # production CPU never depends on an unverified platform env var. The check runs
+    # before any payload traversal/hashing.
+    if env_flag("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX"):
         return 0
-    if os.environ.get("VERCEL", "").strip() and os.environ.get("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "").strip().lower() not in ("1", "true", "yes"):
+    if not env_flag("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX"):
         return 0
     try:
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)

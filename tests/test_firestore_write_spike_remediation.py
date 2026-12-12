@@ -139,3 +139,39 @@ def test_enforcement_flush_coalesces_and_respects_quota_breaker(monkeypatch):
     # Reset breaker for subsequent tests
     with firestore_telemetry._lock:
         firestore_telemetry._quota_breaker_until = 0.0
+
+
+def test_passive_catalog_index_is_opt_in_even_without_vercel_env(monkeypatch):
+    v3_catalog.reset_passive_index_cooldown_for_testing()
+    for k in ("VERCEL", "VERCEL_ENV", "VERCEL_URL", "LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX"):
+        monkeypatch.delenv(k, raising=False)
+    calls = {"n": 0}
+
+    class _Repo:
+        def upsert_catalog_records(self, records):
+            calls["n"] += 1
+            return len(records)
+
+    monkeypatch.setattr(v3_catalog, "get_ei_v3_repository", lambda: _Repo())
+    # No traversal should happen when disabled.
+    monkeypatch.setattr(v3_catalog, "extract_catalog_records_from_payload", lambda *a, **k: (_ for _ in ()).throw(AssertionError("traversed")))
+    assert v3_catalog.index_upstream_payload_safely({"items": []}) == 0
+    assert calls["n"] == 0
+
+
+def test_hard_disable_overrides_opt_in(monkeypatch):
+    v3_catalog.reset_passive_index_cooldown_for_testing()
+    monkeypatch.setenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "1")
+    monkeypatch.setenv("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", "1")
+    assert v3_catalog.index_upstream_payload_safely({"items": [{"subjectId": "1", "title": "X", "subjectType": 1}]}) == 0
+
+
+def test_firestore_enforcement_telemetry_spawns_no_thread_on_serverless(monkeypatch):
+    import threading
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY", raising=False)
+    repo = FirestoreAnalyticsRepository.__new__(FirestoreAnalyticsRepository)
+    before = threading.active_count()
+    repo.record_version_enforcement_check("supported")
+    assert threading.active_count() == before

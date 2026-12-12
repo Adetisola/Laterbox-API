@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import logging
 import os
+
+from runtime_env import env_flag, is_serverless_runtime
 import threading
 import time
 from collections import deque
@@ -332,7 +334,7 @@ class InMemoryAnalyticsRepository:
         clean = str(outcome or "").strip()
         # Serverless: a sleeping daemon flush thread keeps the invocation billed, and the
         # counter is best-effort. Skip on Vercel unless explicitly enabled or while quota is blown.
-        if os.environ.get("VERCEL") and not os.environ.get("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
+        if is_serverless_runtime() and not env_flag("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
             return
         from firestore_telemetry import get_firestore_quota_retry_after as _qra
 
@@ -1041,6 +1043,11 @@ class FirestoreAnalyticsRepository:
             "blocked",
             "web_exempt",
         ):
+            return
+        # Serverless: a delayed daemon flush thread keeps the invocation billed (30s sleep)
+        # and this counter is best-effort. Enforcement decisions are unaffected. Opt in with
+        # LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY=1.
+        if is_serverless_runtime() and not env_flag("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
             return
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         day = _day_key(current_ms)
