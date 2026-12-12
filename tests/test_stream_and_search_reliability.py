@@ -590,7 +590,8 @@ def test_h5_and_native_preserve_valid_non_stub_dash_manifest_url(monkeypatch):
 
         urls = {s["url"] for s in streams}
         assert web_mpd in urls
-        assert native_mpd in urls
+        # Valid web candidates exist, so the expensive native v4 probe is skipped.
+        assert native_mpd not in urls
         assert f"{prefix}index.mpd" not in urls
         # Cookie Expires=+120s should cap stream cache TTL below default 900s
         ttl = eng._extract_stream_expiry_ttl(streams, 900.0)
