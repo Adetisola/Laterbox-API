@@ -1,8 +1,10 @@
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _enable_passive_index_for_legacy_tests(monkeypatch):
-    """Passive catalogue indexing is explicit opt-in in production. Legacy tests exercise the
-    indexing code path, so opt in by default here; tests asserting the default delenv it."""
+@pytest.fixture
+def passive_index_enabled(monkeypatch):
+    """Opt a test module into passive catalogue indexing (production default is OFF).
+
+    Deliberately NOT autouse: all other tests run with the real production defaults so a
+    wrong default cannot be masked. Use via `pytestmark = pytest.mark.usefixtures(...)`."""
     monkeypatch.setenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "1")

@@ -175,3 +175,39 @@ def test_firestore_enforcement_telemetry_spawns_no_thread_on_serverless(monkeypa
     before = threading.active_count()
     repo.record_version_enforcement_check("supported")
     assert threading.active_count() == before
+
+
+def test_serverless_default_runs_no_indexing_work(monkeypatch):
+    v3_catalog.reset_passive_index_cooldown_for_testing()
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", raising=False)
+    monkeypatch.delenv("LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX", raising=False)
+
+    def _boom(*a, **k):
+        raise AssertionError("work performed while disabled")
+
+    monkeypatch.setattr(v3_catalog, "extract_catalog_records_from_payload", _boom)
+    monkeypatch.setattr(v3_catalog.hashlib, "sha256", _boom)
+    assert v3_catalog.index_upstream_payload_safely({"items": [{"subjectId": "1", "title": "X"}]}) == 0
+
+
+def test_non_serverless_default_is_also_opt_in(monkeypatch):
+    v3_catalog.reset_passive_index_cooldown_for_testing()
+    for k in ("VERCEL", "VERCEL_ENV", "VERCEL_URL", "LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "LATERBOX_DISABLE_PASSIVE_CATALOG_INDEX"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(v3_catalog, "extract_catalog_records_from_payload", lambda *a, **k: (_ for _ in ()).throw(AssertionError("traversed")))
+    assert v3_catalog.index_upstream_payload_safely({"items": []}) == 0
+
+
+def test_enforcement_telemetry_opt_in_still_spawns_on_serverless(monkeypatch):
+    import threading
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY", "1")
+    monkeypatch.setenv("LATERBOX_ENFORCEMENT_FLUSH_INTERVAL_SEC", "0")
+    repo = FirestoreAnalyticsRepository.__new__(FirestoreAnalyticsRepository)
+    repo._enforcement_lock = threading.Lock()
+    repo._pending_enforcement = {}
+    repo._enforcement_flush_inflight = False
+    repo.flush_version_enforcement_checks = lambda delay_sec=0.0: None
+    repo.record_version_enforcement_check("supported")
+    assert sum(repo._pending_enforcement.values()) == 1

@@ -28,6 +28,11 @@ from gateway import GatewayRuntimeConfig, ModelGateway, reset_model_gateway_for_
 from tests.test_model_gateway import _MockAdapter
 
 
+import pytest  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("passive_index_enabled")
+
+
 def _setup_env(monkeypatch, *, adapter=None, policy: GatewayRuntimeConfig | None = None):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "1")

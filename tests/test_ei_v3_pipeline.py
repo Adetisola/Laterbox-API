@@ -20,6 +20,11 @@ from gateway.models import GatewayError, GatewayErrorKind
 from tests.test_model_gateway import _MockAdapter
 
 
+import pytest  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("passive_index_enabled")
+
+
 def _setup_test_env(monkeypatch, *, adapter=None):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "1")
@@ -172,7 +177,6 @@ def test_v3_consent_withdrawal_and_cascade_deletion_enforcement(monkeypatch):
 
 
 def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(monkeypatch):
-    monkeypatch.setenv("LATERBOX_ENABLE_PASSIVE_CATALOG_INDEX", "1")  # passive indexing is explicit opt-in
     adapter = _MockAdapter()
 
     async def smart_gen(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:

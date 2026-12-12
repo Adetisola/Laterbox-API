@@ -18,6 +18,11 @@ from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
 from notifications_intel.repository import FirestoreNotificationsRepository
 
 
+import pytest  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("passive_index_enabled")
+
+
 class _FakeSnap:
     def __init__(self, doc_id: str, data: Dict[str, Any] | None) -> None:
         self.id = doc_id
