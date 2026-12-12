@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import inbox_resolver
 import proxy_config
 import security
+import stream_expiry
 import updates
 from ai import routes as ai_routes
 from ai import tts as ai_tts
@@ -675,7 +676,8 @@ class MovieBoxEngine:
     _instance: Optional["MovieBoxEngine"] = None
     _instance_lock = threading.Lock()
 
-    _STREAM_CACHE_TTL_SEC = 3600.0
+    _STREAM_CACHE_TTL_SEC = 900.0
+    _FORCE_REFRESH_MIN_INTERVAL_SEC = 20.0
     _STREAM_CACHE_MAX_ENTRIES = 512
     _DETAIL_CACHE_TTL_SEC = 900.0
     _EPISODES_CACHE_TTL_SEC = 900.0
@@ -715,6 +717,9 @@ class MovieBoxEngine:
         self._home_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._catalogue_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
         self._stream_cache_lock = threading.Lock()
+        # Absolute wall-clock deadlines (epoch seconds) for entries with known signature expiry.
+        self._stream_abs_deadline: Dict[Tuple[str, int, int], float] = {}
+        self._force_refresh_at: Dict[Tuple[str, int, int], float] = {}
         self._catalogue_cache_lock = threading.Lock()
         self._meta_cache_lock = threading.Lock()
         self._cooldown_lock = threading.Lock()
@@ -919,46 +924,12 @@ class MovieBoxEngine:
         return None
 
     @staticmethod
-    def _extract_stream_expiry_ttl(streams: List[Dict[str, Any]], default_ttl: float) -> float:
-        now_wall = time.time()
-        earliest_exp: Optional[float] = None
-
-        def _consider(ts_val: Optional[int]) -> None:
-            nonlocal earliest_exp
-            if ts_val is None:
-                return
-            # Only treat epoch timestamps strictly in the future as expiry deadlines.
-            if ts_val > now_wall + 15:
-                exp_f = float(ts_val)
-                if earliest_exp is None or exp_f < earliest_exp:
-                    earliest_exp = exp_f
-
-        for st in streams:
-            url = str(st.get("url") or "")
-            if url:
-                try:
-                    qs = parse_qs(urlsplit(url).query)
-                    for key in ("exp", "expires", "Expires", "t"):
-                        vals = qs.get(key)
-                        if vals:
-                            _consider(_coerce_int(vals[0]))
-                except Exception:
-                    pass
-            cookie = str(st.get("cookie") or "")
-            if not cookie and isinstance(st.get("headers"), dict):
-                cookie = str(st["headers"].get("Cookie") or "")
-            if cookie:
-                m_exp = re.search(r"(?:^|[:;\s])(?:exp|expires)=(\d{10,13})", cookie, flags=re.IGNORECASE)
-                if m_exp:
-                    val = _coerce_int(m_exp.group(1))
-                    if val and val > 10_000_000_000:
-                        val //= 1000
-                    _consider(val)
-
-        if earliest_exp is None:
-            return default_ttl
-        ttl = earliest_exp - now_wall - 30.0
-        return max(30.0, min(default_ttl, ttl))
+    def _extract_stream_expiry_ttl(
+        streams: List[Dict[str, Any]], default_ttl: float, safety_margin: Optional[float] = None
+    ) -> float:
+        """Cache TTL in seconds (0 = do not cache); never exceeds 900s or the earliest signature expiry."""
+        ttl, _, _ = stream_expiry.cache_ttl(streams, default_ttl, margin=safety_margin)
+        return ttl
 
     @staticmethod
     def _h5_bff_candidate_urls(path_and_query: str, max_domains: int = 3) -> List[str]:
@@ -2284,6 +2255,54 @@ class MovieBoxEngine:
                 break
         return quality_val, res_str
 
+    def _stream_cache_lookup(self, cache_key: Tuple[str, int, int]) -> Optional[List[Dict[str, Any]]]:
+        """Return a still-valid cached stream list or None, evicting expired entries.
+
+        Never extends an entry's lifetime.
+        """
+        now = time.monotonic()
+        now_wall = time.time()
+        with self._stream_cache_lock:
+            cached = self._stream_cache.get(cache_key)
+            if cached is None:
+                return None
+            abs_deadline = self._stream_abs_deadline.get(cache_key)
+            reason = None
+            if cached[0] <= now:
+                reason = "ttl"
+            elif abs_deadline is not None and now_wall >= abs_deadline:
+                reason = "signature_expiry"
+            if reason:
+                self._stream_cache.pop(cache_key, None)
+                self._stream_abs_deadline.pop(cache_key, None)
+                self._marker_cache.pop(cache_key, None)
+                self._stream_id_cache.pop(cache_key, None)
+                logger.info(
+                    "stream cache evict req_id=%s subject_id=%s reason=%s",
+                    _current_request_id(), cache_key[0], reason,
+                )
+                return None
+            return [dict(item) for item in cached[1]]
+
+    def _stream_cache_invalidate(self, cache_key: Tuple[str, int, int]) -> None:
+        with self._stream_cache_lock:
+            self._stream_cache.pop(cache_key, None)
+            self._stream_abs_deadline.pop(cache_key, None)
+            self._marker_cache.pop(cache_key, None)
+            self._stream_id_cache.pop(cache_key, None)
+
+    def _force_refresh_allowed(self, cache_key: Tuple[str, int, int]) -> bool:
+        now = time.monotonic()
+        with self._stream_cache_lock:
+            if len(self._force_refresh_at) > 512:
+                for k in [k for k, v in self._force_refresh_at.items() if now - v > self._FORCE_REFRESH_MIN_INTERVAL_SEC]:
+                    self._force_refresh_at.pop(k, None)
+            last = self._force_refresh_at.get(cache_key)
+            if last is not None and now - last < self._FORCE_REFRESH_MIN_INTERVAL_SEC:
+                return False
+            self._force_refresh_at[cache_key] = now
+            return True
+
     def get_streams(
         self,
         subject_id: str,
@@ -2291,22 +2310,45 @@ class MovieBoxEngine:
         episode: int = 0,
         detail_path: Optional[str] = None,
         use_cache: bool = True,
+        force_refresh: bool = False,
     ) -> List[Dict[str, Any]]:
         cache_key = (str(subject_id), int(season), int(episode))
-        now = time.monotonic()
+        if force_refresh and use_cache:
+            if self._force_refresh_allowed(cache_key):
+                logger.info(
+                    "stream force_refresh requested req_id=%s subject_id=%s se=%d ep=%d",
+                    _current_request_id(), subject_id, season, episode,
+                )
+                self._stream_cache_invalidate(cache_key)
+                t0 = time.monotonic()
+                # Separate single-flight key so a stale in-flight normal lookup is never joined.
+                res, _ = self._stream_sf.run(
+                    ("force",) + cache_key,
+                    lambda: self._get_streams_uncached(
+                        subject_id=str(subject_id),
+                        season=int(season),
+                        episode=int(episode),
+                        detail_path=detail_path,
+                        use_cache=False,
+                    ),
+                )
+                logger.info(
+                    "stream force_refresh completed req_id=%s subject_id=%s count=%d duration_ms=%d",
+                    _current_request_id(), subject_id, len(res), int((time.monotonic() - t0) * 1000),
+                )
+                return [dict(item) for item in res]
+            logger.info(
+                "stream force_refresh throttled req_id=%s subject_id=%s (serving recently refreshed entry)",
+                _current_request_id(), subject_id,
+            )
         if use_cache:
-            with self._stream_cache_lock:
-                cached = self._stream_cache.get(cache_key)
-                if cached is not None and cached[0] > now:
-                    logger.info(
-                        "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
-                        _current_request_id(),
-                        subject_id,
-                        season,
-                        episode,
-                        len(cached[1]),
-                    )
-                    return [dict(item) for item in cached[1]]
+            hit = self._stream_cache_lookup(cache_key)
+            if hit is not None:
+                logger.info(
+                    "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
+                    _current_request_id(), subject_id, season, episode, len(hit),
+                )
+                return hit
             res, _ = self._stream_sf.run(
                 cache_key,
                 lambda: self._get_streams_uncached(
@@ -2339,10 +2381,9 @@ class MovieBoxEngine:
         cache_key = (str(subject_id), int(season), int(episode))
         now = time.monotonic()
         if use_cache:
-            with self._stream_cache_lock:
-                cached = self._stream_cache.get(cache_key)
-                if cached is not None and cached[0] > now:
-                    return [dict(item) for item in cached[1]]
+            hit = self._stream_cache_lookup(cache_key)
+            if hit is not None:
+                return hit
 
         if not detail_path:
             try:
@@ -2410,6 +2451,10 @@ class MovieBoxEngine:
                     saw_429 = True
                     ra = self._parse_retry_after_sec(getattr(resp, "headers", None), max_wait=30.0)
                     cd = self._record_host_rate_limit(domain, ra)
+                    logger.warning(
+                        "stream upstream 429 req_id=%s subject_id=%s host=%s retry_after=%s cooldown_sec=%.0f",
+                        _current_request_id(), subject_id, _sanitized_host(domain), ra, cd,
+                    )
                     hint = ra or cd
                     max_retry_after = max(max_retry_after or 0.0, hint)
                     continue
@@ -2593,7 +2638,36 @@ class MovieBoxEngine:
                         type(exc).__name__,
                     )
 
-        if not self._is_native_region_blocked() and time.monotonic() >= self._native_stub_cooldown_until and not streams:
+        # Evaluate web candidates deterministically; drop provably unusable ones.
+        if streams:
+            now_wall = time.time()
+            usable: List[Dict[str, Any]] = []
+            for cand in streams:
+                reason = stream_expiry.candidate_unusable_reason(cand, now_wall)
+                if reason:
+                    logger.info(
+                        "stream web candidate rejected req_id=%s subject_id=%s host=%s reason=%s",
+                        _current_request_id(), subject_id, _sanitized_host(str(cand.get("url") or "")), reason,
+                    )
+                else:
+                    usable.append(cand)
+            streams = usable
+            seen_urls = {str(c.get("url")) for c in streams}
+        native_budget_left = (t_start + _web_stream_budget() + _upstream_timeout()) - time.monotonic()
+        if streams:
+            logger.info(
+                "stream native fallback skipped req_id=%s subject_id=%s reason=valid_web_candidates count=%d",
+                _current_request_id(), subject_id, len(streams),
+            )
+        elif (
+            not self._is_native_region_blocked()
+            and time.monotonic() >= self._native_stub_cooldown_until
+            and native_budget_left > 1.0
+        ):
+            logger.info(
+                "stream native fallback attempted req_id=%s subject_id=%s reason=no_usable_web_candidates",
+                _current_request_id(), subject_id,
+            )
             try:
                 use_monkeypatched_api = "api_request" in self.__dict__
                 native_host_used = NATIVE_API_BASE
@@ -2871,26 +2945,49 @@ class MovieBoxEngine:
 
         streams.sort(
             key=lambda s: (
+                # Candidates with verified (future) expiry metadata outrank opaque ones.
+                1 if stream_expiry.stream_expiry(s)[0] is not None else 0,
                 s["quality_value"],
                 1 if "bcdn.hakunaymatata.com" in str(s.get("url") or "").lower() else 0,
             ),
             reverse=True,
         )
         cache_now = time.monotonic()
-        cache_ttl = self._extract_stream_expiry_ttl(streams, self._STREAM_CACHE_TTL_SEC)
+        cache_ttl, abs_deadline, expiry_kind = stream_expiry.cache_ttl(streams, self._STREAM_CACHE_TTL_SEC)
+        if streams:
+            if expiry_kind is None:
+                logger.info(
+                    "stream expiry metadata not found req_id=%s subject_id=%s ttl_sec=%.0f",
+                    _current_request_id(), subject_id, cache_ttl,
+                )
+            else:
+                logger.info(
+                    "stream %s expiry detected req_id=%s subject_id=%s ttl_sec=%.0f",
+                    expiry_kind, _current_request_id(), subject_id, max(cache_ttl, 0.0),
+                )
         with self._stream_cache_lock:
-            self._marker_cache[cache_key] = (cache_now + cache_ttl, dict(markers))
-            if first_stream_id:
-                self._stream_id_cache[cache_key] = (cache_now + cache_ttl, first_stream_id)
-            if streams:
+            if cache_ttl > 0:
+                self._marker_cache[cache_key] = (cache_now + cache_ttl, dict(markers))
+                if first_stream_id:
+                    self._stream_id_cache[cache_key] = (cache_now + cache_ttl, first_stream_id)
+            else:
+                self._stream_cache.pop(cache_key, None)
+                self._stream_abs_deadline.pop(cache_key, None)
+            if streams and cache_ttl > 0:
                 if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
                     expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= cache_now]
                     for k in expired_keys:
                         self._stream_cache.pop(k, None)
+                        self._stream_abs_deadline.pop(k, None)
                     if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
                         oldest_key = min(self._stream_cache.items(), key=lambda kv: kv[1][0])[0]
                         self._stream_cache.pop(oldest_key, None)
+                        self._stream_abs_deadline.pop(oldest_key, None)
                 self._stream_cache[cache_key] = (cache_now + cache_ttl, [dict(item) for item in streams])
+                if abs_deadline is not None:
+                    self._stream_abs_deadline[cache_key] = abs_deadline
+                else:
+                    self._stream_abs_deadline.pop(cache_key, None)
         return streams
 
     def get_season_episode_sizes(
@@ -3094,9 +3191,11 @@ class MovieBoxEngine:
         season: int = 0,
         episode: int = 0,
         detail_path: Optional[str] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         sid = str(subject_id)
-        streams = self.get_streams(sid, season=season, episode=episode, detail_path=detail_path)
+        _fr = {"force_refresh": True} if force_refresh else {}
+        streams = self.get_streams(sid, season=season, episode=episode, detail_path=detail_path, **_fr)
         if streams:
             markers = self.get_playback_markers(sid, season=season, episode=episode)
             return {
@@ -3125,6 +3224,7 @@ class MovieBoxEngine:
                         season=season,
                         episode=episode,
                         detail_path=dub_detail_path,
+                        **_fr,
                     )
                 except HTTPException as exc:
                     if exc.status_code == 429:
@@ -4227,6 +4327,7 @@ def get_streams(
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
     detail_path: Optional[str] = Query(None, max_length=256),
+    force_refresh: bool = Query(False),
 ):
     clean_id = security.validate_subject_id(subject_id)
     current_engine = _get_engine()
@@ -4236,6 +4337,7 @@ def get_streams(
             season=se,
             episode=ep,
             detail_path=detail_path,
+            **({"force_refresh": True} if force_refresh else {}),
         )
     except HTTPException as exc:
         code, transient, category, _ = ei_v3_ingestion._classify_exception(exc)
