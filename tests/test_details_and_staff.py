@@ -688,7 +688,8 @@ def test_get_streams_filters_stub_clips_adds_hls_and_safe_hakunaymatata_headers(
         urls = [s["url"] for s in streams]
         assert not any("80da52722ee7de7a4303290af6783424" in u for u in urls)
         assert not any("short_promo_stub.mp4" in u for u in urls)
-        assert "https://macdn.aoneroom.com/other/2026/11/01/full_movie_real.mp4" in urls
+        # Valid web candidates exist, so native v4 probing is skipped.
+        assert "https://valiw.hakunaymatata.com/real/movie_720.mp4" in urls
         mp4_stream = next(s for s in streams if s["url"].endswith("movie_720.mp4"))
         assert mp4_stream["headers"]["Referer"] == "https://moviebox.ph/"
         assert mp4_stream["headers"]["Origin"] == "https://moviebox.ph"
