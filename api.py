@@ -208,14 +208,11 @@ def _get_fs_telemetry_funcs() -> Tuple[Callable[..., Any], Callable[..., Any]]:
     return funcs
 
 
-_CDN_CACHEABLE_EXACT = {"/home", "/movies", "/tv-series"}
-_CDN_CACHEABLE_PREFIXES = ("/detail/", "/episodes/", "/staff/")
-_CDN_CACHE_VALUE = b"public, s-maxage=120, stale-while-revalidate=300"
-_CDN_STRIP_HEADERS = {b"x-laterbox-user-kind", b"x-laterbox-auth-path"}
-
-
+# SECURITY: shared CDN caching is intentionally NOT applied to any route. A CDN hit would be served
+# without running origin auth, App Check, min-version enforcement or maintenance-mode checks.
+# Protected catalogue responses keep their private, client-side Cache-Control only.
 def _cdn_cacheable_path(path: str) -> bool:
-    return path in _CDN_CACHEABLE_EXACT or path.startswith(_CDN_CACHEABLE_PREFIXES)
+    return False
 
 
 class _LaterboxRequestMiddleware:
@@ -268,17 +265,6 @@ class _LaterboxRequestMiddleware:
                 if diag_enabled and b"x-laterbox-cpu-ms" not in existing:
                     resp_cpu_ms = (time.process_time() - cpu_start) * 1000.0
                     headers.append((b"x-laterbox-cpu-ms", f"{resp_cpu_ms:.2f}".encode("latin-1")))
-                if (
-                    method == "GET"
-                    and message.get("status") == 200
-                    and _cdn_cacheable_path(path)
-                    and os.environ.get("LATERBOX_DISABLE_CDN_CACHE", "").strip().lower() not in ("1", "true", "yes")
-                    and any(k.lower() == b"cache-control" and v.lower().startswith(b"private, max-age") for k, v in headers)
-                    and b"set-cookie" not in existing
-                ):
-                    # User-independent catalogue payload: let Vercel's CDN serve repeats without invoking the function.
-                    headers = [(k, v) for k, v in headers if k.lower() not in _CDN_STRIP_HEADERS]
-                    headers.append((b"vercel-cdn-cache-control", _CDN_CACHE_VALUE))
                 message = {**message, "headers": headers}
             await send(message)
 
