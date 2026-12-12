@@ -352,6 +352,8 @@ app.include_router(ai_routes.router)
 app.include_router(ai_tts.router)
 app.include_router(analytics_routes.ingest_router)
 app.include_router(analytics_routes.admin_router)
+from status_monitoring import routes as status_monitoring_routes  # noqa: E402
+app.include_router(status_monitoring_routes.admin_router)
 from notifications_intel import routes as notifications_intel_routes  # noqa: E402
 app.include_router(notifications_intel_routes.ingest_router)
 app.include_router(notifications_intel_routes.admin_router)

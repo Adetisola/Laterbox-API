@@ -1,0 +1,733 @@
+"""Service health probe & telemetry evaluation engine for Laterbox System Status.
+
+Design principles:
+- Combines real production telemetry (analytics error/latency rollups, Firestore quota telemetry,
+  EI catalog sync state, Model Gateway metrics) with bounded read-only probes (<= 4.5s timeout).
+- Zero billable Gemini calls, zero full Firestore collection scans, zero streaming-code edits.
+- Never fabricates operational health when telemetry is absent (especially playback delivery).
+- Applies anti-flapping logic against previous failure streaks.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from status_monitoring.models import (
+    ServiceCheckResult,
+    ServiceStatus,
+    StatusCheckRun,
+    apply_anti_flapping,
+    compute_overall_platform_status,
+    sanitize_diagnostic,
+)
+from status_monitoring.repository import _iso_from_ms, _utc_now_ms
+
+logger = logging.getLogger("laterbox_status_checker")
+
+PROBE_TIMEOUT_SEC = 4.5
+DEGRADED_LATENCY_MS = 2500
+CATALOGUE_DEGRADED_LATENCY_MS = 3000
+FIRESTORE_DEGRADED_LATENCY_MS = 1200
+
+
+def _extract_error_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    if not isinstance(analytics_overview, dict):
+        return out
+    for item in analytics_overview.get("errorBreakdown") or []:
+        if isinstance(item, dict) and item.get("id"):
+            out[str(item["id"])] = int(item.get("count", 0) or 0)
+    return out
+
+
+def _extract_perf_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(analytics_overview, dict):
+        return out
+    for item in analytics_overview.get("performanceSummary") or []:
+        if isinstance(item, dict) and item.get("id"):
+            out[str(item["id"])] = item
+    return out
+
+
+def _extract_feature_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    if not isinstance(analytics_overview, dict):
+        return out
+    for item in analytics_overview.get("topFeatures") or []:
+        if isinstance(item, dict) and item.get("id"):
+            out[str(item["id"])] = int(item.get("count", 0) or 0)
+    return out
+
+
+def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
+    """Bounded read-only probe of upstream MovieBox home catalogue endpoint."""
+    t0 = time.perf_counter()
+    try:
+        import api as _api
+
+        eng = _api._get_engine()
+        urls = eng._h5_bff_candidate_urls("/home?host=moviebox.ph")
+        if not urls:
+            return (False, None, "No upstream catalogue host configured.", "config_missing")
+        url = urls[0]
+        if eng._host_cooldown_remaining(url) > 0:
+            return (False, int((time.perf_counter() - t0) * 1000), "Upstream catalogue host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit")
+        resp = eng._http_get(
+            url,
+            headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            timeout=PROBE_TIMEOUT_SEC,
+        )
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        code = int(getattr(resp, "status_code", 0) or 0)
+        if code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                return (True, lat_ms, f"Upstream catalogue responded HTTP 200 ({lat_ms}ms).", None)
+            return (False, lat_ms, "Upstream catalogue returned malformed payload.", "malformed_payload")
+        if code == 429:
+            return (False, lat_ms, "Upstream catalogue rate-limited (HTTP 429).", "upstream_rate_limit")
+        return (False, lat_ms, f"Upstream catalogue returned HTTP {code}.", f"http_{code}")
+    except Exception as exc:
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        return (False, lat_ms, f"Catalogue probe error ({type(exc).__name__}).", "probe_exception")
+
+
+def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
+    """Bounded read-only probe of upstream MovieBox search-suggest endpoint."""
+    t0 = time.perf_counter()
+    try:
+        import api as _api
+
+        eng = _api._get_engine()
+        url = f"{_api.API_BASE}/subject/search-suggest"
+        if eng._host_cooldown_remaining(url) > 0:
+            return (False, int((time.perf_counter() - t0) * 1000), "Upstream search host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit")
+        resp = eng._http_post(
+            url,
+            headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            json={"keyword": "dune", "perPage": 3},
+            timeout=PROBE_TIMEOUT_SEC,
+        )
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        code = int(getattr(resp, "status_code", 0) or 0)
+        if code == 200:
+            return (True, lat_ms, f"Upstream search suggest responded HTTP 200 ({lat_ms}ms).", None)
+        if code == 429:
+            return (False, lat_ms, "Upstream search rate-limited (HTTP 429).", "upstream_rate_limit")
+        return (False, lat_ms, f"Upstream search returned HTTP {code}.", f"http_{code}")
+    except Exception as exc:
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        return (False, lat_ms, f"Search probe error ({type(exc).__name__}).", "probe_exception")
+
+
+def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
+    """Lightweight single-document Firestore connectivity & latency check (0 scans)."""
+    t0 = time.perf_counter()
+    try:
+        from config.repository import _get_firestore_client
+
+        db = _get_firestore_client()
+        if db is None:
+            return (False, None, "Firestore client not configured in this environment.", "not_configured")
+        import os
+
+        prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip() or "laterbox"
+        db.collection(f"{prefix}_system_status_meta").document("latest").get()
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        return (True, lat_ms, f"Firestore point read succeeded ({lat_ms}ms).", None)
+    except Exception as exc:
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        return (False, lat_ms, f"Firestore probe failed ({type(exc).__name__}).", "firestore_error")
+
+
+def _finalize_service(
+    *,
+    service_id: str,
+    raw_status: ServiceStatus,
+    prev_streaks: Dict[str, int],
+    checked_at_ms: int,
+    latency_ms: Optional[int] = None,
+    success_rate: Optional[float] = None,
+    sample_count: Optional[int] = None,
+    diagnostic: str = "",
+    failure_category: Optional[str] = None,
+    source: str = "telemetry",
+    monitoring_error: bool = False,
+    hard_outage: bool = False,
+) -> ServiceCheckResult:
+    eff_status, next_streak, dampened = apply_anti_flapping(
+        raw_status,
+        int(prev_streaks.get(service_id, 0) or 0),
+        hard_outage=hard_outage,
+    )
+    diag = sanitize_diagnostic(diagnostic)
+    if dampened:
+        diag = sanitize_diagnostic(f"{diag} (transient failure 1/2 — awaiting confirmation)")
+    return ServiceCheckResult(
+        serviceId=service_id,
+        status=eff_status,
+        rawStatus=raw_status,
+        latencyMs=latency_ms,
+        successRatePercent=round(success_rate, 1) if success_rate is not None else None,
+        sampleCount=sample_count,
+        diagnostic=diag,
+        failureCategory=failure_category,
+        source=source,
+        monitoringError=monitoring_error,
+        dampened=dampened,
+        failureStreak=next_streak,
+        checkedAtMs=checked_at_ms,
+    )
+
+
+def run_status_check(
+    *,
+    prev_streaks: Optional[Dict[str, int]] = None,
+    now_ms: Optional[int] = None,
+    analytics_overview: Optional[Dict[str, Any]] = None,
+    maintenance_state: Optional[Tuple[bool, str]] = None,
+    firestore_telemetry_snapshot: Optional[Dict[str, Any]] = None,
+    ei_sync_state: Optional[Dict[str, Any]] = None,
+    gateway_metrics: Optional[Dict[str, Any]] = None,
+    catalogue_probe_fn: Optional[Callable[[], Tuple[bool, Optional[int], str, Optional[str]]]] = None,
+    search_probe_fn: Optional[Callable[[], Tuple[bool, Optional[int], str, Optional[str]]]] = None,
+    firestore_probe_fn: Optional[Callable[[], Tuple[bool, Optional[int], str, Optional[str]]]] = None,
+    auth_ready_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+) -> StatusCheckRun:
+    """
+    Executes all real Laterbox service checks and returns a complete StatusCheckRun.
+    All external dependencies are injectable for deterministic unit testing.
+    """
+    cur_ms = now_ms if now_ms is not None else _utc_now_ms()
+    streaks = dict(prev_streaks or {})
+
+    # 1. Resolve maintenance state (non-blocking / cached)
+    maint_active = False
+    maint_mode = "none"
+    if maintenance_state is not None:
+        maint_active, maint_mode = maintenance_state
+    else:
+        try:
+            from config import service as config_service
+
+            maint = config_service.get_active_maintenance_if_configured()
+            if maint is not None and maint.enabled and maint.mode != "none":
+                maint_active = True
+                maint_mode = str(maint.mode)
+        except Exception:
+            pass
+
+    # 2. Load recent 24h analytics overview (uses 300s in-process cache; zero extra scans when warm)
+    if analytics_overview is None:
+        try:
+            from analytics.repository import get_analytics_repository
+
+            analytics_overview = get_analytics_repository().get_overview(range_key="24h")
+        except Exception as exc:
+            logger.debug("Status checker could not read analytics overview: %s", type(exc).__name__)
+            analytics_overview = None
+
+    err_map = _extract_error_map(analytics_overview)
+    perf_map = _extract_perf_map(analytics_overview)
+    feat_map = _extract_feature_map(analytics_overview)
+    kpis = (analytics_overview or {}).get("kpis") or {}
+    total_events = int(kpis.get("totalEvents", 0) or 0)
+
+    # 3. Load Firestore telemetry snapshot
+    if firestore_telemetry_snapshot is None:
+        try:
+            from firestore_telemetry import get_firestore_telemetry_snapshot
+
+            firestore_telemetry_snapshot = get_firestore_telemetry_snapshot()
+        except Exception:
+            firestore_telemetry_snapshot = {}
+
+    results: Dict[str, ServiceCheckResult] = {}
+
+    # --- Service 1: Core API ---
+    t_api = time.perf_counter()
+    api_errs = err_map.get("api_http_error", 0) + err_map.get("network_timeout", 0)
+    api_lat = int((time.perf_counter() - t_api) * 1000)
+    if maint_active and maint_mode == "full":
+        results["core_api"] = _finalize_service(
+            service_id="core_api",
+            raw_status="maintenance",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=api_lat,
+            diagnostic="Full maintenance mode is currently active.",
+            source="maintenance_config",
+        )
+    else:
+        api_err_rate = (api_errs / total_events * 100.0) if total_events >= 20 else None
+        if api_err_rate is not None and api_err_rate >= 25.0:
+            raw_api: ServiceStatus = "outage"
+            diag_api = f"Elevated client API/timeout error rate ({api_err_rate:.1f}% across {total_events} events)."
+            fcat_api = "api_http_error"
+        elif api_err_rate is not None and api_err_rate >= 8.0:
+            raw_api = "degraded"
+            diag_api = f"Moderate client API/timeout error rate ({api_err_rate:.1f}% across {total_events} events)."
+            fcat_api = "api_http_error"
+        else:
+            raw_api = "operational"
+            diag_api = (
+                f"API runtime healthy; client API error rate {api_err_rate:.1f}%."
+                if api_err_rate is not None
+                else "API runtime healthy (low telemetry volume in last 24h)."
+            )
+            fcat_api = None
+        results["core_api"] = _finalize_service(
+            service_id="core_api",
+            raw_status=raw_api,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=api_lat,
+            success_rate=(100.0 - api_err_rate) if api_err_rate is not None else None,
+            sample_count=total_events or None,
+            diagnostic=diag_api,
+            failure_category=fcat_api,
+            source="runtime_and_telemetry",
+        )
+
+    # --- Service 2: Catalogue Service ---
+    cat_probe = catalogue_probe_fn or _default_catalogue_probe
+    cat_ok, cat_lat, cat_msg, cat_err = cat_probe()
+    cat_meta_errs = err_map.get("metadata_fetch_error", 0)
+    cat_perf = perf_map.get("catalogue_load_ms")
+    cat_p95 = cat_perf.get("p95Ms") if isinstance(cat_perf, dict) else None
+    if not cat_ok:
+        is_mon_err = cat_err == "probe_exception"
+        raw_cat: ServiceStatus = "degraded" if cat_err == "upstream_rate_limit" else "outage"
+        results["catalogue"] = _finalize_service(
+            service_id="catalogue",
+            raw_status=raw_cat,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=cat_lat,
+            diagnostic=cat_msg,
+            failure_category=cat_err,
+            source="monitor_error" if is_mon_err else "synthetic_probe",
+            monitoring_error=is_mon_err,
+        )
+    elif (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
+        cat_p95 is not None and int(cat_p95) > 5000
+    ) or (total_events >= 20 and cat_meta_errs / total_events >= 0.15):
+        results["catalogue"] = _finalize_service(
+            service_id="catalogue",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=cat_lat,
+            diagnostic=f"{cat_msg} Elevated latency or metadata errors ({cat_meta_errs} in 24h).",
+            failure_category="high_latency" if (cat_lat or 0) > CATALOGUE_DEGRADED_LATENCY_MS else "metadata_fetch_error",
+            source="synthetic_probe",
+        )
+    else:
+        results["catalogue"] = _finalize_service(
+            service_id="catalogue",
+            raw_status="operational",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=cat_lat,
+            diagnostic=cat_msg,
+            source="synthetic_probe",
+        )
+
+    # --- Service 3: Search ---
+    srch_probe = search_probe_fn or _default_search_probe
+    srch_ok, srch_lat, srch_msg, srch_err = srch_probe()
+    if not srch_ok:
+        is_mon_err = srch_err == "probe_exception"
+        raw_srch: ServiceStatus = "degraded" if srch_err == "upstream_rate_limit" else "outage"
+        results["search"] = _finalize_service(
+            service_id="search",
+            raw_status=raw_srch,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=srch_lat,
+            diagnostic=srch_msg,
+            failure_category=srch_err,
+            source="monitor_error" if is_mon_err else "synthetic_probe",
+            monitoring_error=is_mon_err,
+        )
+    elif srch_lat is not None and srch_lat > DEGRADED_LATENCY_MS:
+        results["search"] = _finalize_service(
+            service_id="search",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=srch_lat,
+            diagnostic=f"{srch_msg} Latency above {DEGRADED_LATENCY_MS}ms threshold.",
+            failure_category="high_latency",
+            source="synthetic_probe",
+        )
+    else:
+        results["search"] = _finalize_service(
+            service_id="search",
+            raw_status="operational",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=srch_lat,
+            diagnostic=srch_msg,
+            source="synthetic_probe",
+        )
+
+    # --- Service 4: Streaming (Resolution) ---
+    # Strictly independent from /health and from playback delivery!
+    sr_errs = err_map.get("stream_resolution_failed", 0)
+    sr_perf = perf_map.get("stream_resolve_ms")
+    sr_samples = int(sr_perf.get("count", 0) or 0) if isinstance(sr_perf, dict) else 0
+    sr_avg_ms = int(sr_perf.get("avgMs", 0)) if isinstance(sr_perf, dict) and sr_perf.get("avgMs") is not None else None
+    sr_total = sr_samples + sr_errs
+
+    if sr_total == 0:
+        results["streaming_resolution"] = _finalize_service(
+            service_id="streaming_resolution",
+            raw_status="unknown",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic="No stream-resolution telemetry reported in the last 24h; API health does not confirm stream resolution.",
+            source="telemetry",
+        )
+    else:
+        sr_fail_rate = (sr_errs / sr_total) * 100.0
+        sr_success_rate = 100.0 - sr_fail_rate
+        if sr_errs >= 3 and sr_fail_rate >= 40.0:
+            raw_sr: ServiceStatus = "outage"
+            diag_sr = f"High stream-resolution failure rate: {sr_errs}/{sr_total} failed ({sr_fail_rate:.1f}%)."
+            fcat_sr: Optional[str] = "stream_resolution_failed"
+            hard_sr = sr_fail_rate >= 70.0 and sr_errs >= 5
+        elif sr_errs >= 2 and sr_fail_rate >= 15.0:
+            raw_sr = "degraded"
+            diag_sr = f"Elevated stream-resolution failures: {sr_errs}/{sr_total} ({sr_fail_rate:.1f}%)."
+            fcat_sr = "stream_resolution_failed"
+            hard_sr = False
+        elif sr_avg_ms is not None and sr_avg_ms > 5000:
+            raw_sr = "degraded"
+            diag_sr = f"Slow stream resolution (avg {sr_avg_ms}ms across {sr_samples} samples)."
+            fcat_sr = "high_latency"
+            hard_sr = False
+        else:
+            raw_sr = "operational"
+            diag_sr = f"Stream resolution healthy ({sr_success_rate:.1f}% success across {sr_total} observed attempts)."
+            fcat_sr = None
+            hard_sr = False
+        results["streaming_resolution"] = _finalize_service(
+            service_id="streaming_resolution",
+            raw_status=raw_sr,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=sr_avg_ms,
+            success_rate=sr_success_rate,
+            sample_count=sr_total,
+            diagnostic=diag_sr,
+            failure_category=fcat_sr,
+            source="telemetry",
+            hard_outage=hard_sr,
+        )
+
+    # --- Service 5: Streaming (Playback Delivery) ---
+    # NEVER fabricate green when playback telemetry is absent!
+    pb_errs = err_map.get("playback_error", 0)
+    pb_perf = perf_map.get("player_first_frame_ms")
+    pb_starts = int(pb_perf.get("count", 0) or 0) if isinstance(pb_perf, dict) else 0
+    pb_avg_ms = int(pb_perf.get("avgMs", 0)) if isinstance(pb_perf, dict) and pb_perf.get("avgMs") is not None else None
+    pb_total = pb_starts + pb_errs
+
+    if pb_total == 0:
+        results["streaming_playback"] = _finalize_service(
+            service_id="streaming_playback",
+            raw_status="unknown",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic="Unverified — no recent playback telemetry (player_first_frame_ms or playback_error) in the last 24h.",
+            source="telemetry",
+        )
+    else:
+        pb_fail_rate = (pb_errs / pb_total) * 100.0
+        pb_success_rate = 100.0 - pb_fail_rate
+        if pb_errs >= 3 and pb_fail_rate >= 40.0:
+            raw_pb: ServiceStatus = "outage"
+            diag_pb = f"Playback delivery failing: {pb_errs} playback errors vs {pb_starts} successful starts ({pb_fail_rate:.1f}% failure)."
+            fcat_pb: Optional[str] = "playback_error"
+            hard_pb = pb_fail_rate >= 70.0 and pb_errs >= 5
+        elif pb_errs >= 2 and pb_fail_rate >= 15.0:
+            raw_pb = "degraded"
+            diag_pb = f"Intermittent playback failures: {pb_errs} errors across {pb_total} playback events ({pb_fail_rate:.1f}%)."
+            fcat_pb = "playback_error"
+            hard_pb = False
+        elif pb_avg_ms is not None and pb_avg_ms > 8000:
+            raw_pb = "degraded"
+            diag_pb = f"Slow playback startup (avg first frame {pb_avg_ms}ms across {pb_starts} starts)."
+            fcat_pb = "high_latency"
+            hard_pb = False
+        else:
+            raw_pb = "operational"
+            diag_pb = f"Playback telemetry healthy ({pb_starts} starts, {pb_errs} errors; {pb_success_rate:.1f}% success)."
+            fcat_pb = None
+            hard_pb = False
+        results["streaming_playback"] = _finalize_service(
+            service_id="streaming_playback",
+            raw_status=raw_pb,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=pb_avg_ms,
+            success_rate=pb_success_rate,
+            sample_count=pb_total,
+            diagnostic=diag_pb,
+            failure_category=fcat_pb,
+            source="telemetry",
+            hard_outage=hard_pb,
+        )
+
+    # --- Service 6: Download Service ---
+    dl_errs = err_map.get("download_error", 0)
+    dl_uses = feat_map.get("media_download", 0)
+    dl_total = dl_uses + dl_errs
+    if dl_total == 0:
+        results["downloads"] = _finalize_service(
+            service_id="downloads",
+            raw_status="unknown",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic="No download telemetry reported in the last 24h.",
+            source="telemetry",
+        )
+    else:
+        dl_fail_rate = (dl_errs / dl_total) * 100.0
+        dl_success = 100.0 - dl_fail_rate
+        if dl_errs >= 3 and dl_fail_rate >= 40.0:
+            raw_dl: ServiceStatus = "outage"
+            diag_dl = f"Download failure spike: {dl_errs}/{dl_total} failed ({dl_fail_rate:.1f}%)."
+            fcat_dl: Optional[str] = "download_error"
+        elif dl_errs >= 2 and dl_fail_rate >= 15.0:
+            raw_dl = "degraded"
+            diag_dl = f"Elevated download errors: {dl_errs}/{dl_total} ({dl_fail_rate:.1f}%)."
+            fcat_dl = "download_error"
+        else:
+            raw_dl = "operational"
+            diag_dl = f"Download telemetry healthy ({dl_success:.1f}% success across {dl_total} events)."
+            fcat_dl = None
+        results["downloads"] = _finalize_service(
+            service_id="downloads",
+            raw_status=raw_dl,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            success_rate=dl_success,
+            sample_count=dl_total,
+            diagnostic=diag_dl,
+            failure_category=fcat_dl,
+            source="telemetry",
+        )
+
+    # --- Service 7: Authentication & Sessions ---
+    if auth_ready_fn is not None:
+        auth_ok, auth_msg = auth_ready_fn()
+    else:
+        try:
+            from config import auth as config_auth
+
+            auth_ok = bool(getattr(config_auth, "_get_firebase_auth_module", lambda: None)())
+            auth_msg = (
+                "Firebase Admin authentication module ready; session tracking operational."
+                if auth_ok
+                else "Firebase Admin auth unavailable in this runtime."
+            )
+        except Exception as exc:
+            auth_ok = False
+            auth_msg = f"Auth check failed ({type(exc).__name__})."
+    live_sess = kpis.get("liveActiveSessions")
+    if not auth_ok:
+        results["auth_sessions"] = _finalize_service(
+            service_id="auth_sessions",
+            raw_status="outage",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic=auth_msg,
+            failure_category="auth_unavailable",
+            source="runtime_check",
+            hard_outage=True,
+        )
+    else:
+        sess_note = f" Live active sessions: {live_sess}." if live_sess is not None else ""
+        results["auth_sessions"] = _finalize_service(
+            service_id="auth_sessions",
+            raw_status="operational",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic=f"{auth_msg}{sess_note}",
+            source="runtime_and_telemetry",
+        )
+
+    # --- Service 8: Firebase / Firestore ---
+    fs_probe = firestore_probe_fn or _default_firestore_probe
+    fs_ok, fs_lat, fs_msg, fs_err = fs_probe()
+    quota_breaker = bool((firestore_telemetry_snapshot or {}).get("quotaBreakerActive", False))
+    quota_errors = int(((firestore_telemetry_snapshot or {}).get("totals") or {}).get("quotaErrors", 0) or 0)
+    if quota_breaker:
+        results["firestore"] = _finalize_service(
+            service_id="firestore",
+            raw_status="outage",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=fs_lat,
+            diagnostic=f"Firestore quota circuit breaker active ({quota_errors} quota errors).",
+            failure_category="firestore_quota_exceeded",
+            source="firestore_telemetry",
+            hard_outage=True,
+        )
+    elif not fs_ok:
+        if fs_err == "not_configured":
+            raw_fs: ServiceStatus = "unknown"
+            hard_fs = False
+        else:
+            raw_fs = "outage"
+            hard_fs = False
+        results["firestore"] = _finalize_service(
+            service_id="firestore",
+            raw_status=raw_fs,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=fs_lat,
+            diagnostic=fs_msg,
+            failure_category=fs_err,
+            source="synthetic_probe",
+            hard_outage=hard_fs,
+        )
+    elif (fs_lat is not None and fs_lat > FIRESTORE_DEGRADED_LATENCY_MS) or quota_errors > 0:
+        results["firestore"] = _finalize_service(
+            service_id="firestore",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=fs_lat,
+            diagnostic=f"{fs_msg} Quota errors observed: {quota_errors}.",
+            failure_category="firestore_latency_or_quota",
+            source="synthetic_probe",
+        )
+    else:
+        results["firestore"] = _finalize_service(
+            service_id="firestore",
+            raw_status="operational",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=fs_lat,
+            diagnostic=fs_msg,
+            source="synthetic_probe",
+        )
+
+    # --- Service 9: Experience Intelligence & AI (zero billable Gemini calls) ---
+    if ei_sync_state is None:
+        try:
+            from ei.v3_repository import get_ei_v3_repository
+
+            sync_obj = get_ei_v3_repository().get_catalog_sync_state()
+            ei_sync_state = sync_obj.model_dump() if hasattr(sync_obj, "model_dump") else {}
+        except Exception:
+            ei_sync_state = {}
+    if gateway_metrics is None:
+        try:
+            from gateway import get_model_gateway
+
+            gateway_metrics = get_model_gateway().get_metrics_snapshot()
+        except Exception:
+            gateway_metrics = {}
+
+    ai_errs = err_map.get("ai_request_failed", 0)
+    ai_uses = feat_map.get("assistant_chat", 0) + feat_map.get("assistant_action", 0)
+    ai_perf = perf_map.get("ai_first_token_ms")
+    ai_lat = int(ai_perf.get("avgMs", 0)) if isinstance(ai_perf, dict) and ai_perf.get("avgMs") is not None else None
+    gw_paused = bool((gateway_metrics or {}).get("globalPaused", False))
+    open_breakers = [
+        k
+        for k, v in ((gateway_metrics or {}).get("circuitBreakers") or {}).items()
+        if isinstance(v, dict) and v.get("open")
+    ]
+    last_sync_status = str((ei_sync_state or {}).get("lastStatus") or "").upper()
+    last_sync_at = int((ei_sync_state or {}).get("lastCompletedAtMs") or 0)
+    sync_age_hours = ((cur_ms - last_sync_at) / 3_600_000.0) if last_sync_at > 0 else None
+
+    if gw_paused:
+        results["ei_ai"] = _finalize_service(
+            service_id="ei_ai",
+            raw_status="maintenance",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            diagnostic="AI & Model Gateway is intentionally paused via Control Centre.",
+            source="gateway_policy",
+        )
+    elif open_breakers:
+        results["ei_ai"] = _finalize_service(
+            service_id="ei_ai",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=ai_lat,
+            diagnostic=f"Model Gateway circuit breaker open ({len(open_breakers)} route(s)).",
+            failure_category="gateway_circuit_open",
+            source="gateway_metrics",
+        )
+    elif last_sync_status == "FAILED":
+        results["ei_ai"] = _finalize_service(
+            service_id="ei_ai",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=ai_lat,
+            diagnostic="Latest EI 3.0 catalogue sync failed.",
+            failure_category="catalog_sync_failed",
+            source="ei_sync_state",
+        )
+    elif ai_errs >= 3 and (ai_uses + ai_errs) > 0 and (ai_errs / (ai_uses + ai_errs)) >= 0.35:
+        fail_pct = (ai_errs / (ai_uses + ai_errs)) * 100.0
+        results["ei_ai"] = _finalize_service(
+            service_id="ei_ai",
+            raw_status="degraded",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=ai_lat,
+            success_rate=100.0 - fail_pct,
+            sample_count=ai_uses + ai_errs,
+            diagnostic=f"Elevated assistant failure rate ({ai_errs}/{ai_uses + ai_errs}, {fail_pct:.1f}%).",
+            failure_category="ai_request_failed",
+            source="telemetry",
+        )
+    else:
+        sync_note = (
+            f" Catalogue synced {sync_age_hours:.1f}h ago."
+            if sync_age_hours is not None
+            else " No recent catalogue sync recorded."
+        )
+        results["ei_ai"] = _finalize_service(
+            service_id="ei_ai",
+            raw_status="operational",
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=ai_lat,
+            success_rate=(
+                100.0 - (ai_errs / (ai_uses + ai_errs) * 100.0)
+                if (ai_uses + ai_errs) > 0
+                else None
+            ),
+            sample_count=(ai_uses + ai_errs) or None,
+            diagnostic=f"EI & Model Gateway healthy (passive check, 0 AI calls).{sync_note}",
+            source="gateway_and_ei_state",
+        )
+
+    overall = compute_overall_platform_status(
+        {sid: res.status for sid, res in results.items()},
+        maintenance_active=maint_active,
+        maintenance_mode=maint_mode,
+    )
+
+    return StatusCheckRun(
+        checkedAtMs=cur_ms,
+        checkedAtIso=_iso_from_ms(cur_ms),
+        overallStatus=overall,
+        maintenanceActive=maint_active,
+        maintenanceMode=maint_mode,
+        services=results,
+    )

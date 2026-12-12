@@ -299,6 +299,7 @@ class InMemoryAnalyticsRepository:
         self._daily: Dict[str, Dict[str, Any]] = {}
         self._hourly: Dict[str, Dict[str, Any]] = {}
         self._installs: Dict[str, Dict[str, Any]] = {}
+        self._lifetime_install_ids: set[str] = set()
         self._live_sessions: Dict[str, Dict[str, Any]] = {}
         self._session_windows: Dict[str, Dict[str, Any]] = {}
 
@@ -398,6 +399,9 @@ class InMemoryAnalyticsRepository:
 
                 v_key = _version_key(ev.versionName, ev.versionCode)
                 existing_inst = self._installs.get(ev.installId) or {}
+                self._lifetime_install_ids.add(ev.installId)
+                prev_first_seen = int(existing_inst.get("firstSeenAtMs", 0) or 0)
+                first_seen = min(prev_first_seen, effective_ts) if prev_first_seen > 0 else effective_ts
                 prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
                 prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
                 candidate_activity = effective_ts if is_activity else 0
@@ -405,6 +409,7 @@ class InMemoryAnalyticsRepository:
                 should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
                 self._installs[ev.installId] = {
                     "installId": ev.installId,
+                    "firstSeenAtMs": first_seen,
                     "lastSeenAtMs": effective_ts if should_advance_seen else prev_last_seen,
                     "lastActivityAtMs": new_last_activity,
                     "lastDay": day if should_advance_seen else existing_inst.get("lastDay", day),
@@ -526,6 +531,8 @@ class InMemoryAnalyticsRepository:
             retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
             known_installs_count = 0
+            new_installs_24h = 0
+            new_installs_7d = 0
             dau_count = 0
             wau_count = 0
             mau_count = 0
@@ -540,6 +547,11 @@ class InMemoryAnalyticsRepository:
                 if last_seen < retention_cutoff:
                     continue
                 known_installs_count += 1
+                first_seen = int(doc.get("firstSeenAtMs", 0) or 0)
+                if first_seen >= cutoff_24h:
+                    new_installs_24h += 1
+                if first_seen >= cutoff_7d:
+                    new_installs_7d += 1
                 raw_activity = doc.get("lastActivityAtMs")
                 activity_ts = int(raw_activity) if raw_activity is not None else last_seen
 
@@ -674,6 +686,11 @@ class InMemoryAnalyticsRepository:
             live_active_sessions=live_sessions,
             live_active_installs=live_installs,
             known_installs=known_installs_count,
+            lifetime_installs=max(len(self._lifetime_install_ids), known_installs_count),
+            lifetime_installs_exact=True,
+            lifetime_installs_source="lifetime_counter",
+            new_installs_24h=new_installs_24h,
+            new_installs_7d=new_installs_7d,
             active_installs=range_installs_count,
             dau=dau_count,
             wau=wau_count,
@@ -721,6 +738,11 @@ def _format_overview_response(
     missing_version_install_count: int,
     trend: List[Dict[str, Any]],
     enforcement_mode: str = "disabled",
+    lifetime_installs: Optional[int] = None,
+    lifetime_installs_exact: bool = False,
+    lifetime_installs_source: str = "retention_window_45d",
+    new_installs_24h: Optional[int] = None,
+    new_installs_7d: Optional[int] = None,
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -783,6 +805,11 @@ def _format_overview_response(
             "liveActiveSessions": live_active_sessions,
             "liveActiveInstalls": live_active_installs,
             "knownInstalls": known_installs,
+            "lifetimeInstalls": lifetime_installs,
+            "lifetimeInstallsExact": lifetime_installs_exact,
+            "lifetimeInstallsSource": lifetime_installs_source,
+            "newInstalls24h": new_installs_24h,
+            "newInstalls7d": new_installs_7d,
             "activeInstalls": active_installs,
             "dau": dau,
             "wau": wau,
@@ -793,6 +820,7 @@ def _format_overview_response(
             "totalScreenViews": total_screen_views,
             "totalFeatureUses": total_feature_uses,
             "totalErrorEvents": total_errors,
+            "errorRatePercent": round((total_errors / total_events) * 100.0, 2) if total_events > 0 else 0.0,
         },
         "trend": trend,
         "topScreens": top_screens,
@@ -1235,6 +1263,7 @@ class FirestoreAnalyticsRepository:
             daily_ops: Dict[str, List[Dict[str, Any]]] = {}
             pending_ops: List[tuple[str, Any, Dict[str, Any], bool]] = []
             inst_dirty_ids: set[str] = set()
+            newly_registered_install_ids: set[str] = set()
             win_dirty_sids: set[str] = set()
             live_dirty_sids: set[str] = set()
             for ev, effective_ts in candidate_events:
@@ -1251,6 +1280,9 @@ class FirestoreAnalyticsRepository:
 
                 if not is_heartbeat:
                     existing_inst = existing_inst_by_id.get(ev.installId, {})
+                    is_brand_new_install = not existing_inst
+                    if is_brand_new_install:
+                        newly_registered_install_ids.add(ev.installId)
                     prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
                     prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
                     candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
@@ -1271,6 +1303,8 @@ class FirestoreAnalyticsRepository:
                             "installId": ev.installId,
                             "lastActivityAtMs": new_last_activity,
                         }
+                        if is_brand_new_install and not existing_inst.get("firstSeenAtMs"):
+                            inst_payload["firstSeenAtMs"] = effective_ts
                         if should_advance_seen:
                             inst_payload.update({
                                 "lastSeenAtMs": effective_ts,
@@ -1378,6 +1412,18 @@ class FirestoreAnalyticsRepository:
                 inst_payload = existing_inst_by_id.get(iid)
                 if inst_payload:
                     pending_ops.append(("set", inst_refs[iid], inst_payload, True))
+            if newly_registered_install_ids:
+                meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
+                delta = len(newly_registered_install_ids)
+                pending_ops.append((
+                    "set",
+                    meta_ref,
+                    {
+                        "totalInstalls": inc_cls(delta) if inc_cls is not None else delta,
+                        "updatedAtMs": current_ms,
+                    },
+                    True,
+                ))
             for sid in win_dirty_sids:
                 win_payload = existing_win_by_sid.get(sid)
                 if win_payload:
@@ -1616,6 +1662,9 @@ class FirestoreAnalyticsRepository:
             retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
             known_installs_count = 0
+            new_installs_24h = 0
+            new_installs_7d = 0
+            has_first_seen_field = False
             dau_count = 0
             wau_count = 0
             mau_count = 0
@@ -1634,6 +1683,14 @@ class FirestoreAnalyticsRepository:
                 if last_seen < retention_cutoff:
                     continue
                 known_installs_count += 1
+                raw_first_seen = doc.get("firstSeenAtMs")
+                if raw_first_seen is not None:
+                    has_first_seen_field = True
+                    first_seen_ms = int(raw_first_seen or 0)
+                    if first_seen_ms >= cutoff_24h:
+                        new_installs_24h += 1
+                    if first_seen_ms >= cutoff_7d:
+                        new_installs_7d += 1
                 raw_activity = doc.get("lastActivityAtMs")
                 activity_ts = int(raw_activity) if raw_activity is not None else last_seen
 
@@ -1663,6 +1720,48 @@ class FirestoreAnalyticsRepository:
 
             if install_read_count:
                 record_firestore_op(repository="analytics", collection="analytics_installs", op_type="query", count=install_read_count)
+
+            # Resolve lifetime installation count via single lightweight counter doc (one-time count() seed if absent)
+            lifetime_installs_val: Optional[int] = None
+            lifetime_installs_exact = False
+            lifetime_installs_source = "retention_window_45d"
+            try:
+                meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
+                meta_snap = meta_ref.get()
+                self._fs_reads += 1
+                record_firestore_op(repository="analytics", collection="analytics_meta", op_type="point_read", count=1)
+                meta_doc = meta_snap.to_dict() if getattr(meta_snap, "exists", False) else None
+                if isinstance(meta_doc, dict) and meta_doc.get("seededAtMs") is not None and isinstance(meta_doc.get("totalInstalls"), (int, float)):
+                    lifetime_installs_val = max(int(meta_doc["totalInstalls"]), known_installs_count)
+                    lifetime_installs_exact = True
+                    lifetime_installs_source = "lifetime_counter"
+                elif hasattr(installs_col, "count"):
+                    # Server-side Firestore aggregation query (no document downloads)
+                    agg_res = installs_col.count().get()
+                    agg_count: Optional[int] = None
+                    if isinstance(agg_res, (list, tuple)) and agg_res:
+                        first_row = agg_res[0]
+                        if isinstance(first_row, (list, tuple)) and first_row:
+                            agg_count = int(getattr(first_row[0], "value", 0))
+                        elif hasattr(first_row, "value"):
+                            agg_count = int(getattr(first_row, "value", 0))
+                    if agg_count is not None:
+                        seeded_total = max(agg_count, known_installs_count)
+                        meta_ref.set(
+                            {
+                                "totalInstalls": seeded_total,
+                                "seededAtMs": current_ms,
+                                "updatedAtMs": current_ms,
+                            },
+                            merge=True,
+                        )
+                        self._fs_writes += 1
+                        record_firestore_op(repository="analytics", collection="analytics_meta", op_type="write", count=1)
+                        lifetime_installs_val = seeded_total
+                        lifetime_installs_exact = True
+                        lifetime_installs_source = "lifetime_counter"
+            except Exception as meta_exc:
+                logger.debug("Lifetime install counter lookup skipped: %s", type(meta_exc).__name__)
 
             days_count = _range_days_count(range_key)
             target_days = [
@@ -1797,6 +1896,11 @@ class FirestoreAnalyticsRepository:
                 live_active_sessions=live_sessions,
                 live_active_installs=len(live_installs_set),
                 known_installs=known_installs_count,
+                lifetime_installs=lifetime_installs_val,
+                lifetime_installs_exact=lifetime_installs_exact,
+                lifetime_installs_source=lifetime_installs_source,
+                new_installs_24h=new_installs_24h if has_first_seen_field else None,
+                new_installs_7d=new_installs_7d if has_first_seen_field else None,
                 active_installs=range_installs_count,
                 dau=dau_count,
                 wau=wau_count,
