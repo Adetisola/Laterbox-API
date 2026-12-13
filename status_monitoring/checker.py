@@ -29,7 +29,7 @@ logger = logging.getLogger("laterbox_status_checker")
 PROBE_TIMEOUT_SEC = 4.5
 DEGRADED_LATENCY_MS = 2500
 CATALOGUE_DEGRADED_LATENCY_MS = 4500
-FIRESTORE_DEGRADED_LATENCY_MS = 1200
+FIRESTORE_DEGRADED_LATENCY_MS = 2500
 
 
 def _extract_error_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
@@ -246,7 +246,6 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
 
 def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
     """Lightweight single-document Firestore connectivity & latency check (0 scans)."""
-    t0 = time.perf_counter()
     try:
         from status_monitoring.repository import get_status_firestore_client
 
@@ -256,12 +255,12 @@ def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]
         import os
 
         prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip() or "laterbox"
+        t0 = time.perf_counter()
         db.collection(f"{prefix}_system_status_meta").document("latest").get()
         lat_ms = int((time.perf_counter() - t0) * 1000)
         return (True, lat_ms, f"Firestore point read succeeded ({lat_ms}ms).", None)
     except Exception as exc:
-        lat_ms = int((time.perf_counter() - t0) * 1000)
-        return (False, lat_ms, f"Firestore probe failed ({type(exc).__name__}).", "firestore_error")
+        return (False, None, f"Firestore probe failed ({type(exc).__name__}).", "firestore_error")
 
 
 def _finalize_service(
@@ -453,6 +452,7 @@ def run_status_check(
     cat_meta_errs = err_map.get("metadata_fetch_error", 0)
     cat_perf = perf_map.get("catalogue_load_ms")
     cat_p95 = cat_perf.get("p95Ms") if isinstance(cat_perf, dict) else None
+    cat_p95_samples = int(cat_perf.get("count", 0) or 0) if isinstance(cat_perf, dict) else 0
     if not cat_ok:
         is_mon_err = cat_err == "probe_exception"
         raw_cat: ServiceStatus = "degraded" if cat_err == "upstream_rate_limit" else "outage"
@@ -468,7 +468,7 @@ def run_status_check(
             monitoring_error=is_mon_err,
         )
     elif (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
-        cat_p95 is not None and int(cat_p95) > 5000
+        cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
     ) or (total_events >= 20 and cat_meta_errs / total_events >= 0.15):
         results["catalogue"] = _finalize_service(
             service_id="catalogue",
@@ -586,7 +586,7 @@ def run_status_check(
             failure_category="stream_resolution_failed",
             source="telemetry",
         )
-    elif sr_total > 0 and sr_avg_ms is not None and sr_avg_ms > 5000:
+    elif sr_samples >= 5 and sr_avg_ms is not None and sr_avg_ms > 5000:
         results["streaming_resolution"] = _finalize_service(
             service_id="streaming_resolution",
             raw_status="degraded",
