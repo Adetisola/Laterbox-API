@@ -212,14 +212,14 @@ def post_internal_status_tick(request: Request):
 def post_admin_status_test_alert(
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    """Admin-only, rate-limited test for CallMeBot WhatsApp alerting."""
+    """Admin-only, rate-limited test for WhatsApp alerting (Meta Cloud API or CallMeBot)."""
     _check_admin_test_alert_rate_limit(principal.uid)
     configured, _, _ = get_whatsapp_alert_config()
     if not configured:
         return {
             "sent": False,
             "configured": False,
-            "message": "WhatsApp alerting is not configured. Set LATERBOX_WHATSAPP_ALERT_PHONE and LATERBOX_WHATSAPP_ALERT_APIKEY in Vercel.",
+            "message": "WhatsApp alerting is not configured. Set LATERBOX_WHATSAPP_CLOUD_TOKEN, LATERBOX_WHATSAPP_PHONE_NUMBER_ID, and LATERBOX_WHATSAPP_ALERT_PHONE in Vercel.",
         }
     ok, detail = send_whatsapp_message(
         "[LATERBOX TEST ALERT] Control Centre WhatsApp outage & recovery alerting is active."

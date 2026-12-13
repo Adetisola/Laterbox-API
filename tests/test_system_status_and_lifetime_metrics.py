@@ -660,3 +660,33 @@ def test_internal_tick_secret_and_test_alert_endpoints(monkeypatch: pytest.Monke
         api.app.dependency_overrides.clear()
         set_status_repository_for_testing(None)
         reset_status_rate_limits_for_testing()
+
+
+def test_meta_whatsapp_cloud_api_delivery(monkeypatch: pytest.MonkeyPatch):
+    from status_monitoring.alerts import get_alerting_status_summary, send_whatsapp_message
+
+    monkeypatch.setenv("LATERBOX_WHATSAPP_ALERT_PHONE", "+2349153060014")
+    monkeypatch.setenv("LATERBOX_WHATSAPP_CLOUD_TOKEN", "EAAG_test_token")
+    monkeypatch.setenv("LATERBOX_WHATSAPP_PHONE_NUMBER_ID", "123456789012345")
+    monkeypatch.delenv("LATERBOX_WHATSAPP_TEMPLATE_NAME", raising=False)
+
+    summary = get_alerting_status_summary()
+    assert summary["configured"] is True
+    assert summary["provider"] == "meta_whatsapp_cloud"
+
+    captured: List[Dict[str, Any]] = []
+
+    def _mock_post(url: str, headers: Dict[str, str], body: Dict[str, Any], timeout: float):
+        captured.append({"url": url, "headers": headers, "body": body})
+        return (200, '{"messages":[{"id":"wamid.123"}]}')
+
+    ok, detail = send_whatsapp_message(
+        "[LATERBOX OUTAGE] Search failed calling https://secret.example.com?token=abc",
+        http_post_fn=_mock_post,
+    )
+    assert ok is True
+    assert "Meta WhatsApp Cloud API" in detail
+    assert len(captured) == 1
+    assert captured[0]["url"].endswith("/123456789012345/messages")
+    assert captured[0]["body"]["to"] == "2349153060014"
+    assert "secret.example.com" not in captured[0]["body"]["text"]["body"]
