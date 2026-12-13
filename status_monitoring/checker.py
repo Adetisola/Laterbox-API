@@ -745,9 +745,9 @@ def run_status_check(
         try:
             from config import auth as config_auth
 
-            auth_ok = bool(getattr(config_auth, "_get_firebase_auth_module", lambda: None)())
+            auth_ok = config_auth.get_firebase_app() is not None
             auth_msg = (
-                "Firebase Admin authentication module ready; session tracking operational."
+                "Firebase Admin authentication ready; session tracking operational."
                 if auth_ok
                 else "Firebase Admin auth unavailable in this runtime."
             )
