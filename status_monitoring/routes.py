@@ -1,17 +1,24 @@
-"""Admin-protected FastAPI routes for Laterbox System Status monitoring."""
+"""Admin-protected & secret-gated FastAPI routes for Laterbox System Status monitoring."""
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 import threading
 import time
 from collections import deque
 from typing import Deque, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from config import auth as config_auth
 from config.models import AdminPrincipal
+from status_monitoring.alerts import (
+    evaluate_and_send_transition_alerts,
+    get_whatsapp_alert_config,
+    send_whatsapp_message,
+)
 from status_monitoring.checker import run_status_check
 from status_monitoring.models import StatusRange
 from status_monitoring.repository import get_status_repository
@@ -23,33 +30,136 @@ admin_router = APIRouter(prefix="/config/v1/admin/status", tags=["status-admin"]
 # Per-admin rate limit for POST /refresh: max 6 requests per 5 minutes
 _RATE_WINDOW_SEC = 300.0
 _RATE_MAX_CALLS = 6
+# Per-admin rate limit for POST /test-alert: max 3 requests per 10 minutes
+_TEST_ALERT_WINDOW_SEC = 600.0
+_TEST_ALERT_MAX_CALLS = 3
+
 _rate_lock = threading.Lock()
 _refresh_timestamps_by_uid: Dict[str, Deque[float]] = {}
+_test_alert_timestamps_by_uid: Dict[str, Deque[float]] = {}
 
 
 def reset_status_rate_limits_for_testing() -> None:
     with _rate_lock:
         _refresh_timestamps_by_uid.clear()
+        _test_alert_timestamps_by_uid.clear()
 
 
-def _check_admin_refresh_rate_limit(uid: str) -> None:
+def _check_sliding_window_limit(
+    store: Dict[str, Deque[float]],
+    uid: str,
+    window_sec: float,
+    max_calls: int,
+    code: str,
+    message: str,
+) -> None:
     now = time.monotonic()
     with _rate_lock:
-        dq = _refresh_timestamps_by_uid.setdefault(uid, deque())
-        while dq and (now - dq[0]) >= _RATE_WINDOW_SEC:
+        dq = store.setdefault(uid, deque())
+        while dq and (now - dq[0]) >= window_sec:
             dq.popleft()
-        if len(dq) >= _RATE_MAX_CALLS:
-            retry_after = max(1, int(_RATE_WINDOW_SEC - (now - dq[0])))
+        if len(dq) >= max_calls:
+            retry_after = max(1, int(window_sec - (now - dq[0])))
             raise HTTPException(
                 status_code=429,
                 detail={
-                    "code": "status_refresh_rate_limited",
-                    "message": "Too many status refresh requests. Please wait before refreshing again.",
+                    "code": code,
+                    "message": message,
                     "retry_after_seconds": retry_after,
                 },
                 headers={"Retry-After": str(retry_after)},
             )
         dq.append(now)
+
+
+def _check_admin_refresh_rate_limit(uid: str) -> None:
+    _check_sliding_window_limit(
+        _refresh_timestamps_by_uid,
+        uid,
+        _RATE_WINDOW_SEC,
+        _RATE_MAX_CALLS,
+        "status_refresh_rate_limited",
+        "Too many status refresh requests. Please wait before refreshing again.",
+    )
+
+
+def _check_admin_test_alert_rate_limit(uid: str) -> None:
+    _check_sliding_window_limit(
+        _test_alert_timestamps_by_uid,
+        uid,
+        _TEST_ALERT_WINDOW_SEC,
+        _TEST_ALERT_MAX_CALLS,
+        "status_test_alert_rate_limited",
+        "Too many test alert requests. Please wait before sending another test alert.",
+    )
+
+
+def _verify_internal_tick_secret(request: Request) -> None:
+    expected = os.environ.get("LATERBOX_STATUS_TICK_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "status_tick_not_configured",
+                "message": "Scheduled status tick secret is not configured.",
+            },
+        )
+    supplied = (request.headers.get("x-laterbox-status-secret") or "").strip()
+    if not supplied:
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            supplied = auth_hdr[7:].strip()
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "invalid_status_tick_secret",
+                "message": "Invalid or missing status tick secret.",
+            },
+        )
+
+
+def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str, object]:
+    repo = get_status_repository()
+    acquired, skip_reason = repo.try_acquire_refresh_lock(force=force)
+    if not acquired:
+        overview = repo.get_overview(range_key=range_key)
+        return {
+            "refreshed": False,
+            "skippedReason": skip_reason or "cooldown",
+            "alertsDispatched": 0,
+            "overview": overview,
+        }
+
+    try:
+        prev_statuses = repo.get_previous_statuses()
+        streaks = repo.get_failure_streaks()
+        run = run_status_check(prev_streaks=streaks)
+        repo.record_check_run(run)
+    except Exception as exc:
+        repo.release_refresh_lock()
+        logger.warning("System status check failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "status_check_failed",
+                "message": "Monitoring check failed before completing.",
+            },
+        ) from exc
+
+    alerts_sent = []
+    try:
+        alerts_sent = evaluate_and_send_transition_alerts(prev_statuses, run)
+    except Exception as alert_exc:
+        logger.warning("Status transition alert dispatch failed: %s", type(alert_exc).__name__)
+
+    overview = repo.get_overview(range_key=range_key)
+    return {
+        "refreshed": True,
+        "skippedReason": None,
+        "alertsDispatched": sum(1 for a in alerts_sent if a.get("sent")),
+        "overview": overview,
+    }
 
 
 @admin_router.get("/overview")
@@ -80,34 +190,42 @@ def post_admin_status_refresh(
     principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     _check_admin_refresh_rate_limit(principal.uid)
-    repo = get_status_repository()
-    acquired, skip_reason = repo.try_acquire_refresh_lock(force=force)
-    if not acquired:
-        overview = repo.get_overview(range_key=range)
-        return {
-            "refreshed": False,
-            "skippedReason": skip_reason or "cooldown",
-            "overview": overview,
-        }
+    return _execute_locked_refresh(range_key=range, force=force)
 
-    try:
-        streaks = repo.get_failure_streaks()
-        run = run_status_check(prev_streaks=streaks)
-        repo.record_check_run(run)
-    except Exception as exc:
-        repo.release_refresh_lock()
-        logger.warning("System status check failed: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "status_check_failed",
-                "message": "Monitoring check failed before completing.",
-            },
-        ) from exc
 
-    overview = repo.get_overview(range_key=range)
+@admin_router.post("/internal-tick")
+def post_internal_status_tick(request: Request):
+    """Secret-gated endpoint for scheduled background monitoring (e.g. GitHub Actions every 15 min)."""
+    _verify_internal_tick_secret(request)
+    res = _execute_locked_refresh(range_key="24h", force=False)
+    ov = res.get("overview") if isinstance(res.get("overview"), dict) else {}
     return {
-        "refreshed": True,
-        "skippedReason": None,
-        "overview": overview,
+        "refreshed": res["refreshed"],
+        "skippedReason": res["skippedReason"],
+        "alertsDispatched": res["alertsDispatched"],
+        "overallStatus": ov.get("overallStatus"),
+        "checkedAtIso": ov.get("lastCheckedAtIso"),
+    }
+
+
+@admin_router.post("/test-alert")
+def post_admin_status_test_alert(
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    """Admin-only, rate-limited test for CallMeBot WhatsApp alerting."""
+    _check_admin_test_alert_rate_limit(principal.uid)
+    configured, _, _ = get_whatsapp_alert_config()
+    if not configured:
+        return {
+            "sent": False,
+            "configured": False,
+            "message": "WhatsApp alerting is not configured. Set LATERBOX_WHATSAPP_ALERT_PHONE and LATERBOX_WHATSAPP_ALERT_APIKEY in Vercel.",
+        }
+    ok, detail = send_whatsapp_message(
+        "[LATERBOX TEST ALERT] Control Centre WhatsApp outage & recovery alerting is active."
+    )
+    return {
+        "sent": ok,
+        "configured": True,
+        "message": detail,
     }

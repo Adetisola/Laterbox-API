@@ -473,3 +473,190 @@ def test_status_endpoints_require_admin_auth_and_enforce_rate_limits(monkeypatch
         api.app.dependency_overrides.clear()
         set_status_repository_for_testing(None)
         reset_status_rate_limits_for_testing()
+
+
+# ---------------------------------------------------------------------------
+# 6. Synthetic Stream + CDN Probe, WhatsApp Alerts & Internal Tick Tests
+# ---------------------------------------------------------------------------
+
+def test_synthetic_stream_and_cdn_probe_distinguishes_resolution_vs_cdn_delivery():
+    now_ms = 1_760_000_000_000
+
+    # Case A: Both synthetic resolution & CDN HEAD check pass even with zero client telemetry
+    run_ok = run_status_check(
+        now_ms=now_ms,
+        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=lambda: (True, 120, "Catalogue OK", None, "sub_123"),
+        search_probe_fn=_ok_probe(110),
+        firestore_probe_fn=_ok_probe(40),
+        stream_probe_fn=lambda sid: (
+            (True, 320, f"Resolved 3 streams for {sid}", None),
+            (True, 180, "CDN playback URL reachable (HTTP 206, 180ms).", None),
+        ),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run_ok.services["streaming_resolution"].status == "operational"
+    assert run_ok.services["streaming_playback"].status == "operational"
+    assert run_ok.overallStatus == "operational"
+
+    # Case B: Resolution succeeds, but CDN returns HTTP 403 on 2nd consecutive check -> partial_outage
+    run_cdn_fail = run_status_check(
+        prev_streaks={"streaming_playback": 1},
+        now_ms=now_ms,
+        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=lambda: (True, 120, "Catalogue OK", None, "sub_123"),
+        search_probe_fn=_ok_probe(110),
+        firestore_probe_fn=_ok_probe(40),
+        stream_probe_fn=lambda sid: (
+            (True, 300, "Resolved 2 streams", None),
+            (False, 210, "CDN playback URL returned HTTP 403 (210ms).", "cdn_http_403"),
+        ),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run_cdn_fail.services["streaming_resolution"].status == "operational"
+    assert run_cdn_fail.services["streaming_playback"].status == "outage"
+    assert run_cdn_fail.overallStatus == "partial_outage"
+
+
+def test_whatsapp_alerts_fire_only_on_confirmed_outage_and_recovery(monkeypatch: pytest.MonkeyPatch):
+    from status_monitoring.alerts import evaluate_and_send_transition_alerts
+
+    monkeypatch.setenv("LATERBOX_WHATSAPP_ALERT_PHONE", "+2348012345678")
+    monkeypatch.setenv("LATERBOX_WHATSAPP_ALERT_APIKEY", "test_apikey_999")
+
+    sent_urls: List[str] = []
+
+    def _mock_get(url: str, timeout: float):
+        sent_urls.append(url)
+        return (200, "Message queued")
+
+    now_ms = 1_760_000_000_000
+    # 1. Degraded transition -> NO WhatsApp alert
+    run_deg = run_status_check(
+        now_ms=now_ms,
+        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(100),
+        search_probe_fn=_ok_probe(3200),  # degraded
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    ev_deg = evaluate_and_send_transition_alerts({"search": "operational"}, run_deg, http_get_fn=_mock_get)
+    assert ev_deg == []
+    assert len(sent_urls) == 0
+
+    # 2. Confirmed outage transition (streak=1 -> outage) -> sends 1 WhatsApp outage alert
+    run_out = run_status_check(
+        prev_streaks={"search": 1},
+        now_ms=now_ms,
+        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(100),
+        search_probe_fn=_fail_probe("http_503", "Search failed calling https://secret.example.com?token=xyz"),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    ev_out = evaluate_and_send_transition_alerts({"search": "degraded"}, run_out, http_get_fn=_mock_get)
+    assert len(ev_out) == 1 and ev_out[0]["transition"] == "outage" and ev_out[0]["sent"] is True
+    assert len(sent_urls) == 1
+    assert "secret.example.com" not in sent_urls[0]
+
+    # 3. Still in outage -> NO duplicate alert
+    ev_dup = evaluate_and_send_transition_alerts({"search": "outage"}, run_out, http_get_fn=_mock_get)
+    assert ev_dup == []
+    assert len(sent_urls) == 1
+
+    # 4. Recovery (outage -> operational) -> sends 1 recovery alert
+    run_rec = run_status_check(
+        now_ms=now_ms + 60_000,
+        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(100),
+        search_probe_fn=_ok_probe(100),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    ev_rec = evaluate_and_send_transition_alerts({"search": "outage"}, run_rec, http_get_fn=_mock_get)
+    assert len(ev_rec) == 1 and ev_rec[0]["transition"] == "recovered" and ev_rec[0]["sent"] is True
+    assert len(sent_urls) == 2
+
+
+def test_internal_tick_secret_and_test_alert_endpoints(monkeypatch: pytest.MonkeyPatch):
+    import status_monitoring.routes as status_routes
+
+    reset_status_rate_limits_for_testing()
+    repo = InMemoryStatusRepository()
+    set_status_repository_for_testing(repo)
+    client = TestClient(api.app)
+
+    try:
+        # Unconfigured secret -> 503
+        monkeypatch.delenv("LATERBOX_STATUS_TICK_SECRET", raising=False)
+        r_unconf = client.post("/config/v1/admin/status/internal-tick")
+        assert r_unconf.status_code == 503
+
+        # Configured secret -> wrong/missing returns 401, valid returns 200
+        monkeypatch.setenv("LATERBOX_STATUS_TICK_SECRET", "super-secret-tick-token")
+        assert client.post("/config/v1/admin/status/internal-tick").status_code == 401
+        assert client.post(
+            "/config/v1/admin/status/internal-tick",
+            headers={"X-Laterbox-Status-Secret": "wrong-secret"},
+        ).status_code == 401
+
+        monkeypatch.setattr(
+            status_routes,
+            "run_status_check",
+            lambda prev_streaks=None: run_status_check(
+                prev_streaks=prev_streaks,
+                analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+                maintenance_state=(False, "none"),
+                firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+                ei_sync_state={},
+                gateway_metrics={},
+                catalogue_probe_fn=_ok_probe(90),
+                search_probe_fn=_ok_probe(80),
+                firestore_probe_fn=_ok_probe(30),
+                auth_ready_fn=_ok_auth(),
+            ),
+        )
+        r_ok = client.post(
+            "/config/v1/admin/status/internal-tick",
+            headers={"X-Laterbox-Status-Secret": "super-secret-tick-token"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["refreshed"] is True
+        assert r_ok.json()["overallStatus"] == "operational"
+
+        # test-alert requires admin auth (401 without override)
+        assert client.post("/config/v1/admin/status/test-alert").status_code == 401
+
+        admin = AdminPrincipal(uid="admin_alert_test", email="admin@laterbox.xyz", authTime=1700000000, admin=True)
+        api.app.dependency_overrides[config_auth.require_admin_auth] = lambda: admin
+
+        monkeypatch.delenv("LATERBOX_WHATSAPP_ALERT_PHONE", raising=False)
+        monkeypatch.delenv("LATERBOX_WHATSAPP_ALERT_APIKEY", raising=False)
+        r_ta = client.post("/config/v1/admin/status/test-alert")
+        assert r_ta.status_code == 200
+        assert r_ta.json()["configured"] is False
+        assert r_ta.json()["sent"] is False
+    finally:
+        api.app.dependency_overrides.clear()
+        set_status_repository_for_testing(None)
+        reset_status_rate_limits_for_testing()

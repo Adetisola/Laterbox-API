@@ -1,0 +1,44 @@
+name: System Status Monitor Tick
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laterbox-system-status-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger scheduled system status check
+        env:
+          STATUS_TICK_SECRET: ${{ secrets.LATERBOX_STATUS_TICK_SECRET }}
+          API_BASE_URL: ${{ vars.LATERBOX_API_BASE_URL || 'https://api.laterbox.xyz' }}
+        run: |
+          if [ -z "$STATUS_TICK_SECRET" ]; then
+            echo "::notice::LATERBOX_STATUS_TICK_SECRET is not set yet; skipping scheduled status tick."
+            exit 0
+          fi
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST \
+            -H "X-Laterbox-Status-Secret: $STATUS_TICK_SECRET" \
+            -H "Accept: application/json" \
+            --max-time 35 \
+            "${API_BASE_URL%/}/config/v1/admin/status/internal-tick")
+
+          HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n1)
+          BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
+          echo "HTTP $HTTP_CODE"
+          echo "$BODY"
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Scheduled status tick failed with HTTP $HTTP_CODE"
+            exit 1
+          fi

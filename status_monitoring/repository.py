@@ -302,6 +302,7 @@ def _update_incidents(
 
 class StatusRepositoryProtocol(Protocol):
     def get_failure_streaks(self) -> Dict[str, int]: ...
+    def get_previous_statuses(self) -> Dict[str, ServiceStatus]: ...
     def try_acquire_refresh_lock(
         self, *, now_ms: Optional[int] = None, force: bool = False
     ) -> Tuple[bool, Optional[str]]: ...
@@ -390,6 +391,28 @@ def _assemble_overview_response(
         last_refresh_at_ms + FORCE_REFRESH_COOLDOWN_MS if last_refresh_at_ms > 0 else now_ms
     )
 
+    from status_monitoring.alerts import get_alerting_status_summary
+
+    catalog_freshness: Dict[str, Any] = {
+        "lastCompletedAtIso": None,
+        "lastStatus": "UNKNOWN",
+        "totalRecords": None,
+    }
+    try:
+        from ei.v3_repository import get_ei_v3_repository
+
+        ei_repo = get_ei_v3_repository()
+        sync_state = ei_repo.get_catalog_sync_state()
+        stats = ei_repo.get_catalog_index_stats()
+        last_comp = int(getattr(sync_state, "lastCompletedAtMs", 0) or 0)
+        catalog_freshness = {
+            "lastCompletedAtIso": _iso_from_ms(last_comp) if last_comp > 0 else None,
+            "lastStatus": str(getattr(sync_state, "lastStatus", "IDLE") or "IDLE"),
+            "totalRecords": int(getattr(stats, "totalRecords", 0) or 0),
+        }
+    except Exception:
+        pass
+
     return {
         "range": range_key,
         "generatedAt": _iso_from_ms(now_ms),
@@ -412,6 +435,8 @@ def _assemble_overview_response(
         "services": service_views,
         "currentCriticalIncident": critical_incident,
         "incidents": incidents[:25],
+        "alerting": get_alerting_status_summary(),
+        "catalogFreshness": catalog_freshness,
         "severityRules": (
             "Full maintenance -> Maintenance. No verified checks or data >30m stale -> Unknown. "
             "Critical service outage (Core API, Firestore, Auth) or 2+ primary outages -> Major Outage. "
@@ -436,6 +461,12 @@ class InMemoryStatusRepository:
     def get_failure_streaks(self) -> Dict[str, int]:
         with self._lock:
             return dict(self._streaks)
+
+    def get_previous_statuses(self) -> Dict[str, ServiceStatus]:
+        with self._lock:
+            if not self._latest_run:
+                return {}
+            return {sid: res.status for sid, res in self._latest_run.services.items()}
 
     def try_acquire_refresh_lock(
         self, *, now_ms: Optional[int] = None, force: bool = False
@@ -551,6 +582,22 @@ class FirestoreStatusRepository:
                 return {str(k): int(v or 0) for k, v in raw.items()}
         except Exception as exc:
             logger.debug("Failed reading status failure streaks: %s", type(exc).__name__)
+        return {}
+
+    def get_previous_statuses(self) -> Dict[str, ServiceStatus]:
+        try:
+            meta = self._read_meta()
+            raw_latest = meta.get("latestRun")
+            if isinstance(raw_latest, dict):
+                svcs = raw_latest.get("services")
+                if isinstance(svcs, dict):
+                    out: Dict[str, ServiceStatus] = {}
+                    for sid, sdata in svcs.items():
+                        if isinstance(sdata, dict) and sdata.get("status"):
+                            out[str(sid)] = sdata["status"]
+                    return out
+        except Exception as exc:
+            logger.debug("Failed reading previous statuses: %s", type(exc).__name__)
         return {}
 
     def try_acquire_refresh_lock(
