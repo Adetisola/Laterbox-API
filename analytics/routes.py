@@ -7,6 +7,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import security
+from analytics.geo import extract_trusted_geo_context
 from analytics.models import AnalyticsIngestRequest, AnalyticsRange
 from analytics.repository import get_analytics_repository
 from config import auth as config_auth
@@ -66,8 +67,9 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
             "collectionEnabled": False,
         }
     repo = get_analytics_repository()
+    geo_context = extract_trusted_geo_context(request.headers)
     try:
-        return repo.ingest_events(body.events)
+        return repo.ingest_events(body.events, geo_context=geo_context)
     except HTTPException:
         raise
     except Exception as exc:

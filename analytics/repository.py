@@ -15,6 +15,14 @@ from typing import Any, Callable, Dict, List, Optional, Protocol
 
 logger = logging.getLogger("laterbox_analytics_repository")
 
+from analytics.geo import (
+    GEO_ACTIVITY_EVENT_TYPES,
+    GEO_LIVE_TTL_MS,
+    GeoContext,
+    NIGERIA_STATES,
+    UNMAPPED_GEO,
+    build_geo_activity_payload,
+)
 from analytics.models import (
     ACTIVITY_EVENT_TYPES,
     ALLOWED_ERROR_CATEGORIES,
@@ -281,7 +289,13 @@ def _finalize_trend_with_session_sanity(
 
 
 class AnalyticsRepositoryProtocol(Protocol):
-    def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]: ...
+    def ingest_events(
+        self,
+        events: List[AnalyticsEventInput],
+        *,
+        now_ms: Optional[int] = None,
+        geo_context: Optional[GeoContext] = None,
+    ) -> Dict[str, Any]: ...
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]: ...
     def record_version_enforcement_check(
         self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
@@ -298,6 +312,7 @@ class InMemoryAnalyticsRepository:
         self._seen_set: set[str] = set()
         self._daily: Dict[str, Dict[str, Any]] = {}
         self._hourly: Dict[str, Dict[str, Any]] = {}
+        self._hourly_geo: Dict[str, Dict[str, Any]] = {}
         self._installs: Dict[str, Dict[str, Any]] = {}
         self._lifetime_install_ids: set[str] = set()
         self._live_sessions: Dict[str, Dict[str, Any]] = {}
@@ -320,6 +335,8 @@ class InMemoryAnalyticsRepository:
         cutoff_hour = (datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc) - timedelta(hours=72)).strftime("%Y-%m-%dT%H")
         for hr in [k for k in self._hourly if k < cutoff_hour]:
             del self._hourly[hr]
+        for hr in [k for k in self._hourly_geo if k < cutoff_hour]:
+            del self._hourly_geo[hr]
         retention_cutoff_ms = now_ms - RETENTION_WINDOW_MS
         for iid in [k for k, v in self._installs.items() if int(v.get("lastSeenAtMs", 0)) < retention_cutoff_ms]:
             del self._installs[iid]
@@ -365,8 +382,16 @@ class InMemoryAnalyticsRepository:
                 h_bucket["enforcementChecks"].get(kind_key, 0) + 1
             )
 
-    def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def ingest_events(
+        self,
+        events: List[AnalyticsEventInput],
+        *,
+        now_ms: Optional[int] = None,
+        geo_context: Optional[GeoContext] = None,
+    ) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else self._clock_ms()
+        effective_geo = geo_context if geo_context is not None else UNMAPPED_GEO
+        ingest_hour_key = _hour_key(current_ms)
         accepted = 0
         duplicates = 0
         live_updated = 0
@@ -460,6 +485,50 @@ class InMemoryAnalyticsRepository:
                         expire_dt=expire_dt,
                     )
 
+                # Historical geographic aggregation uses server ingestion time, excludes offline replays & heartbeats
+                if not ev.isOfflineReplay and not is_heartbeat and ev.eventType in GEO_ACTIVITY_EVENT_TYPES:
+                    g_bkt = self._hourly_geo.setdefault(
+                        ingest_hour_key,
+                        {
+                            "unmappedEvents": 0,
+                            "unmappedErrorEvents": 0,
+                            "outsideNigeriaEvents": 0,
+                            "outsideNigeriaErrorEvents": 0,
+                            "states": {},
+                        },
+                    )
+                    if effective_geo.is_ng_state and effective_geo.state_code:
+                        s_entry = g_bkt["states"].setdefault(
+                            effective_geo.state_code,
+                            {
+                                "activityEvents": 0,
+                                "sessionsStarted": 0,
+                                "screenViews": 0,
+                                "featureUses": 0,
+                                "errorEvents": 0,
+                                "errors": {},
+                            },
+                        )
+                        s_entry["activityEvents"] += 1
+                        if ev.eventType == "app_session_started":
+                            s_entry["sessionsStarted"] += 1
+                        elif ev.eventType == "screen_viewed":
+                            s_entry["screenViews"] += 1
+                        elif ev.eventType == "feature_used":
+                            s_entry["featureUses"] += 1
+                        elif ev.eventType == "app_error_observed":
+                            s_entry["errorEvents"] += 1
+                            if ev.errorCategory:
+                                s_entry["errors"][ev.errorCategory] = s_entry["errors"].get(ev.errorCategory, 0) + 1
+                    elif effective_geo.kind == "outside_ng":
+                        g_bkt["outsideNigeriaEvents"] += 1
+                        if ev.eventType == "app_error_observed":
+                            g_bkt["outsideNigeriaErrorEvents"] += 1
+                    else:
+                        g_bkt["unmappedEvents"] += 1
+                        if ev.eventType == "app_error_observed":
+                            g_bkt["unmappedErrorEvents"] += 1
+
                 # Live active session updates ONLY for real-time non-replay events inside active window
                 if not ev.isOfflineReplay and (current_ms - effective_ts) <= LIVE_SESSION_WINDOW_MS:
                     existing_sess = self._live_sessions.get(ev.sessionId)
@@ -473,6 +542,19 @@ class InMemoryAnalyticsRepository:
                         if existing_sess and existing_sess.get("ended") and effective_ts <= prev_ended_at:
                             continue
                         live_updated += 1
+                        live_geo_kind = effective_geo.kind
+                        live_geo_code = effective_geo.state_code if effective_geo.is_ng_state else None
+                        live_geo_exp = current_ms + GEO_LIVE_TTL_MS
+                        # Preserve existing unexpired state if current request was unmapped
+                        if (
+                            live_geo_kind == "unmapped"
+                            and existing_sess
+                            and int(existing_sess.get("geoExpireAtMs", 0) or 0) > current_ms
+                            and existing_sess.get("geoKind") in ("ng_state", "outside_ng")
+                        ):
+                            live_geo_kind = str(existing_sess.get("geoKind"))
+                            live_geo_code = existing_sess.get("geoStateCode")
+                            live_geo_exp = int(existing_sess.get("geoExpireAtMs", live_geo_exp))
                         self._live_sessions[ev.sessionId] = {
                             "sessionId": ev.sessionId,
                             "installId": ev.installId,
@@ -485,6 +567,9 @@ class InMemoryAnalyticsRepository:
                             "ended": False,
                             "endedAtMs": prev_ended_at,
                             "expireAt": expire_dt,
+                            "geoKind": live_geo_kind,
+                            "geoStateCode": live_geo_code,
+                            "geoExpireAtMs": live_geo_exp,
                         }
                     elif ev.eventType == "app_session_ended":
                         prev_hb = int(existing_sess.get("lastHeartbeatAtMs", 0)) if existing_sess else 0
@@ -523,6 +608,26 @@ class InMemoryAnalyticsRepository:
             ]
             live_sessions = len(active_live_list)
             live_installs = len({str(s.get("installId") or "") for s in active_live_list if s.get("installId")})
+            live_geo_states: Dict[str, int] = {}
+            live_geo_unmapped = 0
+            live_geo_outside_ng = 0
+            for s in active_live_list:
+                g_exp = int(s.get("geoExpireAtMs", 0) or 0)
+                g_kind = str(s.get("geoKind") or "unmapped") if g_exp > current_ms else "unmapped"
+                g_code = s.get("geoStateCode") if g_exp > current_ms else None
+                if g_kind == "ng_state" and g_code in NIGERIA_STATES:
+                    live_geo_states[str(g_code)] = live_geo_states.get(str(g_code), 0) + 1
+                elif g_kind == "outside_ng":
+                    live_geo_outside_ng += 1
+                else:
+                    live_geo_unmapped += 1
+            inmem_geo_activity = build_geo_activity_payload(
+                now_dt=now_dt,
+                hourly_geo_by_key=self._hourly_geo,
+                live_state_counts=live_geo_states,
+                live_unmapped_sessions=live_geo_unmapped,
+                live_outside_ng_sessions=live_geo_outside_ng,
+            )
 
             cutoff_30d = current_ms - (30 * 24 * 60 * 60 * 1000)
             cutoff_7d = current_ms - (7 * 24 * 60 * 60 * 1000)
@@ -709,6 +814,7 @@ class InMemoryAnalyticsRepository:
             version_entries=version_entries,
             missing_version_install_count=missing_version_install_count,
             trend=trend,
+            geo_activity=inmem_geo_activity,
         )
 
     def get_recent_telemetry_window(self, hours: int = 2, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -793,6 +899,7 @@ def _format_overview_response(
     lifetime_installs_source: str = "retention_window_45d",
     new_installs_24h: Optional[int] = None,
     new_installs_7d: Optional[int] = None,
+    geo_activity: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -886,6 +993,7 @@ def _format_overview_response(
             "blocked": int(enforcement_totals.get("blocked", 0)),
         },
         "versionDistribution": version_distribution,
+        "geoActivity": geo_activity,
     }
 
 
@@ -1205,8 +1313,55 @@ class FirestoreAnalyticsRepository:
         payload["hourly"] = {hr: hourly_entry}
         return payload
 
-    def ingest_events(self, events: List[AnalyticsEventInput], *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def _build_geo_daily_increment_payload(
+        self,
+        ev: AnalyticsEventInput,
+        ingest_ts_ms: int,
+        geo_context: GeoContext,
+    ) -> Optional[Dict[str, Any]]:
+        if ev.isOfflineReplay or ev.eventType not in GEO_ACTIVITY_EVENT_TYPES:
+            return None
+        fb_firestore = _get_fb_firestore()
+        inc = fb_firestore.Increment if fb_firestore is not None else (lambda v: v)
+        ingest_day = _day_key(ingest_ts_ms)
+        ingest_hr = datetime.fromtimestamp(ingest_ts_ms / 1000.0, tz=timezone.utc).strftime("%H")
+        geo_entry: Dict[str, Any] = {}
+        if geo_context.is_ng_state and geo_context.state_code:
+            state_inc: Dict[str, Any] = {"activityEvents": inc(1)}
+            if ev.eventType == "app_session_started":
+                state_inc["sessionsStarted"] = inc(1)
+            elif ev.eventType == "screen_viewed":
+                state_inc["screenViews"] = inc(1)
+            elif ev.eventType == "feature_used":
+                state_inc["featureUses"] = inc(1)
+            elif ev.eventType == "app_error_observed":
+                state_inc["errorEvents"] = inc(1)
+                if ev.errorCategory:
+                    state_inc["errors"] = {ev.errorCategory: inc(1)}
+            geo_entry["states"] = {geo_context.state_code: state_inc}
+        elif geo_context.kind == "outside_ng":
+            geo_entry["outsideNigeriaEvents"] = inc(1)
+            if ev.eventType == "app_error_observed":
+                geo_entry["outsideNigeriaErrorEvents"] = inc(1)
+        else:
+            geo_entry["unmappedEvents"] = inc(1)
+            if ev.eventType == "app_error_observed":
+                geo_entry["unmappedErrorEvents"] = inc(1)
+        return {
+            "day": ingest_day,
+            "hourly": {ingest_hr: {"geo": geo_entry}},
+        }
+
+    def ingest_events(
+        self,
+        events: List[AnalyticsEventInput],
+        *,
+        now_ms: Optional[int] = None,
+        geo_context: Optional[GeoContext] = None,
+    ) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
+        effective_geo = geo_context if geo_context is not None else UNMAPPED_GEO
+        ingest_day = _day_key(current_ms)
         db = self._db()
         events_col = db.collection(f"{self._prefix}_analytics_events")
         daily_col = db.collection(f"{self._prefix}_analytics_daily")
@@ -1327,6 +1482,9 @@ class FirestoreAnalyticsRepository:
                         "expireAt": expire_dt,
                     }, False))
                 daily_ops.setdefault(day, []).append(self._build_daily_increment_payload(ev, effective_ts))
+                geo_daily_inc = self._build_geo_daily_increment_payload(ev, current_ms, effective_geo)
+                if geo_daily_inc is not None:
+                    daily_ops.setdefault(ingest_day, []).append(geo_daily_inc)
 
                 if not is_heartbeat:
                     existing_inst = existing_inst_by_id.get(ev.installId, {})
@@ -1413,6 +1571,18 @@ class FirestoreAnalyticsRepository:
                         if is_heartbeat and existing_sess and not prev_ended and effective_ts <= prev_hb:
                             continue
                         live_updated += 1
+                        live_geo_kind = effective_geo.kind
+                        live_geo_code = effective_geo.state_code if effective_geo.is_ng_state else None
+                        live_geo_exp = current_ms + GEO_LIVE_TTL_MS
+                        if (
+                            live_geo_kind == "unmapped"
+                            and existing_sess
+                            and int(existing_sess.get("geoExpireAtMs", 0) or 0) > current_ms
+                            and existing_sess.get("geoKind") in ("ng_state", "outside_ng")
+                        ):
+                            live_geo_kind = str(existing_sess.get("geoKind"))
+                            live_geo_code = existing_sess.get("geoStateCode")
+                            live_geo_exp = int(existing_sess.get("geoExpireAtMs", live_geo_exp))
                         existing_live_by_sid[ev.sessionId] = {
                             "sessionId": ev.sessionId,
                             "installId": ev.installId,
@@ -1422,6 +1592,9 @@ class FirestoreAnalyticsRepository:
                             "ended": False,
                             "endedAtMs": prev_ended_at,
                             "expireAt": expire_dt,
+                            "geoKind": live_geo_kind,
+                            "geoStateCode": live_geo_code,
+                            "geoExpireAtMs": live_geo_exp,
                         }
                         live_dirty_sids.add(ev.sessionId)
 
@@ -1538,6 +1711,10 @@ class FirestoreAnalyticsRepository:
                 )
 
                 transaction.set(daily_ref, self._build_daily_increment_payload(ev, effective_ts), merge=True)
+                geo_txn_inc = self._build_geo_daily_increment_payload(ev, current_ms, effective_geo)
+                if geo_txn_inc is not None:
+                    geo_daily_ref = daily_ref if ingest_day == day else daily_col.document(ingest_day)
+                    transaction.set(geo_daily_ref, geo_txn_inc, merge=True)
 
                 existing_inst = inst_snap.to_dict() if getattr(inst_snap, "exists", False) else {}
                 prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
@@ -1602,6 +1779,18 @@ class FirestoreAnalyticsRepository:
                     else:
                         if not (prev_ended and effective_ts <= prev_ended_at):
                             event_live_updated = True
+                            live_geo_kind = effective_geo.kind
+                            live_geo_code = effective_geo.state_code if effective_geo.is_ng_state else None
+                            live_geo_exp = current_ms + GEO_LIVE_TTL_MS
+                            if (
+                                live_geo_kind == "unmapped"
+                                and existing_sess
+                                and int(existing_sess.get("geoExpireAtMs", 0) or 0) > current_ms
+                                and existing_sess.get("geoKind") in ("ng_state", "outside_ng")
+                            ):
+                                live_geo_kind = str(existing_sess.get("geoKind"))
+                                live_geo_code = existing_sess.get("geoStateCode")
+                                live_geo_exp = int(existing_sess.get("geoExpireAtMs", live_geo_exp))
                             transaction.set(
                                 sess_ref,
                                 {
@@ -1613,6 +1802,9 @@ class FirestoreAnalyticsRepository:
                                     "ended": False,
                                     "endedAtMs": prev_ended_at,
                                     "expireAt": expire_dt,
+                                    "geoKind": live_geo_kind,
+                                    "geoStateCode": live_geo_code,
+                                    "geoExpireAtMs": live_geo_exp,
                                 },
                                 merge=True,
                             )
@@ -1691,6 +1883,9 @@ class FirestoreAnalyticsRepository:
             live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
             live_sessions = 0
             live_installs_set: set[str] = set()
+            live_geo_states: Dict[str, int] = {}
+            live_geo_unmapped = 0
+            live_geo_outside_ng = 0
             live_read_count = 0
             for snap in self._bounded_stream(live_col.where("lastHeartbeatAtMs", ">=", live_cutoff), 500):
                 self._fs_reads += 1
@@ -1702,6 +1897,15 @@ class FirestoreAnalyticsRepository:
                     live_sessions += 1
                     if doc.get("installId"):
                         live_installs_set.add(str(doc["installId"]))
+                    g_exp = int(doc.get("geoExpireAtMs", 0) or 0)
+                    g_kind = str(doc.get("geoKind") or "unmapped") if g_exp > current_ms else "unmapped"
+                    g_code = doc.get("geoStateCode") if g_exp > current_ms else None
+                    if g_kind == "ng_state" and g_code in NIGERIA_STATES:
+                        live_geo_states[str(g_code)] = live_geo_states.get(str(g_code), 0) + 1
+                    elif g_kind == "outside_ng":
+                        live_geo_outside_ng += 1
+                    else:
+                        live_geo_unmapped += 1
             if live_read_count:
                 record_firestore_op(repository="analytics", collection="analytics_live_sessions", op_type="query", count=live_read_count)
 
@@ -1940,6 +2144,26 @@ class FirestoreAnalyticsRepository:
                 has_prior_session_before_range=has_prior_session,
             )
 
+            hourly_geo_by_key: Dict[str, Dict[str, Any]] = {}
+            for offset in range(24):
+                g_dt = now_dt - timedelta(hours=offset)
+                g_day = g_dt.strftime("%Y-%m-%d")
+                g_hr = g_dt.strftime("%H")
+                raw_day_doc = docs_by_day.get(g_day) or {}
+                nested_hr = ((raw_day_doc.get("hourly") or {}).get(g_hr) or {})
+                if isinstance(nested_hr, dict) and isinstance(nested_hr.get("geo"), dict):
+                    hourly_geo_by_key[g_dt.strftime("%Y-%m-%dT%H")] = nested_hr["geo"]
+
+            fs_geo_activity = build_geo_activity_payload(
+                now_dt=now_dt,
+                hourly_geo_by_key=hourly_geo_by_key,
+                live_state_counts=live_geo_states,
+                live_unmapped_sessions=live_geo_unmapped,
+                live_outside_ng_sessions=live_geo_outside_ng,
+                is_stale=False,
+                truncated=(live_read_count >= 500),
+            )
+
             result = _format_overview_response(
                 range_key=range_key,
                 now_dt=now_dt,
@@ -1969,6 +2193,7 @@ class FirestoreAnalyticsRepository:
                 version_entries=version_entries,
                 missing_version_install_count=missing_version_install_count,
                 trend=trend,
+                geo_activity=fs_geo_activity,
             )
             if now_ms is None:
                 with self._overview_lock:
@@ -1988,6 +2213,11 @@ class FirestoreAnalyticsRepository:
                             stale_copy = dict(stale)
                             stale_copy["stale"] = True
                             stale_copy["quotaDegraded"] = True
+                            if isinstance(stale_copy.get("geoActivity"), dict):
+                                stale_copy["geoActivity"] = {
+                                    **stale_copy["geoActivity"],
+                                    "isStale": True,
+                                }
                             self._overview_cache[str(range_key)] = (stale_copy, time.monotonic() + 60.0)
                             return stale_copy
             raise
