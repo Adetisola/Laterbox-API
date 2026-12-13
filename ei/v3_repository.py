@@ -17,6 +17,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from firestore_telemetry import record_firestore_op
 from ei.repository import (
     EiPersistenceError,
     _get_fb_firestore,
@@ -106,6 +107,7 @@ class EiV3Repository:
         # Bounded caches with TTL (profile/consent doc vs snapshot doc tracked separately)
         self._user_cache_exp: Dict[str, float] = {}
         self._snapshot_cache_exp: Dict[str, float] = {}
+        self._recent_events_cache: Dict[Tuple[str, int], Tuple[List[EiV3Event], float]] = {}
         self._catalog_cache_exp: float = 0.0
         self._catalog_quota_backoff_until: float = 0.0
         self._index_cache_exp: float = 0.0
@@ -352,15 +354,22 @@ class EiV3Repository:
     def save_profile(self, scope_key: str, profile: UserUnderstandingProfileV3) -> UserUnderstandingProfileV3:
         stored = profile.model_copy(deep=True)
         stored.scopeKey = scope_key
+        new_dump = stored.model_dump(mode="json")
+        with self._lock:
+            existing_cached = self._profiles_by_scope.get(scope_key)
+            if existing_cached is not None and existing_cached.model_dump(mode="json") == new_dump:
+                self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                return stored.model_copy(deep=True)
         db = self._require_db()
         if db is not None:
             try:
                 self._user_doc(db, scope_key).set(
-                    {"scopeKey": scope_key, "profile": stored.model_dump(mode="json")},
+                    {"scopeKey": scope_key, "profile": new_dump},
                     merge=True,
                 )
                 with self._lock:
                     self._fs_writes += 1
+                record_firestore_op(repository="ei_v3", collection="users", op_type="write", count=1)
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore save_profile failed ({type(exc).__name__})") from exc
         with self._lock:
@@ -408,15 +417,31 @@ class EiV3Repository:
         newly_accepted: List[EiV3Event] = []
         db = self._require_db()
         if db is not None and candidates:
+            # Skip Firestore dedupe reads for eventIds already committed in this warm instance
+            with self._lock:
+                local_seen = self._events_by_scope.get(scope_key, {})
+                remote_candidates: List[EiV3Event] = []
+                for ev in candidates:
+                    if ev.eventId in local_seen:
+                        deduped_ids.append(ev.eventId)
+                    else:
+                        remote_candidates.append(ev)
             col = self._events_col(db, scope_key)
             try:
-                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in candidates]
-                snaps = self._batch_get(db, refs)
-                with self._lock:
-                    self._fs_reads += len(refs)
+                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in remote_candidates]
+                snaps = self._batch_get(db, refs) if refs else []
+                if refs:
+                    with self._lock:
+                        self._fs_reads += len(refs)
+                    record_firestore_op(
+                        repository="ei_v3",
+                        collection="ei_v3_events",
+                        op_type="batch_read",
+                        count=len(refs),
+                    )
                 existing_docs = {getattr(s, "id", "") for s in snaps if getattr(s, "exists", False)}
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
-                for ev, ref in zip(candidates, refs):
+                for ev, ref in zip(remote_candidates, refs):
                     if _safe_doc_id(ev.eventId) in existing_docs:
                         deduped_ids.append(ev.eventId)
                         continue
@@ -427,6 +452,12 @@ class EiV3Repository:
                     wcount = self._batch_set(db, writes)
                     with self._lock:
                         self._fs_writes += wcount
+                    record_firestore_op(
+                        repository="ei_v3",
+                        collection="ei_v3_events",
+                        op_type="write",
+                        count=wcount,
+                    )
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore ingest_events failed ({type(exc).__name__})") from exc
         else:
@@ -470,21 +501,53 @@ class EiV3Repository:
             self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
 
         if newly_accepted:
+            with self._lock:
+                for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
+                    self._recent_events_cache.pop(ck, None)
             self.save_profile(scope_key, prof)
         return accepted_ids, deduped_ids, rejected, newly_accepted, prof.model_copy(deep=True)
 
     def list_recent_events(self, scope_key: str, limit: int = 120) -> List[EiV3Event]:
         db = self._require_db()
         if db is not None:
+            cache_key = (scope_key, limit)
+            now = time.monotonic()
+            with self._lock:
+                cached = self._recent_events_cache.get(cache_key)
+                if cached is not None and cached[1] > now:
+                    self._cache_hits += 1
+                    record_firestore_op(
+                        repository="ei_v3",
+                        collection="ei_v3_events",
+                        op_type="cache_hit",
+                        cache_status="hit",
+                    )
+                    return [e.model_copy(deep=True) for e in cached[0]]
             try:
                 col = self._events_col(db, scope_key)
                 fb_fs = _get_fb_firestore()
                 direction = fb_fs.Query.DESCENDING if fb_fs and hasattr(fb_fs, "Query") else "DESCENDING"
                 snaps = list(col.order_by("createdAtMs", direction=direction).limit(limit).stream())
+                read_count = max(1, len(snaps))
                 with self._lock:
-                    self._fs_reads += max(1, len(snaps))
+                    self._fs_reads += read_count
+                    self._cache_misses += 1
+                record_firestore_op(
+                    repository="ei_v3",
+                    collection="ei_v3_events",
+                    op_type="query",
+                    count=read_count,
+                    cache_status="miss",
+                )
                 events = [EiV3Event.model_validate(s.to_dict()) for s in snaps if isinstance(s.to_dict(), dict)]
                 events.sort(key=lambda e: e.createdAtMs)
+                with self._lock:
+                    if len(self._recent_events_cache) >= 64:
+                        self._recent_events_cache.clear()
+                    self._recent_events_cache[cache_key] = (
+                        [e.model_copy(deep=True) for e in events],
+                        time.monotonic() + USER_STATE_CACHE_TTL_SEC,
+                    )
                 return events
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore list_recent_events failed ({type(exc).__name__})") from exc
@@ -699,6 +762,12 @@ class EiV3Repository:
                 snaps = self._batch_get(db, refs)
                 with self._lock:
                     self._fs_reads += len(refs)
+                record_firestore_op(
+                    repository="ei_v3",
+                    collection="ei_v3_feedback",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
                 existing_ids = {getattr(s, "id", "") for s in snaps if getattr(s, "exists", False)}
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
                 for ev, ref in zip(unique, refs):
@@ -709,7 +778,14 @@ class EiV3Repository:
                     accepted_ids.append(ev.feedbackId)
                     new_items.append(ev.model_copy(deep=True))
                 if writes:
-                    self._fs_writes += self._batch_set(db, writes)
+                    wcount = self._batch_set(db, writes)
+                    self._fs_writes += wcount
+                    record_firestore_op(
+                        repository="ei_v3",
+                        collection="ei_v3_feedback",
+                        op_type="write",
+                        count=wcount,
+                    )
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore ingest_feedback failed ({type(exc).__name__})") from exc
             if scope_key not in self._metrics_by_scope:
@@ -818,10 +894,13 @@ class EiV3Repository:
                 snap = self._meta_doc(db, scope_key, "metrics").get()
                 with self._lock:
                     self._fs_reads += 1
+                record_firestore_op(repository="ei_v3", collection="meta_metrics", op_type="point_read", count=1)
                 if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
                     loaded = EvaluationMetricsV3.model_validate(snap.to_dict())
-                    with self._lock:
-                        self._metrics_by_scope[scope_key] = loaded
+                else:
+                    loaded = EvaluationMetricsV3()
+                with self._lock:
+                    self._metrics_by_scope[scope_key] = loaded
             except Exception:
                 pass
         with self._lock:

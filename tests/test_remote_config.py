@@ -670,16 +670,16 @@ def test_published_config_headers_default_interval_and_five_second_ttl(monkeypat
         assert not_mod.headers.get("Cache-Control") == "private, no-cache"
         assert not_mod.headers.get("ETag") == etag
 
-        # Default TTL is 60s: stays hit within <60s, becomes miss once >=60s elapsed
+        # Default TTL is 300s: stays hit within <300s, becomes miss once >=300s elapsed
         with config_service._state_lock:
-            config_service._published_cache["fetched_at"] -= 30.0
-        _, status_within_60s = config_service.get_published_cached()
-        assert status_within_60s == "hit"
+            config_service._published_cache["fetched_at"] -= 120.0
+        _, status_within_300s = config_service.get_published_cached()
+        assert status_within_300s == "hit"
 
         with config_service._state_lock:
-            config_service._published_cache["fetched_at"] -= 35.0
-        _, status_after_60s = config_service.get_published_cached()
-        assert status_after_60s == "miss"
+            config_service._published_cache["fetched_at"] -= 185.0
+        _, status_after_300s = config_service.get_published_cached()
+        assert status_after_300s == "miss"
     finally:
         config_service.set_config_repository_for_testing(None)
 

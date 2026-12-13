@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol
 
 from config.auth import get_firebase_app
+from firestore_telemetry import record_firestore_op
 from notifications_intel.models import (
     ALLOWED_NOTIFICATION_DOMAINS,
     RETENTION_DAYS,
@@ -521,6 +522,13 @@ class FirestoreNotificationsRepository:
         eager_created_refs: List[Any] = []
         if use_atomic_batch:
             refs = [ref for _, _, ref in candidates]
+            self._fs_reads += len(refs)
+            record_firestore_op(
+                repository="notifications_intel",
+                collection="notification_events_dedup",
+                op_type="batch_read",
+                count=len(refs),
+            )
             existing_ids: set[str] = set()
             for snap in db.get_all(refs):
                 if getattr(snap, "exists", False):
@@ -634,6 +642,14 @@ class FirestoreNotificationsRepository:
                 batch.set(daily_col.document(dk), doc_payload, merge=True)
             try:
                 batch.commit()
+                written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
+                self._fs_writes += written_docs
+                record_firestore_op(
+                    repository="notifications_intel",
+                    collection="notification_batch",
+                    op_type="write",
+                    count=written_docs,
+                )
             except Exception:
                 # Best-effort rollback for fallback path where markers were created eagerly.
                 for ref in eager_created_refs:
@@ -679,7 +695,7 @@ class FirestoreNotificationsRepository:
         if now_ms is None:
             ttl_sec = max(
                 10.0,
-                float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "300.0") or 300.0),
+                float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0),
             )
             with self._overview_lock:
                 self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)

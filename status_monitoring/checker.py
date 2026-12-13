@@ -257,6 +257,8 @@ def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]
         prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip() or "laterbox"
         t0 = time.perf_counter()
         db.collection(f"{prefix}_system_status_meta").document("latest").get()
+        from firestore_telemetry import record_firestore_op
+        record_firestore_op(repository="status_monitoring", collection="system_status_meta", op_type="point_read", count=1)
         lat_ms = int((time.perf_counter() - t0) * 1000)
         return (True, lat_ms, f"Firestore point read succeeded ({lat_ms}ms).", None)
     except Exception as exc:

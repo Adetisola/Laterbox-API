@@ -1481,10 +1481,10 @@ class FirestoreAnalyticsRepository:
                         "state": "applied",
                         "expireAt": expire_dt,
                     }, False))
-                daily_ops.setdefault(day, []).append(self._build_daily_increment_payload(ev, effective_ts))
-                geo_daily_inc = self._build_geo_daily_increment_payload(ev, current_ms, effective_geo)
-                if geo_daily_inc is not None:
-                    daily_ops.setdefault(ingest_day, []).append(geo_daily_inc)
+                    daily_ops.setdefault(day, []).append(self._build_daily_increment_payload(ev, effective_ts))
+                    geo_daily_inc = self._build_geo_daily_increment_payload(ev, current_ms, effective_geo)
+                    if geo_daily_inc is not None:
+                        daily_ops.setdefault(ingest_day, []).append(geo_daily_inc)
 
                 if not is_heartbeat:
                     existing_inst = existing_inst_by_id.get(ev.installId, {})
@@ -1569,6 +1569,16 @@ class FirestoreAnalyticsRepository:
                     elif not (prev_ended and effective_ts <= prev_ended_at):
                         # For heartbeat-only events, skip redundant writes if timestamp does not advance.
                         if is_heartbeat and existing_sess and not prev_ended and effective_ts <= prev_hb:
+                            continue
+                        # For non-terminal, non-start, non-heartbeat events, throttle live-session rewrites to 90s
+                        # while preserving exact-once event ingestion and 5-minute active-session freshness.
+                        if (
+                            not is_heartbeat
+                            and ev.eventType != "app_session_started"
+                            and existing_sess
+                            and not prev_ended
+                            and (effective_ts - prev_hb) < 90_000
+                        ):
                             continue
                         live_updated += 1
                         live_geo_kind = effective_geo.kind
@@ -1839,7 +1849,7 @@ class FirestoreAnalyticsRepository:
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
         from firestore_telemetry import record_firestore_op
 
-        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "300.0") or 300.0))
+        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0))
         if now_ms is None and not force_refresh:
             now_mono = time.monotonic()
             with self._overview_lock:

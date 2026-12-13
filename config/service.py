@@ -150,7 +150,7 @@ def get_published_cached(
         trip_firestore_quota_breaker,
     )
 
-    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 60.0, 1.0, 3600.0)
+    default_ttl = _float_env("LATERBOX_CONFIG_CACHE_TTL_SEC", 300.0, 1.0, 3600.0)
     cache_ttl = default_ttl if ttl_override_sec is None else max(0.0, ttl_override_sec)
     stale_max = _float_env("LATERBOX_CONFIG_STALE_MAX_AGE_SEC", 86400.0, 60.0, 604800.0)
     failure_backoff_sec = _float_env("LATERBOX_CONFIG_FAILURE_BACKOFF_SEC", 60.0, 0.0, 600.0)
@@ -208,7 +208,7 @@ def get_published_cached(
         record_firestore_op(
             repository="config",
             collection="config_published",
-            op_type="cache_miss",
+            op_type="point_read",
             cache_status="miss",
         )
         repo = get_config_repository()
@@ -290,7 +290,7 @@ def _trigger_policy_swr_refresh() -> None:
 def get_published_policy_cached() -> PublishedConfigRecord:
     # Instance-local cache only (Vercel serverless workers do not share in-memory caches).
     # Keep default TTLs tight (15s SWR / 30s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
     if policy_ttl <= 0.0:
         record, _ = get_published_cached(ttl_override_sec=0.0)
         return record
@@ -499,7 +499,7 @@ def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[Maintenance
     requires calling get_active_maintenance_if_configured() on a worker thread."""
     if not _is_repo_configured_fast():
         return True, None
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
     if policy_ttl <= 0.0:
         return False, None
     hard_ttl = max(
@@ -559,7 +559,7 @@ def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
     """Return authoritative AnalyticsControlConfig for ingestion, failing safely (503) if configured store fails."""
     if not _is_repo_configured_fast():
         return AnalyticsControlConfig(collectionEnabled=True)
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 60.0, 0.0, 300.0)
+    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
     record, _ = get_published_cached(
         ttl_override_sec=policy_ttl,
         allow_stale_fallback=False,

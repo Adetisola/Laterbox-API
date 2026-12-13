@@ -585,11 +585,19 @@ class FirestoreEiRepository:
             self._record_and_raise("get_profile", exc)
 
     def save_profile(self, scope_key: str, profile: CloudUserProfile) -> CloudUserProfile:
+        from firestore_telemetry import record_firestore_op
+
         db = self._require_db_or_fallback()
         if db is None:
             return self._fallback.save_profile(scope_key, profile)
         stored = profile.model_copy(deep=True)
         stored.scopeKey = scope_key
+        new_dump = stored.model_dump(mode="json")
+        with self._cache_lock:
+            cached_entry = self._profile_cache.get(scope_key)
+            if cached_entry is not None and cached_entry[0].model_dump(mode="json") == new_dump:
+                self._profile_cache[scope_key] = (stored.model_copy(deep=True), time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
+                return self._fallback.save_profile(scope_key, stored)
         try:
             doc_ref = self._profiles_col(db).document(_safe_doc_id(scope_key))
             doc_ref.set(
@@ -597,10 +605,11 @@ class FirestoreEiRepository:
                     "scopeKey": scope_key,
                     "updatedAtMs": stored.updatedAtMs,
                     "profileVersion": stored.profileVersion,
-                    "profile": stored.model_dump(mode="json"),
+                    "profile": new_dump,
                 },
                 merge=True,
             )
+            record_firestore_op(repository="ei_v2", collection="profiles", op_type="write", count=1)
             with self._cache_lock:
                 if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
                     self._profile_cache.clear()

@@ -675,6 +675,8 @@ class FirestoreStatusRepository:
         try:
             db = self._db()
             self._meta_ref(db).set({"refreshLockUntilMs": 0}, merge=True)
+            from firestore_telemetry import record_firestore_op
+            record_firestore_op(repository="status_monitoring", collection="system_status_meta", op_type="write", count=1)
         except Exception:
             pass
 

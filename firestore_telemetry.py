@@ -21,6 +21,8 @@ _quota_breaker_until: float = 0.0
 _totals: Dict[str, int] = {
     "reads": 0,
     "writes": 0,
+    "deletes": 0,
+    "transactionRetries": 0,
     "cacheHits": 0,
     "cacheMisses": 0,
     "quotaErrors": 0,
@@ -121,10 +123,14 @@ def record_firestore_op(
     key = (r_label, repo_label, col_label, op_label, cache_label)
 
     with _lock:
-        if op_label in ("point_read", "batch_read", "query", "transaction"):
+        if op_label in ("read", "point_read", "batch_read", "query", "transaction"):
             _totals["reads"] += count
         elif op_label == "write":
             _totals["writes"] += count
+        elif op_label == "delete":
+            _totals["deletes"] += count
+        elif op_label == "transaction_retry":
+            _totals["transactionRetries"] += count
         elif op_label == "quota_error":
             _totals["quotaErrors"] += count
         if cache_label == "hit":
