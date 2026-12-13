@@ -225,9 +225,9 @@ def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]
     """Lightweight single-document Firestore connectivity & latency check (0 scans)."""
     t0 = time.perf_counter()
     try:
-        from config.repository import _get_firestore_client
+        from status_monitoring.repository import get_status_firestore_client
 
-        db = _get_firestore_client()
+        db = get_status_firestore_client()
         if db is None:
             return (False, None, "Firestore client not configured in this environment.", "not_configured")
         import os

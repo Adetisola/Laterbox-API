@@ -528,6 +528,36 @@ class InMemoryStatusRepository:
             )
 
 
+def get_status_firestore_client() -> Optional[Any]:
+    """Returns the configured Firestore client (reusing config repository's REST-transport client)."""
+    try:
+        from config.repository import get_config_repository
+
+        cfg_repo = get_config_repository()
+        db_fn = getattr(cfg_repo, "_db", None)
+        if callable(db_fn):
+            return db_fn()
+    except Exception:
+        pass
+    try:
+        from config.auth import get_firebase_app
+        from config.repository import FirestoreConfigRepository, _get_fb_firestore
+
+        fb_firestore = _get_fb_firestore()
+        if fb_firestore is None:
+            return None
+        app = get_firebase_app()
+        database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
+        client = (
+            fb_firestore.client(app=app, database_id=database_id)
+            if database_id
+            else fb_firestore.client(app=app)
+        )
+        return FirestoreConfigRepository._configure_rest_transport(client)
+    except Exception:
+        return None
+
+
 class FirestoreStatusRepository:
     """Bounded Firestore implementation using 1 meta doc + 1 doc per UTC day."""
 
@@ -547,9 +577,10 @@ class FirestoreStatusRepository:
     def _db(self) -> Any:
         if self._db_override is not None:
             return self._db_override
-        from config.repository import _get_firestore_client
-
-        return _get_firestore_client()
+        client = get_status_firestore_client()
+        if client is None:
+            raise RuntimeError("Firestore client is unavailable.")
+        return client
 
     def _meta_ref(self, db: Any):
         return db.collection(f"{self._prefix}_system_status_meta").document("latest")
@@ -770,14 +801,9 @@ def get_status_repository() -> StatusRepositoryProtocol:
     with _repo_lock:
         if _status_repo is not None:
             return _status_repo
-        try:
-            from config.repository import _get_firestore_client
-
-            client = _get_firestore_client()
-            if client is not None:
-                _status_repo = FirestoreStatusRepository()
-                return _status_repo
-        except Exception:
-            pass
+        client = get_status_firestore_client()
+        if client is not None:
+            _status_repo = FirestoreStatusRepository()
+            return _status_repo
         _status_repo = InMemoryStatusRepository()
         return _status_repo
