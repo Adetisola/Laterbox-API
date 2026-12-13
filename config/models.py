@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CONFIG_SCHEMA_VERSION = 1
 
 MaintenanceMode = Literal["none", "partial", "full"]
+BannerTone = Literal["success", "info", "warning", "critical"]
 VersionEnforcementMode = Literal["disabled", "monitor", "enforce"]
 AnnouncementSeverity = Literal["info", "warning", "critical"]
 UiComponentType = Literal[
@@ -227,6 +228,7 @@ class MaintenanceConfig(BaseModel):
     message: str = Field(default="", max_length=600)
     allowLocalOfflineAccess: bool = True
     showBannerInNormalMode: bool = False
+    bannerTone: BannerTone = "success"
     duration_hours: float = Field(default=0.0, ge=0.0, le=8760.0)
     starts_at: Optional[str] = Field(default=None, max_length=64)
     ends_at: Optional[str] = Field(default=None, max_length=64)

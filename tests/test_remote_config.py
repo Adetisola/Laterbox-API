@@ -1324,3 +1324,49 @@ def test_normal_mode_top_strip_banner_respects_schedule_window():
 
 
 
+
+
+def test_maintenance_banner_tone_contract_defaults_validation_and_publish():
+    from config.models import default_config_payload
+    from config.validation import compute_config_diff, validate_config_payload
+
+    # 1. Older payload without bannerTone defaults to 'success' without changing mode/enabled
+    legacy = default_config_payload().model_dump(mode="json")
+    legacy["maintenance"].pop("bannerTone", None)
+    legacy["maintenance"]["showBannerInNormalMode"] = True
+    legacy["maintenance"]["message"] = "Everything running smoothly."
+    parsed_legacy, errs = validate_config_payload(legacy)
+    assert errs == []
+    assert parsed_legacy is not None
+    assert parsed_legacy.maintenance.bannerTone == "success"
+    assert parsed_legacy.maintenance.enabled is False
+    assert parsed_legacy.maintenance.mode == "none"
+
+    # 2. All four valid tones accepted while staying in normal operation (enabled=False, mode='none')
+    for tone in ("success", "info", "warning", "critical"):
+        payload = default_config_payload().model_dump(mode="json")
+        payload["maintenance"]["showBannerInNormalMode"] = True
+        payload["maintenance"]["message"] = f"Notice for {tone}"
+        payload["maintenance"]["bannerTone"] = tone
+        parsed, val_errs = validate_config_payload(payload)
+        assert val_errs == []
+        assert parsed is not None
+        assert parsed.maintenance.bannerTone == tone
+        assert parsed.maintenance.enabled is False
+        assert parsed.maintenance.mode == "none"
+
+    # 3. Invalid tone is rejected
+    bad = default_config_payload().model_dump(mode="json")
+    bad["maintenance"]["bannerTone"] = "purple"
+    parsed_bad, bad_errs = validate_config_payload(bad)
+    assert parsed_bad is None
+    assert len(bad_errs) > 0
+
+    # 4. Diff summary surfaces bannerTone changes explicitly
+    cfg_a = default_config_payload()
+    cfg_b = default_config_payload()
+    cfg_b.maintenance.showBannerInNormalMode = True
+    cfg_b.maintenance.message = "Scheduled CDN check tonight."
+    cfg_b.maintenance.bannerTone = "warning"
+    diff = compute_config_diff(cfg_a, cfg_b)
+    assert any("bannerTone success->warning" in line for line in diff)

@@ -487,8 +487,13 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
             previous.maintenance.mode == candidate.maintenance.mode
             and previous.maintenance.enabled == candidate.maintenance.enabled
         ):
+            tone_note = (
+                f", bannerTone {previous.maintenance.bannerTone}->{candidate.maintenance.bannerTone}"
+                if previous.maintenance.bannerTone != candidate.maintenance.bannerTone
+                else ""
+            )
             changes.append(
-                f"maintenance: {candidate.maintenance.mode}({candidate.maintenance.enabled}) (banner copy/options updated)"
+                f"maintenance: {candidate.maintenance.mode}({candidate.maintenance.enabled}) (banner copy/options updated{tone_note})"
             )
         else:
             changes.append(
