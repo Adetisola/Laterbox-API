@@ -149,40 +149,63 @@ def _default_stream_and_cdn_probe(
 
         res_tuple = (True, res_lat, f"Synthetic stream resolution returned {len(streams)} candidate(s) ({res_lat}ms).", None)
 
-        # Lightweight CDN reachability check on top candidate (HEAD, fallback to 1-byte Range GET)
-        first = streams[0] if isinstance(streams[0], dict) else {}
-        stream_url = str(first.get("url") or "").strip()
-        if not stream_url.startswith(("http://", "https://")):
-            return (res_tuple, (False, None, "Top stream candidate lacked a valid HTTP URL.", "invalid_stream_url"))
-
-        req_headers: Dict[str, str] = {}
-        raw_hdrs = first.get("headers")
-        if isinstance(raw_hdrs, dict):
-            for hk, hv in raw_hdrs.items():
-                if isinstance(hk, str) and isinstance(hv, str):
-                    req_headers[hk] = hv
-
+        # Lightweight CDN reachability check across up to 3 top candidates (mirrors player fallback)
         import httpx
 
-        t_cdn = time.perf_counter()
-        try:
-            with httpx.Client(follow_redirects=True, timeout=4.0) as client:
-                head_resp = client.head(stream_url, headers=req_headers)
-                code = int(head_resp.status_code)
-                if code in (403, 405, 501):
-                    range_hdrs = {**req_headers, "Range": "bytes=0-0"}
-                    with client.stream("GET", stream_url, headers=range_hdrs) as get_resp:
-                        code = int(get_resp.status_code)
-            cdn_lat = int((time.perf_counter() - t_cdn) * 1000)
-            if code in (200, 206):
-                cdn_tuple = (True, cdn_lat, f"CDN playback URL reachable (HTTP {code}, {cdn_lat}ms).", None)
-            elif code == 429:
-                cdn_tuple = (False, cdn_lat, f"CDN rate-limited playback probe (HTTP 429, {cdn_lat}ms).", "cdn_rate_limit")
-            else:
-                cdn_tuple = (False, cdn_lat, f"CDN playback URL returned HTTP {code} ({cdn_lat}ms).", f"cdn_http_{code}")
-        except Exception as cdn_exc:
-            cdn_lat = int((time.perf_counter() - t_cdn) * 1000)
-            cdn_tuple = (False, cdn_lat, f"CDN reachability probe error ({type(cdn_exc).__name__}).", "probe_exception")
+        primary_err_code: Optional[int] = None
+        last_cdn_lat: Optional[int] = None
+        last_err_cat: Optional[str] = None
+        last_err_msg: str = "CDN reachability probe failed."
+        cdn_tuple: Tuple[bool, Optional[int], str, Optional[str]] = (False, None, last_err_msg, "invalid_stream_url")
+
+        with httpx.Client(follow_redirects=True, timeout=4.0) as client:
+            for idx, cand in enumerate(streams[:3]):
+                if not isinstance(cand, dict):
+                    continue
+                stream_url = str(cand.get("url") or "").strip()
+                if not stream_url.startswith(("http://", "https://")):
+                    continue
+                req_headers: Dict[str, str] = {}
+                raw_hdrs = cand.get("headers")
+                if isinstance(raw_hdrs, dict):
+                    for hk, hv in raw_hdrs.items():
+                        if isinstance(hk, str) and isinstance(hv, str):
+                            req_headers[hk] = hv
+
+                t_cdn = time.perf_counter()
+                try:
+                    head_resp = client.head(stream_url, headers=req_headers)
+                    code = int(head_resp.status_code)
+                    if code in (403, 405, 501):
+                        range_hdrs = {**req_headers, "Range": "bytes=0-0"}
+                        with client.stream("GET", stream_url, headers=range_hdrs) as get_resp:
+                            code = int(get_resp.status_code)
+                    cdn_lat = int((time.perf_counter() - t_cdn) * 1000)
+                    last_cdn_lat = cdn_lat
+                    if code in (200, 206):
+                        if idx == 0:
+                            cdn_tuple = (True, cdn_lat, f"CDN playback URL reachable (HTTP {code}, {cdn_lat}ms).", None)
+                        else:
+                            cdn_tuple = (
+                                False,
+                                cdn_lat,
+                                f"Primary CDN returned HTTP {primary_err_code or 'error'}; fallback CDN reachable (HTTP {code}, {cdn_lat}ms).",
+                                "cdn_primary_degraded",
+                            )
+                        break
+                    if idx == 0:
+                        primary_err_code = code
+                    last_err_cat = "cdn_rate_limit" if code == 429 else f"cdn_http_{code}"
+                    last_err_msg = (
+                        f"CDN rate-limited playback probe (HTTP 429, {cdn_lat}ms)."
+                        if code == 429
+                        else f"CDN playback URL returned HTTP {code} ({cdn_lat}ms)."
+                    )
+                    cdn_tuple = (False, cdn_lat, last_err_msg, last_err_cat)
+                except Exception as cdn_exc:
+                    cdn_lat = int((time.perf_counter() - t_cdn) * 1000)
+                    last_cdn_lat = cdn_lat
+                    cdn_tuple = (False, cdn_lat, f"CDN reachability probe error ({type(cdn_exc).__name__}).", "probe_exception")
 
         return (res_tuple, cdn_tuple)
     except Exception as exc:
@@ -618,7 +641,9 @@ def run_status_check(
         )
     elif syn_cdn is not None and not syn_cdn[0]:
         is_mon_err = syn_cdn[3] == "probe_exception"
-        raw_cdn: ServiceStatus = "degraded" if syn_cdn[3] == "cdn_rate_limit" else "outage"
+        raw_cdn: ServiceStatus = (
+            "degraded" if syn_cdn[3] in ("cdn_rate_limit", "cdn_primary_degraded") else "outage"
+        )
         results["streaming_playback"] = _finalize_service(
             service_id="streaming_playback",
             raw_status=raw_cdn,

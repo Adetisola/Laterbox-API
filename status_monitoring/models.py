@@ -229,7 +229,10 @@ def apply_anti_flapping(
 
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_BEARER_RE = re.compile(r"(bearer|token|key|secret|password|cookie|session)[=:\s]+\S+", re.IGNORECASE)
+_BEARER_RE = re.compile(
+    r"(?:(bearer)\s+\S+|(token|api[_-]?key|secret|password|cookie|session)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
@@ -239,7 +242,7 @@ def sanitize_diagnostic(text: Optional[str], max_len: int = 220) -> str:
         return ""
     cleaned = str(text).strip()
     cleaned = _URL_RE.sub("[redacted-url]", cleaned)
-    cleaned = _BEARER_RE.sub(r"\1=[redacted]", cleaned)
+    cleaned = _BEARER_RE.sub(lambda m: f"{m.group(1) or m.group(2)}=[redacted]", cleaned)
     cleaned = _EMAIL_RE.sub("[redacted-email]", cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:

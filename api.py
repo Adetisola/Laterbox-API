@@ -2857,10 +2857,28 @@ class MovieBoxEngine:
                 headers={"Retry-After": str(retry_sec)},
             )
 
+        def _stream_source_priority(s: Dict[str, Any]) -> int:
+            src = str(s.get("source") or "").lower()
+            url = str(s.get("url") or "").lower()
+            if (
+                "bcdn.hakunaymatata.com" in url
+                or "mobile resource cdn" in src
+                or "mobile native cdn" in src
+                or "sbcdn7.hakunaymatata.com" in url
+            ):
+                return 2
+            if (
+                "bcdnxw.hakunaymatata.com" in url
+                or "sbcdnw.hakunaymatata.com" in url
+                or src.startswith("web ")
+            ):
+                return 0
+            return 1
+
         streams.sort(
             key=lambda s: (
                 s["quality_value"],
-                1 if "bcdn.hakunaymatata.com" in str(s.get("url") or "").lower() else 0,
+                _stream_source_priority(s),
             ),
             reverse=True,
         )
