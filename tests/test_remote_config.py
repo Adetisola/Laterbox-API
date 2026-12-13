@@ -1370,3 +1370,153 @@ def test_maintenance_banner_tone_contract_defaults_validation_and_publish():
     cfg_b.maintenance.bannerTone = "warning"
     diff = compute_config_diff(cfg_a, cfg_b)
     assert any("bannerTone success->warning" in line for line in diff)
+
+
+def test_festive_experience_defaults_and_backward_compatibility():
+    from config.models import default_config_payload
+    from config.validation import validate_config_payload
+
+    # Older payload without festiveExperience must validate cleanly and default to disabled
+    legacy = default_config_payload().model_dump(mode="json")
+    legacy.pop("festiveExperience", None)
+    parsed, errs = validate_config_payload(legacy)
+    assert errs == []
+    assert parsed is not None
+    fe = parsed.festiveExperience
+    assert fe.enabled is False
+    assert fe.christmas.enabled is False
+    assert fe.newYear.enabled is False
+    assert fe.winterAtmosphere.snowIntensity == 35
+    assert fe.winterAtmosphere.startMonthDay == "12-18"
+    assert fe.winterAtmosphere.endMonthDay == "01-01"
+    assert fe.newYear.countdown.leadDays == 7
+    assert fe.newYear.countdown.headerRotationIntervalSeconds == 8
+    assert fe.newYear.celebration.headlineLine1 == "HAPPY"
+    assert fe.newYear.celebration.headlineLine2 == "NEW YEAR"
+
+
+def test_festive_experience_validation_bounds_and_schedules():
+    from config.models import default_config_payload
+    from config.validation import validate_config_payload
+
+    # Invalid snow intensity
+    bad_snow = default_config_payload().model_dump(mode="json")
+    bad_snow["festiveExperience"]["winterAtmosphere"]["snowIntensity"] = 101
+    parsed, errs = validate_config_payload(bad_snow)
+    assert parsed is None and errs
+
+    # Invalid fireworks intensity
+    bad_fw = default_config_payload().model_dump(mode="json")
+    bad_fw["festiveExperience"]["newYear"]["celebration"]["fireworksIntensity"] = -5
+    parsed, errs = validate_config_payload(bad_fw)
+    assert parsed is None and errs
+
+    # Invalid calendar MM-DD dates (02-30, 13-01, bad format)
+    for bad_date in ("02-30", "13-01", "12/25", "2026-12-25"):
+        bad_sched = default_config_payload().model_dump(mode="json")
+        bad_sched["festiveExperience"]["winterAtmosphere"]["startMonthDay"] = bad_date
+        parsed, errs = validate_config_payload(bad_sched)
+        assert parsed is None and any("startMonthDay" in e["field"] for e in errs), f"Expected error for {bad_date}"
+
+    # Invalid countdown leadDays and rotation interval
+    bad_lead = default_config_payload().model_dump(mode="json")
+    bad_lead["festiveExperience"]["newYear"]["countdown"]["leadDays"] = 0
+    parsed, errs = validate_config_payload(bad_lead)
+    assert parsed is None and errs
+
+    bad_rot = default_config_payload().model_dump(mode="json")
+    bad_rot["festiveExperience"]["newYear"]["countdown"]["headerRotationIntervalSeconds"] = 2
+    parsed, errs = validate_config_payload(bad_rot)
+    assert parsed is None and errs
+
+    # Unsafe HTML/script markup rejected
+    bad_html = default_config_payload().model_dump(mode="json")
+    bad_html["festiveExperience"]["christmas"]["modal"]["message"] = "<script>alert(1)</script>"
+    parsed, errs = validate_config_payload(bad_html)
+    assert parsed is None and any("christmas.modal.message" in e["field"] for e in errs)
+
+    # Message length boundary rejected
+    bad_len = default_config_payload().model_dump(mode="json")
+    bad_len["festiveExperience"]["christmas"]["modal"]["message"] = "A" * 401
+    parsed, errs = validate_config_payload(bad_len)
+    assert parsed is None and errs
+
+    # Unknown campaign/property rejected (extra="forbid")
+    bad_extra = default_config_payload().model_dump(mode="json")
+    bad_extra["festiveExperience"]["valentines"] = {"enabled": True}
+    parsed, errs = validate_config_payload(bad_extra)
+    assert parsed is None and errs
+
+
+def test_festive_experience_publish_readback_diff_and_rollback():
+    from config.models import AdminPrincipal, default_config_payload
+    from config.repository import InMemoryConfigRepository
+    from config import service as config_service
+    from config.validation import compute_config_diff
+
+    repo = InMemoryConfigRepository()
+    config_service.set_config_repository_for_testing(repo)
+    try:
+        admin = AdminPrincipal(uid="admin-1", email="admin@laterbox.xyz")
+        initial = repo.get_published()
+        # Publish baseline revision 1 (festive disabled) so revision history has a rollback target
+        baseline_cfg = default_config_payload().model_dump(mode="json")
+        baseline = config_service.publish_draft(
+            expected_base_revision=initial.revision,
+            summary="Baseline revision before festive test",
+            actor=admin,
+            raw_config=baseline_cfg,
+        )
+
+        candidate = default_config_payload().model_dump(mode="json")
+        candidate["festiveExperience"]["enabled"] = True
+        candidate["festiveExperience"]["winterAtmosphere"]["snowIntensity"] = 60
+        candidate["festiveExperience"]["christmas"]["enabled"] = True
+        candidate["festiveExperience"]["christmas"]["modal"]["headline"] = "Joyful Christmas"
+        candidate["festiveExperience"]["newYear"]["enabled"] = True
+        candidate["festiveExperience"]["newYear"]["celebration"]["fireworksIntensity"] = 70
+
+        # Validate & diff
+        val = config_service.validate_draft_payload(candidate)
+        assert val["valid"] is True
+        assert any("festiveExperience.enabled: False->True" in d for d in val["diff"])
+        assert any("snow=True(60%)" in d for d in val["diff"])
+        assert any("festiveExperience.christmas:" in d for d in val["diff"])
+        assert any("festiveExperience.newYear:" in d for d in val["diff"])
+
+        # Publish
+        published = config_service.publish_draft(
+            expected_base_revision=baseline.revision,
+            summary="Enable festive staging test",
+            actor=admin,
+            raw_config=candidate,
+        )
+        assert published.revision == baseline.revision + 1
+        assert published.config.festiveExperience.enabled is True
+        assert published.config.festiveExperience.winterAtmosphere.snowIntensity == 60
+
+        # Readback via client published payload
+        client_body, _etag, _cache = config_service.build_client_published_payload(force_refresh=True)
+        assert client_body["festiveExperience"]["enabled"] is True
+        assert client_body["festiveExperience"]["winterAtmosphere"]["snowIntensity"] == 60
+        assert client_body["festiveExperience"]["christmas"]["modal"]["headline"] == "Joyful Christmas"
+        assert client_body["festiveExperience"]["newYear"]["celebration"]["fireworksIntensity"] == 70
+
+        # Capabilities catalog advertises festiveExperience
+        caps = config_service.get_capabilities_catalog()
+        assert caps["festiveExperience"]["supported"] is True
+        assert "christmas" in caps["festiveExperience"]["campaigns"]
+        assert "newYear" in caps["festiveExperience"]["campaigns"]
+
+        # Rollback restores default-disabled festive config
+        rolled = config_service.rollback_revision(
+            target_revision=baseline.revision,
+            expected_current_revision=published.revision,
+            summary="Rollback festive staging test",
+            actor=admin,
+        )
+        assert rolled.config.festiveExperience.enabled is False
+        diff_back = compute_config_diff(published.config, rolled.config)
+        assert any("festiveExperience.enabled: True->False" in d for d in diff_back)
+    finally:
+        config_service.set_config_repository_for_testing(None)

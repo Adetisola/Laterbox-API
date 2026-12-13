@@ -23,6 +23,7 @@ from config.models import (
     CONFIG_SCHEMA_VERSION,
     ConfigPayload,
     DraftConfigRecord,
+    FestiveExperienceConfig,
     HeroAssetMetadata,
     MaintenanceConfig,
     NotificationIntelligenceControlConfig,
@@ -350,6 +351,10 @@ def build_client_published_payload(
         ),
         "announcements": filtered_cfg["announcements"],
         "seasonalCategoryRules": filtered_cfg.get("seasonalCategoryRules", []),
+        "festiveExperience": filtered_cfg.get(
+            "festiveExperience",
+            FestiveExperienceConfig().model_dump(mode="json"),
+        ),
         "features": filtered_cfg["features"],
         "ui": filtered_cfg["ui"],
     }
@@ -602,6 +607,10 @@ def get_capabilities_catalog() -> Dict[str, Any]:
         "surfaces": ["inbox", "collections", "movies", "downloads", "archive", "assistant"],
         "railIds": list(ALLOWLISTED_RAIL_IDS),
         "destinations": ["movies", "downloads", "collections", "inbox", "archive", "assistant", "settings"],
+        "festiveExperience": {
+            "supported": True,
+            "campaigns": ["christmas", "newYear"],
+        },
     }
     _capabilities_catalog_cache = built
     return built

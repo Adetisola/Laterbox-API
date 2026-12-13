@@ -417,6 +417,86 @@ class SeasonalCategoryRule(BaseModel):
     enabled: bool = True
 
 
+class WinterAtmosphereConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    snowEnabled: bool = True
+    snowIntensity: int = Field(default=35, ge=0, le=100)
+    frostedHeaderEnabled: bool = True
+    frostedDockEnabled: bool = True
+    startMonthDay: str = Field(default="12-18", max_length=5)
+    endMonthDay: str = Field(default="01-01", max_length=5)
+
+
+class ChristmasModalConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    headline: str = Field(default="Merry Christmas", max_length=80)
+    message: str = Field(
+        default="Wishing you warmth, joy and unforgettable moments this Christmas. Thank you for being part of Laterbox.",
+        max_length=400,
+    )
+    oncePerEventYear: bool = True
+
+
+class ChristmasCampaignConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    startMonthDay: str = Field(default="12-18", max_length=5)
+    endMonthDay: str = Field(default="12-26", max_length=5)
+    visualEffectsEnabled: bool = True
+    santaHatEnabled: bool = True
+    greetingEnabled: bool = True
+    greetingText: str = Field(default="Merry Christmas", max_length=48)
+    greetingStartMonthDay: str = Field(default="12-25", max_length=5)
+    greetingEndMonthDay: str = Field(default="12-26", max_length=5)
+    modal: ChristmasModalConfig = Field(default_factory=ChristmasModalConfig)
+
+
+class NewYearCountdownConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    leadDays: int = Field(default=7, ge=1, le=30)
+    headerPresentationEnabled: bool = True
+    headerRotationIntervalSeconds: int = Field(default=8, ge=4, le=30)
+
+
+class NewYearCelebrationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    headlineLine1: str = Field(default="HAPPY", max_length=24)
+    headlineLine2: str = Field(default="NEW YEAR", max_length=24)
+    message: str = Field(
+        default="A new year, new memories and more moments worth keeping.",
+        max_length=400,
+    )
+    fireworksEnabled: bool = True
+    fireworksIntensity: int = Field(default=50, ge=0, le=100)
+    oncePerEventYear: bool = True
+
+
+class NewYearCampaignConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    countdown: NewYearCountdownConfig = Field(default_factory=NewYearCountdownConfig)
+    celebration: NewYearCelebrationConfig = Field(default_factory=NewYearCelebrationConfig)
+
+
+class FestiveExperienceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    winterAtmosphere: WinterAtmosphereConfig = Field(default_factory=WinterAtmosphereConfig)
+    christmas: ChristmasCampaignConfig = Field(default_factory=ChristmasCampaignConfig)
+    newYear: NewYearCampaignConfig = Field(default_factory=NewYearCampaignConfig)
+
+
 class ConfigPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -432,6 +512,7 @@ class ConfigPayload(BaseModel):
     )
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
     seasonalCategoryRules: List[SeasonalCategoryRule] = Field(default_factory=list, max_length=24)
+    festiveExperience: FestiveExperienceConfig = Field(default_factory=FestiveExperienceConfig)
     features: Dict[str, bool] = Field(default_factory=dict)
     ui: UiConfiguration = Field(default_factory=UiConfiguration)
 
@@ -518,6 +599,7 @@ def default_config_payload() -> ConfigPayload:
         analytics=AnalyticsControlConfig(),
         notifications=NotificationIntelligenceControlConfig(),
         announcements=[],
+        festiveExperience=FestiveExperienceConfig(),
         features=default_features_map(),
         ui=default_ui_configuration(),
     )

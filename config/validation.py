@@ -20,6 +20,20 @@ from config.models import (
 
 _HTML_OR_SCRIPT_RE = re.compile(r"<\s*/?\s*(script|iframe|object|embed|svg|html|style)\b", re.IGNORECASE)
 _HERO_ASSET_PATH_RE = re.compile(r"^/config/v1/assets/hero_[a-f0-9]{16,32}$")
+_MONTH_DAY_RE = re.compile(r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$")
+
+
+def _is_valid_month_day(value: str) -> bool:
+    clean = (value or "").strip()
+    if not _MONTH_DAY_RE.match(clean):
+        return False
+    month, day = int(clean[:2]), int(clean[3:])
+    try:
+        # Validate against a leap year (2024) so 02-29 is accepted and 02-30/04-31 rejected.
+        datetime(2024, month, day)
+        return True
+    except ValueError:
+        return False
 
 
 def _is_valid_action_destination(dest: str) -> bool:
@@ -430,6 +444,84 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
         if _contains_unsafe_markup(comp.title) or _contains_unsafe_markup(comp.subtitle):
             errors.append({"field": f"ui.components[{idx}]", "message": "HTML/script markup is not permitted."})
 
+    # Validate Festive Experience configuration
+    fe = parsed.festiveExperience
+    wa = fe.winterAtmosphere
+    xmas = fe.christmas
+    ny = fe.newYear
+
+    for field_path, md_val in (
+        ("festiveExperience.winterAtmosphere.startMonthDay", wa.startMonthDay),
+        ("festiveExperience.winterAtmosphere.endMonthDay", wa.endMonthDay),
+        ("festiveExperience.christmas.startMonthDay", xmas.startMonthDay),
+        ("festiveExperience.christmas.endMonthDay", xmas.endMonthDay),
+        ("festiveExperience.christmas.greetingStartMonthDay", xmas.greetingStartMonthDay),
+        ("festiveExperience.christmas.greetingEndMonthDay", xmas.greetingEndMonthDay),
+    ):
+        if not _is_valid_month_day(md_val):
+            errors.append(
+                {
+                    "field": field_path,
+                    "message": "Date must be a valid calendar MM-DD value (e.g., 12-18 or 01-01).",
+                }
+            )
+
+    xmas.greetingText = xmas.greetingText.strip()
+    xmas.modal.headline = xmas.modal.headline.strip()
+    xmas.modal.message = xmas.modal.message.strip()
+    ny.celebration.headlineLine1 = ny.celebration.headlineLine1.strip()
+    ny.celebration.headlineLine2 = ny.celebration.headlineLine2.strip()
+    ny.celebration.message = ny.celebration.message.strip()
+
+    for field_path, text_val in (
+        ("festiveExperience.christmas.greetingText", xmas.greetingText),
+        ("festiveExperience.christmas.modal.headline", xmas.modal.headline),
+        ("festiveExperience.christmas.modal.message", xmas.modal.message),
+        ("festiveExperience.newYear.celebration.headlineLine1", ny.celebration.headlineLine1),
+        ("festiveExperience.newYear.celebration.headlineLine2", ny.celebration.headlineLine2),
+        ("festiveExperience.newYear.celebration.message", ny.celebration.message),
+    ):
+        if _contains_unsafe_markup(text_val):
+            errors.append({"field": field_path, "message": "HTML/script markup is not permitted."})
+
+    if xmas.greetingEnabled and not xmas.greetingText:
+        errors.append(
+            {
+                "field": "festiveExperience.christmas.greetingText",
+                "message": "Christmas header greeting text cannot be empty when enabled.",
+            }
+        )
+    if xmas.modal.enabled:
+        if not xmas.modal.headline:
+            errors.append(
+                {
+                    "field": "festiveExperience.christmas.modal.headline",
+                    "message": "Christmas modal headline cannot be empty when enabled.",
+                }
+            )
+        if not xmas.modal.message:
+            errors.append(
+                {
+                    "field": "festiveExperience.christmas.modal.message",
+                    "message": "Christmas modal message cannot be empty when enabled.",
+                }
+            )
+    if ny.celebration.enabled:
+        if not ny.celebration.headlineLine1:
+            errors.append(
+                {
+                    "field": "festiveExperience.newYear.celebration.headlineLine1",
+                    "message": "New Year celebration first headline line cannot be empty when enabled.",
+                }
+            )
+        if not ny.celebration.headlineLine2:
+            errors.append(
+                {
+                    "field": "festiveExperience.newYear.celebration.headlineLine2",
+                    "message": "New Year celebration second headline line cannot be empty when enabled.",
+                }
+            )
+
     if errors:
         return None, errors
     return parsed, []
@@ -511,6 +603,29 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
         changes.append(
             f"ui.components: {len(previous.ui.components)}->{len(candidate.ui.components)} component(s)"
         )
+    if previous.festiveExperience != candidate.festiveExperience:
+        prev_fe = previous.festiveExperience
+        cand_fe = candidate.festiveExperience
+        if prev_fe.enabled != cand_fe.enabled:
+            changes.append(f"festiveExperience.enabled: {prev_fe.enabled}->{cand_fe.enabled}")
+        if prev_fe.winterAtmosphere != cand_fe.winterAtmosphere:
+            changes.append(
+                f"festiveExperience.winterAtmosphere: enabled={cand_fe.winterAtmosphere.enabled}, "
+                f"snow={cand_fe.winterAtmosphere.snowEnabled}({cand_fe.winterAtmosphere.snowIntensity}%), "
+                f"window={cand_fe.winterAtmosphere.startMonthDay}..{cand_fe.winterAtmosphere.endMonthDay}"
+            )
+        if prev_fe.christmas != cand_fe.christmas:
+            changes.append(
+                f"festiveExperience.christmas: enabled={cand_fe.christmas.enabled}, "
+                f"hat={cand_fe.christmas.santaHatEnabled}, greeting={cand_fe.christmas.greetingEnabled}, "
+                f"modal={cand_fe.christmas.modal.enabled}"
+            )
+        if prev_fe.newYear != cand_fe.newYear:
+            changes.append(
+                f"festiveExperience.newYear: enabled={cand_fe.newYear.enabled}, "
+                f"countdown={cand_fe.newYear.countdown.enabled}({cand_fe.newYear.countdown.leadDays}d), "
+                f"celebration={cand_fe.newYear.celebration.enabled}(fireworks={cand_fe.newYear.celebration.fireworksIntensity}%)"
+            )
     if previous.expiresAt != candidate.expiresAt:
         changes.append(f"expiresAt: {previous.expiresAt}->{candidate.expiresAt}")
     return changes
