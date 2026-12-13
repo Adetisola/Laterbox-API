@@ -689,7 +689,7 @@ def run_status_check(
             failure_category="playback_error",
             source="telemetry",
         )
-    elif pb_total > 0 and pb_avg_ms is not None and pb_avg_ms > 8000:
+    elif pb_starts >= 5 and pb_avg_ms is not None and pb_avg_ms > 8000:
         results["streaming_playback"] = _finalize_service(
             service_id="streaming_playback",
             raw_status="degraded",
