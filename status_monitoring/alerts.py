@@ -1,12 +1,15 @@
-"""WhatsApp alerting for confirmed Laterbox service outages and recoveries.
+"""Outage and recovery alerting for Laterbox System Status.
 
-Supports:
-1. Meta WhatsApp Cloud API (primary, official):
+Supported providers (auto-selected in priority order):
+1. ntfy.sh Push Notifications (zero-signup Android/iOS/desktop push):
+   - LATERBOX_NTFY_TOPIC_URL  (e.g. https://ntfy.sh/laterbox-alerts-<secret-slug>)
+   - Optional: LATERBOX_NTFY_TOKEN (if using a protected ntfy server/topic)
+2. Meta WhatsApp Cloud API:
    - LATERBOX_WHATSAPP_CLOUD_TOKEN
    - LATERBOX_WHATSAPP_PHONE_NUMBER_ID
-   - LATERBOX_WHATSAPP_ALERT_PHONE  (e.g. +2349153060014)
-   - Optional: LATERBOX_WHATSAPP_TEMPLATE_NAME (for sending outside the 24h session window)
-2. CallMeBot WhatsApp API (fallback):
+   - LATERBOX_WHATSAPP_ALERT_PHONE
+   - Optional: LATERBOX_WHATSAPP_TEMPLATE_NAME
+3. CallMeBot WhatsApp API:
    - LATERBOX_WHATSAPP_ALERT_PHONE
    - LATERBOX_WHATSAPP_ALERT_APIKEY
 
@@ -45,7 +48,18 @@ _last_alert_info: Dict[str, Any] = {
 
 
 def get_whatsapp_alert_config() -> Tuple[bool, str, Dict[str, str]]:
-    """Returns (is_configured, provider_name, config_dict)."""
+    """Returns (is_configured, provider_name, config_dict) across supported alert providers."""
+    ntfy_url = os.environ.get("LATERBOX_NTFY_TOPIC_URL", "").strip()
+    if ntfy_url.startswith(("https://", "http://")):
+        return (
+            True,
+            "ntfy",
+            {
+                "topicUrl": ntfy_url,
+                "token": os.environ.get("LATERBOX_NTFY_TOKEN", "").strip(),
+            },
+        )
+
     phone = os.environ.get("LATERBOX_WHATSAPP_ALERT_PHONE", "").strip()
     cloud_token = os.environ.get("LATERBOX_WHATSAPP_CLOUD_TOKEN", "").strip()
     phone_number_id = os.environ.get("LATERBOX_WHATSAPP_PHONE_NUMBER_ID", "").strip()
@@ -76,7 +90,7 @@ def get_whatsapp_alert_config() -> Tuple[bool, str, Dict[str, str]]:
             },
         )
 
-    return (False, "meta_whatsapp_cloud", {"phone": phone})
+    return (False, "ntfy", {})
 
 
 def get_alerting_status_summary() -> Dict[str, Any]:
@@ -99,32 +113,61 @@ def _default_http_get(url: str, timeout: float) -> Tuple[int, str]:
 
 
 def _default_http_post(
-    url: str, headers: Dict[str, str], json_body: Dict[str, Any], timeout: float
+    url: str, headers: Dict[str, str], body: Any, timeout: float
 ) -> Tuple[int, str]:
     import httpx
 
-    resp = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+    if isinstance(body, dict):
+        resp = httpx.post(url, headers=headers, json=body, timeout=timeout)
+    else:
+        resp = httpx.post(url, headers=headers, content=str(body).encode("utf-8"), timeout=timeout)
     return (int(resp.status_code), (resp.text or "")[:200])
 
 
 def send_whatsapp_message(
     message: str,
     *,
+    title: str = "Laterbox Status Alert",
+    priority: str = "default",
+    tags: str = "bell",
     http_get_fn: Optional[Callable[[str, float], Tuple[int, str]]] = None,
-    http_post_fn: Optional[
-        Callable[[str, Dict[str, str], Dict[str, Any], float], Tuple[int, str]]
-    ] = None,
+    http_post_fn: Optional[Callable[[str, Dict[str, str], Any, float], Tuple[int, str]]] = None,
 ) -> Tuple[bool, str]:
-    """Sends a sanitized WhatsApp message via Meta Cloud API (or CallMeBot fallback)."""
+    """Sends a sanitized alert via the configured provider (ntfy, Meta WhatsApp Cloud API, or CallMeBot)."""
     configured, provider, cfg = get_whatsapp_alert_config()
     if not configured:
         return (
             False,
-            "WhatsApp alerting is not configured (set LATERBOX_WHATSAPP_CLOUD_TOKEN, LATERBOX_WHATSAPP_PHONE_NUMBER_ID, and LATERBOX_WHATSAPP_ALERT_PHONE).",
+            "Alerting is not configured (set LATERBOX_NTFY_TOPIC_URL or WhatsApp credentials in Vercel).",
         )
 
     safe_msg = sanitize_diagnostic(message, max_len=400)
     now_iso = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    if provider == "ntfy":
+        headers: Dict[str, str] = {
+            "Title": title[:80],
+            "Priority": priority,
+            "Tags": tags,
+        }
+        if cfg.get("token"):
+            headers["Authorization"] = f"Bearer {cfg['token']}"
+        poster = http_post_fn or _default_http_post
+        try:
+            code, _ = poster(cfg["topicUrl"], headers, safe_msg, ALERT_HTTP_TIMEOUT_SEC)
+            ok = 200 <= code < 300
+            with _alert_state_lock:
+                _last_alert_info["lastAlertAtIso"] = now_iso
+                _last_alert_info["lastAlertStatus"] = "sent" if ok else f"http_{code}"
+            if ok:
+                return (True, "Push alert sent via ntfy.")
+            return (False, f"ntfy returned HTTP {code}.")
+        except Exception as exc:
+            with _alert_state_lock:
+                _last_alert_info["lastAlertAtIso"] = now_iso
+                _last_alert_info["lastAlertStatus"] = f"error:{type(exc).__name__}"
+            logger.warning("ntfy alert delivery failed: %s", type(exc).__name__)
+            return (False, f"ntfy delivery failed ({type(exc).__name__}).")
 
     if provider == "meta_whatsapp_cloud":
         to_digits = re.sub(r"\D+", "", cfg["phone"])
@@ -209,13 +252,11 @@ def evaluate_and_send_transition_alerts(
     run: StatusCheckRun,
     *,
     http_get_fn: Optional[Callable[[str, float], Tuple[int, str]]] = None,
-    http_post_fn: Optional[
-        Callable[[str, Dict[str, str], Dict[str, Any], float], Tuple[int, str]]
-    ] = None,
+    http_post_fn: Optional[Callable[[str, Dict[str, str], Any, float], Tuple[int, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Compares previous confirmed service statuses against `run`.
-    Sends WhatsApp alerts ONLY for:
+    Sends alerts ONLY for:
     - Confirmed outage transition: prev != 'outage' and curr == 'outage'
     - Recovery from outage: prev == 'outage' and curr == 'operational'
     """
@@ -253,8 +294,21 @@ def evaluate_and_send_transition_alerts(
         parts.extend(recovery_lines)
     parts.append(f"Checked: {run.checkedAtIso}")
 
+    title = (
+        f"Laterbox Outage ({run.overallStatus.replace('_', ' ').title()})"
+        if outage_lines
+        else "Laterbox Service Recovered"
+    )
+    priority = "high" if outage_lines else "default"
+    tags = "rotating_light" if outage_lines else "white_check_mark"
+
     ok, detail = send_whatsapp_message(
-        "\n".join(parts), http_get_fn=http_get_fn, http_post_fn=http_post_fn
+        "\n".join(parts),
+        title=title,
+        priority=priority,
+        tags=tags,
+        http_get_fn=http_get_fn,
+        http_post_fn=http_post_fn,
     )
     for ev in events:
         ev["sent"] = ok

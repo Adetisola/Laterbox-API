@@ -690,3 +690,34 @@ def test_meta_whatsapp_cloud_api_delivery(monkeypatch: pytest.MonkeyPatch):
     assert captured[0]["url"].endswith("/123456789012345/messages")
     assert captured[0]["body"]["to"] == "2349153060014"
     assert "secret.example.com" not in captured[0]["body"]["text"]["body"]
+
+
+def test_ntfy_push_alert_delivery_and_priority(monkeypatch: pytest.MonkeyPatch):
+    from status_monitoring.alerts import get_alerting_status_summary, send_whatsapp_message
+
+    monkeypatch.setenv("LATERBOX_NTFY_TOPIC_URL", "https://ntfy.sh/laterbox-test-topic-xyz")
+    monkeypatch.delenv("LATERBOX_NTFY_TOKEN", raising=False)
+
+    summary = get_alerting_status_summary()
+    assert summary["configured"] is True
+    assert summary["provider"] == "ntfy"
+
+    captured: List[Dict[str, Any]] = []
+
+    def _mock_post(url: str, headers: Dict[str, str], body: Any, timeout: float):
+        captured.append({"url": url, "headers": headers, "body": body})
+        return (200, "ok")
+
+    ok, detail = send_whatsapp_message(
+        "[LATERBOX OUTAGE] Stream failed at https://secret.example.com?token=abc",
+        title="Laterbox Outage",
+        priority="high",
+        tags="rotating_light",
+        http_post_fn=_mock_post,
+    )
+    assert ok is True
+    assert "ntfy" in detail
+    assert len(captured) == 1
+    assert captured[0]["url"] == "https://ntfy.sh/laterbox-test-topic-xyz"
+    assert captured[0]["headers"]["Priority"] == "high"
+    assert "secret.example.com" not in captured[0]["body"]
