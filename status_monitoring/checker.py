@@ -390,7 +390,8 @@ def run_status_check(
 
     # --- Service 1: Core API ---
     t_api = time.perf_counter()
-    api_errs = err_map.get("api_http_error", 0) + err_map.get("network_timeout", 0)
+    http_errs = err_map.get("api_http_error", 0)
+    net_timeouts = err_map.get("network_timeout", 0)
     api_lat = int((time.perf_counter() - t_api) * 1000)
     if maint_active and maint_mode == "full":
         results["core_api"] = _finalize_service(
@@ -403,22 +404,30 @@ def run_status_check(
             source="maintenance_config",
         )
     else:
-        api_err_rate = (api_errs / total_events * 100.0) if total_events >= 20 else None
-        if api_err_rate is not None and api_err_rate >= 25.0:
+        http_err_rate = (http_errs / total_events * 100.0) if total_events >= 20 else None
+        timeout_rate = (net_timeouts / total_events * 100.0) if total_events >= 20 else None
+        if http_err_rate is not None and http_errs >= 10 and http_err_rate >= 30.0:
             raw_api: ServiceStatus = "outage"
-            diag_api = f"Elevated client API/timeout error rate ({api_err_rate:.1f}% across {total_events} events)."
-            fcat_api = "api_http_error"
-        elif api_err_rate is not None and api_err_rate >= 8.0:
+            diag_api = f"Elevated backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label})."
+            fcat_api: Optional[str] = "api_http_error"
+        elif http_err_rate is not None and http_errs >= 5 and http_err_rate >= 12.0:
             raw_api = "degraded"
-            diag_api = f"Moderate client API/timeout error rate ({api_err_rate:.1f}% across {total_events} events)."
+            diag_api = f"Moderate backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label})."
             fcat_api = "api_http_error"
+        elif timeout_rate is not None and net_timeouts >= 25 and timeout_rate >= 45.0:
+            raw_api = "degraded"
+            diag_api = (
+                f"API runtime healthy ({http_errs} HTTP errors), but elevated client network timeouts "
+                f"({net_timeouts}/{total_events}, {timeout_rate:.1f}% in {window_label} — may include offline devices)."
+            )
+            fcat_api = "network_timeout"
         else:
             raw_api = "operational"
-            diag_api = (
-                f"API runtime healthy; client API error rate {api_err_rate:.1f}%."
-                if api_err_rate is not None
-                else f"API runtime healthy (low telemetry volume in last {window_label})."
-            )
+            if http_err_rate is not None:
+                t_note = f"; {net_timeouts} client timeouts" if net_timeouts > 0 else ""
+                diag_api = f"API runtime healthy; backend HTTP error rate {http_err_rate:.1f}% ({http_errs}/{total_events} in {window_label}{t_note})."
+            else:
+                diag_api = f"API runtime healthy (low telemetry volume in last {window_label})."
             fcat_api = None
         results["core_api"] = _finalize_service(
             service_id="core_api",
@@ -426,7 +435,7 @@ def run_status_check(
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=api_lat,
-            success_rate=(100.0 - api_err_rate) if api_err_rate is not None else None,
+            success_rate=(100.0 - http_err_rate) if http_err_rate is not None else None,
             sample_count=total_events or None,
             diagnostic=diag_api,
             failure_category=fcat_api,
