@@ -28,7 +28,7 @@ logger = logging.getLogger("laterbox_status_checker")
 
 PROBE_TIMEOUT_SEC = 4.5
 DEGRADED_LATENCY_MS = 2500
-CATALOGUE_DEGRADED_LATENCY_MS = 3000
+CATALOGUE_DEGRADED_LATENCY_MS = 4500
 FIRESTORE_DEGRADED_LATENCY_MS = 1200
 
 
@@ -350,15 +350,26 @@ def run_status_check(
         except Exception:
             pass
 
-    # 2. Load recent 24h analytics overview (uses 300s in-process cache; zero extra scans when warm)
+    # 2. Load recent 2h rolling telemetry window (reads only 1-2 daily docs, reflects fixes fast)
     if analytics_overview is None:
         try:
             from analytics.repository import get_analytics_repository
 
-            analytics_overview = get_analytics_repository().get_overview(range_key="24h")
+            repo = get_analytics_repository()
+            recent_fn = getattr(repo, "get_recent_telemetry_window", None)
+            if callable(recent_fn):
+                analytics_overview = recent_fn(hours=2)
+            else:
+                analytics_overview = repo.get_overview(range_key="24h")
         except Exception as exc:
-            logger.debug("Status checker could not read analytics overview: %s", type(exc).__name__)
+            logger.debug("Status checker could not read analytics telemetry: %s", type(exc).__name__)
             analytics_overview = None
+
+    window_label = (
+        f"{int(analytics_overview['windowHours'])}h"
+        if isinstance(analytics_overview, dict) and analytics_overview.get("windowHours")
+        else "24h"
+    )
 
     err_map = _extract_error_map(analytics_overview)
     perf_map = _extract_perf_map(analytics_overview)
@@ -406,7 +417,7 @@ def run_status_check(
             diag_api = (
                 f"API runtime healthy; client API error rate {api_err_rate:.1f}%."
                 if api_err_rate is not None
-                else "API runtime healthy (low telemetry volume in last 24h)."
+                else f"API runtime healthy (low telemetry volume in last {window_label})."
             )
             fcat_api = None
         results["core_api"] = _finalize_service(
@@ -456,7 +467,7 @@ def run_status_check(
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=cat_lat,
-            diagnostic=f"{cat_msg} Elevated latency or metadata errors ({cat_meta_errs} in 24h).",
+            diagnostic=f"{cat_msg} Elevated latency or metadata errors ({cat_meta_errs} in {window_label}).",
             failure_category="high_latency" if (cat_lat or 0) > CATALOGUE_DEGRADED_LATENCY_MS else "metadata_fetch_error",
             source="synthetic_probe",
         )
@@ -733,7 +744,7 @@ def run_status_check(
             raw_status="unknown",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            diagnostic="No download telemetry reported in the last 24h.",
+            diagnostic=f"No download telemetry reported in the last {window_label}.",
             source="telemetry",
         )
     else:

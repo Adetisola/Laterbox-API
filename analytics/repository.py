@@ -711,6 +711,56 @@ class InMemoryAnalyticsRepository:
             trend=trend,
         )
 
+    def get_recent_telemetry_window(self, hours: int = 2, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Lightweight rollup over the most recent N hourly buckets (no install/session scans)."""
+        safe_hours = max(1, min(24, int(hours)))
+        current_ms = now_ms if now_ms is not None else self._clock_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        total_events = 0
+        total_errors = 0
+        feature_totals: Dict[str, int] = {}
+        error_totals: Dict[str, int] = {}
+        perf_totals: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            live_cutoff = current_ms - LIVE_SESSION_WINDOW_MS
+            live_sessions = sum(
+                1
+                for s in self._live_sessions.values()
+                if not s.get("ended")
+                and not _is_doc_expired(s, now_dt)
+                and int(s.get("lastHeartbeatAtMs", 0)) >= live_cutoff
+            )
+            for offset in range(safe_hours):
+                dt = now_dt - timedelta(hours=offset)
+                hk = dt.strftime("%Y-%m-%dT%H")
+                hb = self._hourly.get(hk, {})
+                total_events += int(hb.get("eventsCount", 0))
+                total_errors += int(hb.get("errorsCount", 0))
+                _merge_nested_counts(feature_totals, hb.get("features") or {})
+                _merge_nested_counts(error_totals, hb.get("errors") or {})
+                _merge_perf_counts(perf_totals, hb.get("perf") or {})
+        perf_summary = []
+        for mid, mdata in sorted(perf_totals.items()):
+            cnt = int(mdata.get("count", 0))
+            if cnt > 0:
+                perf_summary.append({
+                    "id": mid,
+                    "count": cnt,
+                    "avgMs": round(int(mdata.get("sumMs", 0)) / cnt),
+                    "p95Ms": estimate_histogram_p95_ms(mdata.get("buckets") or {}),
+                })
+        return {
+            "windowHours": safe_hours,
+            "kpis": {
+                "totalEvents": total_events,
+                "totalErrorEvents": total_errors,
+                "liveActiveSessions": live_sessions,
+            },
+            "errorBreakdown": [{"id": k, "count": v} for k, v in error_totals.items()],
+            "topFeatures": [{"id": k, "count": v} for k, v in feature_totals.items()],
+            "performanceSummary": perf_summary,
+        }
+
 
 def _format_overview_response(
     *,
@@ -1941,6 +1991,74 @@ class FirestoreAnalyticsRepository:
                             self._overview_cache[str(range_key)] = (stale_copy, time.monotonic() + 60.0)
                             return stale_copy
             raise
+
+    def get_recent_telemetry_window(self, hours: int = 2, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """Reads only 1-2 daily docs (0 install/session scans) for recent N-hour live status scoring."""
+        from firestore_telemetry import record_firestore_op
+
+        safe_hours = max(1, min(24, int(hours)))
+        cache_key = f"_recent_{safe_hours}h"
+        if now_ms is None:
+            now_mono = time.monotonic()
+            with self._overview_lock:
+                cached = self._overview_cache.get(cache_key)
+                if cached is not None and now_mono < cached[1]:
+                    return cached[0]
+
+        current_ms = now_ms if now_ms is not None else _utc_now_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        db = self._db()
+        daily_col = db.collection(f"{self._prefix}_analytics_daily")
+
+        hour_dts = [now_dt - timedelta(hours=offset) for offset in range(safe_hours)]
+        day_keys = sorted({dt.strftime("%Y-%m-%d") for dt in hour_dts})
+        refs = [daily_col.document(d) for d in day_keys]
+        docs_by_day: Dict[str, Dict[str, Any]] = {}
+        if refs:
+            self._fs_reads += len(refs)
+            record_firestore_op(repository="analytics", collection="analytics_daily", op_type="batch_read", count=len(refs))
+            for snap in db.get_all(refs):
+                if getattr(snap, "exists", False):
+                    docs_by_day[snap.id] = snap.to_dict() or {}
+
+        total_events = 0
+        total_errors = 0
+        feature_totals: Dict[str, int] = {}
+        error_totals: Dict[str, int] = {}
+        perf_totals: Dict[str, Dict[str, Any]] = {}
+        for dt in hour_dts:
+            raw_doc = docs_by_day.get(dt.strftime("%Y-%m-%d")) or {}
+            hb = _extract_firestore_hourly_bucket(raw_doc, dt.strftime("%H")) if raw_doc else {}
+            total_events += int(hb.get("eventsCount", 0))
+            total_errors += int(hb.get("errorsCount", 0))
+            _merge_nested_counts(feature_totals, hb.get("features") or {})
+            _merge_nested_counts(error_totals, hb.get("errors") or {})
+            _merge_perf_counts(perf_totals, hb.get("perf") or {})
+
+        perf_summary = []
+        for mid, mdata in sorted(perf_totals.items()):
+            cnt = int(mdata.get("count", 0))
+            if cnt > 0:
+                perf_summary.append({
+                    "id": mid,
+                    "count": cnt,
+                    "avgMs": round(int(mdata.get("sumMs", 0)) / cnt),
+                    "p95Ms": estimate_histogram_p95_ms(mdata.get("buckets") or {}),
+                })
+        result = {
+            "windowHours": safe_hours,
+            "kpis": {
+                "totalEvents": total_events,
+                "totalErrorEvents": total_errors,
+            },
+            "errorBreakdown": [{"id": k, "count": v} for k, v in error_totals.items()],
+            "topFeatures": [{"id": k, "count": v} for k, v in feature_totals.items()],
+            "performanceSummary": perf_summary,
+        }
+        if now_ms is None:
+            with self._overview_lock:
+                self._overview_cache[cache_key] = (result, time.monotonic() + 60.0)
+        return result
 
 
 _repo_lock = threading.Lock()

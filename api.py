@@ -2360,6 +2360,45 @@ class MovieBoxEngine:
         max_retry_after: Optional[float] = None
         working_domain: Optional[str] = None
 
+        # Kick off Native v4 (/resource/v2 and /play-info/v2) concurrently with the Web CDN loop
+        # so total resolution latency is max(web, native) instead of web + native_dl + native_play.
+        use_monkeypatched_api = "api_request" in self.__dict__
+        native_eligible = (
+            not self._is_native_region_blocked()
+            and time.monotonic() >= self._native_stub_cooldown_until
+        )
+        res_v2_path = (
+            f"/wefeed-mobile-bff/subject-api/resource/v2?"
+            f"subjectId={subject_id}&page=1&perPage=20&all=0&startPosition=1&endPosition=1"
+            f"&pagerMode=2&resolution=0&se={season}&epFrom={episode}&epTo={episode}&isVip=true"
+        )
+        if season == 0 and episode == 0:
+            play_v2_path = f"/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}"
+        else:
+            play_v2_path = f"/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}&se={season}&ep={episode}"
+
+        def _bg_native_call(path: str) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+            try:
+                try:
+                    return (self._v4_api_request("GET", path), None)
+                except HTTPException as exc:
+                    if exc.status_code == 429:
+                        return (None, exc)
+                    return (self.api_request("GET", path), None)
+            except Exception as exc:
+                return (None, exc)
+
+        _native_pool = None
+        _fut_res_v2 = None
+        _fut_play_v2 = None
+        _has_real_http_client = hasattr(self.session, "headers")
+        if native_eligible and not use_monkeypatched_api and _has_real_http_client:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _native_pool = ThreadPoolExecutor(max_workers=2)
+            _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
+            _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
+
         for domain in WEB_DOMAINS:
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
@@ -2581,10 +2620,11 @@ class MovieBoxEngine:
                         type(exc).__name__,
                     )
 
-        if not self._is_native_region_blocked() and time.monotonic() >= self._native_stub_cooldown_until:
+        if native_eligible:
             try:
-                use_monkeypatched_api = "api_request" in self.__dict__
                 native_host_used = NATIVE_API_BASE
+                if not use_monkeypatched_api and 0 <= self._native_v4_host_idx < len(NATIVE_HOST_POOL):
+                    native_host_used = NATIVE_HOST_POOL[self._native_v4_host_idx]
 
                 def _call_native_v4(method: str, path: str, body_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                     nonlocal native_host_used
@@ -2714,13 +2754,15 @@ class MovieBoxEngine:
                 native_saw_stub = False
 
                 # 1. Primary v4 /resource/v2 call (returns genuine cookieless bcdn MP4s when X-Client-Build is attached).
-                res_v2_path = (
-                    f"/wefeed-mobile-bff/subject-api/resource/v2?"
-                    f"subjectId={subject_id}&page=1&perPage=20&all=0&startPosition=1&endPosition=1"
-                    f"&pagerMode=2&resolution=0&se={season}&epFrom={episode}&epTo={episode}&isVip=true"
-                )
                 try:
-                    res_v2_payload = _call_native_v4("GET", res_v2_path)
+                    if _fut_res_v2 is not None:
+                        res_v2_payload, res_v2_err = _fut_res_v2.result(timeout=12.0)
+                        if isinstance(res_v2_err, HTTPException) and res_v2_err.status_code == 429:
+                            raise res_v2_err
+                        if res_v2_err is not None:
+                            res_v2_payload = {}
+                    else:
+                        res_v2_payload = _call_native_v4("GET", res_v2_path)
                     res_v2_data = res_v2_payload.get("data", {}) if isinstance(res_v2_payload, dict) else {}
                     res_v2_list = res_v2_data.get("list") or []
                 except HTTPException as exc:
@@ -2777,11 +2819,13 @@ class MovieBoxEngine:
                         native_added = True
 
                 # 2. /play-info/v2 (omits se/ep for movies; preserves adaptive DASH signCookie + markers).
-                if season == 0 and episode == 0:
-                    play_v2_path = f"/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}"
+                if _fut_play_v2 is not None:
+                    play_v2_payload, play_v2_err = _fut_play_v2.result(timeout=12.0)
+                    if play_v2_err is not None:
+                        raise play_v2_err
+                    native_data = play_v2_payload.get("data", {}) if isinstance(play_v2_payload, dict) else {}
                 else:
-                    play_v2_path = f"/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}&se={season}&ep={episode}"
-                native_data = _call_native_v4("GET", play_v2_path).get("data", {})
+                    native_data = _call_native_v4("GET", play_v2_path).get("data", {})
                 if not isinstance(native_data, dict):
                     native_data = {}
                 extracted_native_markers = self._extract_playback_markers(native_data)
@@ -2836,6 +2880,9 @@ class MovieBoxEngine:
                     max_retry_after = max(max_retry_after or 0.0, ra or 15.0)
             except Exception as exc:
                 logger.warning("native stream extraction error (%s): %s", subject_id, type(exc).__name__)
+            finally:
+                if _native_pool is not None:
+                    _native_pool.shutdown(wait=False)
 
         duration_ms = int((time.monotonic() - t_start) * 1000)
         logger.info(
