@@ -1127,6 +1127,9 @@ class FirestoreAnalyticsRepository:
                 if database_id
                 else fb_firestore.client(app=app)
             )
+            from config.repository import FirestoreConfigRepository
+
+            client = FirestoreConfigRepository._configure_rest_transport(client)
             self._cached_db = client
             self._cached_db_id = database_id
             return client

@@ -154,9 +154,9 @@ app.add_middleware(
     ],
 )
 class _SelectiveGZipMiddleware:
-    """Delegates to GZipMiddleware except for pre-compressed/binary-heavy audio endpoints (e.g. TTS)."""
+    """Delegates to GZipMiddleware except for binary/audio endpoints or serverless runtimes where the edge compresses."""
 
-    _SKIP_PREFIXES = ("/api/assistant/tts",)
+    _SKIP_PREFIXES = ("/api/assistant/tts", "/ai/v1/chat/stream")
 
     def __init__(self, asgi_app: Any, minimum_size: int = 2048, compresslevel: int = 4) -> None:
         self.app = asgi_app
@@ -166,6 +166,17 @@ class _SelectiveGZipMiddleware:
         if scope.get("type") == "http":
             path = scope.get("path", "")
             if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
+                await self.app(scope, receive, send)
+                return
+            from runtime_env import is_serverless_runtime
+
+            force_py_gzip = os.environ.get("LATERBOX_FORCE_PYTHON_GZIP", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            if is_serverless_runtime() and not force_py_gzip:
                 await self.app(scope, receive, send)
                 return
         await self._gzip(scope, receive, send)
@@ -299,33 +310,33 @@ class _LaterboxRequestMiddleware:
                     await resp(scope, receive, send_with_headers)
                     return
 
-            # Cache raw request body for HMAC body-hash verification.
-            # Initialize to empty bytes; the wrapped receive appends body
-            # chunks as they arrive. For GET/bodyless requests this stays
-            # empty, matching the website signer's empty body hash.
-            _body_chunks: list = [b""]
+            # Cache raw request body ONLY when X-Laterbox-Web-Service HMAC verification is present.
+            # Ordinary Android/Admin/Webhook requests pass `receive` straight through without
+            # buffering/concatenating request body chunks in Python.
+            needs_raw_body = any(k.lower() == b"x-laterbox-web-service" for k, _ in scope.get("headers") or ())
+            if not needs_raw_body:
+                await self.app(scope, receive, send_with_headers)
+            else:
+                _body_chunks: list = [b""]
+                state = scope.get("state")
+                if not isinstance(state, dict):
+                    state = {}
+                    scope["state"] = state
+                state["_raw_body"] = b""
 
-            # Set raw body upfront so it exists even if receive() is never
-            # called (e.g. GET requests with no body).
-            state = scope.get("state")
-            if not isinstance(state, dict):
-                state = {}
-                scope["state"] = state
-            state["_raw_body"] = b""
+                async def _body_caching_receive():
+                    message = await receive()
+                    if message.get("type") == "http.request":
+                        _body_chunks.append(message.get("body", b""))
+                        if not message.get("more_body", False):
+                            st = scope.get("state")
+                            if not isinstance(st, dict):
+                                st = {}
+                                scope["state"] = st
+                            st["_raw_body"] = b"".join(_body_chunks)
+                    return message
 
-            async def _body_caching_receive():
-                message = await receive()
-                if message.get("type") == "http.request":
-                    _body_chunks.append(message.get("body", b""))
-                    if not message.get("more_body", False):
-                        state = scope.get("state")
-                        if not isinstance(state, dict):
-                            state = {}
-                            scope["state"] = state
-                        state["_raw_body"] = b"".join(_body_chunks)
-                return message
-
-            await self.app(scope, _body_caching_receive, send_with_headers)
+                await self.app(scope, _body_caching_receive, send_with_headers)
         finally:
             if diag_enabled:
                 total_cpu_ms = (time.process_time() - cpu_start) * 1000.0
@@ -2389,13 +2400,17 @@ class MovieBoxEngine:
                 return (None, exc)
 
         _native_pool = None
+        _owns_native_pool = False
         _fut_res_v2 = None
         _fut_play_v2 = None
         _has_real_http_client = hasattr(self.session, "headers")
         if native_eligible and not use_monkeypatched_api and _has_real_http_client:
-            from concurrent.futures import ThreadPoolExecutor
-
-            _native_pool = ThreadPoolExecutor(max_workers=2)
+            shared_exec = getattr(self, "_shared_executor", None)
+            if shared_exec is not None:
+                _native_pool = shared_exec
+            else:
+                _native_pool = ThreadPoolExecutor(max_workers=2)
+                _owns_native_pool = True
             _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
             _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
 
@@ -2881,7 +2896,7 @@ class MovieBoxEngine:
             except Exception as exc:
                 logger.warning("native stream extraction error (%s): %s", subject_id, type(exc).__name__)
             finally:
-                if _native_pool is not None:
+                if _owns_native_pool and _native_pool is not None:
                     _native_pool.shutdown(wait=False)
 
         duration_ms = int((time.monotonic() - t_start) * 1000)
@@ -3100,8 +3115,19 @@ class MovieBoxEngine:
         episode_entries: List[Dict[str, Any]] = []
         if target_episodes:
             max_workers = min(_episode_sizes_concurrency(), len(target_episodes))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
+            shared_exec = getattr(self, "_shared_executor", None)
+            if shared_exec is not None:
+                sem = threading.Semaphore(max(1, max_workers))
+
+                def _bounded_fetch(ep_num: int) -> Dict[str, Any]:
+                    with sem:
+                        return _fetch_episode_meta(ep_num)
+
+                futs = [shared_exec.submit(_bounded_fetch, ep_num) for ep_num in target_episodes]
+                episode_entries = [f.result() for f in futs]
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
 
         if rate_limit_exc is not None and not any(e.get("qualities") for e in episode_entries):
             raise rate_limit_exc
@@ -4303,21 +4329,22 @@ def get_streams(
     streams = resolved["streams"]
     markers = resolved["markers"]
     fallback_dub_sid = resolved.get("fallback_dub_subject_id")
-    if streams:
-        background_tasks.add_task(
-            ei_v3_ingestion.observe_stream_outcome_safely,
-            clean_id,
-            playable=True,
-            fallback_dub_subject_id=fallback_dub_sid,
-        )
-    else:
-        background_tasks.add_task(
-            ei_v3_ingestion.observe_stream_outcome_safely,
-            clean_id,
-            playable=None,
-            failure_category="empty_streams",
-            transient=True,
-        )
+    if ei_v3_ingestion.is_passive_stream_observation_enabled():
+        if streams:
+            background_tasks.add_task(
+                ei_v3_ingestion.observe_stream_outcome_safely,
+                clean_id,
+                playable=True,
+                fallback_dub_subject_id=fallback_dub_sid,
+            )
+        else:
+            background_tasks.add_task(
+                ei_v3_ingestion.observe_stream_outcome_safely,
+                clean_id,
+                playable=None,
+                failure_category="empty_streams",
+                transient=True,
+            )
 
     response.headers["Cache-Control"] = "no-store"
     payload: Dict[str, Any] = {

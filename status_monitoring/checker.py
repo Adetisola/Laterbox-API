@@ -149,6 +149,17 @@ def _default_stream_and_cdn_probe(
 
         res_tuple = (True, res_lat, f"Synthetic stream resolution returned {len(streams)} candidate(s) ({res_lat}ms).", None)
 
+        # Direct CDN HEAD / Range: bytes=0-0 probes are disabled by default to avoid unnecessary
+        # server-side CPU/egress overhead and upstream CDN hits. Opt in with LATERBOX_STATUS_PROBE_CDN_BYTES=1.
+        probe_cdn_bytes = os.environ.get("LATERBOX_STATUS_PROBE_CDN_BYTES", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if not probe_cdn_bytes:
+            return (res_tuple, None)
+
         # Lightweight CDN reachability check across up to 3 top candidates (mirrors player fallback)
         import httpx
 

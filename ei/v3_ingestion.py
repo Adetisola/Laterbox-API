@@ -195,6 +195,23 @@ def get_stream_outcome_stats() -> Dict[str, Any]:
         }
 
 
+def is_passive_stream_observation_enabled() -> bool:
+    """Disable passive stream-outcome background observation on serverless by default.
+
+    On cold serverless isolates, resolving a provider item triggers loading all 8 catalog
+    shard manifests (multiple Firestore reads + Pydantic validations) after the response.
+    Opt in explicitly via LATERBOX_ENABLE_PASSIVE_STREAM_OBSERVATION=1 if desired.
+    """
+    raw = os.environ.get("LATERBOX_ENABLE_PASSIVE_STREAM_OBSERVATION", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    from runtime_env import is_serverless_runtime
+
+    return not is_serverless_runtime()
+
+
 def observe_stream_outcome_safely(
     subject_id: str,
     *,
@@ -206,6 +223,10 @@ def observe_stream_outcome_safely(
 ) -> None:
     """Non-blocking background helper hooked into /api/stream/{subject_id}."""
     global _stream_outcome_skipped_count
+    if not is_passive_stream_observation_enabled():
+        with _STREAM_OUTCOME_LOCK:
+            _stream_outcome_skipped_count += 1
+        return
     try:
         key = (provider_id, subject_id, playable, transient)
         now = time.monotonic()

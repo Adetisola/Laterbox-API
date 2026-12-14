@@ -471,11 +471,14 @@ class FirestoreNotificationsRepository:
             if self._client is not None and self._cached_db_id == database_id:
                 return self._client
             app = get_firebase_app()
-            self._client = (
+            client = (
                 fb_firestore.client(app=app, database_id=database_id)
                 if database_id
                 else fb_firestore.client(app=app)
             )
+            from config.repository import FirestoreConfigRepository
+
+            self._client = FirestoreConfigRepository._configure_rest_transport(client)
             self._cached_db_id = database_id
             return self._client
 

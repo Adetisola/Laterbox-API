@@ -2,7 +2,9 @@ name: System Status Monitor Tick
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Reduced from */15 to hourly (24 ticks/day) to cut scheduled Vercel Fluid CPU by 75%
+    # while preserving hourly Control Centre status-timeline freshness.
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:

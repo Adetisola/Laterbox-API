@@ -1943,22 +1943,19 @@ class EiV3Repository:
                 for shard in self._catalog_shards.values():
                     for rec in shard.records.values():
                         if include_unavailable or rec.available:
-                            out.append(rec.model_copy(deep=True))
+                            out.append(rec)
                 return out
             if self._serving_pool_records is not None and now < self._serving_pool_cache_exp:
                 self._cache_hits += 1
-                return [
-                    r.model_copy(deep=True)
-                    for r in self._serving_pool_records
-                    if include_unavailable or r.available
-                ]
+                if include_unavailable:
+                    return list(self._serving_pool_records)
+                return [r for r in self._serving_pool_records if r.available]
             if now < self._catalog_quota_backoff_until:
                 self._cache_hits += 1
-                return [
-                    r.model_copy(deep=True)
-                    for r in (self._serving_pool_records or [])
-                    if include_unavailable or r.available
-                ]
+                pool_ref_list = self._serving_pool_records or []
+                if include_unavailable:
+                    return list(pool_ref_list)
+                return [r for r in pool_ref_list if r.available]
             self._cache_misses += 1
 
         db = self._require_db()
@@ -1992,22 +1989,19 @@ class EiV3Repository:
                         self._serving_pool_records = parsed
                         self._serving_pool_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                         self._catalog_quota_backoff_until = 0.0
-                    return [
-                        r.model_copy(deep=True)
-                        for r in parsed
-                        if include_unavailable or r.available
-                    ]
+                    if include_unavailable:
+                        return list(parsed)
+                    return [r for r in parsed if r.available]
         except Exception as exc:
             if _is_quota_or_rate_error(exc):
                 with self._lock:
                     self._fs_quota_errors += 1
                     self._catalog_quota_backoff_until = time.monotonic() + 120.0
                     self._serving_pool_cache_exp = time.monotonic() + 120.0
-                return [
-                    r.model_copy(deep=True)
-                    for r in (self._serving_pool_records or [])
-                    if include_unavailable or r.available
-                ]
+                pool_ref_list = self._serving_pool_records or []
+                if include_unavailable:
+                    return list(pool_ref_list)
+                return [r for r in pool_ref_list if r.available]
             logger.warning("Failed reading catalog serving_pool: %s", type(exc).__name__)
 
         # One-time bootstrap if serving_pool does not exist yet: load shards once and persist serving_pool
