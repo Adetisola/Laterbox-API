@@ -137,6 +137,31 @@ def _float_env(name: str, default: float, min_val: float, max_val: float) -> flo
         return default
 
 
+def get_public_config_cache_ttl_sec() -> float:
+    """Dedicated TTL for GET /config/v1/published (default 45s) so Control Centre publishes
+    propagate across Vercel serverless workers within <60s without excessive Firestore reads."""
+    return _float_env("LATERBOX_PUBLIC_CONFIG_CACHE_TTL_SEC", 45.0, 1.0, 3600.0)
+
+
+def get_policy_cache_ttl_sec() -> float:
+    """Soft SWR TTL for backend policy enforcement (maintenance, version 426, kill-switches)."""
+    return _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 30.0, 0.0, 600.0)
+
+
+def get_policy_cache_hard_ttl_sec(policy_ttl: float) -> float:
+    """Hard cap for SWR policy enforcement cache (default 60s)."""
+    return max(policy_ttl, _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 60.0, 1.0, 600.0))
+
+
+def get_published_cache_age_seconds() -> int:
+    """Returns non-negative age in whole seconds of the current in-memory published config cache."""
+    with _state_lock:
+        cached = _published_cache
+    if cached is None:
+        return 0
+    return max(0, int(time.monotonic() - cached["fetched_at"]))
+
+
 def get_published_cached(
     *,
     force_refresh: bool = False,
@@ -247,7 +272,10 @@ def get_published_cached(
             _published_failure_backoff_until = 0.0
         return record, "miss"
 
-    flight_key = "published_config" if allow_stale_fallback else "published_config_strict"
+    if force_refresh:
+        flight_key = "published_config_forced" if allow_stale_fallback else "published_config_forced_strict"
+    else:
+        flight_key = "published_config" if allow_stale_fallback else "published_config_strict"
     return _single_flight.do(flight_key, _load)
 
 
@@ -289,16 +317,13 @@ def _trigger_policy_swr_refresh() -> None:
 
 def get_published_policy_cached() -> PublishedConfigRecord:
     # Instance-local cache only (Vercel serverless workers do not share in-memory caches).
-    # Keep default TTLs tight (15s SWR / 30s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
+    # Keep default TTLs tight (30s SWR / 60s hard cap) so maintenance/version lockouts/kill-switches stay bounded.
+    policy_ttl = get_policy_cache_ttl_sec()
     if policy_ttl <= 0.0:
         record, _ = get_published_cached(ttl_override_sec=0.0)
         return record
 
-    hard_ttl = max(
-        policy_ttl,
-        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 120.0, 1.0, 600.0),
-    )
+    hard_ttl = get_policy_cache_hard_ttl_sec(policy_ttl)
     now = time.monotonic()
     with _state_lock:
         cached = _published_cache
@@ -320,7 +345,10 @@ def build_client_published_payload(
     client_capabilities: Optional[Set[str]] = None,
     force_refresh: bool = False,
 ) -> Tuple[Dict[str, Any], str, str]:
-    record, cache_status = get_published_cached(force_refresh=force_refresh)
+    record, cache_status = get_published_cached(
+        force_refresh=force_refresh,
+        ttl_override_sec=get_public_config_cache_ttl_sec(),
+    )
     # Include a 15-second time bucket so scheduled startsAt/endsAt/expiresAt notice windows stay accurate.
     time_bucket = int(time.time() // 15)
     cap_key = frozenset(client_capabilities) if client_capabilities else None
@@ -468,7 +496,8 @@ def rollback_revision(
 
 def get_admin_overview() -> Dict[str, Any]:
     repo = get_config_repository()
-    published, _ = get_published_cached()
+    # Authoritative uncached read prevents stale post-publish overview across multi-worker serverless
+    published = repo.get_published()
     draft = repo.get_draft()
     audit_events = repo.list_audit_events(limit=10)
     diff_pending = compute_config_diff(published.config, draft.config)
@@ -479,6 +508,9 @@ def get_admin_overview() -> Dict[str, Any]:
         "publishedAt": published.publishedAt,
         "publishedByEmail": published.publishedByEmail,
         "publishedSummary": published.summary,
+        "publishedEtag": published.etag,
+        "publicCacheTtlSec": int(get_public_config_cache_ttl_sec()),
+        "policyCacheTtlSec": int(get_policy_cache_ttl_sec()),
         "draftBaseRevision": draft.baseRevision,
         "draftUpdatedAt": draft.updatedAt,
         "draftUpdatedByEmail": draft.updatedByEmail,
@@ -499,13 +531,10 @@ def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[Maintenance
     requires calling get_active_maintenance_if_configured() on a worker thread."""
     if not _is_repo_configured_fast():
         return True, None
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
+    policy_ttl = get_policy_cache_ttl_sec()
     if policy_ttl <= 0.0:
         return False, None
-    hard_ttl = max(
-        policy_ttl,
-        _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 120.0, 1.0, 600.0),
-    )
+    hard_ttl = get_policy_cache_hard_ttl_sec(policy_ttl)
     now = time.monotonic()
     with _state_lock:
         cached = _published_cache
@@ -559,7 +588,7 @@ def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
     """Return authoritative AnalyticsControlConfig for ingestion, failing safely (503) if configured store fails."""
     if not _is_repo_configured_fast():
         return AnalyticsControlConfig(collectionEnabled=True)
-    policy_ttl = _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 300.0, 0.0, 600.0)
+    policy_ttl = get_policy_cache_ttl_sec()
     record, _ = get_published_cached(
         ttl_override_sec=policy_ttl,
         allow_stale_fallback=False,

@@ -107,18 +107,22 @@ def get_published_config(
         force_refresh=refresh,
     )
 
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
-    response.headers["X-Laterbox-Config-Cache"] = cache_status
+    cache_age_sec = 0 if cache_status == "miss" else config_service.get_published_cache_age_seconds()
+    diag_headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-cache",
+        "X-Laterbox-Config-Cache": cache_status,
+        "X-Laterbox-Config-Revision": str(payload.get("revision", 0)),
+        "X-Laterbox-Config-Published-At": str(payload.get("publishedAt") or ""),
+        "X-Laterbox-Config-Cache-Age-Sec": str(cache_age_sec),
+    }
+    for k, v in diag_headers.items():
+        response.headers[k] = v
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(
             status_code=304,
-            headers={
-                "ETag": etag,
-                "Cache-Control": "private, no-cache",
-                "X-Laterbox-Config-Cache": cache_status,
-            },
+            headers=diag_headers,
         )
     return payload
 
