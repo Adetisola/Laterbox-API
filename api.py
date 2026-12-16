@@ -389,7 +389,6 @@ NATIVE_HOST_POOL = [
     "https://api4.aoneroom.com",
     "https://api4sg.aoneroom.com",
     "https://api3.aoneroom.com",
-    "https://api6sg.aoneroom.com",
     "https://api.inmoviebox.com",
 ]
 BOOTSTRAP_HOST = "https://apig.inmoviebox.com"
@@ -2414,7 +2413,13 @@ class MovieBoxEngine:
             _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
             _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
 
-        for domain in WEB_DOMAINS:
+        # When native v4 futures are already running in parallel, bound the foreground
+        # web probe to at most 2 fast domains (<= 2.0s each) so dead/empty web mirrors
+        # never add 4-10s of tail latency while native v4 already returned streams in ~300ms.
+        web_domains_to_probe = WEB_DOMAINS[:2] if (_fut_play_v2 is not None) else WEB_DOMAINS
+        effective_web_timeout = min(domain_timeout, 2.0) if (_fut_play_v2 is not None) else domain_timeout
+
+        for domain in web_domains_to_probe:
             remaining = deadline - time.monotonic()
             if remaining <= 0.5:
                 break
@@ -2439,7 +2444,7 @@ class MovieBoxEngine:
                 "Authorization": f"Bearer {token}",
             }
             try:
-                resp = self._http_get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                resp = self._http_get(play_url, headers=headers, timeout=min(effective_web_timeout, remaining))
                 if resp.status_code in (401, 441) and not refreshed_web_token:
                     refreshed_web_token = True
                     token = self.bootstrap_token(force=True, stale_token=token)
@@ -2447,7 +2452,7 @@ class MovieBoxEngine:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.5:
                         break
-                    resp = self._http_get(play_url, headers=headers, timeout=min(domain_timeout, remaining))
+                    resp = self._http_get(play_url, headers=headers, timeout=min(effective_web_timeout, remaining))
                 if resp.status_code == 429:
                     saw_429 = True
                     ra = self._parse_retry_after_sec(getattr(resp, "headers", None), max_wait=30.0)
