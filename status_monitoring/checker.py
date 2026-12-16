@@ -776,7 +776,7 @@ def run_status_check(
             raw_dl: ServiceStatus = "outage"
             diag_dl = f"Download failure spike: {dl_errs}/{dl_total} failed ({dl_fail_rate:.1f}%)."
             fcat_dl: Optional[str] = "download_error"
-        elif dl_errs >= 2 and dl_fail_rate >= 15.0:
+        elif (dl_errs >= 2 and dl_fail_rate >= 15.0) or (dl_errs >= 1 and dl_fail_rate >= 40.0):
             raw_dl = "degraded"
             diag_dl = f"Elevated download errors: {dl_errs}/{dl_total} ({dl_fail_rate:.1f}%)."
             fcat_dl = "download_error"

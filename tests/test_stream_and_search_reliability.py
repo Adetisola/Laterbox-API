@@ -882,6 +882,108 @@ def test_captions_endpoint_returns_empty_without_opensubtitles_when_native_unava
         api.MovieBoxEngine.reset_instance()
 
 
+def test_resource_v1_fallback_recovers_bcdn_mp4_when_resource_v2_returns_empty_links():
+    eng = _fresh_engine()
+    try:
+        class _V1FallbackSess:
+            def get(self, url, headers=None, timeout=None):
+                if "/wefeed-h5api-bff/" in url or "/subject/play" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "streams": [
+                                    {
+                                        "format": "MP4",
+                                        "resolutions": "480",
+                                        "size": "58666800",
+                                        "url": "https://bcdnxw.hakunaymatata.com/resource/throttled-480.mp4?sign=x&t=1999999999",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                if "/wefeed-mobile-bff/subject-api/resource/v2" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "collectionResolutions": [{"resolution": 480}, {"resolution": 720}],
+                                "list": [
+                                    {
+                                        "se": 4,
+                                        "ep": 15,
+                                        "resolution": 480,
+                                        "size": "58666800",
+                                        "resourceId": "0",
+                                        "resourceLink": "",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                if "/wefeed-mobile-bff/subject-api/resource?" in url:
+                    if "resolution=480" in url:
+                        return _MockResp(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "list": [
+                                        {
+                                            "se": 4,
+                                            "ep": 15,
+                                            "resolution": 480,
+                                            "size": "58666800",
+                                            "resourceId": "r-480",
+                                            "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-480.mp4?sign=ok&t=1999999999",
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    if "resolution=720" in url:
+                        return _MockResp(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "list": [
+                                        {
+                                            "se": 4,
+                                            "ep": 15,
+                                            "resolution": 720,
+                                            "size": "348819649",
+                                            "resourceId": "r-720",
+                                            "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-720.mp4?sign=ok&t=1999999999",
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    return _MockResp(200, {"code": 0, "data": {"list": []}})
+                if "/wefeed-mobile-bff/subject-api/play-info/v2" in url:
+                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                return _MockResp(404, {})
+
+        eng.session = _V1FallbackSess()
+        eng._get_web_token = lambda: "tok"
+        res = eng.resolve_streams_with_dub_fallback("3606022413219152976", season=4, episode=15)["streams"]
+        mp4s = [s for s in res if s["format"] == "MP4"]
+        assert len(mp4s) >= 2
+        # Primary 720p and 480p must be bcdn.hakunaymatata.com with okhttp UA (ahead of bcdnxw)
+        first_720 = next(s for s in mp4s if s["quality"] == "720p")
+        first_480 = next(s for s in mp4s if s["quality"] == "480p")
+        assert "bcdn.hakunaymatata.com" in first_720["url"]
+        assert first_720["headers"]["User-Agent"] == "okhttp/4.9.3"
+        assert "bcdn.hakunaymatata.com" in first_480["url"]
+        assert first_480["headers"]["User-Agent"] == "okhttp/4.9.3"
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
 
 
 

@@ -2788,6 +2788,8 @@ class MovieBoxEngine:
                     res_v2_list = []
 
                 recovered_rids: set[str] = set()
+                res_v2_added_resolutions: set[int] = set()
+                res_v2_missing_link = False
                 for item in res_v2_list:
                     if not isinstance(item, dict):
                         continue
@@ -2798,6 +2800,9 @@ class MovieBoxEngine:
                     ):
                         continue
                     raw_link = str(item.get("resourceLink") or item.get("url") or "").strip()
+                    if not raw_link:
+                        res_v2_missing_link = True
+                        continue
                     size_val = _coerce_int(item.get("size")) or 0
                     dur_val = item.get("duration")
                     if raw_link and self._is_known_stub_stream(raw_link, size_val, dur_val):
@@ -2824,6 +2829,9 @@ class MovieBoxEngine:
                                         rp_item, source_label="Mobile Resource Recovery"
                                     ):
                                         native_added = True
+                                        q_val = _coerce_int(rp_item.get("resolution"))
+                                        if q_val:
+                                            res_v2_added_resolutions.add(q_val)
                             except HTTPException as exc:
                                 if exc.status_code == 429:
                                     raise
@@ -2832,6 +2840,99 @@ class MovieBoxEngine:
                         continue
                     if _append_native_candidate(item, source_label="Mobile Resource CDN"):
                         native_added = True
+                        q_val = _coerce_int(item.get("resolution"))
+                        if q_val:
+                            res_v2_added_resolutions.add(q_val)
+
+                # 1b. /resource (v1) fallback: upstream /resource/v2 now omits resourceLink on many
+                # movies (720p/1080p) and series episodes, and resolution=0 returns empty lists when
+                # an episode lacks the show's default resolution. /resource (v1) still returns
+                # working cookieless bcdn.hakunaymatata.com MP4 links (HTTP 206).
+                res_v2_collection_res: List[int] = []
+                if isinstance(res_v2_data, dict):
+                    for cr in (res_v2_data.get("collectionResolutions") or []):
+                        if isinstance(cr, dict):
+                            rv = _coerce_int(cr.get("resolution"))
+                            if rv and rv > 0 and rv not in res_v2_collection_res:
+                                res_v2_collection_res.append(rv)
+                is_series_req = season != 0 or episode != 0
+                needs_resource_v1 = (
+                    (not native_added)
+                    or res_v2_missing_link
+                    or (is_series_req and any(r not in res_v2_added_resolutions for r in res_v2_collection_res))
+                )
+                if needs_resource_v1 and (deadline - time.monotonic()) > 1.0:
+                    if not is_series_req:
+                        v1_paths = [
+                            f"/wefeed-mobile-bff/subject-api/resource?"
+                            f"subjectId={subject_id}&page=1&perPage=20&all=0&pagerMode=2"
+                            f"&resolution=0&se=0&epFrom=0&epTo=0&isVip=true"
+                        ]
+                    else:
+                        candidate_res = [r for r in res_v2_collection_res if r not in res_v2_added_resolutions]
+                        if not candidate_res:
+                            candidate_res = [r for r in (480, 720, 1080, 360) if r not in res_v2_added_resolutions]
+                        preferred_order = {480: 0, 720: 1, 1080: 2, 360: 3}
+                        candidate_res.sort(key=lambda r: (preferred_order.get(r, 9), -r))
+                        v1_paths = [
+                            f"/wefeed-mobile-bff/subject-api/resource?"
+                            f"subjectId={subject_id}&page=1&perPage=20&all=0&pagerMode=2"
+                            f"&resolution={res_q}&se={season}&epFrom={episode}&epTo={episode}&isVip=true"
+                            for res_q in candidate_res[:4]
+                        ]
+
+                    def _fetch_v1_list(v1_path: str) -> List[Dict[str, Any]]:
+                        try:
+                            v1_payload = _call_native_v4("GET", v1_path)
+                            v1_data = v1_payload.get("data", {}) if isinstance(v1_payload, dict) else {}
+                            raw_list = v1_data.get("list") or []
+                            return [it for it in raw_list if isinstance(it, dict)]
+                        except HTTPException as exc:
+                            if exc.status_code == 429:
+                                raise
+                            return []
+                        except Exception:
+                            return []
+
+                    v1_items: List[Dict[str, Any]] = []
+                    if len(v1_paths) > 1 and not use_monkeypatched_api and _has_real_http_client:
+                        v1_exec = _native_pool
+                        owns_v1_exec = False
+                        if v1_exec is None:
+                            v1_exec = ThreadPoolExecutor(max_workers=len(v1_paths))
+                            owns_v1_exec = True
+                        try:
+                            futs = [v1_exec.submit(_fetch_v1_list, p) for p in v1_paths]
+                            for fut in futs:
+                                rem = max(0.5, deadline - time.monotonic())
+                                try:
+                                    v1_items.extend(fut.result(timeout=min(8.0, rem)))
+                                except HTTPException as exc:
+                                    if exc.status_code == 429:
+                                        raise
+                                except Exception:
+                                    pass
+                        finally:
+                            if owns_v1_exec:
+                                v1_exec.shutdown(wait=False)
+                    else:
+                        for p in v1_paths:
+                            if (deadline - time.monotonic()) <= 0.5:
+                                break
+                            v1_items.extend(_fetch_v1_list(p))
+
+                    for item in v1_items:
+                        item_se = _coerce_int(item.get("se"))
+                        item_ep = _coerce_int(item.get("ep"))
+                        if is_series_req and (
+                            (item_se is not None and item_se != season) or (item_ep is not None and item_ep != episode)
+                        ):
+                            continue
+                        raw_link = str(item.get("resourceLink") or item.get("url") or "").strip()
+                        if not raw_link:
+                            continue
+                        if _append_native_candidate(item, source_label="Mobile Resource CDN"):
+                            native_added = True
 
                 # 2. /play-info/v2 (omits se/ep for movies; preserves adaptive DASH signCookie + markers).
                 if _fut_play_v2 is not None:
