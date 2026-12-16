@@ -758,31 +758,53 @@ def run_status_check(
 
     # --- Service 6: Download Service ---
     dl_errs = err_map.get("download_error", 0)
+    social_dl_errs = err_map.get("social_download_error", 0)
+    retry_dl_errs = err_map.get("download_retry_error", 0)
     dl_uses = feat_map.get("media_download", 0)
     dl_total = dl_uses + dl_errs
+    extra_notes: List[str] = []
+    if social_dl_errs > 0:
+        extra_notes.append(f"{social_dl_errs} social-link")
+    if retry_dl_errs > 0:
+        extra_notes.append(f"{retry_dl_errs} retry")
+    extra_suffix = f" (excluding {', '.join(extra_notes)} errors)" if extra_notes else ""
     if dl_total == 0:
+        diag_empty = (
+            f"No primary download telemetry in the last {window_label}"
+            + (f" ({', '.join(extra_notes)} errors isolated)." if extra_notes else ".")
+        )
         results["downloads"] = _finalize_service(
             service_id="downloads",
             raw_status="unknown",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            diagnostic=f"No download telemetry reported in the last {window_label}.",
+            diagnostic=diag_empty,
             source="telemetry",
         )
     else:
         dl_fail_rate = (dl_errs / dl_total) * 100.0
         dl_success = 100.0 - dl_fail_rate
-        if dl_errs >= 3 and dl_fail_rate >= 40.0:
+        # Detect legacy-client retry/batch amplification (e.g. 27 errors from only 7 starts):
+        # dampen to degraded instead of false global outage when start volume is low.
+        retry_amplified = dl_uses > 0 and dl_uses < 10 and dl_errs > (dl_uses * 2)
+        if dl_errs >= 3 and dl_fail_rate >= 40.0 and not retry_amplified:
             raw_dl: ServiceStatus = "outage"
-            diag_dl = f"Download failure spike: {dl_errs}/{dl_total} failed ({dl_fail_rate:.1f}%)."
+            diag_dl = f"Download failure spike: {dl_errs}/{dl_total} failed ({dl_fail_rate:.1f}%){extra_suffix}."
             fcat_dl: Optional[str] = "download_error"
+        elif retry_amplified:
+            raw_dl = "degraded"
+            diag_dl = (
+                f"Elevated download errors (retry/batch amplified: {dl_errs} errors across {dl_uses} starts)"
+                f"{extra_suffix}."
+            )
+            fcat_dl = "download_error"
         elif (dl_errs >= 2 and dl_fail_rate >= 15.0) or (dl_errs >= 1 and dl_fail_rate >= 40.0):
             raw_dl = "degraded"
-            diag_dl = f"Elevated download errors: {dl_errs}/{dl_total} ({dl_fail_rate:.1f}%)."
+            diag_dl = f"Elevated download errors: {dl_errs}/{dl_total} ({dl_fail_rate:.1f}%){extra_suffix}."
             fcat_dl = "download_error"
         else:
             raw_dl = "operational"
-            diag_dl = f"Download telemetry healthy ({dl_success:.1f}% success across {dl_total} events)."
+            diag_dl = f"Download telemetry healthy ({dl_success:.1f}% success across {dl_total} events){extra_suffix}."
             fcat_dl = None
         results["downloads"] = _finalize_service(
             service_id="downloads",

@@ -772,3 +772,56 @@ def test_download_service_fifty_percent_failure_reports_degraded_not_operational
     )
     assert run.services["downloads"].status == "degraded"
     assert "Elevated download errors" in run.services["downloads"].diagnostic
+
+
+def test_download_service_isolates_social_and_retry_errors_and_dampens_retry_amplification():
+    now_ms = 1_760_000_000_000
+    # 1. Social-link and retry errors alone must NOT trigger a global Download Service outage
+    run_isolated = run_status_check(
+        prev_streaks={"downloads": 2},
+        now_ms=now_ms,
+        analytics_overview={
+            "windowHours": 2,
+            "kpis": {"totalEvents": 40},
+            "errorBreakdown": [
+                {"id": "social_download_error", "count": 15},
+                {"id": "download_retry_error", "count": 12},
+            ],
+            "performanceSummary": [],
+            "topFeatures": [{"id": "media_download", "count": 8}],
+        },
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(120),
+        search_probe_fn=_ok_probe(100),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run_isolated.services["downloads"].status == "operational"
+    assert "15 social-link" in run_isolated.services["downloads"].diagnostic
+    assert "12 retry" in run_isolated.services["downloads"].diagnostic
+
+    # 2. Legacy-client retry/batch amplification (32 errors across only 8 starts) dampens to degraded
+    run_amp = run_status_check(
+        prev_streaks={"downloads": 3},
+        now_ms=now_ms,
+        analytics_overview={
+            "windowHours": 2,
+            "kpis": {"totalEvents": 40},
+            "errorBreakdown": [{"id": "download_error", "count": 32}],
+            "performanceSummary": [],
+            "topFeatures": [{"id": "media_download", "count": 8}],
+        },
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(120),
+        search_probe_fn=_ok_probe(100),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run_amp.services["downloads"].status == "degraded"
+    assert "retry/batch amplified" in run_amp.services["downloads"].diagnostic

@@ -60,6 +60,8 @@ ALLOWED_ERROR_CATEGORIES = {
     "stream_resolution_failed": "Stream Resolution Failure",
     "metadata_fetch_error": "Metadata Load Error",
     "download_error": "Download Failure",
+    "social_download_error": "Social Link Download Failure",
+    "download_retry_error": "Download Retry Failure",
     "transcript_extraction_failed": "Transcript Extraction Failure",
     "ai_request_failed": "Assistant Request Failure",
     "database_error": "Local Storage Error",
