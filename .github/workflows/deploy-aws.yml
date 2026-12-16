@@ -1,0 +1,63 @@
+name: Deploy Laterbox API to AWS EC2
+
+on:
+  push:
+    branches:
+      - main
+      - staging
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Target service to deploy"
+        required: true
+        default: "api-staging"
+        type: choice
+        options:
+          - api-staging
+          - api-prod
+
+concurrency:
+  group: deploy-aws-api-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Determine target service
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SERVICE="${{ github.event.inputs.service }}"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            SERVICE="api-prod"
+          elif [ "${{ github.ref_name }}" = "staging" ]; then
+            SERVICE="api-staging"
+          else
+            echo "::error::Unsupported branch ${{ github.ref_name }}"
+            exit 1
+          fi
+          echo "service=$SERVICE" >> "$GITHUB_OUTPUT"
+          echo "Deploying $SERVICE from ${{ github.ref_name }} (${{ github.sha }})"
+
+      - name: Package release archive
+        run: |
+          git archive --format=tar.gz HEAD -o "/tmp/deploy-${{ steps.target.outputs.service }}.tar.gz"
+
+      - name: Upload & deploy on AWS EC2
+        env:
+          AWS_EC2_HOST: ${{ secrets.AWS_EC2_HOST }}
+          AWS_EC2_SSH_KEY: ${{ secrets.AWS_EC2_SSH_KEY }}
+          SERVICE: ${{ steps.target.outputs.service }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$AWS_EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          SSH_OPTS="-i ~/.ssh/deploy_key -o StrictHostKeyChecking=no -o ConnectTimeout=15"
+          scp $SSH_OPTS "/tmp/deploy-${SERVICE}.tar.gz" "ubuntu@${AWS_EC2_HOST}:/tmp/deploy-${SERVICE}.tar.gz"
+          ssh $SSH_OPTS "ubuntu@${AWS_EC2_HOST}" "/opt/laterbox/deploy-service.sh ${SERVICE} /tmp/deploy-${SERVICE}.tar.gz"
+          rm -f ~/.ssh/deploy_key
