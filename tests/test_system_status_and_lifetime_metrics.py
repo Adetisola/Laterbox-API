@@ -747,3 +747,28 @@ def test_client_network_timeouts_alone_never_declare_core_api_major_outage():
     )
     assert run.services["core_api"].status == "operational"
     assert run.overallStatus == "operational"
+
+
+def test_download_service_fifty_percent_failure_reports_degraded_not_operational():
+    now_ms = 1_760_000_000_000
+    run = run_status_check(
+        prev_streaks={"downloads": 2},
+        now_ms=now_ms,
+        analytics_overview={
+            "windowHours": 2,
+            "kpis": {"totalEvents": 10},
+            "errorBreakdown": [{"id": "download_error", "count": 1}],
+            "performanceSummary": [],
+            "topFeatures": [{"id": "media_download", "count": 1}],
+        },
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(120),
+        search_probe_fn=_ok_probe(100),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run.services["downloads"].status == "degraded"
+    assert "Elevated download errors" in run.services["downloads"].diagnostic
