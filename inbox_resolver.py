@@ -665,7 +665,9 @@ def resolve_instagram(body: ResolveUrlRequest, response: Response) -> Dict[str, 
 
     if resp.status_code != 200:
         logger.warning("inbox.resolve.instagram upstream status=%s shortcode=%s", resp.status_code, shortcode)
-        raise HTTPException(status_code=502 if resp.status_code >= 500 else 404, detail="no_media")
+        if resp.status_code >= 500:
+            raise HTTPException(status_code=502, detail="Upstream resolution unavailable")
+        raise HTTPException(status_code=404, detail="no_media")
 
     parsed = parse_instagram_embed_html(resp.text or "")
     if parsed is None:
@@ -698,11 +700,19 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
     match = _SPOTIFY_TRACK_RE.search(path)
     hx = _get_httpx()
 
+    _UNSUPPORTED_MESSAGES = {
+        "unsupported_spotify_url": "Only individual Spotify track links can be previewed in Laterbox. Open in Spotify to view albums or playlists.",
+        "upstream_timeout": "Spotify took too long to respond. Try again or open in Spotify.",
+        "spotify_api_unavailable": "Spotify metadata is temporarily unavailable. Open in Spotify instead.",
+        "no_playable_match": "No playable preview was found for this track. Open in Spotify to listen.",
+    }
+
     def _unsupported(reason: str, spotify_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         out: Dict[str, Any] = {
             "type": "unsupported",
             "reason": reason,
+            "message": _UNSUPPORTED_MESSAGES.get(reason, "This Spotify link cannot be previewed directly. Open in Spotify instead."),
             "fallback": "open_in_spotify",
         }
         if spotify_meta is not None:
@@ -725,7 +735,7 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
 
             if not match:
                 logger.info("inbox.resolve.spotify missing_track_id")
-                return _unsupported("spotify_api_unavailable")
+                return _unsupported("unsupported_spotify_url")
 
             track_id = match.group(1)
 
