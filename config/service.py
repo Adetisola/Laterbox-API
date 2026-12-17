@@ -89,6 +89,74 @@ _policy_refresh_inflight: bool = False
 _client_payload_cache: Dict[Tuple[Any, ...], Tuple[Dict[str, Any], str]] = {}
 _hero_asset_cache: Dict[str, Dict[str, Any]] = {}
 _capabilities_catalog_cache: Optional[Dict[str, Any]] = None
+_last_seen_stamp_mtime_ns: int = 0
+_last_seen_stamp_revision: Optional[int] = None
+
+
+def _get_config_stamp_path() -> str:
+    return os.environ.get("LATERBOX_CONFIG_STAMP_PATH", "/tmp/laterbox_config_rev.stamp").strip() or "/tmp/laterbox_config_rev.stamp"
+
+
+def _write_cross_worker_stamp(revision: int) -> None:
+    """Atomically bump a tiny shared stamp file so sibling Uvicorn workers invalidate RAM caches in <1ms."""
+    global _last_seen_stamp_mtime_ns, _last_seen_stamp_revision
+    path = _get_config_stamp_path()
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    payload = f"{int(revision)}:{time.time_ns()}\n"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+        st = os.stat(path)
+        with _state_lock:
+            _last_seen_stamp_mtime_ns = st.st_mtime_ns
+            _last_seen_stamp_revision = int(revision)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+
+
+def _sync_cross_worker_stamp_locked(*, allow_with_override: bool = False) -> bool:
+    """Check shared stamp file (one fast os.stat). Returns True if a sibling worker published a newer revision."""
+    global _published_cache, _last_seen_stamp_mtime_ns, _last_seen_stamp_revision
+    if _repo_override is not None and not allow_with_override:
+        return False
+    path = _get_config_stamp_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if st.st_mtime_ns == _last_seen_stamp_mtime_ns:
+        return False
+    new_rev: Optional[int] = None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if raw:
+            new_rev = int(raw.split(":", 1)[0])
+    except Exception:
+        pass
+    _last_seen_stamp_mtime_ns = st.st_mtime_ns
+    if new_rev is not None:
+        _last_seen_stamp_revision = new_rev
+    _published_cache = None
+    _client_payload_cache.clear()
+    return True
+
+
+def get_cached_published_revision_fast() -> Optional[int]:
+    """Non-blocking RAM + 0.005ms stamp check returning the latest known published revision for X-Laterbox-Config-Rev."""
+    with _state_lock:
+        _sync_cross_worker_stamp_locked()
+        cached = _published_cache
+        if cached is not None:
+            return int(cached["record"].revision)
+        if _last_seen_stamp_revision is not None:
+            return int(_last_seen_stamp_revision)
+    return None
 
 
 def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
@@ -138,19 +206,19 @@ def _float_env(name: str, default: float, min_val: float, max_val: float) -> flo
 
 
 def get_public_config_cache_ttl_sec() -> float:
-    """Dedicated TTL for GET /config/v1/published (default 45s) so Control Centre publishes
-    propagate across Vercel serverless workers within <60s without excessive Firestore reads."""
-    return _float_env("LATERBOX_PUBLIC_CONFIG_CACHE_TTL_SEC", 45.0, 1.0, 3600.0)
+    """Dedicated TTL for GET /config/v1/published (default 10s) so Control Centre publishes
+    propagate across serverless/multi-host workers within <=10s while single-host workers invalidate in <1ms."""
+    return _float_env("LATERBOX_PUBLIC_CONFIG_CACHE_TTL_SEC", 10.0, 1.0, 3600.0)
 
 
 def get_policy_cache_ttl_sec() -> float:
     """Soft SWR TTL for backend policy enforcement (maintenance, version 426, kill-switches)."""
-    return _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 30.0, 0.0, 600.0)
+    return _float_env("LATERBOX_POLICY_CACHE_TTL_SEC", 10.0, 0.0, 600.0)
 
 
 def get_policy_cache_hard_ttl_sec(policy_ttl: float) -> float:
-    """Hard cap for SWR policy enforcement cache (default 60s)."""
-    return max(policy_ttl, _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 60.0, 1.0, 600.0))
+    """Hard cap for SWR policy enforcement cache (default 20s)."""
+    return max(policy_ttl, _float_env("LATERBOX_POLICY_CACHE_HARD_TTL_SEC", 20.0, 1.0, 600.0))
 
 
 def get_published_cache_age_seconds() -> int:
@@ -182,6 +250,7 @@ def get_published_cached(
     now = time.monotonic()
 
     with _state_lock:
+        _sync_cross_worker_stamp_locked()
         cached = _published_cache
         if not force_refresh and cached and cache_ttl > 0.0 and (now - cached["fetched_at"]) < cache_ttl:
             record_firestore_op(
@@ -326,6 +395,7 @@ def get_published_policy_cached() -> PublishedConfigRecord:
     hard_ttl = get_policy_cache_hard_ttl_sec(policy_ttl)
     now = time.monotonic()
     with _state_lock:
+        _sync_cross_worker_stamp_locked()
         cached = _published_cache
     if cached is not None:
         age = now - cached["fetched_at"]
@@ -349,8 +419,8 @@ def build_client_published_payload(
         force_refresh=force_refresh,
         ttl_override_sec=get_public_config_cache_ttl_sec(),
     )
-    # Include a 15-second time bucket so scheduled startsAt/endsAt/expiresAt notice windows stay accurate.
-    time_bucket = int(time.time() // 15)
+    # Include a 5-second time bucket so scheduled startsAt/endsAt/expiresAt notice windows stay accurate.
+    time_bucket = int(time.time() // 5)
     cap_key = frozenset(client_capabilities) if client_capabilities else None
     payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket)
     if not force_refresh:
@@ -474,6 +544,7 @@ def publish_draft(
         config=validated,
     )
     reset_config_cache()
+    _write_cross_worker_stamp(published.revision)
     return published
 
 
@@ -491,6 +562,7 @@ def rollback_revision(
         actor=actor,
     )
     reset_config_cache()
+    _write_cross_worker_stamp(published.revision)
     return published
 
 
@@ -693,3 +765,62 @@ def get_hero_asset_payload(asset_id: str) -> Dict[str, Any]:
             _hero_asset_cache.pop(next(iter(_hero_asset_cache)), None)
         _hero_asset_cache[asset_id] = asset
     return asset
+
+
+async def stream_published_config_events(
+    *,
+    last_known_revision: Optional[int] = None,
+    max_duration_sec: Optional[float] = None,
+    poll_interval_sec: float = 0.5,
+):
+    """Lightweight SSE stream pushing remote config revision updates to foreground Android clients in <500ms."""
+    import asyncio
+    from runtime_env import is_serverless_runtime
+
+    default_max = 40.0 if is_serverless_runtime() else 240.0
+    duration_cap = max_duration_sec if max_duration_sec is not None else _float_env(
+        "LATERBOX_CONFIG_STREAM_MAX_SEC", default_max, 5.0, 600.0
+    )
+    started = time.monotonic()
+    last_keepalive = started
+    last_remote_check = started
+
+    def _current_meta(force: bool = False) -> Tuple[int, str, str]:
+        rec, _ = get_published_cached(
+            force_refresh=force,
+            ttl_override_sec=get_public_config_cache_ttl_sec(),
+        )
+        return int(rec.revision), str(rec.publishedAt or ""), str(rec.etag or "")
+
+    try:
+        rev, pub_at, etag = await asyncio.to_thread(_current_meta, False)
+    except Exception:
+        rev, pub_at, etag = (int(last_known_revision or 0), "", "")
+
+    init_event = "config_updated" if (last_known_revision is not None and rev != last_known_revision) else "config_version"
+    yield f"event: {init_event}\ndata: {json.dumps({'revision': rev, 'publishedAt': pub_at, 'etag': etag})}\n\n"
+    last_emitted_rev = rev
+
+    while (time.monotonic() - started) < duration_cap:
+        await asyncio.sleep(max(0.1, poll_interval_sec))
+        now = time.monotonic()
+        with _state_lock:
+            stamp_bumped = _sync_cross_worker_stamp_locked(allow_with_override=False)
+            cached_rev = int(_published_cache["record"].revision) if _published_cache is not None else None
+        needs_remote_check = stamp_bumped or (cached_rev is not None and cached_rev != last_emitted_rev) or (
+            (now - last_remote_check) >= get_public_config_cache_ttl_sec()
+        )
+        if needs_remote_check:
+            last_remote_check = now
+            try:
+                new_rev, new_pub_at, new_etag = await asyncio.to_thread(_current_meta, stamp_bumped)
+            except Exception:
+                continue
+            if new_rev != last_emitted_rev:
+                last_emitted_rev = new_rev
+                last_keepalive = now
+                yield f"event: config_updated\ndata: {json.dumps({'revision': new_rev, 'publishedAt': new_pub_at, 'etag': new_etag})}\n\n"
+                continue
+        if (now - last_keepalive) >= 20.0:
+            last_keepalive = now
+            yield ": keepalive\n\n"

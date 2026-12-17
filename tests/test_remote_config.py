@@ -654,11 +654,11 @@ def test_published_config_headers_default_interval_and_five_second_ttl(monkeypat
         appcheck = _setup_appcheck(monkeypatch)
         client = TestClient(api.app)
 
-        # Default payload advertises 60s minRefreshIntervalSeconds for responsive propagation
+        # Default payload advertises 15s minRefreshIntervalSeconds for responsive propagation
         resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
         assert resp.status_code == 200
         assert resp.headers.get("Cache-Control") == "private, no-cache"
-        assert resp.json()["general"]["minRefreshIntervalSeconds"] == 60
+        assert resp.json()["general"]["minRefreshIntervalSeconds"] == 15
         etag = resp.headers["ETag"]
 
         # 304 Not Modified also uses private, no-cache

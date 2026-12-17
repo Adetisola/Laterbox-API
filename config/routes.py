@@ -6,6 +6,7 @@ import logging
 from typing import Any, Dict, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import security
@@ -125,6 +126,21 @@ def get_published_config(
             headers=diag_headers,
         )
     return payload
+
+
+@router.get("/stream", dependencies=[Depends(security.require_api_auth)])
+async def stream_published_config(
+    lastRevision: Optional[int] = Query(default=None, ge=0),
+):
+    return StreamingResponse(
+        config_service.stream_published_config_events(last_known_revision=lastRevision),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/notices", dependencies=[Depends(security.require_api_auth)])

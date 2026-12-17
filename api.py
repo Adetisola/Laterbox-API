@@ -156,7 +156,7 @@ app.add_middleware(
 class _SelectiveGZipMiddleware:
     """Delegates to GZipMiddleware except for binary/audio endpoints or serverless runtimes where the edge compresses."""
 
-    _SKIP_PREFIXES = ("/api/assistant/tts", "/ai/v1/chat/stream")
+    _SKIP_PREFIXES = ("/api/assistant/tts", "/ai/v1/chat/stream", "/config/v1/stream")
 
     def __init__(self, asgi_app: Any, minimum_size: int = 2048, compresslevel: int = 4) -> None:
         self.app = asgi_app
@@ -273,6 +273,10 @@ class _LaterboxRequestMiddleware:
                 state = scope.get("state")
                 if isinstance(state, dict) and state.get("legacy_auth_deprecated") and b"deprecation" not in existing:
                     headers.append((b"deprecation", b"true"))
+                if b"x-laterbox-config-rev" not in existing:
+                    fast_rev = config_service.get_cached_published_revision_fast()
+                    if fast_rev is not None:
+                        headers.append((b"x-laterbox-config-rev", str(fast_rev).encode("latin-1")))
                 if diag_enabled and b"x-laterbox-cpu-ms" not in existing:
                     resp_cpu_ms = (time.process_time() - cpu_start) * 1000.0
                     headers.append((b"x-laterbox-cpu-ms", f"{resp_cpu_ms:.2f}".encode("latin-1")))
