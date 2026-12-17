@@ -612,19 +612,19 @@ def evaluate_capabilities(
             reason = "Movies & TV section is currently disabled."
         elif item.id == "movies.discovery_and_library":
             provider_states = [
-                ("MovieBox", moviebox_on),
-                ("Internet Archive", ia_on),
-                ("TVMaze", tvmaze_on),
+                ("Streaming Catalogue", moviebox_on),
+                ("Classic Film Catalogue", ia_on),
+                ("TV Episode Guide", tvmaze_on),
             ]
             enabled_providers = [name for name, on in provider_states if on]
             disabled_providers = [name for name, on in provider_states if not on]
             if not enabled_providers:
                 status = CapabilityAvailability.CONDITIONALLY_AVAILABLE
-                reason = "All online catalogue providers are currently disabled; local Watchlist, history, and offline downloads remain available."
+                reason = "All online catalogue services are currently disabled; local Watchlist, history, and offline downloads remain available."
             elif disabled_providers:
                 status = CapabilityAvailability.CONDITIONALLY_AVAILABLE
                 reason = (
-                    f"Active catalogue providers: {', '.join(enabled_providers)}. "
+                    f"Active catalogue services: {', '.join(enabled_providers)}. "
                     f"Disabled: {', '.join(disabled_providers)}."
                 )
         elif runtime is not None and item.id == "downloads.youtube_transcripts":
@@ -654,10 +654,10 @@ def evaluate_capabilities(
         )
 
     provider_summary_line = (
-        "- Active Catalogue Providers: "
-        f"MovieBox={'on' if moviebox_on else 'off'}, "
-        f"Internet Archive={'on' if ia_on else 'off'}, "
-        f"TVMaze={'on' if tvmaze_on else 'off'}"
+        "- Active Laterbox Catalogue Services: "
+        f"Streaming Catalogue={'on' if moviebox_on else 'off'}, "
+        f"Classic Film Catalogue={'on' if ia_on else 'off'}, "
+        f"TV Episode Guide={'on' if tvmaze_on else 'off'}"
     )
     summary_lines = [
         "Effective Laterbox Feature Availability (Respect Strictly):",

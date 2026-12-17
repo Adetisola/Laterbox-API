@@ -255,11 +255,11 @@ def test_evaluate_capabilities_intro_skip_pip_and_provider_propagation():
     )
     by_id_partial = {c["id"]: c for c in res_partial["capabilities"]}
     assert by_id_partial["movies.discovery_and_library"]["status"] == "CONDITIONALLY_AVAILABLE"
-    assert "Internet Archive" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
-    assert "MovieBox" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
-    assert "TVMaze" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
+    assert "Classic Film Catalogue" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
+    assert "Streaming Catalogue" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
+    assert "TV Episode Guide" in (by_id_partial["movies.discovery_and_library"]["reason"] or "")
     assert (
-        "- Active Catalogue Providers: MovieBox=off, Internet Archive=on, TVMaze=off"
+        "- Active Laterbox Catalogue Services: Streaming Catalogue=off, Classic Film Catalogue=on, TV Episode Guide=off"
         in res_partial["summaryBlock"]
     )
 
@@ -276,11 +276,11 @@ def test_evaluate_capabilities_intro_skip_pip_and_provider_propagation():
     )
     by_id_none = {c["id"]: c for c in res_none["capabilities"]}
     assert by_id_none["movies.discovery_and_library"]["status"] == "CONDITIONALLY_AVAILABLE"
-    assert "All online catalogue providers are currently disabled" in (
+    assert "All online catalogue services are currently disabled" in (
         by_id_none["movies.discovery_and_library"]["reason"] or ""
     )
     assert (
-        "- Active Catalogue Providers: MovieBox=off, Internet Archive=off, TVMaze=off"
+        "- Active Laterbox Catalogue Services: Streaming Catalogue=off, Classic Film Catalogue=off, TV Episode Guide=off"
         in res_none["summaryBlock"]
     )
 

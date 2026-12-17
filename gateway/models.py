@@ -215,8 +215,14 @@ DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     ),
     "assistant_reasoning": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
-        timeoutSec=25.0,
+        fallbackModels=[
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-flash-lite-latest",
+        ],
+        timeoutSec=45.0,
         maxConcurrency=6,
         thinkingLevel="low",
     ),
