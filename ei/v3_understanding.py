@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,6 +34,7 @@ logger = logging.getLogger("laterbox_ei.v3_understanding")
 
 _POSITIVE_WEIGHTS: Dict[str, float] = {
     "TITLE_LIKE": 1.6,
+    "EPISODE_LIKE": 1.4,
     "WATCH_COMPLETED": 1.5,
     "STORY_COMPLETED": 1.35,
     "EPISODE_COMPLETED": 1.25,
@@ -60,6 +62,7 @@ _POSITIVE_WEIGHTS: Dict[str, float] = {
 
 _NEGATIVE_WEIGHTS: Dict[str, float] = {
     "TITLE_DISLIKE": 1.6,
+    "EPISODE_DISLIKE": 1.4,
     "MOVIE_HIDE": 1.3,
     "RECOMMENDATION_DISMISSED": 1.1,
     "SERIES_MUTE": 1.0,
@@ -215,7 +218,10 @@ def apply_events_deterministic_v3(
 
     resolved_catalog: Dict[str, CatalogRecordV3] = dict(catalog_by_key) if catalog_by_key is not None else {}
     if catalog_by_key is None:
-        lookup_keys = [ev.targetKey for ev in new_events if ev.targetKey]
+        lookup_keys = [
+            re.sub(r":s\d+:e\d+$", "", ev.targetKey, flags=re.IGNORECASE)
+            for ev in new_events if ev.targetKey
+        ]
         if lookup_keys:
             try:
                 resolved_catalog = get_ei_v3_repository().resolve_catalog_records_batch(lookup_keys)
@@ -236,6 +242,7 @@ def apply_events_deterministic_v3(
 
     _REGIONAL_ENGAGEMENT_SIGNALS = {
         "TITLE_LIKE",
+        "EPISODE_LIKE",
         "WATCH_COMPLETED",
         "STORY_COMPLETED",
         "EPISODE_COMPLETED",
@@ -266,7 +273,8 @@ def apply_events_deterministic_v3(
         if ev.sessionId:
             session_id = ev.sessionId
         meta = ev.metadata if isinstance(ev.metadata, dict) else {}
-        cat_rec = resolved_catalog.get(ev.targetKey) if ev.targetKey else None
+        base_target_key = re.sub(r":s\d+:e\d+$", "", ev.targetKey, flags=re.IGNORECASE) if ev.targetKey else ""
+        cat_rec = (resolved_catalog.get(ev.targetKey) or resolved_catalog.get(base_target_key)) if ev.targetKey else None
 
         if stype in _SEARCH_SIGNALS and ev.searchQuery:
             q = ev.searchQuery.strip()[:120]
@@ -292,6 +300,19 @@ def apply_events_deterministic_v3(
 
         pos_w = _POSITIVE_WEIGHTS.get(stype)
         neg_w = _NEGATIVE_WEIGHTS.get(stype)
+
+        # Informed-timestamp weighting: mid/late-playback reactions carry slightly stronger signal
+        if (
+            stype in ("TITLE_LIKE", "TITLE_DISLIKE", "EPISODE_LIKE", "EPISODE_DISLIKE")
+            and ev.positionMs is not None
+            and ev.durationMs is not None
+            and ev.durationMs > 0
+            and (ev.positionMs / ev.durationMs) >= 0.25
+        ):
+            if pos_w is not None:
+                pos_w = round(pos_w * 1.15, 3)
+            if neg_w is not None:
+                neg_w = round(neg_w * 1.15, 3)
 
         # Ignore ultra-brief (<20s) buffered/paused ticks with zero watch progress so accidental opens don't skew taste
         watch_ms = ev.actualWatchDurationMs or 0
@@ -358,7 +379,7 @@ def apply_events_deterministic_v3(
                 ct = _clean_key(topic)
                 if not ct:
                     continue
-                if stype == "TITLE_LIKE":
+                if stype in ("TITLE_LIKE", "EPISODE_LIKE"):
                     updated.explicitPreferences[ct] = round(
                         _clamp(updated.explicitPreferences.get(ct, 0.0) + delta, -5.0, 5.0),
                         3,
@@ -368,7 +389,7 @@ def apply_events_deterministic_v3(
                         _clamp(updated.recentInterests.get(ct, 0.0) + delta * 0.65, 0.0, 5.0),
                         3,
                     )
-                if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "REWATCH", "WATCHLIST_ADD", "TITLE_LIKE"):
+                if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "REWATCH", "WATCHLIST_ADD", "TITLE_LIKE", "EPISODE_LIKE"):
                     updated.longTermInterests[ct] = round(
                         _clamp(updated.longTermInterests.get(ct, 0.0) + delta * 0.45, 0.0, 6.0),
                         3,
@@ -380,6 +401,7 @@ def apply_events_deterministic_v3(
                 "EPISODE_COMPLETED",
                 "REWATCH",
                 "TITLE_LIKE",
+                "EPISODE_LIKE",
                 "WATCHLIST_ADD",
             ):
                 for creator_name in (*cat_rec.directors[:2], *cat_rec.creators[:2]):
@@ -399,7 +421,7 @@ def apply_events_deterministic_v3(
 
             # Regional affinity accumulation ONLY from verified original origin (catalog join or explicit originalLanguage metadata)
             if stype in _REGIONAL_ENGAGEMENT_SIGNALS:
-                reg_weight = delta * (0.55 if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "EPISODE_COMPLETED", "REWATCH", "TITLE_LIKE") else 0.3)
+                reg_weight = delta * (0.55 if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "EPISODE_COMPLETED", "REWATCH", "TITLE_LIKE", "EPISODE_LIKE") else 0.3)
                 orig_code = ""
                 orig_name = ""
                 reg_conf = 0.7
@@ -483,6 +505,13 @@ def apply_events_deterministic_v3(
                 updated.negativePreferences[f"title:{ev.targetKey}"] = round(min(5.0, delta), 3)
                 if cat_rec is not None and cat_rec.canonicalId and cat_rec.canonicalId != ev.targetKey:
                     updated.negativePreferences[f"title:{cat_rec.canonicalId}"] = round(min(5.0, delta), 3)
+            elif stype == "EPISODE_DISLIKE" and ev.targetKey:
+                ep_key = (
+                    f"{base_target_key}:s{ev.seasonNumber}:e{ev.episodeNumber}"
+                    if ev.seasonNumber is not None and ev.episodeNumber is not None
+                    else ev.targetKey
+                )
+                updated.negativePreferences[f"episode:{ep_key}"] = round(min(5.0, delta), 3)
             neg_topics = list(ev.topics[:6])
             if not neg_topics and cat_rec is not None:
                 neg_topics = list(cat_rec.genres[:3])

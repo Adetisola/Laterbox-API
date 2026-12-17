@@ -345,6 +345,10 @@ def get_admin_ei_overview(
             for rec in shard.records.values()
         ]
         metrics_vals = list(repo_v3._metrics_by_scope.values())
+        events_lists = [
+            list(bucket.values()) if isinstance(bucket, dict) else list(bucket)
+            for bucket in repo_v3._events_by_scope.values()
+        ]
     if all_recs:
         orig_known = sum(1 for r in all_recs if bool(r.originalLanguageCode))
         country_known = sum(1 for r in all_recs if bool(r.productionCountries))
@@ -370,6 +374,37 @@ def get_admin_ei_overview(
             "openRate": round(opn / max(1, imp), 4),
             "completionRate": round(cmp_ / max(1, imp), 4),
         }
+    title_likes = 0
+    title_dislikes = 0
+    episode_likes = 0
+    episode_dislikes = 0
+    scopes_with_reactions = 0
+    for ev_list in events_lists:
+        scope_has_reaction = False
+        for ev in ev_list:
+            sig = getattr(ev, "signalType", "")
+            if sig == "TITLE_LIKE":
+                title_likes += 1
+                scope_has_reaction = True
+            elif sig == "TITLE_DISLIKE":
+                title_dislikes += 1
+                scope_has_reaction = True
+            elif sig == "EPISODE_LIKE":
+                episode_likes += 1
+                scope_has_reaction = True
+            elif sig == "EPISODE_DISLIKE":
+                episode_dislikes += 1
+                scope_has_reaction = True
+        if scope_has_reaction:
+            scopes_with_reactions += 1
+    ei_v3_stats["reactionCounts"] = {
+        "titleLikes": title_likes,
+        "titleDislikes": title_dislikes,
+        "episodeLikes": episode_likes,
+        "episodeDislikes": episode_dislikes,
+        "total": title_likes + title_dislikes + episode_likes + episode_dislikes,
+        "scopesWithReactions": scopes_with_reactions,
+    }
     payload = {
         "gateway": gateway_metrics,
         "experienceIntelligence": ei_stats,

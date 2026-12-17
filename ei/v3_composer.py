@@ -110,6 +110,74 @@ def _matched_dimensions_for_record(
     return list(dict.fromkeys(dims))[:10]
 
 
+_INDUSTRY_DISPLAY_LABELS: Dict[str, str] = {
+    "K_DRAMA": "K-Drama",
+    "C_DRAMA": "C-Drama",
+    "J_DRAMA": "J-Drama",
+    "J_ANIME": "Anime",
+    "ANIME": "Anime",
+    "NOLLYWOOD": "Nollywood",
+    "BOLLYWOOD": "Bollywood",
+    "HOLLYWOOD": "Hollywood",
+    "LATIN_AMERICAN": "Latin American",
+    "BRITISH": "British",
+    "FRENCH": "French",
+    "SPANISH": "Spanish",
+}
+
+
+_ISO_LANGUAGE_LABELS: Dict[str, str] = {
+    "en": "English",
+    "ko": "Korean",
+    "ja": "Japanese",
+    "es": "Spanish",
+    "fr": "French",
+    "hi": "Hindi",
+    "zh": "Chinese",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "tr": "Turkish",
+    "th": "Thai",
+    "ar": "Arabic",
+    "yo": "Yoruba",
+    "ig": "Igbo",
+    "ha": "Hausa",
+}
+
+
+def _humanize_dimension_label(dim: str) -> str:
+    raw = (dim or "").strip()
+    if not raw:
+        return ""
+    if ":" in raw:
+        prefix, value = raw.split(":", 1)
+        prefix = prefix.strip().lower()
+        value = value.strip()
+        if not value:
+            return ""
+        if prefix == "industry":
+            mapped = _INDUSTRY_DISPLAY_LABELS.get(value.upper())
+            if mapped:
+                return mapped
+            return value.replace("_", " ").title()
+        if prefix == "original_language":
+            mapped_lang = _ISO_LANGUAGE_LABELS.get(value.lower())
+            if mapped_lang:
+                return mapped_lang
+            if len(value) <= 3 and value.isalpha():
+                return ""
+            return value.replace("_", " ").title()
+        if prefix in ("genre", "theme"):
+            if "_" in value or value.islower():
+                return value.replace("_", " ").title()
+            return value
+        if prefix == "creator":
+            return value.replace("_", " ")
+        return value.replace("_", " ")
+    return raw.replace("_", " ")
+
+
 def _to_rail_item(
     rec: CatalogRecordV3,
     *,
@@ -161,6 +229,10 @@ def _to_rail_item(
     )
 
 
+def _norm_title_key(title: Optional[str]) -> str:
+    return " ".join((title or "").strip().lower().split())
+
+
 def _build_non_personalized_composition(
     scope_key: str,
     records: List[CatalogRecordV3],
@@ -180,46 +252,77 @@ def _build_non_personalized_composition(
     by_recent = sorted(eligible, key=lambda r: (r.releaseDate, r.updatedAtMs), reverse=True)
     by_top = sorted(eligible, key=lambda r: (r.imdbRating or 0.0, r.popularityScore), reverse=True)
 
+    used_keys: Set[str] = set()
+    used_canonicals: Set[str] = set()
+    used_titles: Set[str] = set()
+
+    def _take_unique(pool: List[CatalogRecordV3], limit: int) -> List[CatalogRecordV3]:
+        picked: List[CatalogRecordV3] = []
+        for rec in pool:
+            if len(picked) >= limit:
+                break
+            nt = _norm_title_key(rec.title)
+            if (
+                rec.mediaKey in used_keys
+                or (rec.canonicalId and rec.canonicalId in used_canonicals)
+                or (nt and nt in used_titles)
+            ):
+                continue
+            picked.append(rec)
+            used_keys.add(rec.mediaKey)
+            if rec.canonicalId:
+                used_canonicals.add(rec.canonicalId)
+            if nt:
+                used_titles.add(nt)
+        return picked
+
     rails: List[HomepageRailV3] = []
-    if by_popular:
+    pop_items = _take_unique(by_popular, 10)
+    if pop_items:
         rid = f"rec_np_pop_{uuid.uuid4().hex[:8]}"
         rails.append(
             HomepageRailV3(
                 id="popular_catalogue",
                 title="Popular on Laterbox",
                 strategy="catalogue_popular",
+                reasoning="Popular across Laterbox right now",
                 priority=10,
                 maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_popular[:10]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in pop_items],
             )
         )
-    if by_recent:
+    recent_items = _take_unique(by_recent, 10)
+    if recent_items:
         rid = f"rec_np_new_{uuid.uuid4().hex[:8]}"
         rails.append(
             HomepageRailV3(
                 id="recently_added",
                 title="Recently Added",
                 strategy="catalogue_recent",
+                reasoning="Freshly added to the catalogue",
                 priority=20,
                 maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_recent[:10]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in recent_items],
             )
         )
-    if by_top:
+    top_items = _take_unique(by_top, 10)
+    if top_items:
         rid = f"rec_np_top_{uuid.uuid4().hex[:8]}"
         rails.append(
             HomepageRailV3(
                 id="top_rated",
                 title="Top Rated",
                 strategy="catalogue_top_rated",
+                reasoning="Highest-rated movies & series",
                 priority=30,
                 maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in by_top[:10]],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in top_items],
             )
         )
+    surprise_pick = _take_unique(by_popular, 1)
 
     return HomepageCompositionV3(
         snapshotId=f"snap_{uuid.uuid4().hex[:12]}",
@@ -236,7 +339,7 @@ def _build_non_personalized_composition(
         usedDecision1=False,
         catalogSource="cloud_catalog",
         rails=rails,
-        surpriseMe=_to_rail_item(by_popular[0], recommendation_id="rec_np_surprise", confidence=0.5) if by_popular else None,
+        surpriseMe=_to_rail_item(surprise_pick[0], recommendation_id="rec_np_surprise", confidence=0.5) if surprise_pick else None,
     )
 
 
@@ -506,7 +609,26 @@ async def compose_homepage_v3(
                     "USER_UNDERSTANDING": compact_profile,
                     "RECENT_WATCH_HISTORY_KEYS": req.watchHistoryKeys[:20],
                     "RECENT_EVENTS": [
-                        {"type": e.signalType, "q": e.searchQuery, "key": e.targetKey}
+                        {
+                            "type": e.signalType,
+                            "q": e.searchQuery,
+                            "key": e.targetKey,
+                            **(
+                                {"season": e.seasonNumber, "episode": e.episodeNumber}
+                                if e.seasonNumber is not None and e.episodeNumber is not None
+                                else {}
+                            ),
+                            **(
+                                {
+                                    "watchProgressPct": round(
+                                        max(0.0, min(100.0, (e.positionMs / float(e.durationMs)) * 100.0)),
+                                        1,
+                                    )
+                                }
+                                if e.positionMs is not None and e.durationMs is not None and e.durationMs > 0
+                                else {}
+                            ),
+                        }
                         for e in recent_events[-12:]
                     ],
                     "AVAILABLE_CATALOG": compact_catalog,
@@ -570,15 +692,29 @@ async def compose_homepage_v3(
         # Step 7-8: Validate Gemini output against catalog IDs, exclusions, and optional Decision 1 check
         validated_rails: List[HomepageRailV3] = []
         used_item_keys: Set[str] = set()
+        used_canonicals_early: Set[str] = set()
+        used_titles_early: Set[str] = set()
         top_keys_for_validation: List[str] = []
 
         if gemini_plan is not None and gemini_plan.rails:
             for rplan in gemini_plan.rails:
                 valid_items: List[HomepageRailItemV3] = []
                 rec_id = f"rec_{_sanitize_id(rplan.id)}_{uuid.uuid4().hex[:8]}"
+                rail_keys_added: Set[str] = set()
+                rail_canonicals_added: Set[str] = set()
+                rail_titles_added: Set[str] = set()
+                rail_top_candidates: List[str] = []
                 for mk in rplan.mediaKeys:
                     cand = candidates_by_key.get(mk)
-                    if cand is None or mk in excluded_keys or mk in used_item_keys:
+                    if cand is None or mk in excluded_keys or mk in used_item_keys or mk in rail_keys_added:
+                        continue
+                    nt = _norm_title_key(cand.title)
+                    if (
+                        cand.mediaKey in used_item_keys
+                        or cand.mediaKey in rail_keys_added
+                        or (cand.canonicalId and (cand.canonicalId in used_canonicals_early or cand.canonicalId in rail_canonicals_added))
+                        or (nt and (nt in used_titles_early or nt in rail_titles_added))
+                    ):
                         continue
                     valid_items.append(
                         _to_rail_item(
@@ -589,9 +725,13 @@ async def compose_homepage_v3(
                             matched_dimensions=_matched_dimensions_for_record(cand, profile),
                         )
                     )
-                    used_item_keys.add(mk)
-                    if len(top_keys_for_validation) < 8:
-                        top_keys_for_validation.append(mk)
+                    rail_keys_added.add(mk)
+                    rail_keys_added.add(cand.mediaKey)
+                    if cand.canonicalId:
+                        rail_canonicals_added.add(cand.canonicalId)
+                    if nt:
+                        rail_titles_added.add(nt)
+                    rail_top_candidates.append(mk)
                     if len(valid_items) >= 10:
                         break
                 if valid_items:
@@ -611,13 +751,14 @@ async def compose_homepage_v3(
                             crec = repo.resolve_catalog_record(ck)
                             if crec is not None:
                                 eligible_completed.add(crec.mediaKey)
-                                eligible_completed.add(crec.canonicalId)
+                                if crec.canonicalId:
+                                    eligible_completed.add(crec.canonicalId)
                         raw_anchor = (rplan.anchorMediaKey or "").strip()
                         if raw_anchor:
                             arec = repo.resolve_catalog_record(raw_anchor)
                             anchor_matches = (
                                 raw_anchor in eligible_completed
-                                or (arec is not None and (arec.mediaKey in eligible_completed or arec.canonicalId in eligible_completed))
+                                or (arec is not None and (arec.mediaKey in eligible_completed or (arec.canonicalId and arec.canonicalId in eligible_completed)))
                             )
                             if not anchor_matches:
                                 continue
@@ -626,6 +767,12 @@ async def compose_homepage_v3(
                             continue
                     else:
                         resolved_anchor_key = rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None
+                    used_item_keys.update(rail_keys_added)
+                    used_canonicals_early.update(rail_canonicals_added)
+                    used_titles_early.update(rail_titles_added)
+                    for tmk in rail_top_candidates:
+                        if len(top_keys_for_validation) < 8:
+                            top_keys_for_validation.append(tmk)
                     validated_rails.append(
                         HomepageRailV3(
                             id=_sanitize_id(rplan.id) or f"rail_{len(validated_rails) + 1}",
@@ -712,10 +859,14 @@ async def compose_homepage_v3(
         watch_avoid: Set[str] = set(req.watchHistoryKeys) | completed_keys
         used_item_keys = {it.mediaKey for rail in validated_rails for it in rail.items}
         used_canonicals: Set[str] = set()
+        used_titles: Set[str] = set()
         for rail in validated_rails:
             for it in rail.items:
+                nt = _norm_title_key(it.title)
+                if nt:
+                    used_titles.add(nt)
                 cand_rec = candidates_by_key.get(it.mediaKey)
-                if cand_rec is not None:
+                if cand_rec is not None and cand_rec.canonicalId:
                     used_canonicals.add(cand_rec.canonicalId)
 
         if validated_rails:
@@ -734,6 +885,9 @@ async def compose_homepage_v3(
                     rail.items = rail.items[:10]
                     for r_it in removed:
                         used_item_keys.discard(r_it.mediaKey)
+                        r_nt = _norm_title_key(r_it.title)
+                        if r_nt:
+                            used_titles.discard(r_nt)
                         r_cand = candidates_by_key.get(r_it.mediaKey)
                         if r_cand is not None:
                             used_canonicals.discard(r_cand.canonicalId)
@@ -748,16 +902,18 @@ async def compose_homepage_v3(
                         if len(rail.items) >= 8:
                             break
                         mk = cand.mediaKey
+                        nt = _norm_title_key(cand.title)
                         if (
                             not mk
                             or mk in excluded_keys
                             or mk in d1_rejected
                             or mk in rail_seen_keys
                             or mk in used_item_keys
-                            or cand.canonicalId in used_canonicals
+                            or (cand.canonicalId and cand.canonicalId in used_canonicals)
+                            or (nt and nt in used_titles)
                         ):
                             continue
-                        if not allow_watched and (mk in watch_avoid or cand.canonicalId in watch_avoid):
+                        if not allow_watched and (mk in watch_avoid or (cand.canonicalId and cand.canonicalId in watch_avoid)):
                             continue
                         conf = 0.72
                         if mk in d1_fit_scores:
@@ -773,7 +929,10 @@ async def compose_homepage_v3(
                         )
                         rail_seen_keys.add(mk)
                         used_item_keys.add(mk)
-                        used_canonicals.add(cand.canonicalId)
+                        if cand.canonicalId:
+                            used_canonicals.add(cand.canonicalId)
+                        if nt:
+                            used_titles.add(nt)
 
                 _try_append_pool(candidates, allow_watched=False)
                 if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
@@ -815,13 +974,25 @@ async def compose_homepage_v3(
         surprise_item: Optional[HomepageRailItemV3] = None
         if gemini_plan and gemini_plan.surpriseMediaKey and gemini_plan.surpriseMediaKey in candidates_by_key:
             s_cand = candidates_by_key[gemini_plan.surpriseMediaKey]
-            if s_cand.mediaKey not in excluded_keys and s_cand.mediaKey not in d1_rejected:
+            s_nt = _norm_title_key(s_cand.title)
+            if (
+                s_cand.mediaKey not in excluded_keys
+                and s_cand.mediaKey not in d1_rejected
+                and s_cand.mediaKey not in used_item_keys
+                and (not s_cand.canonicalId or s_cand.canonicalId not in used_canonicals)
+                and (not s_nt or s_nt not in used_titles)
+            ):
                 surprise_item = _to_rail_item(
                     s_cand,
                     recommendation_id=f"rec_surprise_{uuid.uuid4().hex[:8]}",
                     confidence=0.78,
                     reason=gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
                 )
+                used_item_keys.add(s_cand.mediaKey)
+                if s_cand.canonicalId:
+                    used_canonicals.add(s_cand.canonicalId)
+                if s_nt:
+                    used_titles.add(s_nt)
 
         # Select 1-2 additive landscape EI hero picks distinct from visible rails and watch history
         ei_hero_picks: List[HomepageRailItemV3] = []
@@ -830,22 +1001,21 @@ async def compose_homepage_v3(
             if len(ei_hero_picks) >= 2:
                 break
             mk = cand.mediaKey
+            norm_title = _norm_title_key(cand.title)
             if (
                 not mk
                 or mk in excluded_keys
                 or mk in d1_rejected
                 or mk in used_item_keys
                 or mk in watch_avoid
-                or cand.canonicalId in used_canonicals
-                or cand.canonicalId in watch_avoid
+                or (cand.canonicalId and cand.canonicalId in used_canonicals)
+                or (cand.canonicalId and cand.canonicalId in watch_avoid)
+                or (norm_title and (norm_title in seen_hero_titles or norm_title in used_titles))
             ):
                 continue
             if not cand.backdropUrl or not cand.backdropWidth or not cand.backdropHeight:
                 continue
             if cand.backdropHeight <= 0 or (cand.backdropWidth / float(cand.backdropHeight)) < 1.4:
-                continue
-            norm_title = (cand.title or "").strip().lower()
-            if norm_title in seen_hero_titles:
                 continue
             dims = _matched_dimensions_for_record(cand, profile)
             conf = 0.82
@@ -853,9 +1023,16 @@ async def compose_homepage_v3(
                 conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
             if conf < 0.72:
                 continue
+            seen_dim_labels: Set[str] = set()
+            human_dims: List[str] = []
+            for d in dims:
+                lbl = _humanize_dimension_label(d)
+                if lbl and lbl.lower() not in seen_dim_labels:
+                    seen_dim_labels.add(lbl.lower())
+                    human_dims.append(lbl)
             hero_reason = (
-                f"For you — matches your {', '.join(dims[:2])} taste."
-                if dims
+                f"For you — matches your {', '.join(human_dims[:2])} taste."
+                if human_dims
                 else "Picked for you based on your viewing taste."
             )
             ei_hero_picks.append(
@@ -867,8 +1044,12 @@ async def compose_homepage_v3(
                     matched_dimensions=dims,
                 )
             )
-            seen_hero_titles.add(norm_title)
-            used_canonicals.add(cand.canonicalId)
+            if norm_title:
+                seen_hero_titles.add(norm_title)
+                used_titles.add(norm_title)
+            used_item_keys.add(mk)
+            if cand.canonicalId:
+                used_canonicals.add(cand.canonicalId)
 
         sess_sig = hashlib.sha256(
             f"{profile.sessionIntent.classification}:{','.join(profile.sessionIntent.recentQueries[-3:])}".encode("utf-8")

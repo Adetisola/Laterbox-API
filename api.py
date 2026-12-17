@@ -1613,8 +1613,21 @@ class MovieBoxEngine:
         raw_items = data.get("items", []) or data.get("list", [])
         return self._normalize_search_items(raw_items)
 
+    @staticmethod
+    def _normalize_search_query(query: str) -> str:
+        text = (query or "").translate(str.maketrans({
+            "\u2018": "'",
+            "\u2019": "'",
+            "\u201c": '"',
+            "\u201d": '"',
+        }))
+        return re.sub(r"\s+", " ", text).strip()
+
     def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
-        norm_q = (query or "").strip().lower()
+        clean_q = self._normalize_search_query(query)
+        if not clean_q:
+            return []
+        norm_q = clean_q.lower()
         cache_key = (norm_q, int(page), int(per_page))
         now = time.monotonic()
         with self._meta_cache_lock:
@@ -1630,9 +1643,9 @@ class MovieBoxEngine:
                     return [dict(item) for item in cached_inner[1]]
 
             if self._is_native_region_blocked():
-                items = self._search_h5(query, page=page, per_page=per_page)
+                items = self._search_h5(clean_q, page=page, per_page=per_page)
             else:
-                payload = {"keyword": query, "page": page, "perPage": per_page}
+                payload = {"keyword": clean_q, "page": page, "perPage": per_page}
                 url = "/wefeed-mobile-bff/subject-api/search"
                 try:
                     data = self.api_request("POST", url, body_dict=payload).get("data", {})
@@ -1645,7 +1658,7 @@ class MovieBoxEngine:
                         native_exc.detail,
                     )
                     try:
-                        items = self._search_h5(query, page=page, per_page=per_page)
+                        items = self._search_h5(clean_q, page=page, per_page=per_page)
                     except HTTPException:
                         raise native_exc
                     except Exception:
@@ -4102,16 +4115,22 @@ def search(
     per_page: int = Query(20, ge=1, le=50),
 ):
     response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
-    results = _get_engine().search(q, page=page, per_page=per_page)
+    clean_q = MovieBoxEngine._normalize_search_query(q)
+    if not clean_q:
+        return {"query": "", "page": page, "results": []}
+    results = _get_engine().search(clean_q, page=page, per_page=per_page)
     background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, {"items": results})
-    return {"query": q, "page": page, "results": results}
+    return {"query": clean_q, "page": page, "results": results}
 
 
 @app.get("/search/suggest", dependencies=[Depends(security.require_api_auth)])
 def search_suggest(response: Response, q: str = Query(..., min_length=1, max_length=120)):
     current_engine = _get_engine()
-    norm_q = re.sub(r"\s+", " ", q).strip().lower()
+    clean_q = MovieBoxEngine._normalize_search_query(q)
     response.headers["Cache-Control"] = "private, max-age=30"
+    if not clean_q:
+        return {"suggestions": []}
+    norm_q = clean_q.lower()
     now_mono = time.monotonic()
     with current_engine._meta_cache_lock:
         cached = current_engine._suggest_cache.get(norm_q)
@@ -4135,7 +4154,7 @@ def search_suggest(response: Response, q: str = Query(..., min_length=1, max_len
                 headers={"Retry-After": str(retry_sec)},
             )
         try:
-            resp = current_engine._http_post(url, headers=headers, json={"keyword": q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
+            resp = current_engine._http_post(url, headers=headers, json={"keyword": clean_q, "perPage": 10}, timeout=min(15, _upstream_timeout()))
             status = getattr(resp, "status_code", 200)
             if status == 429:
                 ra = current_engine._parse_retry_after_sec(getattr(resp, "headers", None), max_wait=30.0)
