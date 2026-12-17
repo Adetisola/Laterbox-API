@@ -676,6 +676,13 @@ def filter_config_for_client(
                 "showBannerInNormalMode": False,
             }
 
+    # Omit None schedule keys so Android org.json.JSONObject.optString() never coerces JSON null -> "null"
+    cleaned_maint = dict(data.get("maintenance") or {})
+    for ts_key in ("starts_at", "ends_at", "expires_at"):
+        if cleaned_maint.get(ts_key) is None:
+            cleaned_maint.pop(ts_key, None)
+    data["maintenance"] = cleaned_maint
+
     if client_capabilities is not None:
         data["features"] = {
             k: v
@@ -727,6 +734,9 @@ def filter_config_for_client(
         else:
             ann["surfaces"] = dedup_surfaces
             ann["surface"] = dedup_surfaces[0]
+        for ts_key in ("starts_at", "ends_at", "expires_at"):
+            if ann.get(ts_key) is None:
+                ann.pop(ts_key, None)
         filtered_announcements.append(ann)
     data["announcements"] = filtered_announcements
 
