@@ -36,8 +36,11 @@ def __getattr__(name: str):
 DEFAULT_GEMINI_CHAT_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
     "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-lite-latest",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -261,6 +264,34 @@ def get_gemini_chat_model() -> str:
     return val or DEFAULT_GEMINI_CHAT_MODEL
 
 
+_LEAKED_BRACKET_ID_RE = re.compile(
+    r"\s*\[(?:providerId|titleId|linkId|taskId|assetId|collectionId)\s*=[^\]]*\]",
+    re.IGNORECASE,
+)
+_LEAKED_PAREN_ID_RE = re.compile(
+    r"\s*\((?:(?:providerId|titleId|linkId|taskId|assetId|collectionId)\s*[:=][^)]*)\)",
+    re.IGNORECASE,
+)
+_LEAKED_INLINE_ID_RE = re.compile(
+    r"\b(?:providerId|titleId|linkId|taskId|assetId|collectionId)\s*[:=]\s*['\"]?[A-Za-z0-9_:\-]+['\"]?",
+    re.IGNORECASE,
+)
+_LEAKED_PROVIDER_RE = re.compile(r"\b(?:MovieBox|TVMaze|TVmaze|TMDB)\b")
+
+
+def sanitize_assistant_display_text(text: str) -> str:
+    """Strip accidentally leaked internal IDs or provider brand names from visible assistant prose."""
+    if not text:
+        return ""
+    cleaned = _LEAKED_BRACKET_ID_RE.sub("", text)
+    cleaned = _LEAKED_PAREN_ID_RE.sub("", cleaned)
+    cleaned = _LEAKED_INLINE_ID_RE.sub("", cleaned)
+    cleaned = _LEAKED_PROVIDER_RE.sub("Laterbox", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +([,.;:!?])", r"\1", cleaned)
+    return cleaned
+
+
 def redact_sensitive_text(text: str, api_key: Optional[str] = None) -> str:
     if not text:
         return ""
@@ -431,13 +462,24 @@ def _extract_media_search_query(prompt: str) -> str:
     cleaned = re.sub(r"\bseason\s+\d+\b", " ", raw, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bepisode\s+\d+\b", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bs\d+e\d+\b", " ", cleaned, flags=re.IGNORECASE)
-    # Strip leading conversational command prefixes WITHOUT stripping inner title words
+    # Strip leading conversational command/question prefixes WITHOUT stripping inner title words
     cleaned = re.sub(
-        r"^\s*(?:hey\s+laterbox[,!\s]*|please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|"
+        r"^\s*(?:hey\s+laterbox[,!\s]*|yes[,!\s]+|yeah[,!\s]+|ok(?:ay)?[,!\s]+|please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|"
         r"i\s+want\s+to\s+|let'?s\s+|help\s+me\s+)*"
-        r"(?:play|watch|resume|stream|download|open(?:\s+details?)?(?:\s+(?:for|of))?|"
+        r"(?:open\s+up(?:\s+like)?|play|watch|resume|stream|download|open(?:\s+details?)?(?:\s+(?:for|of))?|"
         r"show(?:\s+me)?(?:\s+details?)?(?:\s+(?:for|of))?|find(?:\s+me)?|search(?:\s+for)?|"
-        r"add|mark|remind\s+me\s+(?:to\s+watch|about)?|tell\s+me\s+about|what\s+is|is)\s+",
+        r"add|mark|remind\s+me\s+(?:to\s+watch|about)?|tell\s+me\s+(?:about|the\s+(?:current\s+)?(?:state|status)\s+of)|"
+        r"do\s+you\s+know\s+(?:about|anything\s+about)|"
+        r"what'?s\s+(?:the\s+)?(?:current\s+)?(?:state|status|latest(?:\s+news)?|update|release\s+date)\s+(?:of|on|for)|"
+        r"what\s+is\s+(?:the\s+)?(?:current\s+)?(?:state|status|latest(?:\s+news)?|update|release\s+date)\s+(?:of|on|for)|"
+        r"what\s+is|is)\s+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip a second nested conversational question lead if present (e.g., "open up what's the current state of ...")
+    cleaned = re.sub(
+        r"^(?:like\s+)?(?:what'?s|what\s+is)\s+(?:the\s+)?(?:current\s+)?(?:state|status|latest(?:\s+news)?|update|release\s+date)\s+(?:of|on|for)\s+",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -449,9 +491,17 @@ def _extract_media_search_query(prompt: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
-    # Strip trailing command suffixes (e.g., "to my watchlist", "as watched", "on laterbox")
+    # Strip leading "the " before a single/short title ending with "movie/film/series" (e.g., "the Doomsday movie" -> "Doomsday")
     cleaned = re.sub(
-        r"\s+(?:to\s+(?:my\s+)?(?:watchlist|collection\s+.*)|from\s+(?:my\s+)?watchlist|"
+        r"^the\s+(.+?)\s+(?:movie|film|series|tv\s+show|tv\s+series|show|anime)(?:\s+is)?\s*[?.!]*$",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip trailing generic media noun or command suffixes (e.g., "Doomsday movie", "to my watchlist", "as watched", "on laterbox")
+    cleaned = re.sub(
+        r"\s+(?:(?:movie|film|series|tv\s+show|tv\s+series|show|anime)(?:\s+is)?|"
+        r"to\s+(?:my\s+)?(?:watchlist|collection\s+.*)|from\s+(?:my\s+)?watchlist|"
         r"as\s+watched|on\s+laterbox|in\s+laterbox|for\s+me|please|tonight|tomorrow|good\??|worth\s+watching\??)\s*[?.!]*$",
         "",
         cleaned,
@@ -721,11 +771,13 @@ def _fetch_catalog_context_with_sources(
         elif top_score >= 65.0 and second_score >= 65.0 and abs(top_score - second_score) < 20.0:
             confidence_tag = "[AMBIGUOUS_MATCHES]"
 
-    source_label = "MovieBox" if mb_sources else "Internet Archive"
-    header = f'Active {source_label} Catalogue Search Snapshot for "{query}"'
+    source_label = "Laterbox Catalogue" if mb_sources else "Laterbox Classic Catalogue"
+    header = f'Active {source_label} Search Snapshot for "{query}"'
     if confidence_tag:
         header = f"{header} {confidence_tag}"
-    lines = [f"{header} (use ONLY these exact providerId and titleId values for in-app actions):"]
+    lines = [
+        f"{header} (use exact providerId/titleId ONLY inside hidden [ACTIONS] JSON — NEVER print IDs or provider names in visible prose):"
+    ]
 
     clean_sources: List[Dict[str, Any]] = []
     for src in primary_sources[:5]:
@@ -778,18 +830,22 @@ def _build_gemini_payload(
     request: ChatStreamRequest,
     system_instruction: str,
     include_web_search: Optional[bool] = None,
+    thinking_level: Optional[str] = None,
 ) -> Dict[str, Any]:
     contents = [
         {"role": turn.role, "parts": [{"text": turn.text}]}
         for turn in request.messages[-16:]
     ]
+    generation_config: Dict[str, Any] = {
+        "temperature": 0.65,
+        "maxOutputTokens": 4096,
+    }
+    if thinking_level:
+        generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
     payload: Dict[str, Any] = {
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": contents,
-        "generationConfig": {
-            "temperature": 0.65,
-            "maxOutputTokens": 1280,
-        },
+        "generationConfig": generation_config,
     }
     use_search = request.enableWebSearch if include_web_search is None else include_web_search
     if use_search:
@@ -907,12 +963,19 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
     disabled_models = set(gw_policy.disabledModels or [])
     if route_cfg is not None:
-        base_candidates = [route_cfg.primaryModel, *route_cfg.fallbackModels]
+        raw_candidates = [route_cfg.primaryModel, *route_cfg.fallbackModels, *FALLBACK_GEMINI_CHAT_MODELS]
     else:
-        base_candidates = get_gemini_chat_model_candidates()
-    model_candidates = [m for m in base_candidates if m and m not in disabled_models and not gw._is_circuit_open(m)]
+        raw_candidates = get_gemini_chat_model_candidates()
+    base_candidates: List[str] = []
+    for candidate in raw_candidates:
+        clean = (candidate or "").strip()
+        if clean and clean not in base_candidates:
+            base_candidates.append(clean)
+    model_candidates = [m for m in base_candidates if m not in disabled_models and not gw._is_circuit_open(m)]
     if not model_candidates:
-        model_candidates = [m for m in base_candidates if m and m not in disabled_models] or get_gemini_chat_model_candidates()
+        model_candidates = [m for m in base_candidates if m not in disabled_models] or get_gemini_chat_model_candidates()
+
+    route_thinking_level = (getattr(route_cfg, "thinkingLevel", None) or "low") if route_cfg is not None else "low"
 
     accumulated_raw: List[str] = []
     sent_display_len = 0
@@ -934,8 +997,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
     try:
         hx = _get_httpx()
-        route_timeout = float(getattr(route_cfg, "timeoutSec", 32.0) or 32.0) if route_cfg is not None else 32.0
-        read_timeout = max(10.0, min(route_timeout, 32.0))
+        route_timeout = float(getattr(route_cfg, "timeoutSec", 45.0) or 45.0) if route_cfg is not None else 45.0
+        read_timeout = max(12.0, min(route_timeout, 45.0))
         timeout = hx.Timeout(connect=10.0, read=read_timeout, write=15.0, pool=10.0)
         async with hx.AsyncClient(timeout=timeout) as client:
             idx = 0
@@ -943,158 +1006,234 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                 model = model_candidates[idx]
                 active_model_used = model
                 url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
-                payload = _build_gemini_payload(
-                    request,
-                    system_instruction,
-                    include_web_search=use_web_search,
-                )
-                try:
-                    async with client.stream(
-                        "POST",
-                        url,
-                        headers={
-                            "Content-Type": "application/json",
-                            "Accept": "text/event-stream",
-                            "x-goog-api-key": api_key,
-                        },
-                        json=payload,
-                    ) as resp:
-                        if resp.status_code >= 400:
-                            err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                            err_clean = redact_sensitive_text(err_body, api_key)[:240]
-                            logger.warning(
-                                "Gemini stream (%s, web_search=%s) returned HTTP %s: %s",
-                                model,
-                                use_web_search,
-                                resp.status_code,
-                                err_clean,
-                            )
-                            last_status_code = resp.status_code
-                            last_timed_out = False
+                # Track per-model feature toggles so a 429 on model A never disables Google Search on model B.
+                model_web_search = use_web_search
+                model_thinking_level: Optional[str] = route_thinking_level
 
-                            if use_web_search and resp.status_code in (400, 403, 429):
-                                use_web_search = False
-                                continue
+                advance_to_next_model = False
+                while True:
+                    payload = _build_gemini_payload(
+                        request,
+                        system_instruction,
+                        include_web_search=model_web_search,
+                        thinking_level=model_thinking_level,
+                    )
+                    try:
+                        async with client.stream(
+                            "POST",
+                            url,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Accept": "text/event-stream",
+                                "x-goog-api-key": api_key,
+                            },
+                            json=payload,
+                        ) as resp:
+                            if resp.status_code >= 400:
+                                err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                err_clean = redact_sensitive_text(err_body, api_key)[:240]
+                                logger.warning(
+                                    "Gemini stream (%s, web_search=%s, thinking=%s) returned HTTP %s: %s",
+                                    model,
+                                    model_web_search,
+                                    model_thinking_level,
+                                    resp.status_code,
+                                    err_clean,
+                                )
+                                last_status_code = resp.status_code
+                                last_timed_out = False
 
-                            if idx + 1 < len(model_candidates) and resp.status_code in (
-                                404,
-                                429,
-                                500,
-                                502,
-                                503,
-                                504,
-                            ):
-                                fail_kind = (
-                                    GatewayErrorKind.RATE_LIMITED
-                                    if resp.status_code == 429
-                                    else GatewayErrorKind.SERVER_ERROR
+                                # If a model rejects thinkingConfig (HTTP 400), retry this same model without it.
+                                if resp.status_code == 400 and model_thinking_level is not None:
+                                    model_thinking_level = None
+                                    continue
+
+                                # If a model rejects google_search tool (HTTP 400/403), retry this same model without web search.
+                                if model_web_search and resp.status_code in (400, 403):
+                                    model_web_search = False
+                                    continue
+
+                                # On 429 / 404 / 5xx: record failure and advance to the next LLM in the fallback chain
+                                # WITH Google Search preserved.
+                                if idx + 1 < len(model_candidates) and resp.status_code in (
+                                    400,
+                                    403,
+                                    404,
+                                    429,
+                                    500,
+                                    502,
+                                    503,
+                                    504,
+                                ):
+                                    fail_kind = (
+                                        GatewayErrorKind.RATE_LIMITED
+                                        if resp.status_code == 429
+                                        else GatewayErrorKind.SERVER_ERROR
+                                    )
+                                    gw.record_external_call(
+                                        task="assistant_reasoning",
+                                        model=model,
+                                        latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                        error_kind=fail_kind,
+                                    )
+                                    yield ": keepalive\n\n"
+                                    if resp.status_code not in (404, 429):
+                                        await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                                        backoff_index += 1
+                                    advance_to_next_model = True
+                                    break
+
+                                break
+
+                            async for line in resp.aiter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if not data_str or data_str == "[DONE]":
+                                    continue
+                                try:
+                                    chunk_json = json.loads(data_str)
+                                except Exception:
+                                    continue
+
+                                u_meta = chunk_json.get("usageMetadata")
+                                if isinstance(u_meta, dict):
+                                    stream_usage_in = int(u_meta.get("promptTokenCount") or stream_usage_in)
+                                    out_cand = int(u_meta.get("candidatesTokenCount") or 0) + int(u_meta.get("thoughtsTokenCount") or 0)
+                                    if out_cand > 0:
+                                        stream_usage_out = out_cand
+                                    stream_usage_cached = int(u_meta.get("cachedContentTokenCount") or stream_usage_cached)
+
+                                candidates = chunk_json.get("candidates") or []
+                                if not candidates or not isinstance(candidates[0], dict):
+                                    continue
+                                cand = candidates[0]
+                                if cand.get("finishReason"):
+                                    finish_reason = str(cand["finishReason"])
+
+                                grounding_meta = cand.get("groundingMetadata") or {}
+                                for chunk_src in grounding_meta.get("groundingChunks") or []:
+                                    web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
+                                    if isinstance(web, dict):
+                                        src_url = str(web.get("uri") or "").strip()
+                                        src_title = str(web.get("title") or "").strip()
+                                        if src_url.startswith("https://") and src_url not in seen_urls:
+                                            seen_urls.add(src_url)
+                                            grounding_sources.append({"title": src_title or src_url, "url": src_url})
+
+                                parts = ((cand.get("content") or {}).get("parts")) or []
+                                delta_text = "".join(
+                                    str(p.get("text", ""))
+                                    for p in parts
+                                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                                )
+                                if delta_text:
+                                    accumulated_raw.append(delta_text)
+                                    # Scan only the small unsent tail (O(1) per token instead of O(N^2) full-string join + regex)
+                                    pending_tail = pending_tail + delta_text
+                                    if not actions_tag_seen:
+                                        open_match = _ACTIONS_OPEN_RE.search(pending_tail)
+                                        if open_match:
+                                            actions_tag_seen = True
+                                            emit_part = pending_tail[:open_match.start()]
+                                            pending_tail = ""
+                                        else:
+                                            safe_cut = len(pending_tail)
+                                            last_bracket = pending_tail.rfind("[")
+                                            if last_bracket >= 0:
+                                                tail_suffix = pending_tail[last_bracket:]
+                                                if len(tail_suffix) <= len("[actions]") and "[actions]".startswith(tail_suffix.lower()):
+                                                    safe_cut = last_bracket
+                                            emit_part = pending_tail[:safe_cut]
+                                            pending_tail = pending_tail[safe_cut:]
+                                        if emit_part:
+                                            new_chunk = sanitize_assistant_display_text(
+                                                redact_sensitive_text(emit_part, api_key)
+                                            )
+                                            if new_chunk:
+                                                sent_display_len += len(new_chunk)
+                                                yield _format_sse_event("text_delta", {"chunk": new_chunk})
+
+                            # Flush any trailing non-[ACTIONS] bracket prefix held back at EOF
+                            if not actions_tag_seen and pending_tail:
+                                tail_chunk = sanitize_assistant_display_text(
+                                    redact_sensitive_text(pending_tail, api_key)
+                                )
+                                pending_tail = ""
+                                if tail_chunk:
+                                    sent_display_len += len(tail_chunk)
+                                    yield _format_sse_event("text_delta", {"chunk": tail_chunk})
+
+                            # Guard against empty completions (e.g., thinking exhausted tokens or blank candidate)
+                            if sent_display_len == 0 and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
+                                logger.warning(
+                                    "Gemini stream (%s) returned empty text (finishReason=%s); falling back to next model",
+                                    model,
+                                    finish_reason,
                                 )
                                 gw.record_external_call(
                                     task="assistant_reasoning",
                                     model=model,
                                     latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                                    error_kind=fail_kind,
+                                    error_kind=GatewayErrorKind.SERVER_ERROR,
                                 )
-                                if resp.status_code != 404:
-                                    await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
-                                    backoff_index += 1
-                                idx += 1
-                                continue
+                                yield ": keepalive\n\n"
+                                advance_to_next_model = True
+                                break
 
+                            if finish_reason == "MAX_TOKENS":
+                                logger.warning(
+                                    "Gemini stream (%s) hit MAX_TOKENS after %d visible chars",
+                                    model,
+                                    sent_display_len,
+                                )
+
+                            succeeded = True
                             break
+                    except hx.TimeoutException:
+                        last_timed_out = True
+                        gw.record_external_call(
+                            task="assistant_reasoning",
+                            model=model,
+                            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                            error_kind=GatewayErrorKind.TIMEOUT,
+                        )
+                        if sent_display_len == 0 and idx + 1 < len(model_candidates):
+                            logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
+                            yield ": keepalive\n\n"
+                            await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                            backoff_index += 1
+                            advance_to_next_model = True
+                            break
+                        raise
+                    except hx.HTTPError as http_exc:
+                        logger.warning("Gemini stream (%s) transport error: %s", model, http_exc)
+                        gw.record_external_call(
+                            task="assistant_reasoning",
+                            model=model,
+                            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                            error_kind=GatewayErrorKind.CONNECTION_ERROR,
+                        )
+                        if sent_display_len == 0 and idx + 1 < len(model_candidates):
+                            yield ": keepalive\n\n"
+                            await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                            backoff_index += 1
+                            advance_to_next_model = True
+                            break
+                        yield _format_sse_event(
+                            "response_error",
+                            {
+                                "code": "STREAM_INTERRUPTED",
+                                "message": "The response was interrupted before finishing. Please try again.",
+                                "retryable": True,
+                            },
+                        )
+                        return
 
-                        async for line in resp.aiter_lines():
-                            if not line or not line.startswith("data:"):
-                                continue
-                            data_str = line[5:].strip()
-                            if not data_str or data_str == "[DONE]":
-                                continue
-                            try:
-                                chunk_json = json.loads(data_str)
-                            except Exception:
-                                continue
-
-                            u_meta = chunk_json.get("usageMetadata")
-                            if isinstance(u_meta, dict):
-                                stream_usage_in = int(u_meta.get("promptTokenCount") or stream_usage_in)
-                                out_cand = int(u_meta.get("candidatesTokenCount") or 0) + int(u_meta.get("thoughtsTokenCount") or 0)
-                                if out_cand > 0:
-                                    stream_usage_out = out_cand
-                                stream_usage_cached = int(u_meta.get("cachedContentTokenCount") or stream_usage_cached)
-
-                            candidates = chunk_json.get("candidates") or []
-                            if not candidates or not isinstance(candidates[0], dict):
-                                continue
-                            cand = candidates[0]
-                            if cand.get("finishReason"):
-                                finish_reason = str(cand["finishReason"])
-
-                            grounding_meta = cand.get("groundingMetadata") or {}
-                            for chunk_src in grounding_meta.get("groundingChunks") or []:
-                                web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
-                                if isinstance(web, dict):
-                                    src_url = str(web.get("uri") or "").strip()
-                                    src_title = str(web.get("title") or "").strip()
-                                    if src_url.startswith("https://") and src_url not in seen_urls:
-                                        seen_urls.add(src_url)
-                                        grounding_sources.append({"title": src_title or src_url, "url": src_url})
-
-                            parts = ((cand.get("content") or {}).get("parts")) or []
-                            delta_text = "".join(
-                                str(p.get("text", ""))
-                                for p in parts
-                                if isinstance(p, dict) and p.get("text")
-                            )
-                            if delta_text:
-                                accumulated_raw.append(delta_text)
-                                # Scan only the small unsent tail (O(1) per token instead of O(N^2) full-string join + regex)
-                                pending_tail = (pending_tail + delta_text) if "pending_tail" in locals() else delta_text
-                                if not actions_tag_seen:
-                                    open_match = _ACTIONS_OPEN_RE.search(pending_tail)
-                                    if open_match:
-                                        actions_tag_seen = True
-                                        emit_part = pending_tail[:open_match.start()]
-                                        pending_tail = ""
-                                    else:
-                                        safe_cut = len(pending_tail)
-                                        last_bracket = pending_tail.rfind("[")
-                                        if last_bracket >= 0:
-                                            tail_suffix = pending_tail[last_bracket:]
-                                            if len(tail_suffix) <= len("[actions]") and "[actions]".startswith(tail_suffix.lower()):
-                                                safe_cut = last_bracket
-                                        emit_part = pending_tail[:safe_cut]
-                                        pending_tail = pending_tail[safe_cut:]
-                                    if emit_part:
-                                        sent_display_len += len(emit_part)
-                                        new_chunk = redact_sensitive_text(emit_part, api_key)
-                                        if new_chunk:
-                                            yield _format_sse_event("text_delta", {"chunk": new_chunk})
-
-                        # Flush any trailing non-[ACTIONS] bracket prefix held back at EOF
-                        if not actions_tag_seen and pending_tail:
-                            tail_chunk = redact_sensitive_text(pending_tail, api_key)
-                            pending_tail = ""
-                            if tail_chunk:
-                                sent_display_len += len(tail_chunk)
-                                yield _format_sse_event("text_delta", {"chunk": tail_chunk})
-
-                        succeeded = True
-                        break
-                except hx.TimeoutException:
-                    last_timed_out = True
-                    gw.record_external_call(
-                        task="assistant_reasoning",
-                        model=model,
-                        latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                        error_kind=GatewayErrorKind.TIMEOUT,
-                    )
-                    if sent_display_len == 0 and idx + 1 < len(model_candidates):
-                        logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
-                        await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
-                        backoff_index += 1
-                        idx += 1
-                        continue
-                    raise
+                if advance_to_next_model:
+                    idx += 1
+                    continue
+                break
 
         if not succeeded:
             if last_timed_out:
@@ -1144,7 +1283,8 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         )
 
         full_text = redact_sensitive_text("".join(accumulated_raw), api_key)
-        display_text, parsed_actions = extract_actions_and_display_text(full_text)
+        raw_display_text, parsed_actions = extract_actions_and_display_text(full_text)
+        display_text = sanitize_assistant_display_text(raw_display_text).strip()
         if is_casual_or_greeting_prompt(last_user_prompt):
             parsed_actions = []
 
@@ -1155,6 +1295,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                     "code": "SAFETY_BLOCKED",
                     "message": "That request couldn't be answered safely. Try rephrasing your question.",
                     "retryable": False,
+                },
+            )
+            return
+
+        if not display_text and not parsed_actions:
+            yield _format_sse_event(
+                "response_error",
+                {
+                    "code": "EMPTY_RESPONSE",
+                    "message": "I couldn't complete a reply for that request. Please try again.",
+                    "retryable": True,
                 },
             )
             return

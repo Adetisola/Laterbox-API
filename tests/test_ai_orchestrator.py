@@ -292,9 +292,12 @@ def test_chat_stream_falls_back_when_google_search_or_model_returns_429_or_503(m
     assert complete["displayText"] == "Hello from fallback."
     assert len(calls) == 3
     assert calls[0]["has_tools"] is True
-    assert calls[1]["has_tools"] is False
-    assert calls[2]["has_tools"] is False
-    assert sleeps == [0.4]
+    # 429 on model 1 advances to model 2 WITH Google Search preserved; 503 backs off and advances to model 3
+    assert calls[1]["has_tools"] is True
+    assert calls[2]["has_tools"] is True
+    assert calls[0]["url"] != calls[1]["url"]
+    assert calls[1]["url"] != calls[2]["url"]
+    assert len(sleeps) == 1
 
 
 def test_chat_stream_allows_guest_auth_route():
@@ -851,6 +854,131 @@ def test_conditional_web_search_and_summarize_endpoint(monkeypatch):
     body = resp.json()
     assert body["summary"]
     assert body["source"] in ("gateway", "fallback")
+
+
+def test_query_extraction_natural_status_question_and_display_sanitizer():
+    assert orchestrator._extract_media_search_query(
+        "Yes, can you open up what's the current state of the Doomsday movie?"
+    ) == "Doomsday"
+    assert orchestrator._extract_media_search_query(
+        "Do you know about the Marvel Doomsday movie?"
+    ) == "Marvel Doomsday"
+
+    dirty = (
+        'I found **Inception** [providerId=moviebox titleId=12345] on MovieBox '
+        '(titleId: 12345) and also checked TVMaze and TMDB.'
+    )
+    cleaned = orchestrator.sanitize_assistant_display_text(dirty)
+    assert "providerId" not in cleaned
+    assert "titleId" not in cleaned
+    assert "MovieBox" not in cleaned
+    assert "TVMaze" not in cleaned
+    assert "TMDB" not in cleaned
+    assert "**Inception**" in cleaned
+
+
+def test_stream_429_preserves_google_search_across_full_fallback_chain_and_filters_thoughts(monkeypatch):
+    import asyncio
+    import json as _json
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    seen_calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code, lines=None, body=""):
+            self.status_code = status_code
+            self._lines = lines or []
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self):
+            return self._body.encode("utf-8")
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            seen_calls.append((url, json))
+            # 1st model: 429 rate limited -> must advance to 2nd model WITH google_search still enabled
+            if "gemini-4-hydrogen" in url:
+                return _FakeResp(429, body="rate limited")
+            # 2nd model: returns only thought parts (0 visible chars) -> must fall back to 3rd model
+            if "gemini-3.8-flash" in url:
+                thought_only = _json.dumps({
+                    "candidates": [{
+                        "content": {"parts": [{"text": "internal thought only", "thought": True}]},
+                        "finishReason": "MAX_TOKENS",
+                    }]
+                })
+                return _FakeResp(200, lines=[f"data: {thought_only}"])
+            # 3rd model: succeeds with thought part (filtered) + visible text
+            ok_chunk = _json.dumps({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "hidden chain of thought", "thought": True},
+                            {"text": "**Avengers: Doomsday** is currently in production."},
+                        ]
+                    },
+                    "finishReason": "STOP",
+                }]
+            })
+            return _FakeResp(200, lines=[f"data: {ok_chunk}"])
+
+    class _FakeHttpx:
+        TimeoutException = TimeoutError
+        HTTPError = RuntimeError
+
+        class Timeout:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        AsyncClient = _FakeClient
+
+    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: _FakeHttpx)
+    monkeypatch.setattr(orchestrator, "_fetch_catalog_context_with_sources", lambda *a, **kw: ("", []))
+
+    req = orchestrator.ChatStreamRequest(
+        conversationId="conv-fallback-1",
+        messages=[orchestrator.ChatTurnInput(role="user", text="What is the current state of the Doomsday movie?")],
+        enableWebSearch=True,
+    )
+
+    async def _collect():
+        out = []
+        async for ev in orchestrator.stream_chat_events(req):
+            out.append(ev)
+        return out
+
+    events = asyncio.run(_collect())
+    joined = "".join(events)
+    assert len(seen_calls) == 3
+    # Verify google_search was preserved on all 3 models despite 429 on model 1
+    assert all(call[1].get("tools") == [{"google_search": {}}] for call in seen_calls)
+    # Verify maxOutputTokens raised to 4096
+    assert all(call[1]["generationConfig"]["maxOutputTokens"] == 4096 for call in seen_calls)
+    # Verify internal thoughts were filtered out and final visible text arrived
+    assert "hidden chain of thought" not in joined
+    assert "internal thought only" not in joined
+    assert "**Avengers: Doomsday** is currently in production." in joined
+
 
 
 
