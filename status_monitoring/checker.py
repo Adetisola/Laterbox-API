@@ -860,8 +860,12 @@ def run_status_check(
     # --- Service 8: Firebase / Firestore ---
     fs_probe = firestore_probe_fn or _default_firestore_probe
     fs_ok, fs_lat, fs_msg, fs_err = fs_probe()
-    quota_breaker = bool((firestore_telemetry_snapshot or {}).get("quotaBreakerActive", False))
-    quota_errors = int(((firestore_telemetry_snapshot or {}).get("totals") or {}).get("quotaErrors", 0) or 0)
+    fs_snap = firestore_telemetry_snapshot or {}
+    quota_breaker = bool(fs_snap.get("quotaBreakerActive", False))
+    if "recentQuotaErrors" in fs_snap:
+        quota_errors = int(fs_snap.get("recentQuotaErrors") or 0)
+    else:
+        quota_errors = int((fs_snap.get("totals") or {}).get("quotaErrors", 0) or 0)
     if quota_breaker:
         results["firestore"] = _finalize_service(
             service_id="firestore",

@@ -5,19 +5,22 @@ Never records user identifiers, tokens, query parameters, or raw payloads.
 
 from __future__ import annotations
 
+from collections import deque
 import contextvars
 import os
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
 
 _route_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("laterbox_firestore_route", default="direct")
 
 _MAX_SERIES = 256
 _DEFAULT_QUOTA_BREAKER_SEC = 120.0
+_QUOTA_ERROR_WINDOW_SEC = 900.0
 _lock = threading.Lock()
 _counters: Dict[Tuple[str, str, str, str, str], int] = {}
 _quota_breaker_until: float = 0.0
+_recent_quota_errors: Deque[Tuple[float, int]] = deque()
 _totals: Dict[str, int] = {
     "reads": 0,
     "writes": 0,
@@ -133,6 +136,11 @@ def record_firestore_op(
             _totals["transactionRetries"] += count
         elif op_label == "quota_error":
             _totals["quotaErrors"] += count
+            now_mono = time.monotonic()
+            _recent_quota_errors.append((now_mono, count))
+            cutoff = now_mono - _QUOTA_ERROR_WINDOW_SEC
+            while _recent_quota_errors and _recent_quota_errors[0][0] < cutoff:
+                _recent_quota_errors.popleft()
         if cache_label == "hit":
             _totals["cacheHits"] += count
         elif cache_label == "miss":
@@ -152,10 +160,16 @@ def get_firestore_telemetry_snapshot() -> Dict[str, Any]:
     """Return a JSON-safe snapshot of Firestore read/write/cache telemetry."""
     now = time.monotonic()
     with _lock:
+        cutoff = now - _QUOTA_ERROR_WINDOW_SEC
+        while _recent_quota_errors and _recent_quota_errors[0][0] < cutoff:
+            _recent_quota_errors.popleft()
+        recent_quota_errors = sum(c for _, c in _recent_quota_errors)
         top_entries = sorted(_counters.items(), key=lambda item: item[1], reverse=True)[:40]
         retry_after = max(0, int(_quota_breaker_until - now)) if now < _quota_breaker_until else 0
         return {
             "totals": dict(_totals),
+            "recentQuotaErrors": recent_quota_errors,
+            "recentQuotaErrorWindowSeconds": int(_QUOTA_ERROR_WINDOW_SEC),
             "quotaBreakerActive": retry_after > 0,
             "quotaRetryAfterSeconds": retry_after,
             "seriesCount": len(_counters),
@@ -183,6 +197,7 @@ def reset_firestore_telemetry_for_testing() -> None:
     global _quota_breaker_until
     with _lock:
         _counters.clear()
+        _recent_quota_errors.clear()
         _quota_breaker_until = 0.0
         for k in _totals:
             _totals[k] = 0
