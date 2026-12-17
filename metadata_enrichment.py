@@ -473,6 +473,29 @@ def _lookup_tmdb_movie_runtime(
     return _validate_runtime_minutes(detail_data.get("runtime"))
 
 
+_shared_enrichment_client: Optional[Any] = None
+_shared_enrichment_client_lock = threading.Lock()
+
+
+def _get_shared_enrichment_client():
+    global _shared_enrichment_client
+    client = _shared_enrichment_client
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    with _shared_enrichment_client_lock:
+        client = _shared_enrichment_client
+        if client is not None and not getattr(client, "is_closed", False):
+            return client
+        httpx_mod = _get_httpx()
+        client = httpx_mod.Client(
+            timeout=5.0,
+            follow_redirects=True,
+            limits=httpx_mod.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+        _shared_enrichment_client = client
+        return client
+
+
 def resolve_movie_runtime_minutes(
     *,
     subject_id: str,
@@ -531,11 +554,18 @@ def resolve_movie_runtime_minutes(
 
     runtime_minutes: Optional[int] = None
     try:
-        def _default_client() -> httpx.Client:
-            return _get_httpx().Client(timeout=5.0, follow_redirects=True)
-
-        factory = http_client_factory or _default_client
-        with factory() as client:
+        if http_client_factory is not None:
+            with http_client_factory() as client:
+                runtime_minutes = _lookup_tmdb_movie_runtime(
+                    client,
+                    tmdb_key=tmdb_key,
+                    imdb_id=norm_imdb,
+                    tmdb_id=valid_tmdb,
+                    title=title,
+                    release_year=valid_year,
+                )
+        else:
+            client = _get_shared_enrichment_client()
             runtime_minutes = _lookup_tmdb_movie_runtime(
                 client,
                 tmdb_key=tmdb_key,

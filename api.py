@@ -718,7 +718,7 @@ class MovieBoxEngine:
         self._cooldown_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._shared_httpx_client: Any = None
-        self._shared_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="moviebox-io")
+        self._shared_executor = ThreadPoolExecutor(max_workers=20, thread_name_prefix="moviebox-io")
         self._host_rate_limited_until: Dict[str, float] = {}
         self._native_region_blocked_until: float = 0.0
         self._stream_sf = _SingleFlightGroup()
@@ -1834,7 +1834,10 @@ class MovieBoxEngine:
             h5_related_future = executor.submit(self._fetch_h5_related, subject_id)
             native_data, native_error = native_future.result()
             h5_data = h5_detail_future.result()
-            raw_related = h5_related_future.result()
+            try:
+                raw_related = h5_related_future.result(timeout=2.5)
+            except Exception:
+                raw_related = []
         else:
             with ThreadPoolExecutor(max_workers=3) as detail_pool:
                 native_future = detail_pool.submit(_fetch_native_detail)
@@ -2342,18 +2345,6 @@ class MovieBoxEngine:
                 if cached is not None and cached[0] > now:
                     return [dict(item) for item in cached[1]]
 
-        if not detail_path:
-            try:
-                details = self.get_details(subject_id)
-                detail_path = details.get("detail_path", "")
-            except HTTPException as exc:
-                if exc.status_code == 429:
-                    raise
-                detail_path = ""
-            except Exception:
-                detail_path = ""
-
-        token = self.bootstrap_token()
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
         first_stream_id: Optional[str] = None
@@ -2370,8 +2361,8 @@ class MovieBoxEngine:
         max_retry_after: Optional[float] = None
         working_domain: Optional[str] = None
 
-        # Kick off Native v4 (/resource/v2 and /play-info/v2) concurrently with the Web CDN loop
-        # so total resolution latency is max(web, native) instead of web + native_dl + native_play.
+        # Kick off Native v4 (/resource/v2 and /play-info/v2) FIRST, before get_details() or
+        # bootstrap_token(), because Native v4 needs neither detail_path nor web bearer token.
         use_monkeypatched_api = "api_request" in self.__dict__
         native_eligible = (
             not self._is_native_region_blocked()
@@ -2413,11 +2404,61 @@ class MovieBoxEngine:
             _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
             _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
 
-        # When native v4 futures are already running in parallel, bound the foreground
-        # web probe to at most 2 fast domains (<= 2.0s each) so dead/empty web mirrors
-        # never add 4-10s of tail latency while native v4 already returned streams in ~300ms.
-        web_domains_to_probe = WEB_DOMAINS[:2] if (_fut_play_v2 is not None) else WEB_DOMAINS
-        effective_web_timeout = min(domain_timeout, 2.0) if (_fut_play_v2 is not None) else domain_timeout
+        # Native-first fast path: wait briefly (<= 0.55s) for Native v4 futures. If Native v4
+        # already returns playable downloads/streams, skip get_details(), bootstrap_token(),
+        # and slow Web CDN / /subject/download probes completely.
+        skip_web_probe = False
+        if _fut_res_v2 is not None and _fut_play_v2 is not None:
+            from concurrent.futures import wait as _wait_futures
+
+            _wait_futures([_fut_res_v2, _fut_play_v2], timeout=0.55)
+
+            def _future_has_candidates(fut) -> bool:
+                if not fut.done():
+                    return False
+                try:
+                    payload, err = fut.result()
+                except Exception:
+                    return False
+                if err is not None or not isinstance(payload, dict):
+                    return False
+                data = payload.get("data")
+                if not isinstance(data, dict):
+                    return False
+                items = (
+                    data.get("downloads")
+                    or data.get("streams")
+                    or data.get("list")
+                    or []
+                )
+                return isinstance(items, list) and len(items) > 0
+
+            if _future_has_candidates(_fut_res_v2) or _future_has_candidates(_fut_play_v2):
+                skip_web_probe = True
+
+        if not skip_web_probe:
+            if not detail_path:
+                try:
+                    details = self.get_details(subject_id)
+                    detail_path = details.get("detail_path", "")
+                except HTTPException as exc:
+                    if exc.status_code == 429:
+                        raise
+                    detail_path = ""
+                except Exception:
+                    detail_path = ""
+
+            token = self.bootstrap_token()
+
+            # When native v4 futures are already running in parallel, bound the foreground
+            # web probe to at most 2 fast domains (<= 2.0s each) so dead/empty web mirrors
+            # never add 4-10s of tail latency while native v4 already returned streams in ~300ms.
+            web_domains_to_probe = WEB_DOMAINS[:2] if (_fut_play_v2 is not None) else WEB_DOMAINS
+            effective_web_timeout = min(domain_timeout, 2.0) if (_fut_play_v2 is not None) else domain_timeout
+        else:
+            token = ""
+            web_domains_to_probe = []
+            effective_web_timeout = domain_timeout
 
         for domain in web_domains_to_probe:
             remaining = deadline - time.monotonic()
@@ -2575,7 +2616,7 @@ class MovieBoxEngine:
             str(s.get("format") or "MP4").upper() not in ("DASH", "HLS") for s in streams
         )
         remaining_dl = deadline - time.monotonic()
-        if not has_progressive_mp4 and not saw_429 and remaining_dl > 1.5:
+        if not skip_web_probe and not has_progressive_mp4 and not saw_429 and remaining_dl > 1.5:
             dl_domain = working_domain or WEB_DOMAINS[0]
             if self._host_cooldown_remaining(dl_domain) <= 0:
                 dl_url = f"{dl_domain}/wefeed-h5api-bff/subject/download?subjectId={subject_id}&se={season}&ep={episode}&detailPath={detail_path}"
@@ -4171,13 +4212,31 @@ def get_detail(
                 import metadata_enrichment
 
                 release_year = metadata_enrichment._extract_year(details.get("release_date"))
-                runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
-                    subject_id=clean_id,
-                    title=details.get("title"),
-                    release_year=release_year,
-                    imdb_id=details.get("imdb_id"),
-                    kind="movie",
-                )
+                # Run external TMDB lookup with a tight 80ms foreground budget so fast/cached
+                # lookups populate immediately while slow external TMDB calls finish in background
+                # without blocking /detail/{id} TTID.
+                exec_pool = getattr(eng, "_shared_executor", None)
+                if exec_pool is not None:
+                    fut = exec_pool.submit(
+                        metadata_enrichment.resolve_movie_runtime_minutes,
+                        subject_id=clean_id,
+                        title=details.get("title"),
+                        release_year=release_year,
+                        imdb_id=details.get("imdb_id"),
+                        kind="movie",
+                    )
+                    try:
+                        runtime_min = fut.result(timeout=0.08)
+                    except Exception:
+                        runtime_min = None
+                else:
+                    runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
+                        subject_id=clean_id,
+                        title=details.get("title"),
+                        release_year=release_year,
+                        imdb_id=details.get("imdb_id"),
+                        kind="movie",
+                    )
                 if runtime_min is not None and runtime_min > 0:
                     details["runtime_minutes"] = runtime_min
                     details["duration"] = runtime_min * 60
@@ -5174,11 +5233,17 @@ def get_tv_series(
 def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:
     eng = current_engine or _get_engine()
     now_mono = time.monotonic()
+    stale_window_sec = 600.0
     with eng._catalogue_cache_lock:
         cached_home = eng._home_cache
         if cached_home is not None and cached_home[0] > now_mono:
             return cached_home[1]
         stale_home = cached_home[1] if cached_home is not None else None
+        can_serve_swr = (
+            cached_home is not None
+            and stale_home is not None
+            and (now_mono - cached_home[0]) <= stale_window_sec
+        )
 
     def _fetch_home_raw() -> Dict[str, Any]:
         inner_now = time.monotonic()
@@ -5239,6 +5304,20 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
         if last_status is not None:
             raise HTTPException(status_code=502, detail=f"Upstream home returned HTTP {last_status}")
         raise HTTPException(status_code=502, detail="Failed to fetch home feed from upstream")
+
+    if can_serve_swr:
+        exec_pool = getattr(eng, "_shared_executor", None)
+        if exec_pool is not None:
+            def _bg_swr_refresh() -> None:
+                try:
+                    eng._home_sf.run("home", _fetch_home_raw)
+                except Exception:
+                    pass
+            try:
+                exec_pool.submit(_bg_swr_refresh)
+            except Exception:
+                pass
+        return stale_home
 
     raw_home, _ = eng._home_sf.run("home", _fetch_home_raw)
     return raw_home
