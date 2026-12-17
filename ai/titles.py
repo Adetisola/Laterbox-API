@@ -86,6 +86,13 @@ def generate_conversation_title(
 
     api_key = get_gemini_api_key()
     if api_key:
+        try:
+            from gateway import get_model_gateway
+            if get_model_gateway().get_policy().globalPaused:
+                api_key = None
+        except Exception:
+            pass
+    if api_key:
         model = get_gemini_title_model()
         url = f"{GEMINI_GENERATE_BASE}/{model}:generateContent"
         reply_excerpt = (first_assistant_reply or "").strip()[:300]
