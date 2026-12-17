@@ -127,3 +127,8 @@ async def post_chat_stream(body: orchestrator.ChatStreamRequest):
 def post_chat_action_result(body: orchestrator.ActionResultReport):
     return orchestrator.record_action_result(body)
 
+
+@router.post("/chat/summarize", dependencies=[Depends(security.require_api_auth)])
+async def post_chat_summarize(body: orchestrator.SummarizeThreadRequest):
+    return await orchestrator.summarize_conversation(body)
+

@@ -37,12 +37,24 @@ DEFAULT_GEMINI_CHAT_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
-    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
 )
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
-_ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*(\[[\s\S]*?\])\s*\[/ACTIONS\]", re.IGNORECASE)
+_ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*([\s\S]*?)\s*\[/ACTIONS\]", re.IGNORECASE)
 _ACTIONS_OPEN_RE = re.compile(r"\[ACTIONS\]", re.IGNORECASE)
+_ALLOWED_SETTINGS_ROUTES = {
+    "settings",
+    "settings/appearance_profile",
+    "settings/reminders_ai",
+    "settings/reading_behavior",
+    "settings/capture_shortcuts",
+    "settings/media_downloads",
+    "settings/movies",
+    "settings/app_storage",
+    "settings/data_storage",
+    "settings/about_privacy",
+}
 
 ACTION_CATEGORY_MAP: Dict[str, str] = {
     "SEARCH_LINKS": "NAVIGATION_DISCOVERY",
@@ -64,11 +76,12 @@ ACTION_CATEGORY_MAP: Dict[str, str] = {
     "SCHEDULE_MOVIE_REMINDER": "REMINDER_MANAGEMENT",
     "MUTE_SERIES_REMINDERS": "REMINDER_MANAGEMENT",
     "RENAME_CONVERSATION": "CONVERSATION_MANAGEMENT",
+    "REMEMBER_MEMORY": "CONVERSATION_MANAGEMENT",
     "DELETE_CONVERSATION": "CONVERSATION_MANAGEMENT",
     "DELETE_DOWNLOAD": "LIBRARY_MANAGEMENT",
 }
 
-ALWAYS_AUTO_ALLOWED_CATEGORIES: set[str] = set()
+ALWAYS_AUTO_ALLOWED_CATEGORIES: set[str] = {"NAVIGATION_DISCOVERY", "PLAYBACK_CONTROL"}
 IRREVERSIBLE_DESTRUCTIVE_ACTIONS = {"DELETE_CONVERSATION", "DELETE_DOWNLOAD"}
 
 _CASUAL_GREETING_RE = re.compile(
@@ -258,6 +271,54 @@ def redact_sensitive_text(text: str, api_key: Optional[str] = None) -> str:
     return cleaned
 
 
+def _is_valid_action_entry(action_type: str, entry: Dict[str, Any]) -> bool:
+    """Validate required fields for each allowlisted action type."""
+    if action_type in {
+        "OPEN_MOVIE_DETAIL",
+        "OPEN_MOVIE_PLAYER",
+        "TOGGLE_MOVIE_WATCHLIST",
+        "MARK_MOVIE_WATCHED",
+        "MUTE_SERIES_REMINDERS",
+    }:
+        return bool(str(entry.get("titleId") or "").strip())
+    if action_type == "ADD_MOVIE_TO_COLLECTION":
+        return bool(str(entry.get("titleId") or "").strip() and str(entry.get("collectionName") or "").strip())
+    if action_type == "SCHEDULE_MOVIE_REMINDER":
+        tid = str(entry.get("titleId") or "").strip()
+        try:
+            trig = int(entry.get("triggerAtMillis") or 0)
+        except Exception:
+            trig = 0
+        return bool(tid and trig > 0)
+    if action_type in {"OPEN_LINK_DETAIL", "RETRY_INSPECTION", "REFRESH_METADATA"}:
+        return bool(str(entry.get("linkId") or "").strip())
+    if action_type == "RETRY_DOWNLOAD":
+        return bool(str(entry.get("taskId") or "").strip())
+    if action_type == "DELETE_DOWNLOAD":
+        return bool(str(entry.get("taskId") or "").strip() or str(entry.get("assetId") or "").strip())
+    if action_type in {"SEARCH_LINKS", "SEARCH_MOVIES"}:
+        return bool(str(entry.get("query") or "").strip())
+    if action_type == "RENAME_CONVERSATION":
+        return bool(str(entry.get("newTitle") or "").strip())
+    if action_type == "REMEMBER_MEMORY":
+        return bool(str(entry.get("note") or "").strip())
+    if action_type == "OPEN_SETTINGS":
+        route = str(entry.get("route") or "settings").strip()
+        if route not in _ALLOWED_SETTINGS_ROUTES:
+            entry["route"] = "settings"
+        return True
+    return True
+
+
+def _clean_actions_json_blob(raw_blob: str) -> str:
+    cleaned = (raw_blob or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    # Remove trailing commas before closing brackets/braces
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str, Any]]]:
     """Extract optional [ACTIONS] JSON block from model output and strip it from display text."""
     raw = (full_text or "").strip()
@@ -270,7 +331,7 @@ def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str
 
     actions: List[Dict[str, Any]] = []
     try:
-        parsed = json.loads(match.group(1))
+        parsed = json.loads(_clean_actions_json_blob(match.group(1)))
         if isinstance(parsed, list):
             for entry in parsed:
                 if isinstance(entry, dict) and isinstance(entry.get("type"), str):
@@ -279,10 +340,14 @@ def extract_actions_and_display_text(full_text: str) -> Tuple[str, List[Dict[str
                         continue
                     normalized_entry = dict(entry)
                     normalized_entry["type"] = action_type
+                    if not _is_valid_action_entry(action_type, normalized_entry):
+                        logger.warning("Dropping invalid %s action missing required fields", action_type)
+                        continue
                     actions.append(normalized_entry)
                     if len(actions) >= 4:
                         break
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to parse [ACTIONS] JSON block: %s", exc)
         actions = []
 
     display = (raw[: match.start()] + raw[match.end() :]).strip()
@@ -312,11 +377,106 @@ def _sanitize_catalog_attr(value: Any) -> str:
     return re.sub(r"[\r\n\t]+", " ", str(value or "")).strip().replace('"', "'")
 
 
+_NON_MEDIA_OPEN_RE = re.compile(
+    r"\b(?:settings?|preferences?|downloads?|inbox|collections?|bookmarks?|links?|articles?|transcripts?|profile|archive|reminders?|notifications?|theme|storage|privacy|help)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_MEDIA_INTENT_RE = re.compile(
+    r"\b(?:movie|movies|film|films|series|tv\s+show|tv\s+series|episode|episodes|season|seasons|"
+    r"watchlist|watch|watching|stream|streaming|catalog|catalogue|trailer|cast|imdb|cinema|anime|binge|"
+    r"similar\s+to|recommend(?:\s+me)?\s+(?:a\s+)?(?:movie|film|show|series|anime|something\s+to\s+watch)|"
+    r"continue\s+watching|mark\s+.+\s+watched|add\s+.+\s+to\s+(?:my\s+)?watchlist)\b",
+    re.IGNORECASE,
+)
+_MEDIA_ACTION_LEAD_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:play|resume|watch|stream|open(?:\s+details?)?(?:\s+(?:for|of))?|find\s+(?:the\s+)?(?:movie|show|series|film)|search\s+(?:for\s+)?(?:movie|show|series|film)|download)\s+(.+)$",
+    re.IGNORECASE,
+)
+_ANAPHORA_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:can\s+you\s+)?(?:play|watch|resume|open|download|add|mark|remind\s+me(?:\s+about)?)\s+(?:it|that|this|the\s+(?:first|second|third|last)\s+one|season\s+\d+|episode\s+\d+|s\d+e\d+)\b",
+    re.IGNORECASE,
+)
+_LOCAL_ONLY_WEB_SKIP_RE = re.compile(
+    r"\b(?:my\s+(?:inbox|links?|saves?|saved|collections?|downloads?|watchlist|reminders?|history|settings?|transcripts?|notes?)|"
+    r"open\s+(?:settings?|downloads?|collections?|inbox|transcripts?)|"
+    r"rename\s+this\s+(?:chat|conversation)|delete\s+this\s+(?:chat|conversation)|"
+    r"remember\s+that\s+i)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_enable_web_search(request_enabled: bool, last_user_prompt: str) -> bool:
+    if not request_enabled:
+        return False
+    clean = (last_user_prompt or "").strip()
+    if not clean or is_casual_or_greeting_prompt(clean):
+        return False
+    # Skip web search for purely local Laterbox library/app commands unless user explicitly asks an external/web question
+    if _LOCAL_ONLY_WEB_SKIP_RE.search(clean) and not re.search(
+        r"\b(?:web|google|online|news|release\s+date|when\s+did|come\s+out|came\s+out|released|what\s+year|cast|director|review|who\s+is|who\s+directed)\b",
+        clean,
+        re.IGNORECASE,
+    ):
+        return False
+    return True
+
+
+def _extract_media_search_query(prompt: str) -> str:
+    """Extract a clean movie/series title query while preserving stopwords inside real titles (e.g. 'The Last of Us', 'Good Omens')."""
+    raw = (prompt or "").split("[Attached Titles]")[0].split("[ATTACHED TITLES]")[0]
+    raw = raw.split("[Referenced Saved Links]")[0].split("[REFERENCED SAVED LINKS]")[0].strip()
+    if not raw:
+        return ""
+    # Strip trailing episode/season specifiers
+    cleaned = re.sub(r"\bseason\s+\d+\b", " ", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bepisode\s+\d+\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bs\d+e\d+\b", " ", cleaned, flags=re.IGNORECASE)
+    # Strip leading conversational command prefixes WITHOUT stripping inner title words
+    cleaned = re.sub(
+        r"^\s*(?:hey\s+laterbox[,!\s]*|please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|"
+        r"i\s+want\s+to\s+|let'?s\s+|help\s+me\s+)*"
+        r"(?:play|watch|resume|stream|download|open(?:\s+details?)?(?:\s+(?:for|of))?|"
+        r"show(?:\s+me)?(?:\s+details?)?(?:\s+(?:for|of))?|find(?:\s+me)?|search(?:\s+for)?|"
+        r"add|mark|remind\s+me\s+(?:to\s+watch|about)?|tell\s+me\s+about|what\s+is|is)\s+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip leading generic media nouns only at the start (e.g., "the movie Inception" -> "Inception")
+    cleaned = re.sub(
+        r"^(?:the\s+)?(?:movie|film|series|tv\s+show|tv\s+series|show|anime)\s+(?:called\s+|titled\s+)?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip trailing command suffixes (e.g., "to my watchlist", "as watched", "on laterbox")
+    cleaned = re.sub(
+        r"\s+(?:to\s+(?:my\s+)?(?:watchlist|collection\s+.*)|from\s+(?:my\s+)?watchlist|"
+        r"as\s+watched|on\s+laterbox|in\s+laterbox|for\s+me|please|tonight|tomorrow|good\??|worth\s+watching\??)\s*[?.!]*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Normalize punctuation, keep alphanumeric and spaces
+    cleaned = re.sub(r"[^a-zA-Z0-9\s']", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    tokens = cleaned.split()
+    # Reject purely generic single-word pronouns/fillers
+    if len(tokens) == 1 and tokens[0].lower() in {
+        "it", "that", "this", "something", "anything", "movie", "movies", "series", "show", "shows", "film", "films", "one", "good", "best"
+    }:
+        return ""
+    return " ".join(tokens[:6])
+
+
 def _fetch_catalog_context_with_sources(
     last_user_prompt: str,
     *,
     runtime_snapshot: Optional[capability_manifest.RuntimeCapabilitySnapshot] = None,
     remote_config: Optional[config_models.ConfigPayload] = None,
+    conversation_messages: Optional[List[ChatTurnInput]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Safely inspect active catalog items matching a media/action prompt and return (context_block, structured_sources)."""
     features = dict(remote_config.features) if remote_config and remote_config.features else {}
@@ -343,36 +503,40 @@ def _fetch_catalog_context_with_sources(
     if not (moviebox_on or ia_on or tvmaze_on):
         return "", []
 
-    lower = (last_user_prompt or "").lower()
-    triggers = (
-        "movie", "series", "show", "watch", "recommend", "film", "stream",
-        "catalog", "similar", "play", "download", "open", "episode", "season",
-        "watchlist", "watching", "stopped", "stop", "resume", "continue",
-        "latest", "cast", "about", "[attached titles]"
-    )
-    if not any(t in lower for t in triggers):
+    raw_prompt = (last_user_prompt or "").strip()
+    lower = raw_prompt.lower()
+    if not raw_prompt or is_casual_or_greeting_prompt(raw_prompt):
         return "", []
 
-    # Strip structured footer lines and conversational wrappers when extracting search query
-    query_source = lower.split("[attached titles]")[0].split("[referenced saved links]")[0]
-    query_source = re.sub(r"\bseason\s+\d+\b", " ", query_source)
-    query_source = re.sub(r"\bepisode\s+\d+\b", " ", query_source)
-    query_source = re.sub(r"\bs\d+e\d+\b", " ", query_source)
-    stop = {
-        "movie", "movies", "series", "shows", "show", "watch", "watching",
-        "recommend", "something", "about", "laterbox", "with", "like", "good",
-        "best", "find", "play", "open", "download", "please", "want", "from",
-        "this", "that", "watchlist", "episode", "episodes", "season", "seasons",
-        "details", "should", "tell", "where", "did", "stop", "stopped", "resume",
-        "continue", "latest", "newest", "last", "first", "can", "you", "for",
-        "me", "my", "on", "in", "of", "to", "a", "an", "is", "are", "was", "were"
-    }
-    raw_tokens = [tok for tok in re.split(r"[^a-z0-9]+", query_source) if tok]
-    filtered_tokens = [tok for tok in raw_tokens if tok not in stop and len(tok) >= 2]
-    if not filtered_tokens:
+    has_attached_titles = "[attached titles]" in lower
+    has_explicit_media = bool(_EXPLICIT_MEDIA_INTENT_RE.search(raw_prompt))
+    has_media_action_lead = bool(_MEDIA_ACTION_LEAD_RE.match(raw_prompt)) and not bool(_NON_MEDIA_OPEN_RE.search(raw_prompt))
+    is_anaphora = bool(_ANAPHORA_FOLLOWUP_RE.match(raw_prompt))
+
+    if not (has_attached_titles or has_explicit_media or has_media_action_lead or is_anaphora):
         return "", []
-    tokens = filtered_tokens[:5]
-    query = " ".join(tokens)
+
+    query = _extract_media_search_query(raw_prompt)
+    # Multi-turn entity carryover: if user said "play it" / "add that to watchlist", look back 1-2 turns
+    if (not query or is_anaphora) and conversation_messages:
+        for prior in reversed(conversation_messages[:-1][-4:]):
+            prior_text = (prior.text or "").strip()
+            if not prior_text:
+                continue
+            # Prefer quoted or bolded title from prior assistant reply, or extract from prior user turn
+            bold_matches = re.findall(r"\*\*([^*]{2,50})\*\*", prior_text)
+            if prior.role == "model" and bold_matches:
+                candidate = _extract_media_search_query(bold_matches[0])
+                if candidate:
+                    query = candidate
+                    break
+            elif prior.role == "user":
+                candidate = _extract_media_search_query(prior_text)
+                if candidate:
+                    query = candidate
+                    break
+    if not query:
+        return "", []
 
     def _norm_title(t: str) -> str:
         return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", (t or "").lower())).strip()
@@ -521,28 +685,24 @@ def _fetch_catalog_context_with_sources(
     mb_sources: List[Dict[str, Any]] = []
     ia_sources: List[Dict[str, Any]] = []
 
-    tasks = []
+    # Sequential fallback: query MovieBox first (primary source of truth).
+    # Only query Internet Archive if MovieBox is disabled or returned zero results,
+    # avoiding a wasted 1.4s parallel IA wait on every MovieBox hit.
     if moviebox_on:
-        tasks.append(("mb", _fetch_moviebox))
-    if ia_on:
-        tasks.append(("ia", _fetch_ia))
-
-    if tasks:
-        results_by_key: Dict[str, List[Dict[str, Any]]] = {}
-        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-            futs = {pool.submit(fn): key for key, fn in tasks}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_fetch_moviebox)
             try:
-                for fut in as_completed(futs, timeout=2.8):
-                    key = futs[fut]
-                    try:
-                        _, res_sources = fut.result()
-                        results_by_key[key] = res_sources
-                    except Exception:
-                        results_by_key[key] = []
+                _, mb_sources = fut.result(timeout=2.4)
             except Exception:
-                pass
-        mb_sources = results_by_key.get("mb", [])
-        ia_sources = results_by_key.get("ia", [])
+                mb_sources = []
+
+    if not mb_sources and ia_on:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_fetch_ia)
+            try:
+                _, ia_sources = fut.result(timeout=1.6)
+            except Exception:
+                ia_sources = []
 
     # MovieBox is the primary source of truth for playable/downloadable titles.
     # Secondary metadata providers (TVmaze/TMDB) must never replace MovieBox destinations.
@@ -561,7 +721,8 @@ def _fetch_catalog_context_with_sources(
         elif top_score >= 65.0 and second_score >= 65.0 and abs(top_score - second_score) < 20.0:
             confidence_tag = "[AMBIGUOUS_MATCHES]"
 
-    header = f'Active MovieBox Catalogue Search Snapshot for "{query}"'
+    source_label = "MovieBox" if mb_sources else "Internet Archive"
+    header = f'Active {source_label} Catalogue Search Snapshot for "{query}"'
     if confidence_tag:
         header = f"{header} {confidence_tag}"
     lines = [f"{header} (use ONLY these exact providerId and titleId values for in-app actions):"]
@@ -680,6 +841,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         last_user_prompt,
         runtime_snapshot=request.runtimeSnapshot,
         remote_config=remote_cfg,
+        conversation_messages=request.messages,
     )
     recent_action_context = get_recent_action_context(
         request.conversationId,
@@ -699,14 +861,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         if block
     )
 
+    use_web_search = _should_enable_web_search(bool(request.enableWebSearch), last_user_prompt)
+
     system_instruction = voice_policy.build_system_prompt(
         effective_capabilities_block=cap_eval["summaryBlock"],
         runtime_context_block=combined_runtime_context,
         action_spec_block=request.actionSpecBlock,
-        external_search_enabled=request.enableWebSearch,
+        external_search_enabled=use_web_search,
+        use_server_action_spec=True,
     )
 
-    from gateway import GatewayErrorKind, get_model_gateway
+    from gateway import GatewayError, GatewayErrorKind, get_model_gateway
     import time as _time
 
     gw = get_model_gateway()
@@ -723,6 +888,23 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         return
 
     route_cfg = gw_policy.taskRoutes.get("assistant_reasoning")
+    check_gate = getattr(gw, "_check_gate_and_budget", None)
+    if callable(check_gate):
+        try:
+            check_gate(gw_policy, "assistant_reasoning")
+        except GatewayError as gate_err:
+            yield _format_sse_event(
+                "response_error",
+                {
+                    "code": gate_err.kind.value.upper(),
+                    "message": gate_err.message or "Laterbox Assistant is temporarily unavailable.",
+                    "retryable": gate_err.kind in (GatewayErrorKind.RATE_LIMITED, GatewayErrorKind.QUOTA_EXHAUSTED, GatewayErrorKind.PAUSED),
+                },
+            )
+            return
+        except Exception:
+            pass
+
     disabled_models = set(gw_policy.disabledModels or [])
     if route_cfg is not None:
         base_candidates = [route_cfg.primaryModel, *route_cfg.fallbackModels]
@@ -745,7 +927,6 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     active_model_used = model_candidates[0]
     stream_started_at = _time.monotonic()
 
-    use_web_search = bool(request.enableWebSearch)
     backoff_index = 0
     last_status_code: Optional[int] = None
     last_timed_out = False
@@ -753,7 +934,9 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
     try:
         hx = _get_httpx()
-        timeout = hx.Timeout(connect=15.0, read=45.0, write=15.0, pool=10.0)
+        route_timeout = float(getattr(route_cfg, "timeoutSec", 32.0) or 32.0) if route_cfg is not None else 32.0
+        read_timeout = max(10.0, min(route_timeout, 32.0))
+        timeout = hx.Timeout(connect=10.0, read=read_timeout, write=15.0, pool=10.0)
         async with hx.AsyncClient(timeout=timeout) as client:
             idx = 0
             while idx < len(model_candidates):
@@ -801,6 +984,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                                 503,
                                 504,
                             ):
+                                fail_kind = (
+                                    GatewayErrorKind.RATE_LIMITED
+                                    if resp.status_code == 429
+                                    else GatewayErrorKind.SERVER_ERROR
+                                )
+                                gw.record_external_call(
+                                    task="assistant_reasoning",
+                                    model=model,
+                                    latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                    error_kind=fail_kind,
+                                )
                                 if resp.status_code != 404:
                                     await asyncio.sleep(min(0.4 * (2 ** backoff_index), 1.6))
                                     backoff_index += 1
@@ -875,6 +1069,14 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                                         new_chunk = redact_sensitive_text(emit_part, api_key)
                                         if new_chunk:
                                             yield _format_sse_event("text_delta", {"chunk": new_chunk})
+
+                        # Flush any trailing non-[ACTIONS] bracket prefix held back at EOF
+                        if not actions_tag_seen and pending_tail:
+                            tail_chunk = redact_sensitive_text(pending_tail, api_key)
+                            pending_tail = ""
+                            if tail_chunk:
+                                sent_display_len += len(tail_chunk)
+                                yield _format_sse_event("text_delta", {"chunk": tail_chunk})
 
                         succeeded = True
                         break
@@ -989,7 +1191,12 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
             tname = str(src.get("title") or "").strip()
             if not tid or not tname:
                 continue
-            if tid in action_title_ids or tname.lower() in display_lower:
+            tname_lower = tname.lower()
+            if len(tname_lower) <= 4:
+                title_mentioned = bool(re.search(rf"\b{re.escape(tname_lower)}\b", display_lower))
+            else:
+                title_mentioned = tname_lower in display_lower
+            if tid in action_title_ids or title_mentioned:
                 skey = f"title:{src.get('providerId')}:{tid}"
                 if skey not in seen_source_keys:
                     seen_source_keys.add(skey)
@@ -1037,3 +1244,62 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                 "retryable": True,
             },
         )
+
+
+class SummarizeThreadRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    conversationId: str = Field(min_length=1, max_length=128)
+    existingSummary: str = Field(default="", max_length=2000)
+    messages: List[ChatTurnInput] = Field(min_length=1, max_length=40)
+
+
+def _extractive_fallback_summary(existing_summary: str, messages: List[ChatTurnInput]) -> str:
+    snippets: List[str] = []
+    if existing_summary.strip():
+        snippets.append(existing_summary.strip()[:500])
+    for m in messages[-8:]:
+        role_label = "User" if m.role == "user" else "Assistant"
+        line = re.sub(r"\s+", " ", (m.text or "").strip())[:160]
+        if line:
+            snippets.append(f"{role_label}: {line}")
+    return "\n".join(snippets)[:1200]
+
+
+async def summarize_conversation(request: SummarizeThreadRequest) -> Dict[str, Any]:
+    """Compress older conversation turns into a concise rolling summary via ModelGateway with local fallback."""
+    fallback = _extractive_fallback_summary(request.existingSummary, request.messages)
+    try:
+        from gateway import get_model_gateway
+
+        gw = get_model_gateway()
+        gw_policy = await asyncio.to_thread(gw.get_policy)
+        if gw_policy.globalPaused:
+            return {"summary": fallback, "source": "fallback"}
+
+        transcript_lines = []
+        if request.existingSummary.strip():
+            transcript_lines.append(f"Previous summary:\n{request.existingSummary.strip()[:800]}")
+        transcript_lines.append("New turns to merge:")
+        for m in request.messages[-24:]:
+            speaker = "User" if m.role == "user" else "Assistant"
+            transcript_lines.append(f"{speaker}: {(m.text or '').strip()[:600]}")
+
+        system_prompt = (
+            "Compress the conversation history into a concise, factual rolling memory (max 180 words). "
+            "Preserve key topics, user preferences, mentioned movie/TV titles, saved links, decisions, and open questions. "
+            "Write plain text bullet points only. No preamble."
+        )
+        res = await gw.generate_structured(
+            task="routine_extraction",
+            system_instruction=system_prompt,
+            user_prompt="\n".join(transcript_lines),
+            temperature=0.2,
+            max_output_tokens=260,
+        )
+        text = (res.text or "").strip() if hasattr(res, "text") else ""
+        if text:
+            return {"summary": text[:1400], "source": "gateway"}
+    except Exception as exc:
+        logger.debug("Rolling thread summary fell back locally: %s", exc)
+    return {"summary": fallback, "source": "fallback"}

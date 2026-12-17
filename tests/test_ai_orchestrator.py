@@ -30,9 +30,10 @@ def _parse_sse_events(body: str) -> List[Dict[str, Any]]:
 
 
 def test_action_classification_and_destructive_guardrails():
-    assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, []) == ("NAVIGATION_DISCOVERY", True)
+    # Read-only navigation and playback actions auto-execute without approval prompts
+    assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, []) == ("NAVIGATION_DISCOVERY", False)
     assert orchestrator.classify_action_approval({"type": "OPEN_DOWNLOADS"}, ["NAVIGATION_DISCOVERY"]) == ("NAVIGATION_DISCOVERY", False)
-    assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, []) == ("PLAYBACK_CONTROL", True)
+    assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, []) == ("PLAYBACK_CONTROL", False)
     assert orchestrator.classify_action_approval({"type": "OPEN_MOVIE_PLAYER"}, ["PLAYBACK_CONTROL"]) == ("PLAYBACK_CONTROL", False)
 
     # Library management requires approval until category is granted
@@ -754,5 +755,102 @@ def test_moviebox_first_class_snake_case_list_and_confidence_disambiguation(monk
         remote_config=ConfigPayload(),
     )
     assert "[AMBIGUOUS_MATCHES]" in ctx_dune
+
+
+def test_catalog_query_preserves_titles_skips_false_positives_and_handles_anaphora(monkeypatch):
+    from ai import capability_manifest
+    from config.models import ConfigPayload
+
+    searched_queries: list[str] = []
+
+    class _RecordingEngine:
+        def search(self, query: str, page: int = 1, per_page: int = 8):
+            searched_queries.append(query)
+            return [
+                {
+                    "subject_id": "mb-tlou",
+                    "title": "The Last of Us",
+                    "type": "TV Series",
+                    "subject_type": 2,
+                    "release_date": "2023-01-15",
+                    "imdb_rating": "8.7",
+                }
+            ]
+
+    monkeypatch.setattr(api, "_get_engine", lambda: _RecordingEngine())
+
+    # False-positive prompts must NOT trigger catalog search
+    for non_media in ("Open my settings", "Tell me about quantum physics", "Hello!"):
+        ctx, srcs = orchestrator._fetch_catalog_context_with_sources(
+            non_media,
+            runtime_snapshot=capability_manifest.RuntimeCapabilitySnapshot(),
+            remote_config=ConfigPayload(),
+        )
+        assert ctx == "" and srcs == []
+    assert searched_queries == []
+
+    # Stopword-heavy titles must be preserved intact
+    assert orchestrator._extract_media_search_query("Play The Last of Us") == "The Last of Us"
+    assert orchestrator._extract_media_search_query("Watch Good Omens") == "Good Omens"
+
+    # Multi-turn anaphora ("Play it") recovers title from prior assistant message
+    turns = [
+        orchestrator.ChatTurnInput(role="user", text="Tell me about The Last of Us"),
+        orchestrator.ChatTurnInput(role="model", text="**The Last of Us** is a critically acclaimed HBO series."),
+        orchestrator.ChatTurnInput(role="user", text="Play it"),
+    ]
+    ctx_it, srcs_it = orchestrator._fetch_catalog_context_with_sources(
+        "Play it",
+        runtime_snapshot=capability_manifest.RuntimeCapabilitySnapshot(),
+        remote_config=ConfigPayload(),
+        conversation_messages=turns,
+    )
+    assert "mb-tlou" in ctx_it
+    assert len(srcs_it) == 1
+    assert searched_queries[-1] == "The Last of Us"
+
+
+def test_actions_extraction_handles_fences_trailing_commas_and_validates_fields():
+    raw = (
+        "Sure, I'll remember that.\n\n"
+        "[ACTIONS]\n```json\n"
+        '[{"type":"REMEMBER_MEMORY","note":"Prefers sci-fi under 2 hours",},'
+        '{"type":"OPEN_MOVIE_DETAIL","providerId":"moviebox"}]\n'
+        "```\n[/ACTIONS]"
+    )
+    display, actions = orchestrator.extract_actions_and_display_text(raw)
+    assert display == "Sure, I'll remember that."
+    # OPEN_MOVIE_DETAIL missing titleId must be rejected; REMEMBER_MEMORY kept
+    assert len(actions) == 1
+    assert actions[0]["type"] == "REMEMBER_MEMORY"
+    assert actions[0]["note"] == "Prefers sci-fi under 2 hours"
+
+
+def test_conditional_web_search_and_summarize_endpoint(monkeypatch):
+    assert orchestrator._should_enable_web_search(True, "Hello!") is False
+    assert orchestrator._should_enable_web_search(True, "Open my settings") is False
+    assert orchestrator._should_enable_web_search(True, "When did Inception come out? Add it to my watchlist") is True
+    assert orchestrator._should_enable_web_search(True, "What movies are winning Oscars this year?") is True
+
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    client = TestClient(api.app)
+    resp = client.post(
+        "/ai/v1/chat/summarize",
+        headers={"X-API-Key": "test-key"},
+        json={
+            "conversationId": "conv-sum-1",
+            "existingSummary": "User likes sci-fi.",
+            "messages": [
+                {"role": "user", "text": "Let's plan a weekend watchlist."},
+                {"role": "model", "text": "How about Arrival and Ex Machina?"},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["summary"]
+    assert body["source"] in ("gateway", "fallback")
+
 
 

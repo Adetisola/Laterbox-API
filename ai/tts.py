@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections import OrderedDict
 import hashlib
@@ -214,10 +215,19 @@ def _cache_key(text: str, voice: str, speed: float, models: Tuple[str, ...] = ()
 
 
 @router.post("/api/assistant/tts", dependencies=[Depends(security.require_api_auth)])
-def post_assistant_tts(body: AssistantTtsRequest):
+async def post_assistant_tts(body: AssistantTtsRequest):
     normalized_text = (body.text or "").strip()
     if not normalized_text:
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+
+    try:
+        from gateway import get_model_gateway
+        gw = get_model_gateway()
+        gw_policy = await asyncio.to_thread(gw.get_policy)
+        if gw_policy.globalPaused:
+            return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+    except Exception:
+        pass
 
     voice_name = (body.voice or "Aoede").strip() or "Aoede"
     speed = float(body.speed or 1.0)
@@ -240,8 +250,14 @@ def post_assistant_tts(body: AssistantTtsRequest):
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     tagged_text = insert_contextual_expressive_tag(normalized_text)
+    if speed >= 1.12:
+        tts_prompt_text = f"Speak at a brisk, natural pace (~{speed:.2f}x): {tagged_text}"
+    elif speed <= 0.88:
+        tts_prompt_text = f"Speak at a calm, unhurried pace (~{speed:.2f}x): {tagged_text}"
+    else:
+        tts_prompt_text = tagged_text
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": tagged_text}]}],
+        "contents": [{"role": "user", "parts": [{"text": tts_prompt_text}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
@@ -255,50 +271,54 @@ def post_assistant_tts(body: AssistantTtsRequest):
     }
 
     candidates = get_gemini_tts_model_candidates()
-    extracted: Optional[Tuple[bytes, str]] = None
-    with _get_httpx().Client(timeout=TTS_REQUEST_TIMEOUT_SEC) as client:
-        for idx, tts_model in enumerate(candidates):
-            if idx > 0:
-                time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
-            url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
-            try:
-                resp = client.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key,
-                    },
-                    json=payload,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Assistant TTS request failed (%s) for model=%s: %s",
-                    type(exc).__name__,
-                    tts_model,
-                    exc,
-                )
-                continue
+    per_attempt_timeout = min(float(TTS_REQUEST_TIMEOUT_SEC), 18.0)
 
-            if not resp.is_success:
-                logger.warning(
-                    "Assistant TTS upstream HTTP %s for model=%s",
-                    resp.status_code,
-                    tts_model,
-                )
-                continue
+    def _run_tts_attempts() -> Optional[Tuple[bytes, str]]:
+        with _get_httpx().Client(timeout=per_attempt_timeout) as client:
+            for idx, tts_model in enumerate(candidates):
+                if idx > 0:
+                    time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
+                url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
+                try:
+                    resp = client.post(
+                        url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": api_key,
+                        },
+                        json=payload,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Assistant TTS request failed (%s) for model=%s: %s",
+                        type(exc).__name__,
+                        tts_model,
+                        exc,
+                    )
+                    continue
 
-            try:
-                data = resp.json()
-            except Exception as exc:
-                logger.warning("Assistant TTS invalid JSON response for model=%s: %s", tts_model, exc)
-                continue
+                if not resp.is_success:
+                    logger.warning(
+                        "Assistant TTS upstream HTTP %s for model=%s",
+                        resp.status_code,
+                        tts_model,
+                    )
+                    continue
 
-            candidate_audio = _extract_audio_from_gemini_payload(data)
-            if candidate_audio is None:
-                logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
-                continue
-            extracted = candidate_audio
-            break
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    logger.warning("Assistant TTS invalid JSON response for model=%s: %s", tts_model, exc)
+                    continue
+
+                candidate_audio = _extract_audio_from_gemini_payload(data)
+                if candidate_audio is None:
+                    logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
+                    continue
+                return candidate_audio
+        return None
+
+    extracted: Optional[Tuple[bytes, str]] = await asyncio.to_thread(_run_tts_attempts)
 
     if extracted is None:
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
