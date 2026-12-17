@@ -912,6 +912,7 @@ def _parse_install_id_header(request: Request) -> Optional[str]:
 
 _VERIFIED_ID_TOKEN_CACHE_LOCK = threading.Lock()
 _VERIFIED_ID_TOKEN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_VERIFIED_ID_TOKEN_INFLIGHT: Dict[str, threading.Event] = {}
 _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES = 512
 _VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC = 60.0
 
@@ -919,6 +920,7 @@ _VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC = 60.0
 def _clear_verified_id_token_cache_for_tests() -> None:
     with _VERIFIED_ID_TOKEN_CACHE_LOCK:
         _VERIFIED_ID_TOKEN_CACHE.clear()
+        _VERIFIED_ID_TOKEN_INFLIGHT.clear()
 
 
 def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[bool]) -> Dict[str, Any]:
@@ -947,6 +949,8 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
 
     token_hash = hashlib.sha256(f"{id(app)}:{id(config_auth.fb_auth)}:{token}".encode("utf-8")).hexdigest()
     now_mono = time.monotonic()
+    is_owner = False
+    wait_event: Optional[threading.Event] = None
     with _VERIFIED_ID_TOKEN_CACHE_LOCK:
         cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(token_hash)
         if cached_entry is not None and cached_entry[0] > now_mono:
@@ -955,6 +959,20 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
         else:
             claims = None
             cached_hit = False
+            wait_event = _VERIFIED_ID_TOKEN_INFLIGHT.get(token_hash)
+            if wait_event is None:
+                wait_event = threading.Event()
+                _VERIFIED_ID_TOKEN_INFLIGHT[token_hash] = wait_event
+                is_owner = True
+
+    if not cached_hit and not is_owner and wait_event is not None:
+        wait_event.wait(timeout=5.0)
+        now_after = time.monotonic()
+        with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+            cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(token_hash)
+            if cached_entry is not None and cached_entry[0] > now_after:
+                claims = dict(cached_entry[1])
+                cached_hit = True
 
     if not cached_hit:
         try:
@@ -999,6 +1017,11 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
                 status_code=401,
                 detail={"code": code, "message": "Invalid authentication token."},
             ) from exc
+        finally:
+            if is_owner and wait_event is not None:
+                with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+                    _VERIFIED_ID_TOKEN_INFLIGHT.pop(token_hash, None)
+                wait_event.set()
 
         if isinstance(claims, dict):
             now_wall = time.time()

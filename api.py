@@ -1798,10 +1798,29 @@ class MovieBoxEngine:
     def get_details(self, subject_id: str) -> Dict[str, Any]:
         sid = str(subject_id)
         now = time.monotonic()
+        stale_window_sec = 600.0
+        stale_detail: Optional[Dict[str, Any]] = None
         with self._meta_cache_lock:
             cached = self._detail_cache.get(sid)
-            if cached is not None and cached[0] > now:
-                return dict(cached[1])
+            if cached is not None:
+                if cached[0] > now:
+                    return dict(cached[1])
+                if (now - cached[0]) <= stale_window_sec:
+                    stale_detail = dict(cached[1])
+
+        if stale_detail is not None:
+            exec_pool = getattr(self, "_shared_executor", None)
+            if exec_pool is not None:
+                def _bg_detail_refresh() -> None:
+                    try:
+                        self._detail_sf.run(sid, lambda: self._get_details_uncached(sid))
+                    except Exception:
+                        pass
+                try:
+                    exec_pool.submit(_bg_detail_refresh)
+                except Exception:
+                    pass
+            return stale_detail
 
         res, _ = self._detail_sf.run(sid, lambda: self._get_details_uncached(sid))
         return dict(res)
@@ -2426,12 +2445,35 @@ class MovieBoxEngine:
                 if not isinstance(data, dict):
                     return False
                 items = (
-                    data.get("downloads")
-                    or data.get("streams")
+                    data.get("streams")
+                    or data.get("streamList")
+                    or data.get("downloads")
                     or data.get("list")
                     or []
                 )
-                return isinstance(items, list) and len(items) > 0
+                if not isinstance(items, list) or not items:
+                    return False
+                # Verify at least one non-stub, link-bearing candidate matching the requested episode
+                for st in items:
+                    if not isinstance(st, dict):
+                        continue
+                    if season > 0 and episode > 0:
+                        st_se = _coerce_int(st.get("se"))
+                        st_ep = _coerce_int(st.get("ep"))
+                        if (st_se is not None and st_se != season) or (st_ep is not None and st_ep != episode):
+                            continue
+                    raw_url = str(st.get("resourceLink") or st.get("url") or st.get("downloadUrl") or "").strip()
+                    cookie_raw = str(st.get("signCookie") or "").strip()
+                    policy_url = extract_policy_resource(cookie_raw) if cookie_raw else None
+                    final_url = (raw_url if (".mpd" in raw_url.lower() or ".m3u8" in raw_url.lower()) else (policy_url or raw_url) or "").strip()
+                    if not final_url:
+                        continue
+                    size_bytes = _coerce_int(st.get("size") if st.get("size") is not None else st.get("firstSize")) or 0
+                    dur_sec = st.get("duration")
+                    if self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                        continue
+                    return True
+                return False
 
             if _future_has_candidates(_fut_res_v2) or _future_has_candidates(_fut_play_v2):
                 skip_web_probe = True
@@ -4225,6 +4267,25 @@ def get_detail(
                         imdb_id=details.get("imdb_id"),
                         kind="movie",
                     )
+
+                    def _on_runtime_done(done_fut) -> None:
+                        try:
+                            rt = done_fut.result()
+                        except Exception:
+                            return
+                        if rt is not None and rt > 0:
+                            with eng._meta_cache_lock:
+                                cur = eng._detail_cache.get(clean_id)
+                                if cur is not None and isinstance(cur[1], dict):
+                                    updated_doc = dict(cur[1])
+                                    updated_doc["runtime_minutes"] = rt
+                                    updated_doc["duration"] = rt * 60
+                                    eng._detail_cache[clean_id] = (cur[0], updated_doc)
+                            with _DETAIL_ENCODED_LOCK:
+                                _DETAIL_ENCODED_CACHE.pop((clean_id, False), None)
+                                _DETAIL_ENCODED_CACHE.pop((clean_id, True), None)
+
+                    fut.add_done_callback(_on_runtime_done)
                     try:
                         runtime_min = fut.result(timeout=0.08)
                     except Exception:
@@ -5052,12 +5113,15 @@ def _fetch_filter_catalogue(
     )
     now_mono = time.monotonic()
     stale_fallback: Optional[Dict[str, Any]] = None
+    can_serve_cat_swr = False
     with current_engine._catalogue_cache_lock:
         cached_cat = current_engine._catalogue_cache.get(cache_key)
         if cached_cat is not None:
             if cached_cat[0] > now_mono:
                 return dict(cached_cat[1])
             stale_fallback = cached_cat[1]
+            if (now_mono - cached_cat[0]) <= 600.0:
+                can_serve_cat_swr = True
 
     def _post_filter(req_payload: Dict[str, Any]) -> Dict[str, Any]:
         last_status: Optional[int] = None
@@ -5171,6 +5235,20 @@ def _fetch_filter_catalogue(
                         current_engine._catalogue_cache.pop(oldest, None)
                 current_engine._catalogue_cache[cache_key] = (cache_now + 120.0, dict(response_body))
         return response_body
+
+    if can_serve_cat_swr and stale_fallback is not None:
+        exec_pool = getattr(current_engine, "_shared_executor", None)
+        if exec_pool is not None:
+            def _bg_cat_refresh() -> None:
+                try:
+                    current_engine._catalogue_sf.run(cache_key, _compute_catalogue)
+                except Exception:
+                    pass
+            try:
+                exec_pool.submit(_bg_cat_refresh)
+            except Exception:
+                pass
+        return dict(stale_fallback)
 
     res, _ = current_engine._catalogue_sf.run(cache_key, _compute_catalogue)
     return dict(res)
