@@ -196,7 +196,7 @@ ALLOWLISTED_DESTINATIONS = (
 class GeneralPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    minRefreshIntervalSeconds: int = Field(default=60, ge=60, le=86400)
+    minRefreshIntervalSeconds: int = Field(default=15, ge=15, le=86400)
     staleCacheMaxAgeSeconds: int = Field(default=604800, ge=300, le=2592000)
 
 

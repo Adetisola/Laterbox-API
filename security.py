@@ -66,6 +66,7 @@ _MAX_RATE_BUCKET_KEYS = 5000
 # root info, and cache invalidation routes fail closed with HTTP 403.
 GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/config/v1/published"): "config",
+    ("GET", "/config/v1/stream"): "config",
     ("GET", "/config/v1/notices"): "config",
     ("GET", "/notices"): "config",
     ("GET", "/config/v1/capabilities"): "config",
@@ -611,6 +612,7 @@ def _extract_presented_token(request: Request) -> Optional[str]:
 
 _VERSION_POLICY_EXEMPT_EXACT = {
     "/config/v1/published",
+    "/config/v1/stream",
     "/config/v1/notices",
     "/notices",
     "/config/v1/capabilities",
