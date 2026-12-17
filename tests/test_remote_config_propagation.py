@@ -219,3 +219,27 @@ def test_cross_worker_stamp_and_revision_header_and_sse_stream(monkeypatch, tmp_
         api.app.dependency_overrides.clear()
         config_service.set_config_repository_for_testing(None)
 
+
+def test_normal_mode_banner_survives_stale_expired_maintenance_schedule():
+    from config.validation import filter_config_for_client
+
+    cfg = default_config_payload()
+    cfg.maintenance.enabled = False
+    cfg.maintenance.mode = "none"
+    cfg.maintenance.showBannerInNormalMode = True
+    cfg.maintenance.bannerTone = "info"
+    cfg.maintenance.message = "All systems operational"
+    cfg.maintenance.starts_at = "2026-12-08T10:21:00Z"
+    cfg.maintenance.ends_at = "2026-12-12T22:59:00Z"
+    cfg.maintenance.expires_at = "2026-12-12T22:59:00Z"
+
+    filtered = filter_config_for_client(cfg, client_version_code=1095)
+    maint = filtered["maintenance"]
+    assert maint["showBannerInNormalMode"] is True
+    assert maint["bannerTone"] == "info"
+    assert maint["message"] == "All systems operational"
+    assert maint["starts_at"] is None
+    assert maint["ends_at"] is None
+    assert maint["expires_at"] is None
+
+

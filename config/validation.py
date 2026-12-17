@@ -655,12 +655,26 @@ def filter_config_for_client(
         maint.get("expires_at"),
         now_dt=current_dt,
     ):
-        data["maintenance"] = {
-            **maint,
-            "enabled": False,
-            "mode": "none",
-            "showBannerInNormalMode": False,
-        }
+        # If Normal-mode banner is turned on with duration_hours == 0 and only stale past
+        # maintenance timestamps remain (ends_at/expires_at already in the past, starts_at not in the future),
+        # clear the stale maintenance timestamps instead of silently hiding the banner.
+        raw_dur = float(maint.get("duration_hours") or 0.0)
+        start_dt = _parse_iso_dt(maint.get("starts_at"))
+        is_future_start = start_dt is not None and start_dt > current_dt
+        if (not maint.get("enabled")) and maint.get("showBannerInNormalMode") and raw_dur <= 0.0 and not is_future_start:
+            data["maintenance"] = {
+                **maint,
+                "starts_at": None,
+                "ends_at": None,
+                "expires_at": None,
+            }
+        else:
+            data["maintenance"] = {
+                **maint,
+                "enabled": False,
+                "mode": "none",
+                "showBannerInNormalMode": False,
+            }
 
     if client_capabilities is not None:
         data["features"] = {
