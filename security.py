@@ -910,6 +910,17 @@ def _parse_install_id_header(request: Request) -> Optional[str]:
     return None
 
 
+_VERIFIED_ID_TOKEN_CACHE_LOCK = threading.Lock()
+_VERIFIED_ID_TOKEN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES = 512
+_VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC = 60.0
+
+
+def _clear_verified_id_token_cache_for_tests() -> None:
+    with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+        _VERIFIED_ID_TOKEN_CACHE.clear()
+
+
 def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[bool]) -> Dict[str, Any]:
     from config import auth as config_auth
 
@@ -923,7 +934,6 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
         )
     try:
         app = config_auth.get_firebase_app()
-        claims = config_auth.fb_auth.verify_id_token(token, app=app, check_revoked=True)
     except HTTPException as exc:
         if exc.status_code == 503:
             raise HTTPException(
@@ -934,36 +944,83 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
                 },
             ) from exc
         raise
-    except Exception as exc:
-        fb_auth = config_auth.fb_auth
-        if hasattr(fb_auth, "ExpiredIdTokenError") and isinstance(exc, fb_auth.ExpiredIdTokenError):
-            code = "guest_token_expired" if require_anonymous is True else "user_token_expired"
+
+    token_hash = hashlib.sha256(f"{id(app)}:{id(config_auth.fb_auth)}:{token}".encode("utf-8")).hexdigest()
+    now_mono = time.monotonic()
+    with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+        cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(token_hash)
+        if cached_entry is not None and cached_entry[0] > now_mono:
+            claims = dict(cached_entry[1])
+            cached_hit = True
+        else:
+            claims = None
+            cached_hit = False
+
+    if not cached_hit:
+        try:
+            claims = config_auth.fb_auth.verify_id_token(token, app=app, check_revoked=True)
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "auth_service_unavailable",
+                        "message": "Authentication service is temporarily unavailable.",
+                    },
+                ) from exc
+            raise
+        except Exception as exc:
+            fb_auth = config_auth.fb_auth
+            if hasattr(fb_auth, "ExpiredIdTokenError") and isinstance(exc, fb_auth.ExpiredIdTokenError):
+                code = "guest_token_expired" if require_anonymous is True else "user_token_expired"
+                raise HTTPException(
+                    status_code=401,
+                    detail={"code": code, "message": "Authentication token expired."},
+                ) from exc
+            if (
+                (hasattr(fb_auth, "RevokedIdTokenError") and isinstance(exc, fb_auth.RevokedIdTokenError))
+                or (hasattr(fb_auth, "UserDisabledError") and isinstance(exc, fb_auth.UserDisabledError))
+            ):
+                code = "guest_session_revoked" if require_anonymous is True else "user_session_revoked"
+                raise HTTPException(
+                    status_code=401,
+                    detail={"code": code, "message": "Session has been revoked or disabled."},
+                ) from exc
+            if hasattr(fb_auth, "CertificateFetchError") and isinstance(exc, fb_auth.CertificateFetchError):
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "auth_service_unavailable",
+                        "message": "Authentication certificates temporarily unavailable.",
+                    },
+                ) from exc
+            code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
             raise HTTPException(
                 status_code=401,
-                detail={"code": code, "message": "Authentication token expired."},
+                detail={"code": code, "message": "Invalid authentication token."},
             ) from exc
-        if (
-            (hasattr(fb_auth, "RevokedIdTokenError") and isinstance(exc, fb_auth.RevokedIdTokenError))
-            or (hasattr(fb_auth, "UserDisabledError") and isinstance(exc, fb_auth.UserDisabledError))
-        ):
-            code = "guest_session_revoked" if require_anonymous is True else "user_session_revoked"
-            raise HTTPException(
-                status_code=401,
-                detail={"code": code, "message": "Session has been revoked or disabled."},
-            ) from exc
-        if hasattr(fb_auth, "CertificateFetchError") and isinstance(exc, fb_auth.CertificateFetchError):
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "auth_service_unavailable",
-                    "message": "Authentication certificates temporarily unavailable.",
-                },
-            ) from exc
-        code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
-        raise HTTPException(
-            status_code=401,
-            detail={"code": code, "message": "Invalid authentication token."},
-        ) from exc
+
+        if isinstance(claims, dict):
+            now_wall = time.time()
+            exp_val = claims.get("exp")
+            remaining_sec = (
+                max(0.0, float(exp_val) - now_wall)
+                if isinstance(exp_val, (int, float))
+                else _VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC
+            )
+            ttl = min(_VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC, remaining_sec)
+            if ttl >= 2.0:
+                with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+                    if len(_VERIFIED_ID_TOKEN_CACHE) >= _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES:
+                        expired_keys = [
+                            k for k, (exp_t, _) in _VERIFIED_ID_TOKEN_CACHE.items() if exp_t <= now_mono
+                        ]
+                        for k in expired_keys:
+                            _VERIFIED_ID_TOKEN_CACHE.pop(k, None)
+                        if len(_VERIFIED_ID_TOKEN_CACHE) >= _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES:
+                            for k in list(_VERIFIED_ID_TOKEN_CACHE.keys())[:64]:
+                                _VERIFIED_ID_TOKEN_CACHE.pop(k, None)
+                    _VERIFIED_ID_TOKEN_CACHE[token_hash] = (time.monotonic() + ttl, dict(claims))
 
     if not isinstance(claims, dict):
         code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
