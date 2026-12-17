@@ -980,5 +980,94 @@ def test_stream_429_preserves_google_search_across_full_fallback_chain_and_filte
     assert "**Avengers: Doomsday** is currently in production." in joined
 
 
+def test_stream_falls_back_to_ungrounded_pass_when_google_search_quota_429_exhausts_all_models(monkeypatch):
+    import asyncio
+    import json as _json
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(orchestrator, "_GOOGLE_SEARCH_COOLDOWN_UNTIL", 0.0)
+
+    seen_calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code, lines=None, body=""):
+            self.status_code = status_code
+            self._lines = lines or []
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self):
+            return self._body.encode("utf-8")
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            has_search = bool((json or {}).get("tools"))
+            seen_calls.append((url, has_search))
+            # Every grounded request hits 429 (project Google Search quota exhausted)
+            if has_search:
+                return _FakeResp(429, body="quota exceeded for google_search")
+            # On ungrounded pass, gemini-4-hydrogen & gemini-3.8-flash hit 429, gemini-3.5-flash-lite succeeds
+            if "gemini-3.5-flash-lite" in url:
+                ok_chunk = _json.dumps({
+                    "candidates": [{
+                        "content": {"parts": [{"text": "Fallback ungrounded reply succeeded."}]},
+                        "finishReason": "STOP",
+                    }]
+                })
+                return _FakeResp(200, lines=[f"data: {ok_chunk}"])
+            return _FakeResp(429, body="model quota exceeded")
+
+    class _FakeHttpx:
+        TimeoutException = TimeoutError
+        HTTPError = RuntimeError
+
+        class Timeout:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        AsyncClient = _FakeClient
+
+    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: _FakeHttpx)
+    monkeypatch.setattr(orchestrator, "_fetch_catalog_context_with_sources", lambda *a, **kw: ("", []))
+
+    req = orchestrator.ChatStreamRequest(
+        conversationId="conv-ungrounded-fallback-1",
+        messages=[orchestrator.ChatTurnInput(role="user", text="Do you know about the Marvel Doomsday movie?")],
+        enableWebSearch=True,
+    )
+
+    async def _collect():
+        out = []
+        async for ev in orchestrator.stream_chat_events(req):
+            out.append(ev)
+        return out
+
+    events = asyncio.run(_collect())
+    joined = "".join(events)
+    assert "Fallback ungrounded reply succeeded." in joined
+    assert any(has_search for _, has_search in seen_calls)
+    assert any(not has_search for _, has_search in seen_calls)
+    assert orchestrator._GOOGLE_SEARCH_COOLDOWN_UNTIL > 0.0
+
+
+
 
 

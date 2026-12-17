@@ -37,11 +37,13 @@ DEFAULT_GEMINI_CHAT_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_CHAT_MODELS: Tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
     "gemini-flash-lite-latest",
+    "gemini-3.6-flash",
 )
+_GOOGLE_SEARCH_COOLDOWN_UNTIL: float = 0.0
+_GOOGLE_SEARCH_COOLDOWN_SEC: float = 60.0
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _ACTIONS_BLOCK_RE = re.compile(r"\[ACTIONS\]\s*([\s\S]*?)\s*\[/ACTIONS\]", re.IGNORECASE)
@@ -996,244 +998,270 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     succeeded = False
 
     try:
+        global _GOOGLE_SEARCH_COOLDOWN_UNTIL
         hx = _get_httpx()
-        route_timeout = float(getattr(route_cfg, "timeoutSec", 45.0) or 45.0) if route_cfg is not None else 45.0
-        read_timeout = max(12.0, min(route_timeout, 45.0))
-        timeout = hx.Timeout(connect=10.0, read=read_timeout, write=15.0, pool=10.0)
+        route_timeout = float(getattr(route_cfg, "timeoutSec", 22.0) or 22.0) if route_cfg is not None else 22.0
+        read_timeout = max(12.0, min(route_timeout, 25.0))
+        timeout = hx.Timeout(connect=8.0, read=read_timeout, write=15.0, pool=8.0)
+
+        now_mono = _time.monotonic()
+        search_in_cooldown = use_web_search and (now_mono < _GOOGLE_SEARCH_COOLDOWN_UNTIL)
+        search_passes: List[bool] = (
+            [False]
+            if (not use_web_search or search_in_cooldown)
+            else [True, False]
+        )
+
         async with hx.AsyncClient(timeout=timeout) as client:
-            idx = 0
-            while idx < len(model_candidates):
-                model = model_candidates[idx]
-                active_model_used = model
-                url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
-                # Track per-model feature toggles so a 429 on model A never disables Google Search on model B.
-                model_web_search = use_web_search
-                model_thinking_level: Optional[str] = route_thinking_level
-
-                advance_to_next_model = False
-                while True:
-                    payload = _build_gemini_payload(
-                        request,
-                        system_instruction,
-                        include_web_search=model_web_search,
-                        thinking_level=model_thinking_level,
+            for pass_idx, pass_web_search in enumerate(search_passes):
+                if pass_idx > 0:
+                    # Grounded pass exhausted all models (e.g. Google Search grounding quota 429).
+                    # Briefly cool down grounding so follow-up turns succeed immediately via ungrounded models.
+                    if last_status_code == 429:
+                        _GOOGLE_SEARCH_COOLDOWN_UNTIL = _time.monotonic() + _GOOGLE_SEARCH_COOLDOWN_SEC
+                    logger.warning(
+                        "All models failed with web_search=True (last_status=%s); falling back to ungrounded pass",
+                        last_status_code,
                     )
-                    try:
-                        async with client.stream(
-                            "POST",
-                            url,
-                            headers={
-                                "Content-Type": "application/json",
-                                "Accept": "text/event-stream",
-                                "x-goog-api-key": api_key,
-                            },
-                            json=payload,
-                        ) as resp:
-                            if resp.status_code >= 400:
-                                err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                                err_clean = redact_sensitive_text(err_body, api_key)[:240]
-                                logger.warning(
-                                    "Gemini stream (%s, web_search=%s, thinking=%s) returned HTTP %s: %s",
-                                    model,
-                                    model_web_search,
-                                    model_thinking_level,
-                                    resp.status_code,
-                                    err_clean,
-                                )
-                                last_status_code = resp.status_code
-                                last_timed_out = False
+                    yield ": keepalive\n\n"
 
-                                # If a model rejects thinkingConfig (HTTP 400), retry this same model without it.
-                                if resp.status_code == 400 and model_thinking_level is not None:
-                                    model_thinking_level = None
-                                    continue
+                idx = 0
+                while idx < len(model_candidates):
+                    model = model_candidates[idx]
+                    active_model_used = model
+                    url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse"
+                    model_web_search = pass_web_search
+                    model_thinking_level: Optional[str] = route_thinking_level
 
-                                # If a model rejects google_search tool (HTTP 400/403), retry this same model without web search.
-                                if model_web_search and resp.status_code in (400, 403):
-                                    model_web_search = False
-                                    continue
+                    advance_to_next_model = False
+                    while True:
+                        payload = _build_gemini_payload(
+                            request,
+                            system_instruction,
+                            include_web_search=model_web_search,
+                            thinking_level=model_thinking_level,
+                        )
+                        try:
+                            async with client.stream(
+                                "POST",
+                                url,
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Accept": "text/event-stream",
+                                    "x-goog-api-key": api_key,
+                                },
+                                json=payload,
+                            ) as resp:
+                                if resp.status_code >= 400:
+                                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                                    err_clean = redact_sensitive_text(err_body, api_key)[:240]
+                                    logger.warning(
+                                        "Gemini stream (%s, web_search=%s, thinking=%s) returned HTTP %s: %s",
+                                        model,
+                                        model_web_search,
+                                        model_thinking_level,
+                                        resp.status_code,
+                                        err_clean,
+                                    )
+                                    last_status_code = resp.status_code
+                                    last_timed_out = False
 
-                                # On 429 / 404 / 5xx: record failure and advance to the next LLM in the fallback chain
-                                # WITH Google Search preserved.
-                                if idx + 1 < len(model_candidates) and resp.status_code in (
-                                    400,
-                                    403,
-                                    404,
-                                    429,
-                                    500,
-                                    502,
-                                    503,
-                                    504,
-                                ):
-                                    fail_kind = (
-                                        GatewayErrorKind.RATE_LIMITED
-                                        if resp.status_code == 429
-                                        else GatewayErrorKind.SERVER_ERROR
+                                    # If a model rejects thinkingConfig (HTTP 400), retry this same model without it.
+                                    if resp.status_code == 400 and model_thinking_level is not None:
+                                        model_thinking_level = None
+                                        continue
+
+                                    # If a model rejects google_search tool (HTTP 400/403), retry this same model without web search.
+                                    if model_web_search and resp.status_code in (400, 403):
+                                        model_web_search = False
+                                        continue
+
+                                    # On 429 / 404 / 5xx: record failure and advance to the next LLM in the fallback chain.
+                                    if idx + 1 < len(model_candidates) and resp.status_code in (
+                                        400,
+                                        403,
+                                        404,
+                                        429,
+                                        500,
+                                        502,
+                                        503,
+                                        504,
+                                    ):
+                                        fail_kind = (
+                                            GatewayErrorKind.RATE_LIMITED
+                                            if resp.status_code == 429
+                                            else GatewayErrorKind.SERVER_ERROR
+                                        )
+                                        # Only penalize a model's circuit breaker when ungrounded or non-429,
+                                        # so a Google Search grounding 429 doesn't wrongly trip healthy models.
+                                        if not model_web_search or resp.status_code != 429:
+                                            gw.record_external_call(
+                                                task="assistant_reasoning",
+                                                model=model,
+                                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                                error_kind=fail_kind,
+                                            )
+                                        yield ": keepalive\n\n"
+                                        if resp.status_code not in (404, 429):
+                                            await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                                            backoff_index += 1
+                                        advance_to_next_model = True
+                                        break
+
+                                    break
+
+                                async for line in resp.aiter_lines():
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    data_str = line[5:].strip()
+                                    if not data_str or data_str == "[DONE]":
+                                        continue
+                                    try:
+                                        chunk_json = json.loads(data_str)
+                                    except Exception:
+                                        continue
+
+                                    u_meta = chunk_json.get("usageMetadata")
+                                    if isinstance(u_meta, dict):
+                                        stream_usage_in = int(u_meta.get("promptTokenCount") or stream_usage_in)
+                                        out_cand = int(u_meta.get("candidatesTokenCount") or 0) + int(u_meta.get("thoughtsTokenCount") or 0)
+                                        if out_cand > 0:
+                                            stream_usage_out = out_cand
+                                        stream_usage_cached = int(u_meta.get("cachedContentTokenCount") or stream_usage_cached)
+
+                                    candidates = chunk_json.get("candidates") or []
+                                    if not candidates or not isinstance(candidates[0], dict):
+                                        continue
+                                    cand = candidates[0]
+                                    if cand.get("finishReason"):
+                                        finish_reason = str(cand["finishReason"])
+
+                                    grounding_meta = cand.get("groundingMetadata") or {}
+                                    for chunk_src in grounding_meta.get("groundingChunks") or []:
+                                        web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
+                                        if isinstance(web, dict):
+                                            src_url = str(web.get("uri") or "").strip()
+                                            src_title = str(web.get("title") or "").strip()
+                                            if src_url.startswith("https://") and src_url not in seen_urls:
+                                                seen_urls.add(src_url)
+                                                grounding_sources.append({"title": src_title or src_url, "url": src_url})
+
+                                    parts = ((cand.get("content") or {}).get("parts")) or []
+                                    delta_text = "".join(
+                                        str(p.get("text", ""))
+                                        for p in parts
+                                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                                    )
+                                    if delta_text:
+                                        accumulated_raw.append(delta_text)
+                                        # Scan only the small unsent tail (O(1) per token instead of O(N^2) full-string join + regex)
+                                        pending_tail = pending_tail + delta_text
+                                        if not actions_tag_seen:
+                                            open_match = _ACTIONS_OPEN_RE.search(pending_tail)
+                                            if open_match:
+                                                actions_tag_seen = True
+                                                emit_part = pending_tail[:open_match.start()]
+                                                pending_tail = ""
+                                            else:
+                                                safe_cut = len(pending_tail)
+                                                last_bracket = pending_tail.rfind("[")
+                                                if last_bracket >= 0:
+                                                    tail_suffix = pending_tail[last_bracket:]
+                                                    if len(tail_suffix) <= len("[actions]") and "[actions]".startswith(tail_suffix.lower()):
+                                                        safe_cut = last_bracket
+                                                emit_part = pending_tail[:safe_cut]
+                                                pending_tail = pending_tail[safe_cut:]
+                                            if emit_part:
+                                                new_chunk = sanitize_assistant_display_text(
+                                                    redact_sensitive_text(emit_part, api_key)
+                                                )
+                                                if new_chunk:
+                                                    sent_display_len += len(new_chunk)
+                                                    yield _format_sse_event("text_delta", {"chunk": new_chunk})
+
+                                # Flush any trailing non-[ACTIONS] bracket prefix held back at EOF
+                                if not actions_tag_seen and pending_tail:
+                                    tail_chunk = sanitize_assistant_display_text(
+                                        redact_sensitive_text(pending_tail, api_key)
+                                    )
+                                    pending_tail = ""
+                                    if tail_chunk:
+                                        sent_display_len += len(tail_chunk)
+                                        yield _format_sse_event("text_delta", {"chunk": tail_chunk})
+
+                                # Guard against empty completions (e.g., thinking exhausted tokens or blank candidate)
+                                if sent_display_len == 0 and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
+                                    logger.warning(
+                                        "Gemini stream (%s) returned empty text (finishReason=%s); falling back to next model",
+                                        model,
+                                        finish_reason,
                                     )
                                     gw.record_external_call(
                                         task="assistant_reasoning",
                                         model=model,
                                         latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                                        error_kind=fail_kind,
+                                        error_kind=GatewayErrorKind.SERVER_ERROR,
                                     )
                                     yield ": keepalive\n\n"
-                                    if resp.status_code not in (404, 429):
-                                        await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
-                                        backoff_index += 1
                                     advance_to_next_model = True
                                     break
 
+                                if finish_reason == "MAX_TOKENS":
+                                    logger.warning(
+                                        "Gemini stream (%s) hit MAX_TOKENS after %d visible chars",
+                                        model,
+                                        sent_display_len,
+                                    )
+
+                                succeeded = True
                                 break
-
-                            async for line in resp.aiter_lines():
-                                if not line or not line.startswith("data:"):
-                                    continue
-                                data_str = line[5:].strip()
-                                if not data_str or data_str == "[DONE]":
-                                    continue
-                                try:
-                                    chunk_json = json.loads(data_str)
-                                except Exception:
-                                    continue
-
-                                u_meta = chunk_json.get("usageMetadata")
-                                if isinstance(u_meta, dict):
-                                    stream_usage_in = int(u_meta.get("promptTokenCount") or stream_usage_in)
-                                    out_cand = int(u_meta.get("candidatesTokenCount") or 0) + int(u_meta.get("thoughtsTokenCount") or 0)
-                                    if out_cand > 0:
-                                        stream_usage_out = out_cand
-                                    stream_usage_cached = int(u_meta.get("cachedContentTokenCount") or stream_usage_cached)
-
-                                candidates = chunk_json.get("candidates") or []
-                                if not candidates or not isinstance(candidates[0], dict):
-                                    continue
-                                cand = candidates[0]
-                                if cand.get("finishReason"):
-                                    finish_reason = str(cand["finishReason"])
-
-                                grounding_meta = cand.get("groundingMetadata") or {}
-                                for chunk_src in grounding_meta.get("groundingChunks") or []:
-                                    web = chunk_src.get("web") if isinstance(chunk_src, dict) else None
-                                    if isinstance(web, dict):
-                                        src_url = str(web.get("uri") or "").strip()
-                                        src_title = str(web.get("title") or "").strip()
-                                        if src_url.startswith("https://") and src_url not in seen_urls:
-                                            seen_urls.add(src_url)
-                                            grounding_sources.append({"title": src_title or src_url, "url": src_url})
-
-                                parts = ((cand.get("content") or {}).get("parts")) or []
-                                delta_text = "".join(
-                                    str(p.get("text", ""))
-                                    for p in parts
-                                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
-                                )
-                                if delta_text:
-                                    accumulated_raw.append(delta_text)
-                                    # Scan only the small unsent tail (O(1) per token instead of O(N^2) full-string join + regex)
-                                    pending_tail = pending_tail + delta_text
-                                    if not actions_tag_seen:
-                                        open_match = _ACTIONS_OPEN_RE.search(pending_tail)
-                                        if open_match:
-                                            actions_tag_seen = True
-                                            emit_part = pending_tail[:open_match.start()]
-                                            pending_tail = ""
-                                        else:
-                                            safe_cut = len(pending_tail)
-                                            last_bracket = pending_tail.rfind("[")
-                                            if last_bracket >= 0:
-                                                tail_suffix = pending_tail[last_bracket:]
-                                                if len(tail_suffix) <= len("[actions]") and "[actions]".startswith(tail_suffix.lower()):
-                                                    safe_cut = last_bracket
-                                            emit_part = pending_tail[:safe_cut]
-                                            pending_tail = pending_tail[safe_cut:]
-                                        if emit_part:
-                                            new_chunk = sanitize_assistant_display_text(
-                                                redact_sensitive_text(emit_part, api_key)
-                                            )
-                                            if new_chunk:
-                                                sent_display_len += len(new_chunk)
-                                                yield _format_sse_event("text_delta", {"chunk": new_chunk})
-
-                            # Flush any trailing non-[ACTIONS] bracket prefix held back at EOF
-                            if not actions_tag_seen and pending_tail:
-                                tail_chunk = sanitize_assistant_display_text(
-                                    redact_sensitive_text(pending_tail, api_key)
-                                )
-                                pending_tail = ""
-                                if tail_chunk:
-                                    sent_display_len += len(tail_chunk)
-                                    yield _format_sse_event("text_delta", {"chunk": tail_chunk})
-
-                            # Guard against empty completions (e.g., thinking exhausted tokens or blank candidate)
-                            if sent_display_len == 0 and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
-                                logger.warning(
-                                    "Gemini stream (%s) returned empty text (finishReason=%s); falling back to next model",
-                                    model,
-                                    finish_reason,
-                                )
-                                gw.record_external_call(
-                                    task="assistant_reasoning",
-                                    model=model,
-                                    latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                                    error_kind=GatewayErrorKind.SERVER_ERROR,
-                                )
+                        except hx.TimeoutException:
+                            last_timed_out = True
+                            gw.record_external_call(
+                                task="assistant_reasoning",
+                                model=model,
+                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                error_kind=GatewayErrorKind.TIMEOUT,
+                            )
+                            if sent_display_len == 0 and idx + 1 < len(model_candidates):
+                                logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
                                 yield ": keepalive\n\n"
+                                await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                                backoff_index += 1
                                 advance_to_next_model = True
                                 break
+                            raise
+                        except hx.HTTPError as http_exc:
+                            logger.warning("Gemini stream (%s) transport error: %s", model, http_exc)
+                            gw.record_external_call(
+                                task="assistant_reasoning",
+                                model=model,
+                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                error_kind=GatewayErrorKind.CONNECTION_ERROR,
+                            )
+                            if sent_display_len == 0 and idx + 1 < len(model_candidates):
+                                yield ": keepalive\n\n"
+                                await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
+                                backoff_index += 1
+                                advance_to_next_model = True
+                                break
+                            yield _format_sse_event(
+                                "response_error",
+                                {
+                                    "code": "STREAM_INTERRUPTED",
+                                    "message": "The response was interrupted before finishing. Please try again.",
+                                    "retryable": True,
+                                },
+                            )
+                            return
 
-                            if finish_reason == "MAX_TOKENS":
-                                logger.warning(
-                                    "Gemini stream (%s) hit MAX_TOKENS after %d visible chars",
-                                    model,
-                                    sent_display_len,
-                                )
+                    if advance_to_next_model:
+                        idx += 1
+                        continue
+                    break
 
-                            succeeded = True
-                            break
-                    except hx.TimeoutException:
-                        last_timed_out = True
-                        gw.record_external_call(
-                            task="assistant_reasoning",
-                            model=model,
-                            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                            error_kind=GatewayErrorKind.TIMEOUT,
-                        )
-                        if sent_display_len == 0 and idx + 1 < len(model_candidates):
-                            logger.warning("Gemini stream (%s) timed out; retrying fallback model", model)
-                            yield ": keepalive\n\n"
-                            await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
-                            backoff_index += 1
-                            advance_to_next_model = True
-                            break
-                        raise
-                    except hx.HTTPError as http_exc:
-                        logger.warning("Gemini stream (%s) transport error: %s", model, http_exc)
-                        gw.record_external_call(
-                            task="assistant_reasoning",
-                            model=model,
-                            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
-                            error_kind=GatewayErrorKind.CONNECTION_ERROR,
-                        )
-                        if sent_display_len == 0 and idx + 1 < len(model_candidates):
-                            yield ": keepalive\n\n"
-                            await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
-                            backoff_index += 1
-                            advance_to_next_model = True
-                            break
-                        yield _format_sse_event(
-                            "response_error",
-                            {
-                                "code": "STREAM_INTERRUPTED",
-                                "message": "The response was interrupted before finishing. Please try again.",
-                                "retryable": True,
-                            },
-                        )
-                        return
-
-                if advance_to_next_model:
-                    idx += 1
-                    continue
-                break
+                if succeeded or sent_display_len > 0:
+                    break
 
         if not succeeded:
             if last_timed_out:
