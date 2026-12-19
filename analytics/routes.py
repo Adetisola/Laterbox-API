@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import security
 from analytics.geo import extract_trusted_geo_context
-from analytics.models import AnalyticsIngestRequest, AnalyticsRange
+from analytics.models import AnalyticsIngestRequest, AnalyticsRange, InstallHistoryRange
 from analytics.repository import get_analytics_repository
 from config import auth as config_auth
 from config import service as config_service
@@ -143,3 +143,39 @@ def get_admin_analytics_overview(
     if hasattr(repo, "get_operational_stats"):
         overview["operationalStats"] = repo.get_operational_stats()
     return overview
+
+
+@admin_router.get("/installs")
+def get_admin_analytics_installs(
+    range: InstallHistoryRange = Query(default="30d"),
+    refresh: bool = Query(default=False),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
+
+    repo = get_analytics_repository()
+    try:
+        return repo.get_installs_history(range_key=range, force_refresh=refresh)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        name = type(exc).__name__
+        if is_firestore_quota_error(exc):
+            backoff = trip_firestore_quota_breaker(repository="analytics", collection="analytics_installs_history")
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
+        logger.warning("Failed loading daily installs history: %s", name)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "analytics_unavailable",
+                "message": "Analytics install history is temporarily unavailable.",
+            },
+        ) from exc
