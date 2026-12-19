@@ -258,3 +258,4 @@ class AnalyticsIngestRequest(BaseModel):
 
 
 AnalyticsRange = Literal["24h", "4d", "7d", "30d"]
+InstallHistoryRange = Literal["7d", "30d", "90d", "all"]

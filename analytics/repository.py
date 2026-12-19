@@ -34,6 +34,7 @@ from analytics.models import (
     RETENTION_DAYS,
     AnalyticsEventInput,
     AnalyticsRange,
+    InstallHistoryRange,
     estimate_histogram_p95_ms,
     perf_histogram_bucket_key,
 )
@@ -297,6 +298,7 @@ class AnalyticsRepositoryProtocol(Protocol):
         geo_context: Optional[GeoContext] = None,
     ) -> Dict[str, Any]: ...
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]: ...
+    def get_installs_history(self, range_key: InstallHistoryRange = "30d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]: ...
     def record_version_enforcement_check(
         self, outcome: str, *, now_ms: Optional[int] = None, client_kind: Optional[str] = None
     ) -> None: ...
@@ -311,6 +313,7 @@ class InMemoryAnalyticsRepository:
         self._seen_event_ids: deque[str] = deque(maxlen=50000)
         self._seen_set: set[str] = set()
         self._daily: Dict[str, Dict[str, Any]] = {}
+        self._daily_new_installs: Dict[str, int] = {}
         self._hourly: Dict[str, Dict[str, Any]] = {}
         self._hourly_geo: Dict[str, Dict[str, Any]] = {}
         self._installs: Dict[str, Dict[str, Any]] = {}
@@ -424,7 +427,10 @@ class InMemoryAnalyticsRepository:
 
                 v_key = _version_key(ev.versionName, ev.versionCode)
                 existing_inst = self._installs.get(ev.installId) or {}
+                is_brand_new_install = not existing_inst
                 self._lifetime_install_ids.add(ev.installId)
+                if is_brand_new_install:
+                    self._daily_new_installs[day] = self._daily_new_installs.get(day, 0) + 1
                 prev_first_seen = int(existing_inst.get("firstSeenAtMs", 0) or 0)
                 first_seen = min(prev_first_seen, effective_ts) if prev_first_seen > 0 else effective_ts
                 prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
@@ -817,6 +823,37 @@ class InMemoryAnalyticsRepository:
             geo_activity=inmem_geo_activity,
         )
 
+    def get_installs_history(
+        self,
+        range_key: InstallHistoryRange = "30d",
+        *,
+        now_ms: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        _ = force_refresh
+        current_ms = now_ms if now_ms is not None else self._clock_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        with self._lock:
+            counts_by_day: Dict[str, int] = dict(self._daily_new_installs)
+            first_seen_overlay: Dict[str, int] = {}
+            for doc in self._installs.values():
+                if _is_doc_expired(doc, now_dt):
+                    continue
+                fs = doc.get("firstSeenAtMs")
+                if fs is not None and int(fs or 0) > 0:
+                    dkey = _day_key(int(fs))
+                    first_seen_overlay[dkey] = first_seen_overlay.get(dkey, 0) + 1
+            for dkey, cnt in first_seen_overlay.items():
+                counts_by_day[dkey] = max(counts_by_day.get(dkey, 0), cnt)
+            lifetime_total = len(self._lifetime_install_ids)
+        return _format_installs_history_response(
+            range_key=range_key,
+            now_dt=now_dt,
+            counts_by_day=counts_by_day,
+            lifetime_installs=lifetime_total,
+            lifetime_installs_exact=True,
+        )
+
     def get_recent_telemetry_window(self, hours: int = 2, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """Lightweight rollup over the most recent N hourly buckets (no install/session scans)."""
         safe_hours = max(1, min(24, int(hours)))
@@ -994,6 +1031,104 @@ def _format_overview_response(
         },
         "versionDistribution": version_distribution,
         "geoActivity": geo_activity,
+    }
+
+
+def _format_installs_history_response(
+    *,
+    range_key: InstallHistoryRange,
+    now_dt: datetime,
+    counts_by_day: Dict[str, int],
+    lifetime_installs: Optional[int],
+    lifetime_installs_exact: bool,
+) -> Dict[str, Any]:
+    end_date = now_dt.date()
+    tracked_days = sorted(d for d, c in counts_by_day.items() if c > 0)
+    earliest_day = tracked_days[0] if tracked_days else None
+
+    if range_key == "7d":
+        start_date = end_date - timedelta(days=6)
+    elif range_key == "30d":
+        start_date = end_date - timedelta(days=29)
+    elif range_key == "90d":
+        start_date = end_date - timedelta(days=89)
+    else:
+        # "all": start from earliest tracked day (at least 7 days shown, capped at 730 days)
+        default_start = end_date - timedelta(days=6)
+        if earliest_day:
+            try:
+                parsed_earliest = datetime.strptime(earliest_day, "%Y-%m-%d").date()
+                start_date = min(parsed_earliest, default_start)
+            except ValueError:
+                start_date = default_start
+        else:
+            start_date = default_start
+        min_allowed = end_date - timedelta(days=729)
+        if start_date < min_allowed:
+            start_date = min_allowed
+
+    points: List[Dict[str, Any]] = []
+    total_in_range = 0
+    peak_day: Optional[str] = None
+    peak_count = 0
+    cur = start_date
+    while cur <= end_date:
+        day_str = cur.strftime("%Y-%m-%d")
+        cnt = max(0, int(counts_by_day.get(day_str, 0) or 0))
+        total_in_range += cnt
+        if cnt > peak_count:
+            peak_count = cnt
+            peak_day = day_str
+        points.append({
+            "day": day_str,
+            "timestampIso": f"{day_str}T00:00:00Z",
+            "count": cnt,
+        })
+        cur += timedelta(days=1)
+
+    tracked_total = sum(max(0, int(c or 0)) for c in counts_by_day.values())
+    start_str = start_date.strftime("%Y-%m-%d")
+    has_historical_gap = bool(
+        (earliest_day and earliest_day > start_str)
+        or (
+            lifetime_installs_exact
+            and lifetime_installs is not None
+            and lifetime_installs > tracked_total
+        )
+    )
+
+    coverage_note = ""
+    if earliest_day and has_historical_gap:
+        try:
+            ed = datetime.strptime(earliest_day, "%Y-%m-%d")
+            ed_label = f"{ed.strftime('%a')}, {ed.day} {ed.strftime('%b %Y')}"
+        except ValueError:
+            ed_label = earliest_day
+        coverage_note = (
+            f"Daily install counts tracked since {ed_label}. "
+            "Earlier installs are included in your lifetime total."
+        )
+    elif earliest_day is None:
+        coverage_note = "Daily install tracking starts with your next new installation."
+
+    day_count = max(1, len(points))
+    return {
+        "range": range_key,
+        "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
+        "startDay": start_str,
+        "endDay": end_date.strftime("%Y-%m-%d"),
+        "daysCount": len(points),
+        "totalInRange": total_in_range,
+        "averagePerDay": round(total_in_range / day_count, 1),
+        "peakDay": peak_day,
+        "peakCount": peak_count,
+        "earliestTrackedDay": earliest_day,
+        "trackedTotal": tracked_total,
+        "lifetimeInstalls": lifetime_installs,
+        "lifetimeInstallsExact": lifetime_installs_exact,
+        "hasHistoricalGap": has_historical_gap,
+        "coverageNote": coverage_note,
+        "points": points,
     }
 
 
@@ -1472,6 +1607,7 @@ class FirestoreAnalyticsRepository:
             pending_ops: List[tuple[str, Any, Dict[str, Any], bool]] = []
             inst_dirty_ids: set[str] = set()
             newly_registered_install_ids: set[str] = set()
+            new_installs_by_day: Dict[str, int] = {}
             win_dirty_sids: set[str] = set()
             live_dirty_sids: set[str] = set()
             for ev, effective_ts in candidate_events:
@@ -1492,8 +1628,9 @@ class FirestoreAnalyticsRepository:
                 if not is_heartbeat:
                     existing_inst = existing_inst_by_id.get(ev.installId, {})
                     is_brand_new_install = not existing_inst
-                    if is_brand_new_install:
+                    if is_brand_new_install and ev.installId not in newly_registered_install_ids:
                         newly_registered_install_ids.add(ev.installId)
+                        new_installs_by_day[day] = new_installs_by_day.get(day, 0) + 1
                     prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
                     prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
                     candidate_activity = effective_ts if ev.eventType in ACTIVITY_EVENT_TYPES else 0
@@ -1637,6 +1774,11 @@ class FirestoreAnalyticsRepository:
 
             for day, payloads in daily_ops.items():
                 d_ref = daily_col.document(day)
+                day_new_installs = new_installs_by_day.get(day, 0)
+                if day_new_installs > 0:
+                    payloads.append({
+                        "newInstalls": inc_cls(day_new_installs) if inc_cls is not None else day_new_installs
+                    })
                 if len(payloads) == 1:
                     pending_ops.append(("set", d_ref, payloads[0], True))
                 elif payloads:
@@ -1730,6 +1872,7 @@ class FirestoreAnalyticsRepository:
                     transaction.set(geo_daily_ref, geo_txn_inc, merge=True)
 
                 existing_inst = inst_snap.to_dict() if getattr(inst_snap, "exists", False) else {}
+                is_brand_new_txn_install = not existing_inst
                 prev_last_seen = int(existing_inst.get("lastSeenAtMs", 0) or 0)
                 prev_last_activity = int(existing_inst.get("lastActivityAtMs", 0) or 0)
                 candidate_activity = effective_ts if is_activity else 0
@@ -1740,6 +1883,8 @@ class FirestoreAnalyticsRepository:
                         "installId": ev.installId,
                         "lastActivityAtMs": new_last_activity,
                     }
+                    if is_brand_new_txn_install and not existing_inst.get("firstSeenAtMs"):
+                        inst_payload["firstSeenAtMs"] = effective_ts
                     if should_advance_seen:
                         inst_payload.update(
                             {
@@ -1752,6 +1897,23 @@ class FirestoreAnalyticsRepository:
                             }
                         )
                     transaction.set(inst_ref, inst_payload, merge=True)
+                if is_brand_new_txn_install:
+                    fb_fs = _get_fb_firestore()
+                    inc_fn = getattr(fb_fs, "Increment", None) if fb_fs is not None else None
+                    transaction.set(
+                        daily_ref,
+                        {"newInstalls": inc_fn(1) if inc_fn is not None else 1},
+                        merge=True,
+                    )
+                    meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
+                    transaction.set(
+                        meta_ref,
+                        {
+                            "totalInstalls": inc_fn(1) if inc_fn is not None else 1,
+                            "updatedAtMs": current_ms,
+                        },
+                        merge=True,
+                    )
 
                 if win_ref is not None:
                     existing_win = win_snap.to_dict() if getattr(win_snap, "exists", False) else {}
@@ -2301,6 +2463,138 @@ class FirestoreAnalyticsRepository:
         if now_ms is None:
             with self._overview_lock:
                 self._overview_cache[cache_key] = (result, time.monotonic() + 60.0)
+        return result
+
+    def get_installs_history(
+        self,
+        range_key: InstallHistoryRange = "30d",
+        *,
+        now_ms: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        from firestore_telemetry import record_firestore_op
+
+        cache_key = f"installs:{range_key}"
+        if now_ms is None and not force_refresh:
+            now_mono = time.monotonic()
+            with self._overview_lock:
+                cached = self._overview_cache.get(cache_key)
+                if cached is not None and now_mono < cached[1]:
+                    return cached[0]
+
+        current_ms = now_ms if now_ms is not None else _utc_now_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        end_date = now_dt.date()
+        retention_cutoff = current_ms - RETENTION_WINDOW_MS
+
+        db = self._db()
+        daily_col = db.collection(f"{self._prefix}_analytics_daily")
+        installs_col = db.collection(f"{self._prefix}_analytics_installs")
+        meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
+
+        counts_by_day: Dict[str, int] = {}
+
+        # 1. Read permanent daily newInstalls rollups
+        if range_key in ("7d", "30d", "90d"):
+            days_back = 6 if range_key == "7d" else (29 if range_key == "30d" else 89)
+            day_keys = [
+                (end_date - timedelta(days=offset)).strftime("%Y-%m-%d")
+                for offset in range(days_back, -1, -1)
+            ]
+            refs = [daily_col.document(dk) for dk in day_keys]
+            if refs:
+                self._fs_reads += len(refs)
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_daily",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
+                for snap in db.get_all(refs):
+                    if getattr(snap, "exists", False):
+                        d = snap.to_dict() or {}
+                        val = int(d.get("newInstalls", 0) or 0)
+                        if val > 0:
+                            counts_by_day[snap.id] = val
+        else:
+            # "all": bounded stream over daily rollup docs (no expireAt)
+            streamed_daily = 0
+            for snap in self._bounded_stream(daily_col, 730):
+                self._fs_reads += 1
+                streamed_daily += 1
+                d = snap.to_dict() or {}
+                val = int(d.get("newInstalls", 0) or 0)
+                if val > 0:
+                    counts_by_day[snap.id] = val
+            if streamed_daily > 0:
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_daily",
+                    op_type="query",
+                    count=streamed_daily,
+                )
+
+        # 2. Overlay recent firstSeenAtMs backfill (recorded since 2026-12-12) using max()
+        #    so existing installs appear immediately without double-counting once daily docs populate.
+        first_seen_overlay: Dict[str, int] = {}
+        install_read_count = 0
+        for snap in self._bounded_stream(
+            installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
+            2000,
+        ):
+            self._fs_reads += 1
+            install_read_count += 1
+            doc = snap.to_dict() or {}
+            if _is_doc_expired(doc, now_dt):
+                continue
+            raw_fs = doc.get("firstSeenAtMs")
+            if raw_fs is None:
+                continue
+            fs_ms = int(raw_fs or 0)
+            if fs_ms <= 0:
+                continue
+            dk = _day_key(fs_ms)
+            first_seen_overlay[dk] = first_seen_overlay.get(dk, 0) + 1
+        if install_read_count > 0:
+            record_firestore_op(
+                repository="analytics",
+                collection="analytics_installs",
+                op_type="query",
+                count=install_read_count,
+            )
+        for dk, cnt in first_seen_overlay.items():
+            counts_by_day[dk] = max(counts_by_day.get(dk, 0), cnt)
+
+        # 3. Read permanent lifetime counter (1 read)
+        lifetime_installs: Optional[int] = None
+        lifetime_exact = False
+        try:
+            self._fs_reads += 1
+            record_firestore_op(
+                repository="analytics",
+                collection="analytics_meta",
+                op_type="read",
+                count=1,
+            )
+            meta_snap = meta_ref.get()
+            if getattr(meta_snap, "exists", False):
+                meta_dict = meta_snap.to_dict() or {}
+                if meta_dict.get("seededAtMs") is not None:
+                    lifetime_installs = int(meta_dict.get("totalInstalls", 0) or 0)
+                    lifetime_exact = True
+        except Exception as exc:
+            logger.debug("lifetime_counters read failed in get_installs_history: %s", type(exc).__name__)
+
+        result = _format_installs_history_response(
+            range_key=range_key,
+            now_dt=now_dt,
+            counts_by_day=counts_by_day,
+            lifetime_installs=lifetime_installs,
+            lifetime_installs_exact=lifetime_exact,
+        )
+        if now_ms is None:
+            with self._overview_lock:
+                self._overview_cache[cache_key] = (result, time.monotonic() + self._overview_cache_ttl_sec)
         return result
 
 
