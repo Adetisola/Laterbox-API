@@ -206,6 +206,7 @@ _MAINTENANCE_EXEMPT_PREFIXES = (
 )
 
 _FS_TELEMETRY_FUNCS: Optional[Tuple[Callable[..., Any], Callable[..., Any]]] = None
+_TRAFFIC_RECORD_FN: Optional[Callable[..., Any]] = None
 
 
 def _get_fs_telemetry_funcs() -> Tuple[Callable[..., Any], Callable[..., Any]]:
@@ -217,6 +218,17 @@ def _get_fs_telemetry_funcs() -> Tuple[Callable[..., Any], Callable[..., Any]]:
         funcs = (set_route_context, reset_route_context)
         _FS_TELEMETRY_FUNCS = funcs
     return funcs
+
+
+def _get_traffic_record_fn() -> Callable[..., Any]:
+    global _TRAFFIC_RECORD_FN
+    fn = _TRAFFIC_RECORD_FN
+    if fn is None:
+        from traffic.store import record_http_request
+
+        fn = record_http_request
+        _TRAFFIC_RECORD_FN = fn
+    return fn
 
 
 # SECURITY: shared CDN caching is intentionally NOT applied to any route. A CDN hit would be served
@@ -254,6 +266,9 @@ class _LaterboxRequestMiddleware:
         diag_enabled = os.environ.get("MOVIEBOX_ENABLE_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes")
         cpu_start = time.process_time() if diag_enabled else 0.0
         resp_cpu_ms = 0.0
+        req_start_ns = time.monotonic_ns()
+        captured_status: Optional[int] = None
+        traffic_recorded = False
 
         set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
         route_token = set_route_ctx(f"{method} {path or 'unmatched'}")
@@ -262,8 +277,11 @@ class _LaterboxRequestMiddleware:
         req_id_bytes = req_id.encode("latin-1")
 
         async def send_with_headers(message: Dict[str, Any]) -> None:
-            nonlocal resp_cpu_ms
+            nonlocal resp_cpu_ms, captured_status
             if message.get("type") == "http.response.start":
+                raw_status = message.get("status")
+                if isinstance(raw_status, int):
+                    captured_status = raw_status
                 headers = list(message.get("headers") or ())
                 existing = {k.lower() for k, _ in headers}
                 if b"x-request-id" not in existing:
@@ -342,6 +360,18 @@ class _LaterboxRequestMiddleware:
 
                 await self.app(scope, _body_caching_receive, send_with_headers)
         finally:
+            if not traffic_recorded:
+                traffic_recorded = True
+                try:
+                    latency_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
+                    _get_traffic_record_fn()(
+                        method=method,
+                        path=path,
+                        status_code=captured_status if captured_status is not None else 500,
+                        latency_ms=latency_ms,
+                    )
+                except Exception:
+                    pass
             if diag_enabled:
                 total_cpu_ms = (time.process_time() - cpu_start) * 1000.0
                 bg_cpu_ms = max(0.0, total_cpu_ms - resp_cpu_ms)
@@ -369,6 +399,8 @@ app.include_router(analytics_routes.ingest_router)
 app.include_router(analytics_routes.admin_router)
 from status_monitoring import routes as status_monitoring_routes  # noqa: E402
 app.include_router(status_monitoring_routes.admin_router)
+from traffic import routes as traffic_routes  # noqa: E402
+app.include_router(traffic_routes.admin_router)
 from notifications_intel import routes as notifications_intel_routes  # noqa: E402
 app.include_router(notifications_intel_routes.ingest_router)
 app.include_router(notifications_intel_routes.admin_router)
