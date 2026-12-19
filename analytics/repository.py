@@ -2474,128 +2474,149 @@ class FirestoreAnalyticsRepository:
     ) -> Dict[str, Any]:
         from firestore_telemetry import record_firestore_op
 
+        cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0))
         cache_key = f"installs:{range_key}"
         if now_ms is None and not force_refresh:
             now_mono = time.monotonic()
             with self._overview_lock:
                 cached = self._overview_cache.get(cache_key)
-                if cached is not None and now_mono < cached[1]:
-                    return cached[0]
+                if cached is not None:
+                    payload, exp = cached
+                    if now_mono < exp:
+                        return payload
+                    self._overview_cache.pop(cache_key, None)
 
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
         end_date = now_dt.date()
         retention_cutoff = current_ms - RETENTION_WINDOW_MS
 
-        db = self._db()
-        daily_col = db.collection(f"{self._prefix}_analytics_daily")
-        installs_col = db.collection(f"{self._prefix}_analytics_installs")
-        meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
-
-        counts_by_day: Dict[str, int] = {}
-
-        # 1. Read permanent daily newInstalls rollups
-        if range_key in ("7d", "30d", "90d"):
-            days_back = 6 if range_key == "7d" else (29 if range_key == "30d" else 89)
-            day_keys = [
-                (end_date - timedelta(days=offset)).strftime("%Y-%m-%d")
-                for offset in range(days_back, -1, -1)
-            ]
-            refs = [daily_col.document(dk) for dk in day_keys]
-            if refs:
-                self._fs_reads += len(refs)
-                record_firestore_op(
-                    repository="analytics",
-                    collection="analytics_daily",
-                    op_type="batch_read",
-                    count=len(refs),
-                )
-                for snap in db.get_all(refs):
-                    if getattr(snap, "exists", False):
-                        d = snap.to_dict() or {}
-                        val = int(d.get("newInstalls", 0) or 0)
-                        if val > 0:
-                            counts_by_day[snap.id] = val
-        else:
-            # "all": bounded stream over daily rollup docs (no expireAt)
-            streamed_daily = 0
-            for snap in self._bounded_stream(daily_col, 730):
-                self._fs_reads += 1
-                streamed_daily += 1
-                d = snap.to_dict() or {}
-                val = int(d.get("newInstalls", 0) or 0)
-                if val > 0:
-                    counts_by_day[snap.id] = val
-            if streamed_daily > 0:
-                record_firestore_op(
-                    repository="analytics",
-                    collection="analytics_daily",
-                    op_type="query",
-                    count=streamed_daily,
-                )
-
-        # 2. Overlay recent firstSeenAtMs backfill (recorded since 2026-12-12) using max()
-        #    so existing installs appear immediately without double-counting once daily docs populate.
-        first_seen_overlay: Dict[str, int] = {}
-        install_read_count = 0
-        for snap in self._bounded_stream(
-            installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
-            2000,
-        ):
-            self._fs_reads += 1
-            install_read_count += 1
-            doc = snap.to_dict() or {}
-            if _is_doc_expired(doc, now_dt):
-                continue
-            raw_fs = doc.get("firstSeenAtMs")
-            if raw_fs is None:
-                continue
-            fs_ms = int(raw_fs or 0)
-            if fs_ms <= 0:
-                continue
-            dk = _day_key(fs_ms)
-            first_seen_overlay[dk] = first_seen_overlay.get(dk, 0) + 1
-        if install_read_count > 0:
-            record_firestore_op(
-                repository="analytics",
-                collection="analytics_installs",
-                op_type="query",
-                count=install_read_count,
-            )
-        for dk, cnt in first_seen_overlay.items():
-            counts_by_day[dk] = max(counts_by_day.get(dk, 0), cnt)
-
-        # 3. Read permanent lifetime counter (1 read)
-        lifetime_installs: Optional[int] = None
-        lifetime_exact = False
         try:
-            self._fs_reads += 1
-            record_firestore_op(
-                repository="analytics",
-                collection="analytics_meta",
-                op_type="read",
-                count=1,
-            )
-            meta_snap = meta_ref.get()
-            if getattr(meta_snap, "exists", False):
-                meta_dict = meta_snap.to_dict() or {}
-                if meta_dict.get("seededAtMs") is not None:
-                    lifetime_installs = int(meta_dict.get("totalInstalls", 0) or 0)
-                    lifetime_exact = True
-        except Exception as exc:
-            logger.debug("lifetime_counters read failed in get_installs_history: %s", type(exc).__name__)
+            db = self._db()
+            daily_col = db.collection(f"{self._prefix}_analytics_daily")
+            installs_col = db.collection(f"{self._prefix}_analytics_installs")
+            meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
 
-        result = _format_installs_history_response(
-            range_key=range_key,
-            now_dt=now_dt,
-            counts_by_day=counts_by_day,
-            lifetime_installs=lifetime_installs,
-            lifetime_installs_exact=lifetime_exact,
-        )
-        if now_ms is None:
-            with self._overview_lock:
-                self._overview_cache[cache_key] = (result, time.monotonic() + self._overview_cache_ttl_sec)
-        return result
+            counts_by_day: Dict[str, int] = {}
+
+            # 1. Read permanent daily newInstalls rollups
+            if range_key in ("7d", "30d", "90d"):
+                days_back = 6 if range_key == "7d" else (29 if range_key == "30d" else 89)
+                day_keys = [
+                    (end_date - timedelta(days=offset)).strftime("%Y-%m-%d")
+                    for offset in range(days_back, -1, -1)
+                ]
+                refs = [daily_col.document(dk) for dk in day_keys]
+                if refs:
+                    self._fs_reads += len(refs)
+                    record_firestore_op(
+                        repository="analytics",
+                        collection="analytics_daily",
+                        op_type="batch_read",
+                        count=len(refs),
+                    )
+                    for snap in db.get_all(refs):
+                        if getattr(snap, "exists", False):
+                            d = snap.to_dict() or {}
+                            val = int(d.get("newInstalls", 0) or 0)
+                            if val > 0:
+                                counts_by_day[snap.id] = val
+            else:
+                # "all": bounded stream over daily rollup docs (no expireAt)
+                streamed_daily = 0
+                for snap in self._bounded_stream(daily_col, 730):
+                    self._fs_reads += 1
+                    streamed_daily += 1
+                    d = snap.to_dict() or {}
+                    val = int(d.get("newInstalls", 0) or 0)
+                    if val > 0:
+                        counts_by_day[snap.id] = val
+                if streamed_daily > 0:
+                    record_firestore_op(
+                        repository="analytics",
+                        collection="analytics_daily",
+                        op_type="query",
+                        count=streamed_daily,
+                    )
+
+            # 2. Overlay recent firstSeenAtMs backfill (recorded since 2026-12-12) using max()
+            #    so existing installs appear immediately without double-counting once daily docs populate.
+            first_seen_overlay: Dict[str, int] = {}
+            install_read_count = 0
+            for snap in self._bounded_stream(
+                installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
+                2000,
+            ):
+                self._fs_reads += 1
+                install_read_count += 1
+                doc = snap.to_dict() or {}
+                if _is_doc_expired(doc, now_dt):
+                    continue
+                raw_fs = doc.get("firstSeenAtMs")
+                if raw_fs is None:
+                    continue
+                fs_ms = int(raw_fs or 0)
+                if fs_ms <= 0:
+                    continue
+                dk = _day_key(fs_ms)
+                first_seen_overlay[dk] = first_seen_overlay.get(dk, 0) + 1
+            if install_read_count > 0:
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_installs",
+                    op_type="query",
+                    count=install_read_count,
+                )
+            for dk, cnt in first_seen_overlay.items():
+                counts_by_day[dk] = max(counts_by_day.get(dk, 0), cnt)
+
+            # 3. Read permanent lifetime counter (1 read)
+            lifetime_installs: Optional[int] = None
+            lifetime_exact = False
+            try:
+                self._fs_reads += 1
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_meta",
+                    op_type="point_read",
+                    count=1,
+                )
+                meta_snap = meta_ref.get()
+                if getattr(meta_snap, "exists", False):
+                    meta_dict = meta_snap.to_dict() or {}
+                    if meta_dict.get("seededAtMs") is not None:
+                        lifetime_installs = int(meta_dict.get("totalInstalls", 0) or 0)
+                        lifetime_exact = True
+            except Exception as exc:
+                logger.debug("lifetime_counters read failed in get_installs_history: %s", type(exc).__name__)
+
+            result = _format_installs_history_response(
+                range_key=range_key,
+                now_dt=now_dt,
+                counts_by_day=counts_by_day,
+                lifetime_installs=lifetime_installs,
+                lifetime_installs_exact=lifetime_exact,
+            )
+            if now_ms is None:
+                with self._overview_lock:
+                    self._overview_cache[cache_key] = (result, time.monotonic() + cache_ttl)
+                    self._stale_overview_cache[cache_key] = result
+            return result
+        except Exception as exc:
+            name = type(exc).__name__
+            is_quota = name in ("ResourceExhausted", "TooManyRequests") or "quota" in str(exc).lower()
+            if is_quota:
+                self._fs_quota_errors += 1
+                self._reset_db_client()
+                if now_ms is None:
+                    with self._overview_lock:
+                        stale = self._stale_overview_cache.get(cache_key)
+                        if stale is not None:
+                            stale_copy = dict(stale)
+                            stale_copy["stale"] = True
+                            self._overview_cache[cache_key] = (stale_copy, time.monotonic() + 60.0)
+                            return stale_copy
+            raise
 
 
 _repo_lock = threading.Lock()
