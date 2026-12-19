@@ -6,7 +6,11 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 from analytics.models import AnalyticsEventInput
-from analytics.repository import InMemoryAnalyticsRepository, _format_installs_history_response
+from analytics.repository import (
+    FirestoreAnalyticsRepository,
+    InMemoryAnalyticsRepository,
+    _format_installs_history_response,
+)
 
 
 def test_in_memory_repo_tracks_daily_new_installs_without_double_counting():
@@ -133,3 +137,111 @@ def test_admin_analytics_installs_route_supports_all_ranges():
                 assert body["daysCount"] >= expected_min_days
     finally:
         api.app.dependency_overrides.pop(analytics_routes.config_auth.require_admin_auth, None)
+
+
+def test_firestore_repo_get_installs_history_caches_and_overlays_without_attribute_error():
+    """Regression test: ensures FirestoreAnalyticsRepository.get_installs_history works end-to-end."""
+
+    class FakeSnap:
+        def __init__(self, doc_id: str, data: dict | None):
+            self.id = doc_id
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return dict(self._data) if self._data is not None else None
+
+    class FakeDocRef:
+        def __init__(self, col_name: str, doc_id: str, store: dict):
+            self._col_name = col_name
+            self.id = doc_id
+            self._store = store
+
+        def get(self):
+            return FakeSnap(self.id, self._store.get(self._col_name, {}).get(self.id))
+
+    class FakeQuery:
+        def __init__(self, docs: list[FakeSnap]):
+            self._docs = docs
+
+        def limit(self, n: int):
+            return FakeQuery(self._docs[:n])
+
+        def stream(self):
+            return iter(self._docs)
+
+    class FakeCollection:
+        def __init__(self, col_name: str, store: dict):
+            self._col_name = col_name
+            self._store = store
+
+        def document(self, doc_id: str):
+            return FakeDocRef(self._col_name, doc_id, self._store)
+
+        def where(self, field: str, op: str, val):
+            docs = [
+                FakeSnap(k, v)
+                for k, v in self._store.get(self._col_name, {}).items()
+                if op == ">=" and int(v.get(field, 0) or 0) >= val
+            ]
+            return FakeQuery(docs)
+
+        def limit(self, n: int):
+            docs = [FakeSnap(k, v) for k, v in list(self._store.get(self._col_name, {}).items())[:n]]
+            return FakeQuery(docs)
+
+        def stream(self):
+            return iter(FakeSnap(k, v) for k, v in self._store.get(self._col_name, {}).items())
+
+    now_dt = datetime.now(timezone.utc)
+    today_key = now_dt.strftime("%Y-%m-%d")
+    yesterday_dt = now_dt - timedelta(days=1)
+    yesterday_key = yesterday_dt.strftime("%Y-%m-%d")
+    yesterday_ms = int(yesterday_dt.timestamp() * 1000)
+
+    store = {
+        "laterbox_analytics_daily": {
+            today_key: {"newInstalls": 3},
+            yesterday_key: {"newInstalls": 1},
+        },
+        "laterbox_analytics_installs": {
+            "inst_a": {"lastSeenAtMs": yesterday_ms, "firstSeenAtMs": yesterday_ms},
+            "inst_b": {"lastSeenAtMs": yesterday_ms, "firstSeenAtMs": yesterday_ms},
+        },
+        "laterbox_analytics_meta": {
+            "lifetime_counters": {"seededAtMs": yesterday_ms, "totalInstalls": 25},
+        },
+    }
+
+    class FakeDb:
+        def __init__(self):
+            self.get_all_calls = 0
+
+        def collection(self, name: str):
+            return FakeCollection(name, store)
+
+        def get_all(self, refs):
+            self.get_all_calls += 1
+            return [r.get() for r in refs]
+
+    fake_db = FakeDb()
+    repo = FirestoreAnalyticsRepository(prefix="laterbox")
+    with patch.object(repo, "_db", return_value=fake_db):
+        # First call populates cache (exercises the cache_ttl path that previously raised AttributeError)
+        first = repo.get_installs_history(range_key="7d")
+        assert first["range"] == "7d"
+        assert first["totalInRange"] == 5  # today=3 + max(yesterday_daily=1, overlay=2)=2
+        assert first["lifetimeInstalls"] == 25
+        assert first["lifetimeInstallsExact"] is True
+        assert fake_db.get_all_calls == 1
+
+        # Second call hits cache without re-querying Firestore
+        second = repo.get_installs_history(range_key="7d")
+        assert second == first
+        assert fake_db.get_all_calls == 1
+
+        # Exercise "all", "30d", and "90d"
+        for rk in ("30d", "90d", "all"):
+            res = repo.get_installs_history(range_key=rk)
+            assert res["range"] == rk
+            assert res["totalInRange"] == 5
