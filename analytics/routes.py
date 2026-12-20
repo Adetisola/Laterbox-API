@@ -136,10 +136,14 @@ def get_admin_analytics_overview(
                 "message": "Analytics store is temporarily unavailable.",
             },
         ) from exc
+    overview = dict(overview)
     overview["collectionEnabled"] = bool(ctl.collectionEnabled)
     overview["pausedReason"] = ctl.pausedReason
     if isinstance(overview.get("versionEnforcementSummary"), dict):
-        overview["versionEnforcementSummary"]["mode"] = enforcement_mode
+        overview["versionEnforcementSummary"] = {
+            **overview["versionEnforcementSummary"],
+            "mode": enforcement_mode,
+        }
     if hasattr(repo, "get_operational_stats"):
         overview["operationalStats"] = repo.get_operational_stats()
     return overview

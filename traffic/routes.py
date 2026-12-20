@@ -19,12 +19,13 @@ admin_router = APIRouter(prefix="/config/v1/admin/traffic", tags=["traffic-admin
 def get_admin_traffic_overview(
     range: TrafficRange = Query(default="24h"),
     environment: TrafficEnvironment = Query(default="production"),
+    refresh: bool = Query(default=False),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     """Return bounded, privacy-safe aggregate HTTP traffic metrics for the selected range & environment."""
     try:
         store = get_traffic_store()
-        return store.get_overview(range_key=range, environment=environment)
+        return store.get_overview(range_key=range, environment=environment, force_refresh=refresh)
     except HTTPException:
         raise
     except Exception as exc:

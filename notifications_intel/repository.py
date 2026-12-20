@@ -9,7 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from config.auth import get_firebase_app
 from firestore_telemetry import record_firestore_op
@@ -89,6 +89,7 @@ def _new_day_bucket() -> Dict[str, Any]:
         "opened": 0,
         "dismissed": 0,
         "actioned": 0,
+        "negativeActions": 0,
         "suppressed": 0,
         "relevanceSumScaled": 0,
         "relevanceCount": 0,
@@ -121,10 +122,20 @@ def _merge_outcome_dict(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any], ex
                 "opened": 0,
                 "dismissed": 0,
                 "actioned": 0,
+                "negativeActions": 0,
                 "suppressed": 0,
             },
         )
-        for outcome in ("evaluated", "scheduled", "posted", "opened", "dismissed", "actioned", "suppressed"):
+        for outcome in (
+            "evaluated",
+            "scheduled",
+            "posted",
+            "opened",
+            "dismissed",
+            "actioned",
+            "negativeActions",
+            "suppressed",
+        ):
             entry[outcome] += int(raw.get(outcome, 0) or 0)
         for f in extra_fields:
             if f in raw and raw[f]:
@@ -134,7 +145,14 @@ def _merge_outcome_dict(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any], ex
 class NotificationsRepositoryProtocol(Protocol):
     def ingest_events(self, events: List[NotificationEventInput], now_ms: Optional[int] = None) -> Dict[str, Any]: ...
 
-    def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]: ...
+    def get_overview(
+        self,
+        range_key: NotificationsRange = "7d",
+        now_ms: Optional[int] = None,
+        *,
+        force_refresh: bool = False,
+        policy_cfg: Optional[Any] = None,
+    ) -> Dict[str, Any]: ...
 
 
 def _build_overview_from_daily_docs(
@@ -142,6 +160,8 @@ def _build_overview_from_daily_docs(
     day_keys: List[str],
     docs_by_day: Dict[str, Dict[str, Any]],
     now_dt: datetime,
+    *,
+    policy_cfg: Optional[Any] = None,
 ) -> Dict[str, Any]:
     totals = {
         "evaluated": 0,
@@ -150,6 +170,7 @@ def _build_overview_from_daily_docs(
         "opened": 0,
         "dismissed": 0,
         "actioned": 0,
+        "negativeActions": 0,
         "suppressed": 0,
     }
     relevance_sum_scaled = 0
@@ -170,6 +191,7 @@ def _build_overview_from_daily_docs(
         day_opened = int(doc.get("opened", 0) or 0)
         day_dismissed = int(doc.get("dismissed", 0) or 0)
         day_actioned = int(doc.get("actioned", 0) or 0)
+        day_negative = int(doc.get("negativeActions", 0) or 0)
         day_suppressed = int(doc.get("suppressed", 0) or 0)
         day_evaluated = int(doc.get("evaluated", 0) or 0)
         day_scheduled = int(doc.get("scheduled", 0) or 0)
@@ -180,6 +202,7 @@ def _build_overview_from_daily_docs(
         totals["opened"] += day_opened
         totals["dismissed"] += day_dismissed
         totals["actioned"] += day_actioned
+        totals["negativeActions"] += day_negative
         totals["suppressed"] += day_suppressed
 
         relevance_sum_scaled += int(doc.get("relevanceSumScaled", 0) or 0)
@@ -206,7 +229,8 @@ def _build_overview_from_daily_docs(
             }
         )
 
-    engaged = totals["opened"] + totals["actioned"]
+    positive_actioned = max(0, totals["actioned"] - totals["negativeActions"])
+    engaged = totals["opened"] + positive_actioned
     decision_denom = totals["posted"] + totals["suppressed"]
 
     by_domain: List[Dict[str, Any]] = []
@@ -221,6 +245,7 @@ def _build_overview_from_daily_docs(
         d_posted = int(stats.get("posted", 0) or 0)
         d_opened = int(stats.get("opened", 0) or 0)
         d_actioned = int(stats.get("actioned", 0) or 0)
+        d_negative = int(stats.get("negativeActions", 0) or 0)
         d_dismissed = int(stats.get("dismissed", 0) or 0)
         d_suppressed = int(stats.get("suppressed", 0) or 0)
         by_domain.append(
@@ -230,9 +255,10 @@ def _build_overview_from_daily_docs(
                 "posted": d_posted,
                 "opened": d_opened,
                 "actioned": d_actioned,
+                "negativeActions": d_negative,
                 "dismissed": d_dismissed,
                 "suppressed": d_suppressed,
-                "openRate": _safe_rate(d_opened + d_actioned, d_posted),
+                "openRate": _safe_rate(d_opened + max(0, d_actioned - d_negative), d_posted),
                 "dismissalRate": _safe_rate(d_dismissed, d_posted),
             }
         )
@@ -245,6 +271,7 @@ def _build_overview_from_daily_docs(
         c_posted = int(stats.get("posted", 0) or 0)
         c_opened = int(stats.get("opened", 0) or 0)
         c_actioned = int(stats.get("actioned", 0) or 0)
+        c_negative = int(stats.get("negativeActions", 0) or 0)
         c_dismissed = int(stats.get("dismissed", 0) or 0)
         c_suppressed = int(stats.get("suppressed", 0) or 0)
         by_category.append(
@@ -254,9 +281,10 @@ def _build_overview_from_daily_docs(
                 "posted": c_posted,
                 "opened": c_opened,
                 "actioned": c_actioned,
+                "negativeActions": c_negative,
                 "dismissed": c_dismissed,
                 "suppressed": c_suppressed,
-                "openRate": _safe_rate(c_opened + c_actioned, c_posted),
+                "openRate": _safe_rate(c_opened + max(0, c_actioned - c_negative), c_posted),
                 "dismissalRate": _safe_rate(c_dismissed, c_posted),
             }
         )
@@ -272,14 +300,18 @@ def _build_overview_from_daily_docs(
         h_posted = int(stats.get("posted", 0) or 0)
         h_opened = int(stats.get("opened", 0) or 0)
         h_actioned = int(stats.get("actioned", 0) or 0)
+        h_negative = int(stats.get("negativeActions", 0) or 0)
         h_dismissed = int(stats.get("dismissed", 0) or 0)
+        h_suppressed = int(stats.get("suppressed", 0) or 0)
         hourly_performance.append(
             {
                 "hour": hr,
                 "posted": h_posted,
-                "opened": h_opened + h_actioned,
+                "opened": h_opened,
+                "actioned": h_actioned,
                 "dismissed": h_dismissed,
-                "openRate": _safe_rate(h_opened + h_actioned, h_posted),
+                "suppressed": h_suppressed,
+                "openRate": _safe_rate(h_opened + max(0, h_actioned - h_negative), h_posted),
             }
         )
 
@@ -289,16 +321,18 @@ def _build_overview_from_daily_docs(
         t_posted = int(stats.get("posted", 0) or 0)
         t_opened = int(stats.get("opened", 0) or 0)
         t_actioned = int(stats.get("actioned", 0) or 0)
+        t_negative = int(stats.get("negativeActions", 0) or 0)
         t_dismissed = int(stats.get("dismissed", 0) or 0)
         t_suppressed = int(stats.get("suppressed", 0) or 0)
         by_tier.append(
             {
                 "tier": tier_num,
                 "posted": t_posted,
-                "opened": t_opened + t_actioned,
+                "opened": t_opened,
+                "actioned": t_actioned,
                 "dismissed": t_dismissed,
                 "suppressed": t_suppressed,
-                "openRate": _safe_rate(t_opened + t_actioned, t_posted),
+                "openRate": _safe_rate(t_opened + max(0, t_actioned - t_negative), t_posted),
             }
         )
 
@@ -308,8 +342,20 @@ def _build_overview_from_daily_docs(
     domain_suppressed_sum = sum(int(d.get("suppressed", 0) or 0) for d in by_domain)
     unengaged_count = max(0, totals["posted"] - totals["opened"] - totals["actioned"] - totals["dismissed"])
 
+    daily_tier3_cap = int(getattr(policy_cfg, "defaultDailyTier3Cap", 2) or 2) if policy_cfg is not None else 2
+    min_spacing_sec = int(getattr(policy_cfg, "minTier3SpacingSeconds", 14400) or 14400) if policy_cfg is not None else 14400
+    same_title_cd = int(getattr(policy_cfg, "moviesNudgeCooldownSeconds", 64800) or 64800) if policy_cfg is not None else 64800
+    min_rel_thr = float(getattr(policy_cfg, "minRelevanceThreshold", 0.42) or 0.42) if policy_cfg is not None else 0.42
+    fatigue_mult = float(getattr(policy_cfg, "fatigueCooldownMultiplier", 1.25) or 1.25) if policy_cfg is not None else 1.25
+
+    window_start_iso = f"{day_keys[0]}T00:00:00Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    window_end_iso = f"{day_keys[-1]}T23:59:59Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
     return {
         "range": range_key,
+        "windowSemantics": "utc_calendar_days",
+        "windowStartIso": window_start_iso,
+        "windowEndIso": window_end_iso,
         "generatedAt": now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "totals": {
             **totals,
@@ -326,6 +372,7 @@ def _build_overview_from_daily_docs(
             "posted": totals["posted"],
             "opened": totals["opened"],
             "actioned": totals["actioned"],
+            "negativeActions": totals["negativeActions"],
             "dismissed": totals["dismissed"],
             "unengaged": unengaged_count,
             "suppressed": totals["suppressed"],
@@ -338,14 +385,14 @@ def _build_overview_from_daily_docs(
         },
         "effectivePolicy": {
             "independentCategoryBudgets": True,
-            "dailyMoviesTvCap": 2,
-            "dailyInboxCap": 2,
+            "dailyMoviesTvCap": daily_tier3_cap,
+            "dailyInboxCap": daily_tier3_cap,
             "globalAntiBurstSeconds": 7200,
-            "moviesSpacingSeconds": 14400,
-            "inboxSpacingSeconds": 21600,
-            "sameTitleCooldownSeconds": 64800,
-            "minRelevanceThreshold": 0.42,
-            "fatigueCooldownMultiplier": 1.25,
+            "moviesSpacingSeconds": min_spacing_sec,
+            "inboxSpacingSeconds": max(min_spacing_sec, 21600) if policy_cfg is None else min_spacing_sec,
+            "sameTitleCooldownSeconds": same_title_cd,
+            "minRelevanceThreshold": min_rel_thr,
+            "fatigueCooldownMultiplier": fatigue_mult,
         },
         "byDomain": by_domain,
         "byCategory": by_category[:25],
@@ -389,8 +436,11 @@ class InMemoryNotificationsRepository:
 
                 dk = _day_key(effective_ts)
                 bucket = self._daily_docs.setdefault(dk, _new_day_bucket())
+                is_negative_action = ev.outcome == "actioned" and (ev.actionType or "").strip().lower() == "not_interested"
                 bucket["eventsCount"] += 1
                 bucket[ev.outcome] = int(bucket.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    bucket["negativeActions"] = int(bucket.get("negativeActions", 0) or 0) + 1
 
                 if ev.relevanceScore is not None:
                     bucket["relevanceSumScaled"] += int(round(ev.relevanceScore * 1000))
@@ -401,13 +451,19 @@ class InMemoryNotificationsRepository:
 
                 dom_entry = bucket["domains"].setdefault(ev.domain, {})
                 dom_entry[ev.outcome] = int(dom_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    dom_entry["negativeActions"] = int(dom_entry.get("negativeActions", 0) or 0) + 1
 
                 cat_entry = bucket["categories"].setdefault(ev.category, {"domain": ev.domain})
                 cat_entry["domain"] = ev.domain
                 cat_entry[ev.outcome] = int(cat_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    cat_entry["negativeActions"] = int(cat_entry.get("negativeActions", 0) or 0) + 1
 
                 tier_entry = bucket["tiers"].setdefault(f"tier_{ev.tier}", {})
                 tier_entry[ev.outcome] = int(tier_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    tier_entry["negativeActions"] = int(tier_entry.get("negativeActions", 0) or 0) + 1
 
                 if ev.outcome == "suppressed" and ev.suppressionReason:
                     bucket["suppressions"][ev.suppressionReason] = (
@@ -418,12 +474,22 @@ class InMemoryNotificationsRepository:
                     h_key = f"{ev.localHour:02d}"
                     h_entry = bucket["hours"].setdefault(h_key, {})
                     h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
+                    if is_negative_action:
+                        h_entry["negativeActions"] = int(h_entry.get("negativeActions", 0) or 0) + 1
 
                 accepted += 1
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
-    def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]:
+    def get_overview(
+        self,
+        range_key: NotificationsRange = "7d",
+        now_ms: Optional[int] = None,
+        *,
+        force_refresh: bool = False,
+        policy_cfg: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        _ = force_refresh
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
         days_count = _range_days_count(range_key)
@@ -433,7 +499,7 @@ class InMemoryNotificationsRepository:
         ]
         with self._lock:
             docs_copy = {dk: copy.deepcopy(self._daily_docs.get(dk) or {}) for dk in day_keys}
-        return _build_overview_from_daily_docs(range_key, day_keys, docs_copy, now_dt)
+        return _build_overview_from_daily_docs(range_key, day_keys, docs_copy, now_dt, policy_cfg=policy_cfg)
 
 
 def _is_quota_or_rate_error(exc: Exception) -> bool:
@@ -443,13 +509,17 @@ def _is_quota_or_rate_error(exc: Exception) -> bool:
 
 
 class FirestoreNotificationsRepository:
-    def __init__(self, *, client: Optional[Any] = None) -> None:
+    def __init__(self, *, client: Optional[Any] = None, prefix: Optional[str] = None) -> None:
         self._client = client
+        raw_prefix = (prefix if prefix is not None else os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "")).strip()
+        # Preserve legacy unprefixed prod collections when prefix is empty or "laterbox".
+        self._col_prefix = f"{raw_prefix}_" if raw_prefix and raw_prefix != "laterbox" else ""
         self._cached_db_id: Optional[str] = None
         self._lock = threading.Lock()
         self._seen_cache: "OrderedDict[str, int]" = OrderedDict()
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
+        self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
         self._fs_reads = 0
         self._fs_writes = 0
         self._fs_quota_errors = 0
@@ -493,8 +563,8 @@ class FirestoreNotificationsRepository:
         increment = (lambda n: fb_firestore.Increment(n)) if fb_firestore is not None else (lambda n: n)
         db = self._get_client()
 
-        dedup_col = db.collection("notification_events_dedup")
-        daily_col = db.collection("notification_daily")
+        dedup_col = db.collection(f"{self._col_prefix}notification_events_dedup")
+        daily_col = db.collection(f"{self._col_prefix}notification_daily")
         expire_dt = datetime.fromtimestamp((current_ms + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
 
         accepted = 0
@@ -523,145 +593,169 @@ class FirestoreNotificationsRepository:
         use_atomic_batch = bool(candidates and hasattr(db, "get_all") and hasattr(db, "batch"))
         new_candidates: List[Tuple[NotificationEventInput, int, Any]] = []
         eager_created_refs: List[Any] = []
-        if use_atomic_batch:
-            refs = [ref for _, _, ref in candidates]
-            self._fs_reads += len(refs)
-            record_firestore_op(
-                repository="notifications_intel",
-                collection="notification_events_dedup",
-                op_type="batch_read",
-                count=len(refs),
-            )
-            existing_ids: set[str] = set()
-            for snap in db.get_all(refs):
-                if getattr(snap, "exists", False):
-                    existing_ids.add(str(getattr(snap, "id", "")))
-            for ev, effective_ts, dedup_ref in candidates:
-                if ev.eventId in existing_ids:
-                    with self._lock:
-                        self._record_seen_locked(ev.eventId, current_ms)
-                    skipped += 1
-                    continue
-                new_candidates.append((ev, effective_ts, dedup_ref))
-        else:
-            for ev, effective_ts, dedup_ref in candidates:
-                try:
-                    dedup_ref.create({"createdAtMs": current_ms, "expireAt": expire_dt})
-                except Exception as exc:
-                    if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+        remaining_candidates = list(candidates)
+
+        for attempt in range(2 if use_atomic_batch else 1):
+            new_candidates = []
+            per_day = {}
+            if use_atomic_batch:
+                refs = [ref for _, _, ref in remaining_candidates]
+                self._fs_reads += len(refs)
+                record_firestore_op(
+                    repository="notifications_intel",
+                    collection="notification_events_dedup",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
+                existing_ids: set[str] = set()
+                for snap in db.get_all(refs):
+                    if getattr(snap, "exists", False):
+                        existing_ids.add(str(getattr(snap, "id", "")))
+                for ev, effective_ts, dedup_ref in remaining_candidates:
+                    if ev.eventId in existing_ids:
                         with self._lock:
                             self._record_seen_locked(ev.eventId, current_ms)
                         skipped += 1
                         continue
-                    raise
-                eager_created_refs.append(dedup_ref)
-                new_candidates.append((ev, effective_ts, dedup_ref))
-
-        for ev, effective_ts, _ in new_candidates:
-            dk = _day_key(effective_ts)
-            day_acc = per_day.setdefault(dk, _new_day_bucket())
-            day_acc["eventsCount"] += 1
-            day_acc[ev.outcome] += 1
-
-            if ev.relevanceScore is not None:
-                day_acc["relevanceSumScaled"] += int(round(ev.relevanceScore * 1000))
-                day_acc["relevanceCount"] += 1
-            if ev.fatigueScore is not None:
-                day_acc["fatigueSumScaled"] += int(round(ev.fatigueScore * 1000))
-                day_acc["fatigueCount"] += 1
-
-            dom_entry = day_acc["domains"].setdefault(ev.domain, {})
-            dom_entry[ev.outcome] = int(dom_entry.get(ev.outcome, 0) or 0) + 1
-
-            cat_entry = day_acc["categories"].setdefault(ev.category, {"domain": ev.domain})
-            cat_entry["domain"] = ev.domain
-            cat_entry[ev.outcome] = int(cat_entry.get(ev.outcome, 0) or 0) + 1
-
-            tier_entry = day_acc["tiers"].setdefault(f"tier_{ev.tier}", {})
-            tier_entry[ev.outcome] = int(tier_entry.get(ev.outcome, 0) or 0) + 1
-
-            if ev.outcome == "suppressed" and ev.suppressionReason:
-                day_acc["suppressions"][ev.suppressionReason] = (
-                    int(day_acc["suppressions"].get(ev.suppressionReason, 0) or 0) + 1
-                )
-
-            if ev.localHour is not None:
-                h_key = f"{ev.localHour:02d}"
-                h_entry = day_acc["hours"].setdefault(h_key, {})
-                h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
-
-        if per_day:
-            batch = db.batch()
-            if use_atomic_batch:
-                for _, _, dedup_ref in new_candidates:
-                    if hasattr(batch, "create"):
-                        batch.create(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
-                    else:
-                        batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
-            for dk, acc in per_day.items():
-                doc_payload: Dict[str, Any] = {
-                    "date": dk,
-                    "expireAt": expire_dt,
-                    "eventsCount": increment(acc["eventsCount"]),
-                    "evaluated": increment(acc["evaluated"]),
-                    "scheduled": increment(acc["scheduled"]),
-                    "posted": increment(acc["posted"]),
-                    "opened": increment(acc["opened"]),
-                    "dismissed": increment(acc["dismissed"]),
-                    "actioned": increment(acc["actioned"]),
-                    "suppressed": increment(acc["suppressed"]),
-                    "relevanceSumScaled": increment(acc["relevanceSumScaled"]),
-                    "relevanceCount": increment(acc["relevanceCount"]),
-                    "fatigueSumScaled": increment(acc["fatigueSumScaled"]),
-                    "fatigueCount": increment(acc["fatigueCount"]),
-                }
-                if acc["domains"]:
-                    doc_payload["domains"] = {
-                        dom: {k: increment(v) for k, v in stats.items()}
-                        for dom, stats in acc["domains"].items()
-                    }
-                if acc["categories"]:
-                    doc_payload["categories"] = {
-                        cat: {
-                            k: (v if k == "domain" else increment(v))
-                            for k, v in stats.items()
-                        }
-                        for cat, stats in acc["categories"].items()
-                    }
-                if acc["tiers"]:
-                    doc_payload["tiers"] = {
-                        t_key: {k: increment(v) for k, v in stats.items()}
-                        for t_key, stats in acc["tiers"].items()
-                    }
-                if acc["suppressions"]:
-                    doc_payload["suppressions"] = {
-                        reason: increment(cnt) for reason, cnt in acc["suppressions"].items()
-                    }
-                if acc["hours"]:
-                    doc_payload["hours"] = {
-                        hr: {k: increment(v) for k, v in stats.items()}
-                        for hr, stats in acc["hours"].items()
-                    }
-                batch.set(daily_col.document(dk), doc_payload, merge=True)
-            try:
-                batch.commit()
-                written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
-                self._fs_writes += written_docs
-                record_firestore_op(
-                    repository="notifications_intel",
-                    collection="notification_batch",
-                    op_type="write",
-                    count=written_docs,
-                )
-            except Exception:
-                # Best-effort rollback for fallback path where markers were created eagerly.
-                for ref in eager_created_refs:
+                    new_candidates.append((ev, effective_ts, dedup_ref))
+            else:
+                for ev, effective_ts, dedup_ref in remaining_candidates:
                     try:
-                        if hasattr(ref, "delete"):
-                            ref.delete()
-                    except Exception:
-                        pass
-                raise
+                        dedup_ref.create({"createdAtMs": current_ms, "expireAt": expire_dt})
+                    except Exception as exc:
+                        if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+                            with self._lock:
+                                self._record_seen_locked(ev.eventId, current_ms)
+                            skipped += 1
+                            continue
+                        raise
+                    eager_created_refs.append(dedup_ref)
+                    new_candidates.append((ev, effective_ts, dedup_ref))
+
+            for ev, effective_ts, _ in new_candidates:
+                dk = _day_key(effective_ts)
+                day_acc = per_day.setdefault(dk, _new_day_bucket())
+                is_negative_action = ev.outcome == "actioned" and (ev.actionType or "").strip().lower() == "not_interested"
+                day_acc["eventsCount"] += 1
+                day_acc[ev.outcome] += 1
+                if is_negative_action:
+                    day_acc["negativeActions"] += 1
+
+                if ev.relevanceScore is not None:
+                    day_acc["relevanceSumScaled"] += int(round(ev.relevanceScore * 1000))
+                    day_acc["relevanceCount"] += 1
+                if ev.fatigueScore is not None:
+                    day_acc["fatigueSumScaled"] += int(round(ev.fatigueScore * 1000))
+                    day_acc["fatigueCount"] += 1
+
+                dom_entry = day_acc["domains"].setdefault(ev.domain, {})
+                dom_entry[ev.outcome] = int(dom_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    dom_entry["negativeActions"] = int(dom_entry.get("negativeActions", 0) or 0) + 1
+
+                cat_entry = day_acc["categories"].setdefault(ev.category, {"domain": ev.domain})
+                cat_entry["domain"] = ev.domain
+                cat_entry[ev.outcome] = int(cat_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    cat_entry["negativeActions"] = int(cat_entry.get("negativeActions", 0) or 0) + 1
+
+                tier_entry = day_acc["tiers"].setdefault(f"tier_{ev.tier}", {})
+                tier_entry[ev.outcome] = int(tier_entry.get(ev.outcome, 0) or 0) + 1
+                if is_negative_action:
+                    tier_entry["negativeActions"] = int(tier_entry.get("negativeActions", 0) or 0) + 1
+
+                if ev.outcome == "suppressed" and ev.suppressionReason:
+                    day_acc["suppressions"][ev.suppressionReason] = (
+                        int(day_acc["suppressions"].get(ev.suppressionReason, 0) or 0) + 1
+                    )
+
+                if ev.localHour is not None:
+                    h_key = f"{ev.localHour:02d}"
+                    h_entry = day_acc["hours"].setdefault(h_key, {})
+                    h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
+                    if is_negative_action:
+                        h_entry["negativeActions"] = int(h_entry.get("negativeActions", 0) or 0) + 1
+
+            if per_day:
+                batch = db.batch()
+                if use_atomic_batch:
+                    for _, _, dedup_ref in new_candidates:
+                        if hasattr(batch, "create"):
+                            batch.create(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                        else:
+                            batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                for dk, acc in per_day.items():
+                    doc_payload: Dict[str, Any] = {
+                        "date": dk,
+                        "expireAt": expire_dt,
+                        "eventsCount": increment(acc["eventsCount"]),
+                        "evaluated": increment(acc["evaluated"]),
+                        "scheduled": increment(acc["scheduled"]),
+                        "posted": increment(acc["posted"]),
+                        "opened": increment(acc["opened"]),
+                        "dismissed": increment(acc["dismissed"]),
+                        "actioned": increment(acc["actioned"]),
+                        "negativeActions": increment(acc["negativeActions"]),
+                        "suppressed": increment(acc["suppressed"]),
+                        "relevanceSumScaled": increment(acc["relevanceSumScaled"]),
+                        "relevanceCount": increment(acc["relevanceCount"]),
+                        "fatigueSumScaled": increment(acc["fatigueSumScaled"]),
+                        "fatigueCount": increment(acc["fatigueCount"]),
+                    }
+                    if acc["domains"]:
+                        doc_payload["domains"] = {
+                            dom: {k: increment(v) for k, v in stats.items()}
+                            for dom, stats in acc["domains"].items()
+                        }
+                    if acc["categories"]:
+                        doc_payload["categories"] = {
+                            cat: {
+                                k: (v if k == "domain" else increment(v))
+                                for k, v in stats.items()
+                            }
+                            for cat, stats in acc["categories"].items()
+                        }
+                    if acc["tiers"]:
+                        doc_payload["tiers"] = {
+                            t_key: {k: increment(v) for k, v in stats.items()}
+                            for t_key, stats in acc["tiers"].items()
+                        }
+                    if acc["suppressions"]:
+                        doc_payload["suppressions"] = {
+                            reason: increment(cnt) for reason, cnt in acc["suppressions"].items()
+                        }
+                    if acc["hours"]:
+                        doc_payload["hours"] = {
+                            hr: {k: increment(v) for k, v in stats.items()}
+                            for hr, stats in acc["hours"].items()
+                        }
+                    batch.set(daily_col.document(dk), doc_payload, merge=True)
+                try:
+                    batch.commit()
+                    written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
+                    self._fs_writes += written_docs
+                    record_firestore_op(
+                        repository="notifications_intel",
+                        collection="notification_batch",
+                        op_type="write",
+                        count=written_docs,
+                    )
+                    break
+                except Exception as exc:
+                    is_exists = "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower()
+                    if use_atomic_batch and is_exists and attempt == 0:
+                        remaining_candidates = new_candidates
+                        continue
+                    # Best-effort rollback for fallback path where markers were created eagerly.
+                    for ref in eager_created_refs:
+                        try:
+                            if hasattr(ref, "delete"):
+                                ref.delete()
+                        except Exception:
+                            pass
+                    raise
+            else:
+                break
 
         with self._lock:
             for ev, _, _ in new_candidates:
@@ -670,8 +764,15 @@ class FirestoreNotificationsRepository:
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
-    def get_overview(self, range_key: NotificationsRange = "7d", now_ms: Optional[int] = None) -> Dict[str, Any]:
-        if now_ms is None:
+    def get_overview(
+        self,
+        range_key: NotificationsRange = "7d",
+        now_ms: Optional[int] = None,
+        *,
+        force_refresh: bool = False,
+        policy_cfg: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        if now_ms is None and not force_refresh:
             with self._overview_lock:
                 cached = self._overview_cache.get(str(range_key))
                 if cached and cached[1] > time.monotonic():
@@ -685,24 +786,48 @@ class FirestoreNotificationsRepository:
             for offset in range(days_count - 1, -1, -1)
         ]
 
-        db = self._get_client()
-        daily_col = db.collection("notification_daily")
-        refs = [daily_col.document(dk) for dk in day_keys]
-        docs_by_day: Dict[str, Dict[str, Any]] = {}
-        for snap in db.get_all(refs):
-            if snap.exists:
-                data = snap.to_dict() or {}
-                docs_by_day[snap.id] = data
+        try:
+            db = self._get_client()
+            daily_col = db.collection(f"{self._col_prefix}notification_daily")
+            refs = [daily_col.document(dk) for dk in day_keys]
+            docs_by_day: Dict[str, Dict[str, Any]] = {}
+            if refs:
+                self._fs_reads += len(refs)
+                record_firestore_op(
+                    repository="notifications_intel",
+                    collection="notification_daily",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
+            for snap in db.get_all(refs):
+                if snap.exists:
+                    data = snap.to_dict() or {}
+                    docs_by_day[snap.id] = data
 
-        result = _build_overview_from_daily_docs(range_key, day_keys, docs_by_day, now_dt)
-        if now_ms is None:
-            ttl_sec = max(
-                10.0,
-                float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0),
-            )
-            with self._overview_lock:
-                self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)
-        return result
+            result = _build_overview_from_daily_docs(range_key, day_keys, docs_by_day, now_dt, policy_cfg=policy_cfg)
+            if now_ms is None:
+                ttl_sec = max(
+                    10.0,
+                    float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0),
+                )
+                with self._overview_lock:
+                    self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)
+                    self._stale_overview_cache[str(range_key)] = copy.deepcopy(result)
+            return result
+        except Exception as exc:
+            if _is_quota_or_rate_error(exc):
+                self._fs_quota_errors += 1
+                self._reset_client()
+                if now_ms is None:
+                    with self._overview_lock:
+                        stale = self._stale_overview_cache.get(str(range_key))
+                        if stale is not None:
+                            stale_copy = copy.deepcopy(stale)
+                            stale_copy["stale"] = True
+                            stale_copy["quotaDegraded"] = True
+                            self._overview_cache[str(range_key)] = (stale_copy, time.monotonic() + 60.0)
+                            return copy.deepcopy(stale_copy)
+            raise
 
 
 _repo_lock = threading.Lock()
@@ -722,6 +847,8 @@ def get_notifications_repository() -> NotificationsRepositoryProtocol:
             return _notifications_repo
         has_creds = bool(
             os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+            or os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip()
+            or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
             or (
                 os.environ.get("FIREBASE_PROJECT_ID", "").strip()
                 and os.environ.get("FIREBASE_CLIENT_EMAIL", "").strip()

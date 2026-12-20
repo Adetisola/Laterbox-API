@@ -138,7 +138,7 @@ def send_whatsapp_message(
     if not configured:
         return (
             False,
-            "Alerting is not configured (set LATERBOX_NTFY_TOPIC_URL or WhatsApp credentials in Vercel).",
+            "Alerting is not configured (set LATERBOX_NTFY_TOPIC_URL or WhatsApp credentials in the backend environment).",
         )
 
     safe_msg = sanitize_diagnostic(message, max_len=400)
@@ -251,14 +251,15 @@ def evaluate_and_send_transition_alerts(
     prev_statuses: Dict[str, ServiceStatus],
     run: StatusCheckRun,
     *,
+    alerted_outage_ids: Optional[set[str]] = None,
     http_get_fn: Optional[Callable[[str, float], Tuple[int, str]]] = None,
     http_post_fn: Optional[Callable[[str, Dict[str, str], Any, float], Tuple[int, str]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Compares previous confirmed service statuses against `run`.
+    Compares previous confirmed service statuses (or persisted alerted_outage_ids) against `run`.
     Sends alerts ONLY for:
-    - Confirmed outage transition: prev != 'outage' and curr == 'outage'
-    - Recovery from outage: prev == 'outage' and curr == 'operational'
+    - Confirmed outage transition: not already alerted (or prev != 'outage') and curr == 'outage'
+    - Recovery from outage: previously alerted (or prev == 'outage') and curr == 'operational'
     """
     configured, _, _ = get_whatsapp_alert_config()
     if not configured:
@@ -274,13 +275,23 @@ def evaluate_and_send_transition_alerts(
         sdef = SERVICE_DEF_BY_ID.get(sid)
         sname = sdef.name if sdef else sid
 
-        if curr == "outage" and prev != "outage":
-            diag = sanitize_diagnostic(res.diagnostic, max_len=110) or "Confirmed outage."
-            outage_lines.append(f"- {sname}: {diag}")
-            events.append({"serviceId": sid, "transition": "outage"})
-        elif prev == "outage" and curr == "operational":
-            recovery_lines.append(f"- {sname}: Recovered and operational.")
-            events.append({"serviceId": sid, "transition": "recovered"})
+        if alerted_outage_ids is not None:
+            was_alerted = sid in alerted_outage_ids
+            if curr == "outage" and not was_alerted:
+                diag = sanitize_diagnostic(res.diagnostic, max_len=110) or "Confirmed outage."
+                outage_lines.append(f"- {sname}: {diag}")
+                events.append({"serviceId": sid, "transition": "outage"})
+            elif was_alerted and curr == "operational":
+                recovery_lines.append(f"- {sname}: Recovered and operational.")
+                events.append({"serviceId": sid, "transition": "recovered"})
+        else:
+            if curr == "outage" and prev != "outage":
+                diag = sanitize_diagnostic(res.diagnostic, max_len=110) or "Confirmed outage."
+                outage_lines.append(f"- {sname}: {diag}")
+                events.append({"serviceId": sid, "transition": "outage"})
+            elif prev == "outage" and curr == "operational":
+                recovery_lines.append(f"- {sname}: Recovered and operational.")
+                events.append({"serviceId": sid, "transition": "recovered"})
 
     if not outage_lines and not recovery_lines:
         return []

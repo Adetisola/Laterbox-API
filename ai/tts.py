@@ -279,6 +279,7 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                 if idx > 0:
                     time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
                 url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
+                t_attempt = time.monotonic()
                 try:
                     resp = client.post(
                         url,
@@ -289,6 +290,16 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                         json=payload,
                     )
                 except Exception as exc:
+                    try:
+                        from gateway import GatewayErrorKind, get_model_gateway
+                        get_model_gateway().record_external_call(
+                            task="assistant_tts",
+                            model=tts_model,
+                            latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                            error_kind=GatewayErrorKind.CONNECTION_ERROR,
+                        )
+                    except Exception:
+                        pass
                     logger.warning(
                         "Assistant TTS request failed (%s) for model=%s: %s",
                         type(exc).__name__,
@@ -298,6 +309,21 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                     continue
 
                 if not resp.is_success:
+                    try:
+                        from gateway import GatewayErrorKind, get_model_gateway
+                        err_kind = (
+                            GatewayErrorKind.RATE_LIMITED
+                            if resp.status_code == 429
+                            else GatewayErrorKind.SERVER_ERROR
+                        )
+                        get_model_gateway().record_external_call(
+                            task="assistant_tts",
+                            model=tts_model,
+                            latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                            error_kind=err_kind,
+                        )
+                    except Exception:
+                        pass
                     logger.warning(
                         "Assistant TTS upstream HTTP %s for model=%s",
                         resp.status_code,
@@ -315,6 +341,20 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                 if candidate_audio is None:
                     logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
                     continue
+                try:
+                    from gateway import get_model_gateway
+                    u_meta = data.get("usageMetadata") if isinstance(data, dict) else None
+                    in_tok = int((u_meta or {}).get("promptTokenCount") or 0)
+                    out_tok = int((u_meta or {}).get("candidatesTokenCount") or 0)
+                    get_model_gateway().record_external_call(
+                        task="assistant_tts",
+                        model=tts_model,
+                        latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+                except Exception:
+                    pass
                 return candidate_audio
         return None
 

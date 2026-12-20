@@ -149,7 +149,27 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
 
     alerts_sent = []
     try:
-        alerts_sent = evaluate_and_send_transition_alerts(prev_statuses, run)
+        alerted_ids = repo.get_alerted_outage_ids() if hasattr(repo, "get_alerted_outage_ids") else None
+        alerts_sent = evaluate_and_send_transition_alerts(
+            prev_statuses,
+            run,
+            alerted_outage_ids=alerted_ids,
+        )
+        if alerted_ids is not None and hasattr(repo, "set_alerted_outage_ids"):
+            next_alerted = set(alerted_ids)
+            changed = False
+            for ev in alerts_sent:
+                if not ev.get("sent"):
+                    continue
+                sid = str(ev.get("serviceId") or "")
+                if ev.get("transition") == "outage" and sid and sid not in next_alerted:
+                    next_alerted.add(sid)
+                    changed = True
+                elif ev.get("transition") == "recovered" and sid in next_alerted:
+                    next_alerted.discard(sid)
+                    changed = True
+            if changed:
+                repo.set_alerted_outage_ids(next_alerted)
     except Exception as alert_exc:
         logger.warning("Status transition alert dispatch failed: %s", type(alert_exc).__name__)
 
@@ -220,7 +240,7 @@ def post_admin_status_test_alert(
             "sent": False,
             "configured": False,
             "provider": provider,
-            "message": "Alerting is not configured. Set LATERBOX_NTFY_TOPIC_URL (or WhatsApp credentials) in Vercel.",
+            "message": "Alerting is not configured. Set LATERBOX_NTFY_TOPIC_URL (or WhatsApp credentials) in the backend environment.",
         }
     ok, detail = send_whatsapp_message(
         "[LATERBOX TEST ALERT] Control Centre outage & recovery alerting is active.",

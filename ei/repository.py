@@ -595,7 +595,7 @@ class FirestoreEiRepository:
         new_dump = stored.model_dump(mode="json")
         with self._cache_lock:
             cached_entry = self._profile_cache.get(scope_key)
-            if cached_entry is not None and cached_entry[0].model_dump(mode="json") == new_dump:
+            if cached_entry is not None and cached_entry[0] is not None and cached_entry[0].model_dump(mode="json") == new_dump:
                 self._profile_cache[scope_key] = (stored.model_copy(deep=True), time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
                 return self._fallback.save_profile(scope_key, stored)
         try:

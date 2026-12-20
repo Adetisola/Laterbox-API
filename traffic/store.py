@@ -272,6 +272,7 @@ class TrafficStore:
         self._last_cloud_error: Optional[str] = None
         self._last_local_error: Optional[str] = None
         self._last_cloud_flush_ms: Optional[int] = None
+        self._known_cloud_tracking_started_ms: Optional[int] = None
 
         self._read_cache_lock = threading.Lock()
         self._remote_cache: Dict[str, Tuple[Dict[str, Any], float]] = {}
@@ -489,6 +490,7 @@ class TrafficStore:
         flushed_requests = sum(int(v[0]) for v in prod_snapshot.values()) + sum(int(v) for v in int_snapshot.values())
 
         try:
+            use_fs = self._use_firestore()
             self._ensure_schema()
             conn = self._connect()
             try:
@@ -497,12 +499,14 @@ class TrafficStore:
                     cnt, lsum, lmax, hist = int(slot[0]), float(slot[1]), float(slot[2]), slot[3]
                     # 1. Local authoritative table
                     self._upsert_product_row(conn, "traffic_minute_buckets", min_ms, svc_id, status_cls, cnt, lsum, lmax, hist)
-                    # 2. Cloud pending delta queue
-                    self._upsert_product_row(conn, "traffic_cloud_pending", min_ms, svc_id, status_cls, cnt, lsum, lmax, hist)
+                    # 2. Cloud pending delta queue (only when Firestore is enabled)
+                    if use_fs:
+                        self._upsert_product_row(conn, "traffic_cloud_pending", min_ms, svc_id, status_cls, cnt, lsum, lmax, hist)
 
                 for (min_ms, cat, status_cls), cnt in int_snapshot.items():
                     self._upsert_internal_row(conn, "traffic_internal_minute_buckets", min_ms, cat, status_cls, int(cnt))
-                    self._upsert_internal_row(conn, "traffic_internal_cloud_pending", min_ms, cat, status_cls, int(cnt))
+                    if use_fs:
+                        self._upsert_internal_row(conn, "traffic_internal_cloud_pending", min_ms, cat, status_cls, int(cnt))
 
                 started_candidate = first_ts if first_ts is not None else now_ms
                 conn.execute(
@@ -543,11 +547,15 @@ class TrafficStore:
                     if existing is None:
                         if len(self._product_buf) < MAX_PENDING_MEMORY_KEYS:
                             self._product_buf[k] = v
+                        else:
+                            self._dropped_overflow += int(v[0])
                     else:
                         _merge_stat_slot(existing, v[0], v[1], v[2], v[3])
                 for k, c in int_snapshot.items():
                     if k in self._internal_buf or len(self._internal_buf) < MAX_PENDING_MEMORY_KEYS:
                         self._internal_buf[k] = self._internal_buf.get(k, 0) + c
+                    else:
+                        self._dropped_overflow += int(c)
                 if first_ts is not None and (self._first_buffered_ms is None or first_ts < self._first_buffered_ms):
                     self._first_buffered_ms = first_ts
             return 0
@@ -669,6 +677,20 @@ class TrafficStore:
                 pass
             return False
 
+    def _release_cloud_lease(self) -> None:
+        lease_name = f"cloud_flush:{self._env}"
+        try:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE traffic_lease SET expires_at_ms=0 WHERE name=? AND owner_id=?",
+                    (lease_name, self._worker_id),
+                )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
     def flush_cloud_if_leader(self, *, force: bool = False) -> bool:
         if not self._use_firestore():
             return False
@@ -680,10 +702,15 @@ class TrafficStore:
 
         self._ensure_schema()
         now_ms = self._clock_ms()
+        lease_acquired = False
+        prod_rows: List[Any] = []
+        int_rows: List[Any] = []
         conn = self._connect()
         try:
-            if not force and not self._try_acquire_cloud_lease(conn, now_ms):
-                return False
+            if not force:
+                lease_acquired = self._try_acquire_cloud_lease(conn, now_ms)
+                if not lease_acquired:
+                    return False
 
             prod_rows = conn.execute(
                 "SELECT minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json "
@@ -705,166 +732,181 @@ class TrafficStore:
             tracking_started_ms = int(meta_row[0]) if meta_row and meta_row[0] else now_ms
         finally:
             conn.close()
-
-        db = self._get_firestore_db()
-        if db is None:
-            return False
-
-        fb_fs = _get_fb_firestore()
-        inc_cls = getattr(fb_fs, "Increment", None) if fb_fs is not None else None
-        max_cls = getattr(fb_fs, "Maximum", None) if fb_fs is not None else None
-
-        def _inc(val: Any) -> Any:
-            return inc_cls(val) if inc_cls is not None else val
-
-        prefix = _firestore_prefix()
-        hours_col = db.collection(f"{prefix}_hours")
-        days_col = db.collection(f"{prefix}_days")
-        meta_ref = db.collection(f"{prefix}_meta").document(self._env)
-
-        hour_payloads: Dict[str, Dict[str, Any]] = {}
-        day_payloads: Dict[str, Dict[str, Any]] = {}
-
-        def _ensure_hour_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
-            d = hour_payloads.get(doc_id)
-            if d is None:
-                expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
-                hour_floor = (min_ms // 3_600_000) * 3_600_000
-                d = {
-                    "env": self._env,
-                    "hourStartMs": hour_floor,
-                    "expireAt": expire_dt,
-                    "m": {},
-                    "mi": {},
-                }
-                hour_payloads[doc_id] = d
-            return d
-
-        def _ensure_day_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
-            d = day_payloads.get(doc_id)
-            if d is None:
-                expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
-                dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
-                day_floor = int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
-                d = {
-                    "env": self._env,
-                    "dayStartMs": day_floor,
-                    "expireAt": expire_dt,
-                    "h": {},
-                    "hi": {},
-                }
-                day_payloads[doc_id] = d
-            return d
-
-        # Accumulate plain numeric deltas FIRST so we never depend on private Increment/Maximum attrs.
-        hour_prod_agg: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]] = {}
-        hour_int_agg: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
-        hour_meta_ms: Dict[str, int] = {}
-
-        day_prod_agg: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]] = {}
-        day_int_agg: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
-        day_meta_ms: Dict[str, int] = {}
-
-        for min_ms, svc_id, status_cls, cnt, lsum, lmax, hist_raw in prod_rows:
-            cnt_i = int(cnt or 0)
-            if cnt_i <= 0:
-                continue
-            lsum_f = float(lsum or 0.0)
-            lmax_f = float(lmax or 0.0)
-            hist = _decode_hist(hist_raw)
-            dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
-            m_key = str(dt.minute)
-            hr_key = str(dt.hour)
-
-            h_id = _hour_doc_id(self._env, min_ms)
-            hour_meta_ms.setdefault(h_id, min_ms)
-            h_slot = hour_prod_agg.setdefault(h_id, {}).setdefault(m_key, {}).setdefault(svc_id, {}).get(status_cls)
-            if h_slot is None:
-                h_slot = _empty_stat_slot()
-                hour_prod_agg[h_id][m_key][svc_id][status_cls] = h_slot
-            _merge_stat_slot(h_slot, cnt_i, lsum_f, lmax_f, hist)
-
-            d_id = _day_doc_id(self._env, min_ms)
-            day_meta_ms.setdefault(d_id, min_ms)
-            d_slot = day_prod_agg.setdefault(d_id, {}).setdefault(hr_key, {}).setdefault(svc_id, {}).get(status_cls)
-            if d_slot is None:
-                d_slot = _empty_stat_slot()
-                day_prod_agg[d_id][hr_key][svc_id][status_cls] = d_slot
-            _merge_stat_slot(d_slot, cnt_i, lsum_f, lmax_f, hist)
-
-        for min_ms, cat, status_cls, cnt in int_rows:
-            cnt_i = int(cnt or 0)
-            if cnt_i <= 0:
-                continue
-            dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
-            m_key = str(dt.minute)
-            hr_key = str(dt.hour)
-
-            h_id = _hour_doc_id(self._env, min_ms)
-            hour_meta_ms.setdefault(h_id, min_ms)
-            hi = hour_int_agg.setdefault(h_id, {}).setdefault(m_key, {}).setdefault(cat, {})
-            hi[status_cls] = hi.get(status_cls, 0) + cnt_i
-
-            d_id = _day_doc_id(self._env, min_ms)
-            day_meta_ms.setdefault(d_id, min_ms)
-            di = day_int_agg.setdefault(d_id, {}).setdefault(hr_key, {}).setdefault(cat, {})
-            di[status_cls] = di.get(status_cls, 0) + cnt_i
-
-        def _wrap_stat_slot(slot: List[Any]) -> Dict[str, Any]:
-            cnt_v = int(slot[0])
-            lsum_v = round(float(slot[1]), 2)
-            lmax_v = round(float(slot[2]), 2)
-            h_map = {str(i): _inc(int(v)) for i, v in enumerate(slot[3]) if int(v) > 0}
-            out: Dict[str, Any] = {
-                "c": _inc(cnt_v),
-                "ls": _inc(lsum_v),
-            }
-            if max_cls is not None:
-                out["lm"] = max_cls(lmax_v)
-            if h_map:
-                out["h"] = h_map
-            return out
-
-        for doc_id, ref_min_ms in hour_meta_ms.items():
-            hdoc = _ensure_hour_doc(doc_id, ref_min_ms)
-            for m_key, svcs in hour_prod_agg.get(doc_id, {}).items():
-                for svc_id, statuses in svcs.items():
-                    for status_cls, slot in statuses.items():
-                        hdoc["m"].setdefault(m_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
-            for m_key, cats in hour_int_agg.get(doc_id, {}).items():
-                for cat, statuses in cats.items():
-                    for status_cls, cnt_v in statuses.items():
-                        hdoc["mi"].setdefault(m_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
-
-        for doc_id, ref_min_ms in day_meta_ms.items():
-            ddoc = _ensure_day_doc(doc_id, ref_min_ms)
-            for hr_key, svcs in day_prod_agg.get(doc_id, {}).items():
-                for svc_id, statuses in svcs.items():
-                    for status_cls, slot in statuses.items():
-                        ddoc["h"].setdefault(hr_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
-            for hr_key, cats in day_int_agg.get(doc_id, {}).items():
-                for cat, statuses in cats.items():
-                    for status_cls, cnt_v in statuses.items():
-                        ddoc["hi"].setdefault(hr_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
+            if not prod_rows and not int_rows and lease_acquired:
+                self._release_cloud_lease()
+                lease_acquired = False
 
         try:
-            batch = db.batch()
-            write_count = 0
+            db = self._get_firestore_db()
+            if db is None:
+                return False
+
+            fb_fs = _get_fb_firestore()
+            inc_cls = getattr(fb_fs, "Increment", None) if fb_fs is not None else None
+            max_cls = getattr(fb_fs, "Maximum", None) if fb_fs is not None else None
+
+            def _inc(val: Any) -> Any:
+                return inc_cls(val) if inc_cls is not None else val
+
+            prefix = _firestore_prefix()
+            hours_col = db.collection(f"{prefix}_hours")
+            days_col = db.collection(f"{prefix}_days")
+            meta_ref = db.collection(f"{prefix}_meta").document(self._env)
+
+            # Preserve earliest trackingStartedAtMs across disk resets without reading meta every minute.
+            if self._known_cloud_tracking_started_ms is None:
+                try:
+                    existing_meta_snap = meta_ref.get()
+                    if getattr(existing_meta_snap, "exists", False):
+                        em = existing_meta_snap.to_dict() or {}
+                        em_start = int(em.get("trackingStartedAtMs") or 0)
+                        if em_start > 0:
+                            self._known_cloud_tracking_started_ms = em_start
+                except Exception:
+                    pass
+            if self._known_cloud_tracking_started_ms is not None and self._known_cloud_tracking_started_ms > 0:
+                tracking_started_ms = min(tracking_started_ms, self._known_cloud_tracking_started_ms)
+            self._known_cloud_tracking_started_ms = tracking_started_ms
+
+            hour_payloads: Dict[str, Dict[str, Any]] = {}
+            day_payloads: Dict[str, Dict[str, Any]] = {}
+
+            def _ensure_hour_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
+                d = hour_payloads.get(doc_id)
+                if d is None:
+                    expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
+                    hour_floor = (min_ms // 3_600_000) * 3_600_000
+                    d = {
+                        "env": self._env,
+                        "hourStartMs": hour_floor,
+                        "expireAt": expire_dt,
+                        "m": {},
+                        "mi": {},
+                    }
+                    hour_payloads[doc_id] = d
+                return d
+
+            def _ensure_day_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
+                d = day_payloads.get(doc_id)
+                if d is None:
+                    expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
+                    dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
+                    day_floor = int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
+                    d = {
+                        "env": self._env,
+                        "dayStartMs": day_floor,
+                        "expireAt": expire_dt,
+                        "h": {},
+                        "hi": {},
+                    }
+                    day_payloads[doc_id] = d
+                return d
+
+            # Accumulate plain numeric deltas FIRST so we never depend on private Increment/Maximum attrs.
+            hour_prod_agg: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]] = {}
+            hour_int_agg: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
+            hour_meta_ms: Dict[str, int] = {}
+
+            day_prod_agg: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]] = {}
+            day_int_agg: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
+            day_meta_ms: Dict[str, int] = {}
+
+            for min_ms, svc_id, status_cls, cnt, lsum, lmax, hist_raw in prod_rows:
+                cnt_i = int(cnt or 0)
+                if cnt_i <= 0:
+                    continue
+                lsum_f = float(lsum or 0.0)
+                lmax_f = float(lmax or 0.0)
+                hist = _decode_hist(hist_raw)
+                dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
+                m_key = str(dt.minute)
+                hr_key = str(dt.hour)
+
+                h_id = _hour_doc_id(self._env, min_ms)
+                hour_meta_ms.setdefault(h_id, min_ms)
+                h_slot = hour_prod_agg.setdefault(h_id, {}).setdefault(m_key, {}).setdefault(svc_id, {}).get(status_cls)
+                if h_slot is None:
+                    h_slot = _empty_stat_slot()
+                    hour_prod_agg[h_id][m_key][svc_id][status_cls] = h_slot
+                _merge_stat_slot(h_slot, cnt_i, lsum_f, lmax_f, hist)
+
+                d_id = _day_doc_id(self._env, min_ms)
+                day_meta_ms.setdefault(d_id, min_ms)
+                d_slot = day_prod_agg.setdefault(d_id, {}).setdefault(hr_key, {}).setdefault(svc_id, {}).get(status_cls)
+                if d_slot is None:
+                    d_slot = _empty_stat_slot()
+                    day_prod_agg[d_id][hr_key][svc_id][status_cls] = d_slot
+                _merge_stat_slot(d_slot, cnt_i, lsum_f, lmax_f, hist)
+
+            for min_ms, cat, status_cls, cnt in int_rows:
+                cnt_i = int(cnt or 0)
+                if cnt_i <= 0:
+                    continue
+                dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
+                m_key = str(dt.minute)
+                hr_key = str(dt.hour)
+
+                h_id = _hour_doc_id(self._env, min_ms)
+                hour_meta_ms.setdefault(h_id, min_ms)
+                hi = hour_int_agg.setdefault(h_id, {}).setdefault(m_key, {}).setdefault(cat, {})
+                hi[status_cls] = hi.get(status_cls, 0) + cnt_i
+
+                d_id = _day_doc_id(self._env, min_ms)
+                day_meta_ms.setdefault(d_id, min_ms)
+                di = day_int_agg.setdefault(d_id, {}).setdefault(hr_key, {}).setdefault(cat, {})
+                di[status_cls] = di.get(status_cls, 0) + cnt_i
+
+            def _wrap_stat_slot(slot: List[Any]) -> Dict[str, Any]:
+                cnt_v = int(slot[0])
+                lsum_v = round(float(slot[1]), 2)
+                lmax_v = round(float(slot[2]), 2)
+                h_map = {str(i): _inc(int(v)) for i, v in enumerate(slot[3]) if int(v) > 0}
+                out: Dict[str, Any] = {
+                    "c": _inc(cnt_v),
+                    "ls": _inc(lsum_v),
+                }
+                if max_cls is not None:
+                    out["lm"] = max_cls(lmax_v)
+                if h_map:
+                    out["h"] = h_map
+                return out
+
+            for doc_id, ref_min_ms in hour_meta_ms.items():
+                hdoc = _ensure_hour_doc(doc_id, ref_min_ms)
+                for m_key, svcs in hour_prod_agg.get(doc_id, {}).items():
+                    for svc_id, statuses in svcs.items():
+                        for status_cls, slot in statuses.items():
+                            hdoc["m"].setdefault(m_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
+                for m_key, cats in hour_int_agg.get(doc_id, {}).items():
+                    for cat, statuses in cats.items():
+                        for status_cls, cnt_v in statuses.items():
+                            hdoc["mi"].setdefault(m_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
+
+            for doc_id, ref_min_ms in day_meta_ms.items():
+                ddoc = _ensure_day_doc(doc_id, ref_min_ms)
+                for hr_key, svcs in day_prod_agg.get(doc_id, {}).items():
+                    for svc_id, statuses in svcs.items():
+                        for status_cls, slot in statuses.items():
+                            ddoc["h"].setdefault(hr_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
+                for hr_key, cats in day_int_agg.get(doc_id, {}).items():
+                    for cat, statuses in cats.items():
+                        for status_cls, cnt_v in statuses.items():
+                            ddoc["hi"].setdefault(hr_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
+
+            pending_writes: List[Tuple[Any, Dict[str, Any]]] = []
             for doc_id, payload in hour_payloads.items():
                 if not payload["m"]:
                     payload.pop("m")
                 if not payload["mi"]:
                     payload.pop("mi")
-                batch.set(hours_col.document(doc_id), payload, merge=True)
-                write_count += 1
+                pending_writes.append((hours_col.document(doc_id), payload))
             for doc_id, payload in day_payloads.items():
                 if not payload["h"]:
                     payload.pop("h")
                 if not payload["hi"]:
                     payload.pop("hi")
-                batch.set(days_col.document(doc_id), payload, merge=True)
-                write_count += 1
-            batch.set(
+                pending_writes.append((days_col.document(doc_id), payload))
+            pending_writes.append((
                 meta_ref,
                 {
                     "env": self._env,
@@ -872,89 +914,99 @@ class TrafficStore:
                     "trackingStartedAtMs": tracking_started_ms,
                     "lastFlushedAtMs": now_ms,
                 },
-                merge=True,
-            )
-            write_count += 1
-            batch.commit()
-            record_firestore_op(
-                repository="traffic",
-                collection="traffic_rollups",
-                op_type="write",
-                count=write_count,
-            )
-        except Exception as exc:
-            self._last_cloud_error = type(exc).__name__
-            if is_firestore_quota_error(exc):
-                trip_firestore_quota_breaker(repository="traffic", collection="traffic_rollups")
-            return False
+            ))
 
-        # Strictly subtract ONLY the exact deltas we committed so concurrent flushes are preserved.
-        conn2 = self._connect()
-        try:
-            conn2.execute("BEGIN IMMEDIATE")
-            for min_ms, svc_id, status_cls, cnt, lsum, _lmax, hist_raw in prod_rows:
-                cur = conn2.execute(
-                    "SELECT count, latency_sum_ms, latency_max_ms, hist_json FROM traffic_cloud_pending "
-                    "WHERE environment=? AND minute_ms=? AND service_id=? AND status_class=?",
-                    (self._env, min_ms, svc_id, status_cls),
-                ).fetchone()
-                if cur is None:
-                    continue
-                rem_cnt = int(cur[0]) - int(cnt or 0)
-                if rem_cnt <= 0:
-                    conn2.execute(
-                        "DELETE FROM traffic_cloud_pending "
+            write_count = 0
+            try:
+                for start in range(0, len(pending_writes), 400):
+                    chunk = pending_writes[start : start + 400]
+                    batch = db.batch()
+                    for ref, payload in chunk:
+                        batch.set(ref, payload, merge=True)
+                    batch.commit()
+                    write_count += len(chunk)
+                record_firestore_op(
+                    repository="traffic",
+                    collection="traffic_rollups",
+                    op_type="write",
+                    count=write_count,
+                )
+            except Exception as exc:
+                self._last_cloud_error = type(exc).__name__
+                if is_firestore_quota_error(exc):
+                    trip_firestore_quota_breaker(repository="traffic", collection="traffic_rollups")
+                return False
+
+            # Strictly subtract ONLY the exact deltas we committed so concurrent flushes are preserved.
+            conn2 = self._connect()
+            try:
+                conn2.execute("BEGIN IMMEDIATE")
+                for min_ms, svc_id, status_cls, cnt, lsum, _lmax, hist_raw in prod_rows:
+                    cur = conn2.execute(
+                        "SELECT count, latency_sum_ms, latency_max_ms, hist_json FROM traffic_cloud_pending "
                         "WHERE environment=? AND minute_ms=? AND service_id=? AND status_class=?",
                         (self._env, min_ms, svc_id, status_cls),
-                    )
-                else:
-                    rem_sum = max(0.0, float(cur[1]) - float(lsum or 0.0))
-                    cur_hist = _decode_hist(cur[3])
-                    flushed_hist = _decode_hist(hist_raw)
-                    for i in range(len(cur_hist)):
-                        cur_hist[i] = max(0, cur_hist[i] - flushed_hist[i])
-                    conn2.execute(
-                        "UPDATE traffic_cloud_pending SET count=?, latency_sum_ms=?, hist_json=? "
-                        "WHERE environment=? AND minute_ms=? AND service_id=? AND status_class=?",
-                        (rem_cnt, rem_sum, json.dumps(cur_hist), self._env, min_ms, svc_id, status_cls),
-                    )
-            for min_ms, cat, status_cls, cnt in int_rows:
-                cur = conn2.execute(
-                    "SELECT count FROM traffic_internal_cloud_pending "
-                    "WHERE environment=? AND minute_ms=? AND category=? AND status_class=?",
-                    (self._env, min_ms, cat, status_cls),
-                ).fetchone()
-                if cur is None:
-                    continue
-                rem_cnt = int(cur[0]) - int(cnt or 0)
-                if rem_cnt <= 0:
-                    conn2.execute(
-                        "DELETE FROM traffic_internal_cloud_pending "
+                    ).fetchone()
+                    if cur is None:
+                        continue
+                    rem_cnt = int(cur[0]) - int(cnt or 0)
+                    if rem_cnt <= 0:
+                        conn2.execute(
+                            "DELETE FROM traffic_cloud_pending "
+                            "WHERE environment=? AND minute_ms=? AND service_id=? AND status_class=?",
+                            (self._env, min_ms, svc_id, status_cls),
+                        )
+                    else:
+                        rem_sum = max(0.0, float(cur[1]) - float(lsum or 0.0))
+                        cur_hist = _decode_hist(cur[3])
+                        flushed_hist = _decode_hist(hist_raw)
+                        for i in range(len(cur_hist)):
+                            cur_hist[i] = max(0, cur_hist[i] - flushed_hist[i])
+                        conn2.execute(
+                            "UPDATE traffic_cloud_pending SET count=?, latency_sum_ms=?, hist_json=? "
+                            "WHERE environment=? AND minute_ms=? AND service_id=? AND status_class=?",
+                            (rem_cnt, rem_sum, json.dumps(cur_hist), self._env, min_ms, svc_id, status_cls),
+                        )
+                for min_ms, cat, status_cls, cnt in int_rows:
+                    cur = conn2.execute(
+                        "SELECT count FROM traffic_internal_cloud_pending "
                         "WHERE environment=? AND minute_ms=? AND category=? AND status_class=?",
                         (self._env, min_ms, cat, status_cls),
-                    )
-                else:
-                    conn2.execute(
-                        "UPDATE traffic_internal_cloud_pending SET count=? "
-                        "WHERE environment=? AND minute_ms=? AND category=? AND status_class=?",
-                        (rem_cnt, self._env, min_ms, cat, status_cls),
-                    )
-            conn2.execute(
-                "UPDATE traffic_meta SET last_cloud_flush_ms=? WHERE environment=?",
-                (now_ms, self._env),
-            )
-            conn2.execute("COMMIT")
-            self._last_cloud_flush_ms = now_ms
-            self._last_cloud_error = None
-            return True
-        except Exception:
-            try:
-                conn2.execute("ROLLBACK")
+                    ).fetchone()
+                    if cur is None:
+                        continue
+                    rem_cnt = int(cur[0]) - int(cnt or 0)
+                    if rem_cnt <= 0:
+                        conn2.execute(
+                            "DELETE FROM traffic_internal_cloud_pending "
+                            "WHERE environment=? AND minute_ms=? AND category=? AND status_class=?",
+                            (self._env, min_ms, cat, status_cls),
+                        )
+                    else:
+                        conn2.execute(
+                            "UPDATE traffic_internal_cloud_pending SET count=? "
+                            "WHERE environment=? AND minute_ms=? AND category=? AND status_class=?",
+                            (rem_cnt, self._env, min_ms, cat, status_cls),
+                        )
+                conn2.execute(
+                    "UPDATE traffic_meta SET last_cloud_flush_ms=? WHERE environment=?",
+                    (now_ms, self._env),
+                )
+                conn2.execute("COMMIT")
+                self._last_cloud_flush_ms = now_ms
+                self._last_cloud_error = None
+                return True
             except Exception:
-                pass
-            return False
+                try:
+                    conn2.execute("ROLLBACK")
+                except Exception:
+                    pass
+                return False
+            finally:
+                conn2.close()
         finally:
-            conn2.close()
+            if lease_acquired:
+                self._release_cloud_lease()
 
     # ------------------------------------------------------------------
     # Bounded 30-day retention cleanup
@@ -968,7 +1020,12 @@ class TrafficStore:
         deleted = 0
         try:
             conn.execute("BEGIN IMMEDIATE")
-            for tbl in ("traffic_minute_buckets", "traffic_internal_minute_buckets"):
+            for tbl in (
+                "traffic_minute_buckets",
+                "traffic_internal_minute_buckets",
+                "traffic_cloud_pending",
+                "traffic_internal_cloud_pending",
+            ):
                 cur = conn.execute(
                     f"DELETE FROM {tbl} WHERE minute_ms < ?",
                     (cutoff_ms,),
@@ -1053,27 +1110,29 @@ class TrafficStore:
         List[Tuple[int, str, str, int]],
         Optional[int],
         Optional[int],
+        List[Tuple[int, int]],
     ]:
-        """Returns (ok, prod_rows, int_rows, tracking_started_ms, last_flushed_ms)."""
+        """Returns (ok, prod_rows, int_rows, tracking_started_ms, last_flushed_ms, recent_minute_counts)."""
         if not self._use_firestore():
-            return False, [], [], None, None
+            return False, [], [], None, None, []
         from firestore_telemetry import get_firestore_quota_retry_after, is_firestore_quota_error, record_firestore_op, trip_firestore_quota_breaker
 
         if get_firestore_quota_retry_after(record_short_circuit=False) > 0:
-            return False, [], [], None, None
-
-        db = self._get_firestore_db()
-        if db is None:
-            return False, [], [], None, None
+            self._last_cloud_error = "quota_breaker_open"
+            return False, [], [], None, None, []
 
         prefix = _firestore_prefix()
-        meta_ref = db.collection(f"{prefix}_meta").document(env)
         prod_rows: List[Tuple[int, str, str, int, float, float, List[int]]] = []
         int_rows: List[Tuple[int, str, str, int]] = []
+        recent_minute_counts: List[Tuple[int, int]] = []
         tracking_started_ms: Optional[int] = None
         last_flushed_ms: Optional[int] = None
 
         try:
+            db = self._get_firestore_db()
+            if db is None:
+                return False, [], [], None, None, []
+            meta_ref = db.collection(f"{prefix}_meta").document(env)
             meta_snap = meta_ref.get()
             record_firestore_op(repository="traffic", collection="traffic_meta", op_type="point_read", count=1)
             if getattr(meta_snap, "exists", False):
@@ -1177,12 +1236,40 @@ class TrafficStore:
                                     cnt = int(raw_c or 0)
                                     if cnt > 0:
                                         int_rows.append((ts, str(cat_id), str(sc), cnt))
-            return True, prod_rows, int_rows, tracking_started_ms, last_flushed_ms
+                # Also fetch the 1-2 current hour docs strictly for accurate minute-level live 1m/5m rates.
+                hr_col = db.collection(f"{prefix}_hours")
+                rate_min_start = _minute_floor_ms(end_ms) - 5 * 60_000
+                rate_hr_ids = sorted({_hour_doc_id(env, rate_min_start), _hour_doc_id(env, end_ms)})
+                rate_refs = [hr_col.document(did) for did in rate_hr_ids]
+                record_firestore_op(repository="traffic", collection="traffic_hours", op_type="batch_read", count=len(rate_refs))
+                for snap in db.get_all(rate_refs):
+                    if not getattr(snap, "exists", False):
+                        continue
+                    doc = snap.to_dict() or {}
+                    if doc.get("env") != env:
+                        continue
+                    hour_start = int(doc.get("hourStartMs") or 0)
+                    for m_key, svcs in (doc.get("m") or {}).items():
+                        minute = _parse_int_key(m_key)
+                        if minute is None or not isinstance(svcs, dict):
+                            continue
+                        ts = hour_start + minute * 60_000
+                        if ts < rate_min_start or ts > end_ms:
+                            continue
+                        for statuses in svcs.values():
+                            if not isinstance(statuses, dict):
+                                continue
+                            for slot in statuses.values():
+                                if isinstance(slot, dict):
+                                    cnt = int(slot.get("c", 0) or 0)
+                                    if cnt > 0:
+                                        recent_minute_counts.append((ts, cnt))
+            return True, prod_rows, int_rows, tracking_started_ms, last_flushed_ms, recent_minute_counts
         except Exception as exc:
             self._last_cloud_error = type(exc).__name__
             if is_firestore_quota_error(exc):
                 trip_firestore_quota_breaker(repository="traffic", collection="traffic_read")
-            return False, [], [], None, None
+            return False, [], [], None, None, []
 
     def get_overview(
         self,
@@ -1190,6 +1277,7 @@ class TrafficStore:
         range_key: TrafficRange = "24h",
         environment: Optional[TrafficEnvironment] = None,
         now_ms: Optional[int] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         target_env: TrafficEnvironment = environment or self._env
         current_ms = now_ms if now_ms is not None else self._clock_ms()
@@ -1197,26 +1285,28 @@ class TrafficStore:
 
         # Light caching (15s) for remote env reads to keep polling cheap.
         cache_key = f"{target_env}:{range_key}"
-        if now_ms is None and not is_local_env:
+        if now_ms is None and not is_local_env and not force_refresh:
             with self._read_cache_lock:
                 cached = self._remote_cache.get(cache_key)
                 if cached is not None and time.monotonic() < cached[1]:
                     return cached[0]
 
         bucket_ms, bucket_count, start_ms = _range_spec(range_key, current_ms)
-        # Also pull at least the last 5 minutes for live RPS/RPM calculation even when range aligns tightly.
-        rate_start_ms = current_ms - 5 * 60_000
+        cur_min_ms = _minute_floor_ms(current_ms)
+        rate_start_ms = cur_min_ms - 5 * 60_000
         query_start_ms = min(start_ms, rate_start_ms)
 
         all_prod: List[Tuple[int, str, str, int, float, float, List[int]]] = []
         all_int: List[Tuple[int, str, str, int]] = []
+        rate_minute_counts: List[Tuple[int, int]] = []
         tracking_started_ms: Optional[int] = None
         last_updated_ms: Optional[int] = None
+        last_cloud_ms: Optional[int] = None
         storage_mode = "sqlite_local"
         stale = False
         pending_count = 0
 
-        cloud_ok, cloud_prod, cloud_int, cloud_started, cloud_flushed = self._read_firestore_range(
+        cloud_ok, cloud_prod, cloud_int, cloud_started, cloud_flushed, cloud_rate_mins = self._read_firestore_range(
             env=target_env,
             range_key=range_key,
             start_ms=query_start_ms,
@@ -1227,11 +1317,18 @@ class TrafficStore:
             storage_mode = "firestore_hybrid" if is_local_env else "firestore_remote"
             all_prod.extend(cloud_prod)
             all_int.extend(cloud_int)
+            if range_key in ("1h", "24h"):
+                for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in cloud_prod:
+                    if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
+                        rate_minute_counts.append((ts_ms, cnt))
+            else:
+                rate_minute_counts.extend(cloud_rate_mins)
             tracking_started_ms = cloud_started
             last_updated_ms = cloud_flushed
+            last_cloud_ms = cloud_flushed
             if is_local_env:
                 # Merge unflushed SQLite deltas + current worker's in-memory buffer (disjoint from Firestore C).
-                p_rows, i_rows, l_started, l_flushed, _l_cloud, pending_count = self._read_sqlite_table(
+                p_rows, i_rows, l_started, l_flushed, l_cloud, pending_count = self._read_sqlite_table(
                     env=target_env,
                     product_table="traffic_cloud_pending",
                     internal_table="traffic_internal_cloud_pending",
@@ -1240,14 +1337,19 @@ class TrafficStore:
                 )
                 all_prod.extend(p_rows)
                 all_int.extend(i_rows)
+                for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
+                    if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
+                        rate_minute_counts.append((ts_ms, cnt))
                 if l_started and (tracking_started_ms is None or l_started < tracking_started_ms):
                     tracking_started_ms = l_started
                 if l_flushed and (last_updated_ms is None or l_flushed > last_updated_ms):
                     last_updated_ms = l_flushed
+                if l_cloud and (last_cloud_ms is None or l_cloud > last_cloud_ms):
+                    last_cloud_ms = l_cloud
         elif is_local_env:
             # Firestore unavailable or unconfigured: serve authoritative local SQLite table cleanly.
             storage_mode = "sqlite_local"
-            p_rows, i_rows, l_started, l_flushed, _l_cloud, pending_count = self._read_sqlite_table(
+            p_rows, i_rows, l_started, l_flushed, l_cloud, pending_count = self._read_sqlite_table(
                 env=target_env,
                 product_table="traffic_minute_buckets",
                 internal_table="traffic_internal_minute_buckets",
@@ -1256,8 +1358,12 @@ class TrafficStore:
             )
             all_prod.extend(p_rows)
             all_int.extend(i_rows)
+            for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
+                if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
+                    rate_minute_counts.append((ts_ms, cnt))
             tracking_started_ms = l_started
             last_updated_ms = l_flushed
+            last_cloud_ms = l_cloud
             if self._use_firestore() and self._last_cloud_error:
                 stale = True
         else:
@@ -1271,6 +1377,8 @@ class TrafficStore:
                 for (min_ms, svc_id, status_cls), slot in self._product_buf.items():
                     if query_start_ms <= min_ms <= current_ms and slot[0] > 0:
                         all_prod.append((min_ms, svc_id, status_cls, int(slot[0]), float(slot[1]), float(slot[2]), list(slot[3])))
+                        if rate_start_ms <= min_ms <= current_ms:
+                            rate_minute_counts.append((min_ms, int(slot[0])))
                 for (min_ms, cat, status_cls), cnt in self._internal_buf.items():
                     if query_start_ms <= min_ms <= current_ms and cnt > 0:
                         all_int.append((min_ms, cat, status_cls, int(cnt)))
@@ -1311,21 +1419,29 @@ class TrafficStore:
                 }
             )
 
-        last_1m_cutoff = current_ms - 60_000
-        last_5m_cutoff = current_ms - 5 * 60_000
-        last_1m_requests = 0
-        last_5m_requests = 0
+        elapsed_in_cur_min = max(0, min(59_999, current_ms - cur_min_ms))
+        tail_weight = (60_000 - elapsed_in_cur_min) / 60_000.0
+        weighted_1m = 0.0
+        weighted_5m = 0.0
+        for r_ts, r_cnt in rate_minute_counts:
+            if r_ts == cur_min_ms:
+                weighted_1m += r_cnt
+                weighted_5m += r_cnt
+            elif r_ts == cur_min_ms - 60_000:
+                weighted_1m += r_cnt * tail_weight
+                weighted_5m += r_cnt
+            elif cur_min_ms - 4 * 60_000 <= r_ts < cur_min_ms - 60_000:
+                weighted_5m += r_cnt
+            elif r_ts == cur_min_ms - 5 * 60_000:
+                weighted_5m += r_cnt * tail_weight
+        last_1m_requests = int(round(weighted_1m))
+        avg_rpm_5m = round(weighted_5m / 5.0, 2)
 
         for ts_ms, svc_id, status_cls, cnt, lsum, lmax, hist in all_prod:
             if cnt <= 0:
                 continue
             sc = status_cls if status_cls in status_counts else "5xx"
             canonical_svc = svc_id if svc_id in SERVICE_DEF_BY_ID else "other_unclassified"
-
-            if ts_ms >= last_1m_cutoff and ts_ms <= current_ms:
-                last_1m_requests += cnt
-            if ts_ms >= last_5m_cutoff and ts_ms <= current_ms:
-                last_5m_requests += cnt
 
             if ts_ms < start_ms or ts_ms >= start_ms + bucket_count * bucket_ms:
                 continue
@@ -1412,21 +1528,27 @@ class TrafficStore:
             or excluded_total > 0
         )
 
-        # Mark stale ONLY when unflushed pending deltas linger too long or cloud sync failed.
+        # Mark stale ONLY when Firestore cloud sync is lagging/broken (not in local-only sqlite_local mode).
         if (
             is_local_env
+            and storage_mode == "firestore_hybrid"
             and pending_count > 0
-            and last_updated_ms is not None
-            and (current_ms - last_updated_ms) > STALE_THRESHOLD_MS
+            and last_cloud_ms is not None
+            and (current_ms - last_cloud_ms) > STALE_THRESHOLD_MS
         ):
             stale = True
 
         # Indicate partial history when selected window starts before instrumentation began.
         has_pre_tracking_gap = bool(tracking_started_ms is not None and start_ms < tracking_started_ms)
+        reported_last_updated = (
+            _iso_from_ms(last_updated_ms)
+            if storage_mode == "remote_unavailable"
+            else (_iso_from_ms(last_updated_ms) or _iso_from_ms(current_ms))
+        )
 
         response = {
             "generatedAt": _iso_from_ms(current_ms),
-            "lastUpdatedAt": _iso_from_ms(last_updated_ms) or _iso_from_ms(current_ms),
+            "lastUpdatedAt": reported_last_updated,
             "environment": target_env,
             "localEnvironment": self._env,
             "range": range_key,
@@ -1442,7 +1564,7 @@ class TrafficStore:
             "summary": {
                 "totalRequests": total_requests,
                 "requestsLastMinute": last_1m_requests,
-                "avgRequestsPerMinute5m": round(last_5m_requests / 5.0, 2),
+                "avgRequestsPerMinute5m": avg_rpm_5m,
                 "successfulRequests": success_requests,
                 "successRatePercent": success_rate_pct,
                 "clientErrorRequests": error_4xx,
@@ -1458,7 +1580,7 @@ class TrafficStore:
             "coverageNote": COVERAGE_EXPLANATION,
             "downloadsNote": (
                 "Laterbox movie and episode downloads stream directly from upstream CDN URLs on-device "
-                "(AcquisitionSource.DirectHttp) and bypass the Laterbox API. "
+                "and bypass the Laterbox API. "
                 "Only stream URL resolution (/api/stream/*) reaches the backend."
             ),
             "diagnostics": {

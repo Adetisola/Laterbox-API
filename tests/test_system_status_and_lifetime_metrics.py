@@ -825,3 +825,40 @@ def test_download_service_isolates_social_and_retry_errors_and_dampens_retry_amp
     )
     assert run_amp.services["downloads"].status == "degraded"
     assert "retry/batch amplified" in run_amp.services["downloads"].diagnostic
+
+
+def test_firestore_status_uses_rolling_recent_quota_errors(monkeypatch):
+    import time
+    import firestore_telemetry as ft
+
+    ft.reset_firestore_telemetry_for_testing()
+    now_t = [1000.0]
+    monkeypatch.setattr(ft.time, "monotonic", lambda: now_t[0])
+
+    ft.record_firestore_op(repository="analytics", collection="events", op_type="quota_error", count=3)
+    snap_fresh = ft.get_firestore_telemetry_snapshot()
+    assert snap_fresh["totals"]["quotaErrors"] == 3
+    assert snap_fresh["recentQuotaErrors"] == 3
+
+    # Advance past the 15-minute rolling window: lifetime total remains 3, recent decays to 0.
+    now_t[0] += ft._QUOTA_ERROR_WINDOW_SEC + 1.0
+    snap_expired = ft.get_firestore_telemetry_snapshot()
+    assert snap_expired["totals"]["quotaErrors"] == 3
+    assert snap_expired["recentQuotaErrors"] == 0
+
+    now_ms = int(time.time() * 1000)
+    run = run_status_check(
+        prev_streaks={"firestore": 1},
+        now_ms=now_ms,
+        analytics_overview={"windowHours": 2, "kpis": {"totalEvents": 10}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        maintenance_state=(False, "none"),
+        firestore_telemetry_snapshot=snap_expired,
+        ei_sync_state={},
+        gateway_metrics={},
+        catalogue_probe_fn=_ok_probe(120),
+        search_probe_fn=_ok_probe(100),
+        firestore_probe_fn=_ok_probe(40),
+        auth_ready_fn=_ok_auth(),
+    )
+    assert run.services["firestore"].status == "operational"
+    ft.reset_firestore_telemetry_for_testing()

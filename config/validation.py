@@ -171,8 +171,14 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
         parsed = ConfigPayload.model_validate(raw_payload)
     except ValidationError as exc:
         for err in exc.errors():
-            loc = ".".join(str(part) for part in err.get("loc", ())) or "$"
-            errors.append({"field": loc, "message": str(err.get("msg", "Invalid value"))})
+            parts = err.get("loc", ())
+            loc = ""
+            for part in parts:
+                if isinstance(part, int):
+                    loc += f"[{part}]"
+                else:
+                    loc = f"{loc}.{part}" if loc else str(part)
+            errors.append({"field": loc or "$", "message": str(err.get("msg", "Invalid value"))})
         return None, errors
 
     if parsed.schemaVersion != CONFIG_SCHEMA_VERSION:
@@ -260,9 +266,11 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     if _contains_unsafe_markup(parsed.analytics.pausedReason):
         errors.append({"field": "analytics.pausedReason", "message": "HTML/script markup is not permitted."})
 
-    # Validate Notification Intelligence control settings
+    # Validate Notification Intelligence & Intelligence control settings
     if _contains_unsafe_markup(parsed.notifications.pausedReason):
         errors.append({"field": "notifications.pausedReason", "message": "HTML/script markup is not permitted."})
+    if _contains_unsafe_markup(parsed.intelligence.pausedReason):
+        errors.append({"field": "intelligence.pausedReason", "message": "HTML/script markup is not permitted."})
 
     now_dt = datetime.now(timezone.utc)
 
@@ -326,6 +334,13 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                 {
                     "field": f"announcements[{idx}].actionDestination",
                     "message": "Destination must be an allowlisted screen name or https:// URL.",
+                }
+            )
+        if not ann.message.strip():
+            errors.append(
+                {
+                    "field": f"announcements[{idx}].message",
+                    "message": "Announcement message cannot be empty or whitespace only.",
                 }
             )
         if (

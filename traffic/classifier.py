@@ -21,7 +21,7 @@ class ClassifiedRoute:
 
 
 _EXACT_HEALTH = frozenset({"/health", "/ai/v1/health"})
-_EXACT_DOCS = frozenset({"/docs", "/redoc", "/openapi.json", "/favicon.ico"})
+_EXACT_DOCS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/favicon.ico"})
 _EXACT_ADMIN = frozenset({"/diagnostics/egress", "/updates/laterbox/cache/invalidate"})
 _EXACT_CRON = frozenset({"/ei/v3/internal/cron", "/config/v1/admin/status/internal-tick"})
 
@@ -43,7 +43,6 @@ _PREFIX_STREAMING = (
 )
 _PREFIX_AI = (
     "/ai/v1/",
-    "/api/assistant/tts",
 )
 _PREFIX_EI = (
     "/ei/v2/",
@@ -112,7 +111,12 @@ def classify_request(method: str, raw_path: Optional[str]) -> ClassifiedRoute:
     if path == "/api/stream" or path == "/api/segments" or any(path.startswith(p) for p in _PREFIX_STREAMING):
         return ClassifiedRoute(kind="product", category_id="streaming_resolution")
 
-    if path == "/ai/v1" or path == "/api/assistant/tts" or any(path.startswith(p) for p in _PREFIX_AI):
+    if (
+        path == "/ai/v1"
+        or path == "/api/assistant/tts"
+        or path.startswith("/api/assistant/tts/")
+        or any(path.startswith(p) for p in _PREFIX_AI)
+    ):
         return ClassifiedRoute(kind="product", category_id="assistant_ai")
 
     if path == "/ei/v2" or path == "/ei/v3" or any(path.startswith(p) for p in _PREFIX_EI):

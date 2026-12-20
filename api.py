@@ -267,7 +267,9 @@ class _LaterboxRequestMiddleware:
         cpu_start = time.process_time() if diag_enabled else 0.0
         resp_cpu_ms = 0.0
         req_start_ns = time.monotonic_ns()
+        ttfb_ms: Optional[float] = None
         captured_status: Optional[int] = None
+        client_cancelled = False
         traffic_recorded = False
 
         set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
@@ -277,8 +279,10 @@ class _LaterboxRequestMiddleware:
         req_id_bytes = req_id.encode("latin-1")
 
         async def send_with_headers(message: Dict[str, Any]) -> None:
-            nonlocal resp_cpu_ms, captured_status
+            nonlocal resp_cpu_ms, captured_status, ttfb_ms
             if message.get("type") == "http.response.start":
+                if ttfb_ms is None:
+                    ttfb_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
                 raw_status = message.get("status")
                 if isinstance(raw_status, int):
                     captured_status = raw_status
@@ -359,15 +363,28 @@ class _LaterboxRequestMiddleware:
                     return message
 
                 await self.app(scope, _body_caching_receive, send_with_headers)
+        except BaseException as exc:
+            import asyncio
+
+            if isinstance(exc, asyncio.CancelledError) and captured_status is None:
+                client_cancelled = True
+            raise
         finally:
             if not traffic_recorded:
                 traffic_recorded = True
                 try:
-                    latency_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
+                    is_sse = path.startswith("/config/v1/stream") or path.startswith("/ai/v1/chat/stream")
+                    total_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
+                    latency_ms = ttfb_ms if (is_sse and ttfb_ms is not None) else total_ms
+                    final_status = (
+                        captured_status
+                        if captured_status is not None
+                        else (499 if client_cancelled else 500)
+                    )
                     _get_traffic_record_fn()(
                         method=method,
                         path=path,
-                        status_code=captured_status if captured_status is not None else 500,
+                        status_code=final_status,
                         latency_ms=latency_ms,
                     )
                 except Exception:
