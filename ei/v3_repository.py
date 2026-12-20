@@ -115,6 +115,9 @@ class EiV3Repository:
         self._serving_pool_cache_exp: float = 0.0
 
         # Observable counters for quota governance
+        from config.service import _SingleFlight
+
+        self._manifest_flight = _SingleFlight()
         self._fs_reads = 0
         self._fs_writes = 0
         self._fs_full_scans = 0
@@ -969,69 +972,82 @@ class EiV3Repository:
             if self._manifest_shards and now < self._index_cache_exp:
                 self._cache_hits += 1
                 return {k: v.model_copy(deep=True) for k, v in self._manifest_shards.items()}
-            self._cache_misses += 1
 
-        db = self._require_db()
-        if db is None:
+        def _load() -> Dict[str, CatalogShardV3]:
+            inner_now = time.monotonic()
             with self._lock:
-                self._index_cache_exp = now + CATALOG_INDEX_CACHE_TTL_SEC
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                if self._catalog_shards and inner_now < self._catalog_cache_exp:
+                    self._cache_hits += 1
+                    return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                if self._manifest_shards and inner_now < self._index_cache_exp:
+                    self._cache_hits += 1
+                    return {k: v.model_copy(deep=True) for k, v in self._manifest_shards.items()}
+                self._cache_misses += 1
 
-        refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
-        try:
-            snaps = self._batch_get(db, refs)
-            manifests: Dict[str, CatalogShardV3] = {}
-            prov_map: Dict[str, str] = {}
-            ext_map: Dict[str, str] = {}
-            has_lookup = False
-            for i, snap in enumerate(snaps):
-                sid = f"shard_{i:02d}"
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    shard_obj = CatalogShardV3.model_validate(snap.to_dict())
-                else:
-                    shard_obj = CatalogShardV3(shardId=sid)
-                if shard_obj.lookupIndex:
-                    has_lookup = True
-                    for k, cid in shard_obj.lookupIndex.items():
-                        if k.startswith("imdb:") or k.startswith("tmdb:"):
-                            ext_map[k.lower()] = cid
-                        else:
-                            prov_map[k] = cid
-                for cid, rec in shard_obj.records.items():
-                    if rec.mediaKey:
-                        prov_map[rec.mediaKey] = cid
-                    if rec.providerId and rec.titleId:
-                        prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
-                    for pkey, pval in rec.providers.items():
-                        prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
-                        if pval.mediaKey:
-                            prov_map[pval.mediaKey] = cid
-                        if pkey and ":" in pkey:
-                            prov_map[pkey] = cid
-                    if rec.imdbId:
-                        ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
-                    if rec.tmdbId:
-                        ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
-                manifests[sid] = shard_obj
-
-            with self._lock:
-                self._fs_reads += len(refs)
-                self._manifest_shards = manifests
-                self._manifests_have_lookup_index = has_lookup
-                if prov_map:
-                    self._provider_to_canonical.update(prov_map)
-                if ext_map:
-                    self._ext_id_to_canonical.update(ext_map)
-                self._index_cache_exp = time.monotonic() + CATALOG_INDEX_CACHE_TTL_SEC
-                return {k: v.model_copy(deep=True) for k, v in manifests.items()}
-        except Exception as exc:
-            if _is_quota_or_rate_error(exc):
+            db = self._require_db()
+            if db is None:
                 with self._lock:
-                    self._fs_quota_errors += 1
-                    self._index_cache_exp = time.monotonic() + 120.0
-            logger.warning("Failed loading catalog manifests: %s", type(exc).__name__)
-            with self._lock:
-                return {k: v.model_copy(deep=True) for k, v in (self._manifest_shards or self._catalog_shards).items()}
+                    self._index_cache_exp = inner_now + CATALOG_INDEX_CACHE_TTL_SEC
+                    return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+
+            refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
+            try:
+                snaps = self._batch_get(db, refs)
+                manifests: Dict[str, CatalogShardV3] = {}
+                prov_map: Dict[str, str] = {}
+                ext_map: Dict[str, str] = {}
+                has_lookup = False
+                for i, snap in enumerate(snaps):
+                    sid = f"shard_{i:02d}"
+                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                        shard_obj = CatalogShardV3.model_validate(snap.to_dict())
+                    else:
+                        shard_obj = CatalogShardV3(shardId=sid)
+                    if shard_obj.lookupIndex:
+                        has_lookup = True
+                        for k, cid in shard_obj.lookupIndex.items():
+                            if k.startswith("imdb:") or k.startswith("tmdb:"):
+                                ext_map[k.lower()] = cid
+                            else:
+                                prov_map[k] = cid
+                    for cid, rec in shard_obj.records.items():
+                        if rec.mediaKey:
+                            prov_map[rec.mediaKey] = cid
+                        if rec.providerId and rec.titleId:
+                            prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
+                        for pkey, pval in rec.providers.items():
+                            prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
+                            if pval.mediaKey:
+                                prov_map[pval.mediaKey] = cid
+                            if pkey and ":" in pkey:
+                                prov_map[pkey] = cid
+                        if rec.imdbId:
+                            ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+                        if rec.tmdbId:
+                            ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
+                    manifests[sid] = shard_obj
+
+                with self._lock:
+                    self._fs_reads += len(refs)
+                    self._manifest_shards = manifests
+                    self._manifests_have_lookup_index = has_lookup
+                    if prov_map:
+                        self._provider_to_canonical.update(prov_map)
+                    if ext_map:
+                        self._ext_id_to_canonical.update(ext_map)
+                    self._index_cache_exp = time.monotonic() + CATALOG_INDEX_CACHE_TTL_SEC
+                    return {k: v.model_copy(deep=True) for k, v in manifests.items()}
+            except Exception as exc:
+                if _is_quota_or_rate_error(exc):
+                    with self._lock:
+                        self._fs_quota_errors += 1
+                        self._index_cache_exp = time.monotonic() + 120.0
+                logger.warning("Failed loading catalog manifests: %s", type(exc).__name__)
+                with self._lock:
+                    return {k: v.model_copy(deep=True) for k, v in (self._manifest_shards or self._catalog_shards).items()}
+
+        res = self._manifest_flight.do("catalog_manifests", _load)
+        return {k: v.model_copy(deep=True) for k, v in res.items()}
 
     def _fetch_single_catalog_record(self, cid: str) -> Optional[CatalogRecordV3]:
         """Point-lookup for a single CatalogRecordV3 without streaming shard subcollections."""

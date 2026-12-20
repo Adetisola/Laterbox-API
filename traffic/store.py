@@ -264,6 +264,9 @@ class TrafficStore:
 
         self._db_init_lock = threading.Lock()
         self._db_ready = False
+        self._db_lock = threading.Lock()
+        self._cached_db: Any = None
+        self._cached_db_id: Optional[str] = None
         self._bg_started = False
         self._stop_event = threading.Event()
         self._bg_thread: Optional[threading.Thread] = None
@@ -625,6 +628,41 @@ class TrafficStore:
     # Flush Tier 2 (SQLite pending queue) -> Tier 3 (Firestore durable rollups)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _fs_get_with_timeout(ref: Any, timeout: float = 10.0) -> Any:
+        try:
+            return ref.get(timeout=timeout)
+        except TypeError:
+            return ref.get()
+
+    @staticmethod
+    def _fs_get_all_with_timeout(db: Any, refs: List[Any], timeout: float = 10.0) -> List[Any]:
+        try:
+            return list(db.get_all(refs, timeout=timeout))
+        except TypeError:
+            return list(db.get_all(refs))
+
+    @staticmethod
+    def _fs_commit_with_timeout(batch: Any, timeout: float = 10.0) -> Any:
+        try:
+            return batch.commit(timeout=timeout)
+        except TypeError:
+            return batch.commit()
+
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        name = type(exc).__name__
+        return (
+            isinstance(exc, TimeoutError)
+            or name in ("ReadTimeout", "ConnectTimeout", "Timeout", "DeadlineExceeded", "GatewayTimeout")
+            or "timed out" in str(exc).lower()
+        )
+
+    def _reset_firestore_db(self) -> None:
+        with self._db_lock:
+            self._cached_db = None
+            self._cached_db_id = None
+
     def _get_firestore_db(self) -> Any:
         if self._firestore_db_factory is not None:
             return self._firestore_db_factory()
@@ -633,15 +671,24 @@ class TrafficStore:
         fb_fs = _get_fb_firestore()
         if fb_fs is None:
             return None
-        from config.auth import get_firebase_app
-
-        app = get_firebase_app()
-        if app is None:
-            return None
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
-        if database_id and database_id != "(default)":
-            return fb_fs.client(app=app, database_id=database_id)
-        return fb_fs.client(app=app)
+        with self._db_lock:
+            if self._cached_db is not None and self._cached_db_id == database_id:
+                return self._cached_db
+            from config.auth import get_firebase_app
+            from config.repository import FirestoreConfigRepository
+
+            app = get_firebase_app()
+            if app is None:
+                return None
+            if database_id and database_id != "(default)":
+                client = fb_fs.client(app=app, database_id=database_id)
+            else:
+                client = fb_fs.client(app=app)
+            client = FirestoreConfigRepository._configure_rest_transport(client)
+            self._cached_db = client
+            self._cached_db_id = database_id
+            return client
 
     def _use_firestore(self) -> bool:
         if self._firestore_db_factory is not None:
@@ -756,7 +803,7 @@ class TrafficStore:
             # Preserve earliest trackingStartedAtMs across disk resets without reading meta every minute.
             if self._known_cloud_tracking_started_ms is None:
                 try:
-                    existing_meta_snap = meta_ref.get()
+                    existing_meta_snap = self._fs_get_with_timeout(meta_ref)
                     if getattr(existing_meta_snap, "exists", False):
                         em = existing_meta_snap.to_dict() or {}
                         em_start = int(em.get("trackingStartedAtMs") or 0)
@@ -923,7 +970,7 @@ class TrafficStore:
                     batch = db.batch()
                     for ref, payload in chunk:
                         batch.set(ref, payload, merge=True)
-                    batch.commit()
+                    self._fs_commit_with_timeout(batch)
                     write_count += len(chunk)
                 record_firestore_op(
                     repository="traffic",
@@ -934,7 +981,10 @@ class TrafficStore:
             except Exception as exc:
                 self._last_cloud_error = type(exc).__name__
                 if is_firestore_quota_error(exc):
+                    self._reset_firestore_db()
                     trip_firestore_quota_breaker(repository="traffic", collection="traffic_rollups")
+                elif self._is_timeout_error(exc):
+                    self._reset_firestore_db()
                 return False
 
             # Strictly subtract ONLY the exact deltas we committed so concurrent flushes are preserved.
@@ -1133,7 +1183,7 @@ class TrafficStore:
             if db is None:
                 return False, [], [], None, None, []
             meta_ref = db.collection(f"{prefix}_meta").document(env)
-            meta_snap = meta_ref.get()
+            meta_snap = self._fs_get_with_timeout(meta_ref)
             record_firestore_op(repository="traffic", collection="traffic_meta", op_type="point_read", count=1)
             if getattr(meta_snap, "exists", False):
                 m = meta_snap.to_dict() or {}
@@ -1152,7 +1202,7 @@ class TrafficStore:
                 refs = [col.document(did) for did in doc_ids]
                 if refs:
                     record_firestore_op(repository="traffic", collection="traffic_hours", op_type="batch_read", count=len(refs))
-                    for snap in db.get_all(refs):
+                    for snap in self._fs_get_all_with_timeout(db, refs):
                         if not getattr(snap, "exists", False):
                             continue
                         doc = snap.to_dict() or {}
@@ -1200,7 +1250,7 @@ class TrafficStore:
                 refs = [col.document(did) for did in doc_ids]
                 if refs:
                     record_firestore_op(repository="traffic", collection="traffic_days", op_type="batch_read", count=len(refs))
-                    for snap in db.get_all(refs):
+                    for snap in self._fs_get_all_with_timeout(db, refs):
                         if not getattr(snap, "exists", False):
                             continue
                         doc = snap.to_dict() or {}
@@ -1242,7 +1292,7 @@ class TrafficStore:
                 rate_hr_ids = sorted({_hour_doc_id(env, rate_min_start), _hour_doc_id(env, end_ms)})
                 rate_refs = [hr_col.document(did) for did in rate_hr_ids]
                 record_firestore_op(repository="traffic", collection="traffic_hours", op_type="batch_read", count=len(rate_refs))
-                for snap in db.get_all(rate_refs):
+                for snap in self._fs_get_all_with_timeout(db, rate_refs):
                     if not getattr(snap, "exists", False):
                         continue
                     doc = snap.to_dict() or {}
@@ -1268,7 +1318,10 @@ class TrafficStore:
         except Exception as exc:
             self._last_cloud_error = type(exc).__name__
             if is_firestore_quota_error(exc):
+                self._reset_firestore_db()
                 trip_firestore_quota_breaker(repository="traffic", collection="traffic_read")
+            elif self._is_timeout_error(exc):
+                self._reset_firestore_db()
             return False, [], [], None, None, []
 
     def get_overview(
