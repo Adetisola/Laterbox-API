@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,11 @@ _firebase_import_lock = threading.Lock()
 _firebase_lock = threading.Lock()
 _rate_lock = threading.Lock()
 _rate_buckets: Dict[str, List[float]] = {}
+
+_SESSION_COOKIE_CACHE_LOCK = threading.Lock()
+_SESSION_COOKIE_CACHE: Dict[str, tuple[float, AdminPrincipal]] = {}
+_SESSION_COOKIE_CACHE_TTL_SEC = 15.0
+_SESSION_COOKIE_CACHE_MAX_ENTRIES = 64
 
 ADMIN_SESSION_COOKIE_NAME = "laterbox_admin_session"
 
@@ -58,6 +64,8 @@ def __getattr__(name: str):
 def reset_auth_state() -> None:
     with _rate_lock:
         _rate_buckets.clear()
+    with _SESSION_COOKIE_CACHE_LOCK:
+        _SESSION_COOKIE_CACHE.clear()
 
 
 def _load_service_account_dict() -> Optional[Dict[str, Any]]:
@@ -170,6 +178,14 @@ def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
 def verify_firebase_admin_session_cookie(session_cookie: str) -> AdminPrincipal:
     _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
+    cache_key = hashlib.sha256(f"{id(app)}:{id(fb_auth_mod)}:{session_cookie}".encode("utf-8")).hexdigest()
+    now_mono = time.monotonic()
+    with _SESSION_COOKIE_CACHE_LOCK:
+        cached = _SESSION_COOKIE_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now_mono:
+            return cached[1].model_copy(deep=True)
+        if cached is not None:
+            _SESSION_COOKIE_CACHE.pop(cache_key, None)
     try:
         claims = fb_auth_mod.verify_session_cookie(session_cookie, app=app, check_revoked=True)
     except HTTPException:
@@ -177,7 +193,24 @@ def verify_firebase_admin_session_cookie(session_cookie: str) -> AdminPrincipal:
     except Exception as exc:
         logger.warning("Firebase session cookie verification failed: %s", type(exc).__name__)
         raise HTTPException(status_code=401, detail="Invalid, expired, or revoked admin session.") from exc
-    return _principal_from_claims(claims)
+    principal = _principal_from_claims(claims)
+    exp_mono = time.monotonic() + _SESSION_COOKIE_CACHE_TTL_SEC
+    token_exp = claims.get("exp") if isinstance(claims, dict) else None
+    if isinstance(token_exp, (int, float)):
+        remaining = float(token_exp) - time.time()
+        if remaining <= 0:
+            raise HTTPException(status_code=401, detail="Invalid, expired, or revoked admin session.")
+        exp_mono = min(exp_mono, time.monotonic() + remaining)
+    with _SESSION_COOKIE_CACHE_LOCK:
+        if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
+            expired_keys = [k for k, (e, _p) in _SESSION_COOKIE_CACHE.items() if e <= time.monotonic()]
+            for ek in expired_keys:
+                _SESSION_COOKIE_CACHE.pop(ek, None)
+            if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
+                oldest_key = min(_SESSION_COOKIE_CACHE, key=lambda k: _SESSION_COOKIE_CACHE[k][0])
+                _SESSION_COOKIE_CACHE.pop(oldest_key, None)
+        _SESSION_COOKIE_CACHE[cache_key] = (exp_mono, principal.model_copy(deep=True))
+    return principal
 
 
 def _principal_from_claims(claims: Dict[str, Any]) -> AdminPrincipal:
@@ -215,6 +248,10 @@ def revoke_admin_sessions(uid: str) -> None:
     _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
     fb_auth_mod.revoke_refresh_tokens(uid, app=app)
+    with _SESSION_COOKIE_CACHE_LOCK:
+        to_remove = [k for k, (_e, p) in _SESSION_COOKIE_CACHE.items() if p.uid == uid]
+        for k in to_remove:
+            _SESSION_COOKIE_CACHE.pop(k, None)
 
 
 def require_admin_auth(request: Request) -> AdminPrincipal:

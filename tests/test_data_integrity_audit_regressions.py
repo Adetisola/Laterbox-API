@@ -721,3 +721,221 @@ def test_updates_release_catalogue_does_not_promote_older_release_as_latest():
         assert cat["latestUnresolvedTag"] == "v1.2.0"
         assert cat["releases"][0]["tagName"] == "v1.1.0"
         assert cat["releases"][0]["isLatest"] is False
+
+
+def test_firestore_rest_transport_caps_retry_deadlines_and_fails_fast_on_503(monkeypatch):
+    import google.api_core.retry.retry_base as rb
+    import google.api_core.retry.retry_unary as ru
+    import google.auth.credentials
+    import requests
+    from google.cloud import firestore_v1
+    from config.repository import FirestoreConfigRepository
+
+    client = firestore_v1.Client(
+        project="laterbox-test",
+        credentials=google.auth.credentials.AnonymousCredentials(),
+    )
+    client = FirestoreConfigRepository._configure_rest_transport(client)
+    transport = client._transport
+    for name in ("get_document", "run_query", "batch_get_documents"):
+        stub = getattr(transport, name)
+        wrapped = transport._wrapped_methods[stub]
+        assert wrapped._timeout <= 10.0
+        assert wrapped._retry._deadline <= 12.0
+        assert wrapped._retry._maximum <= 2.0
+
+    sim_t = [1000.0]
+    sleeps = []
+    monkeypatch.setattr(ru.time, "sleep", lambda s: (sleeps.append(s), sim_t.__setitem__(0, sim_t[0] + s)))
+    monkeypatch.setattr(rb.time, "monotonic", lambda: sim_t[0])
+
+    def _fake_503(method, url, **kwargs):
+        r = requests.Response()
+        r.status_code = 503
+        r._content = b'{"error": {"code": 503, "message": "Service unavailable.", "status": "UNAVAILABLE"}}'
+        r.headers["Content-Type"] = "application/json"
+        r.url = url
+        r.request = requests.Request(method, url).prepare()
+        return r
+
+    monkeypatch.setattr(transport._session, "request", _fake_503)
+    with pytest.raises(Exception):
+        list(client.collection("laterbox_analytics_installs").limit(10).stream(timeout=10.0))
+    assert sum(sleeps) < 15.0
+
+
+def test_traffic_store_uses_cached_rest_transport(tmp_path, monkeypatch):
+    from config.repository import FirestoreConfigRepository
+    from traffic.store import TrafficStore
+
+    client_calls = 0
+    configure_calls = 0
+    sentinel_client = object()
+
+    class _FakeFbFirestore:
+        def client(self, **kwargs):
+            nonlocal client_calls
+            client_calls += 1
+            return sentinel_client
+
+    def _fake_configure(c):
+        nonlocal configure_calls
+        configure_calls += 1
+        return c
+
+    monkeypatch.setattr("traffic.store._has_firestore_creds", lambda: True)
+    monkeypatch.setattr("traffic.store._get_fb_firestore", lambda: _FakeFbFirestore())
+    monkeypatch.setattr("config.auth.get_firebase_app", lambda: object())
+    monkeypatch.setattr(FirestoreConfigRepository, "_configure_rest_transport", staticmethod(_fake_configure))
+
+    store = TrafficStore(db_path=str(tmp_path / "traffic.db"), environment="staging", enable_background_thread=False)
+    c1 = store._get_firestore_db()
+    c2 = store._get_firestore_db()
+    assert c1 is sentinel_client
+    assert c2 is sentinel_client
+    assert client_calls == 1
+    assert configure_calls == 1
+
+    store._reset_firestore_db()
+    c3 = store._get_firestore_db()
+    assert c3 is sentinel_client
+    assert client_calls == 2
+    assert configure_calls == 2
+
+
+def test_admin_session_cookie_cache_coalesces_and_invalidates_on_revoke_and_reset(monkeypatch):
+    import time
+    from config import auth as config_auth
+
+    config_auth.reset_auth_state()
+    verify_calls = 0
+    revoked_uids = []
+    fake_app = object()
+
+    class _FakeFbAuth:
+        @staticmethod
+        def verify_session_cookie(cookie, app=None, check_revoked=True):
+            nonlocal verify_calls
+            verify_calls += 1
+            assert check_revoked is True
+            return {
+                "uid": "admin-1",
+                "email": "admin@laterbox.xyz",
+                "admin": True,
+                "auth_time": 1700000000,
+                "exp": int(time.time()) + 3600,
+            }
+
+        @staticmethod
+        def revoke_refresh_tokens(uid, app=None):
+            revoked_uids.append(uid)
+
+    monkeypatch.setattr(config_auth, "_ensure_firebase_sdk", lambda: (object(), _FakeFbAuth, object()))
+    monkeypatch.setattr(config_auth, "get_firebase_app", lambda: fake_app)
+
+    try:
+        p1 = config_auth.verify_firebase_admin_session_cookie("sess-cookie-abc")
+        p2 = config_auth.verify_firebase_admin_session_cookie("sess-cookie-abc")
+        assert p1.uid == "admin-1" and p2.uid == "admin-1"
+        assert verify_calls == 1
+
+        config_auth.revoke_admin_sessions("admin-1")
+        assert revoked_uids == ["admin-1"]
+        config_auth.verify_firebase_admin_session_cookie("sess-cookie-abc")
+        assert verify_calls == 2
+
+        config_auth.reset_auth_state()
+        config_auth.verify_firebase_admin_session_cookie("sess-cookie-abc")
+        assert verify_calls == 3
+    finally:
+        config_auth.reset_auth_state()
+
+
+def test_analytics_overview_coalesces_concurrent_cold_calls(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from analytics.repository import FirestoreAnalyticsRepository
+
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+    stream_calls = 0
+    stream_lock = threading.Lock()
+
+    class _FakeSnap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self.exists = True
+            self._data = data
+
+        def to_dict(self):
+            return dict(self._data)
+
+    class _FakeQuery:
+        def where(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def limit(self, *args, **kwargs):
+            return self
+
+        def stream(self, timeout=None):
+            nonlocal stream_calls
+            with stream_lock:
+                stream_calls += 1
+                if stream_calls == 1:
+                    scan_started.set()
+            release_scan.wait(timeout=2.0)
+            return []
+
+    class _FakeDoc:
+        def __init__(self, doc_id):
+            self._id = doc_id
+
+        def get(self, timeout=None):
+            return SimpleNamespace(exists=False, id=self._id, to_dict=lambda: {})
+
+    class _FakeCol:
+        def where(self, *args, **kwargs):
+            return _FakeQuery()
+
+        def document(self, doc_id):
+            return _FakeDoc(doc_id)
+
+    class _FakeDb:
+        def collection(self, name):
+            return _FakeCol()
+
+        def get_all(self, refs, timeout=None):
+            return [_FakeSnap(r._id, {}) for r in refs]
+
+    repo = FirestoreAnalyticsRepository(prefix="test")
+    monkeypatch.setattr(repo, "_db", lambda: _FakeDb())
+
+    results = []
+    errors = []
+
+    def _worker():
+        try:
+            results.append(repo.get_overview("4d"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    assert scan_started.wait(timeout=2.0)
+    t2.start()
+    time.sleep(0.05)
+    release_scan.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert not errors
+    assert len(results) == 2
+    assert results[0] is not results[1]
+    assert results[0]["range"] == "4d" and results[1]["range"] == "4d"
+    # Each single overview run streams live_sessions, installs, and session_windows (3 streams total, not 6).
+    assert stream_calls == 3

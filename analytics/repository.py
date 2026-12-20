@@ -1344,6 +1344,9 @@ class FirestoreAnalyticsRepository:
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
         self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
+        from config.service import _SingleFlight
+
+        self._overview_flight = _SingleFlight()
         self._fs_reads = 0
         self._fs_writes = 0
         self._fs_batches = 0
@@ -2150,6 +2153,27 @@ class FirestoreAnalyticsRepository:
         }
 
     @staticmethod
+    def _fs_stream_with_timeout(query: Any, timeout: float = 10.0) -> Iterable[Any]:
+        try:
+            return query.stream(timeout=timeout)
+        except TypeError:
+            return query.stream()
+
+    @staticmethod
+    def _fs_get_with_timeout(ref: Any, timeout: float = 10.0) -> Any:
+        try:
+            return ref.get(timeout=timeout)
+        except TypeError:
+            return ref.get()
+
+    @staticmethod
+    def _fs_get_all_with_timeout(db: Any, refs: List[Any], timeout: float = 10.0) -> List[Any]:
+        try:
+            return list(db.get_all(refs, timeout=timeout))
+        except TypeError:
+            return list(db.get_all(refs))
+
+    @staticmethod
     def _bounded_stream(
         query: Any,
         limit: int,
@@ -2171,39 +2195,66 @@ class FirestoreAnalyticsRepository:
                 pass
         if hasattr(query, "limit"):
             query = query.limit(limit)
-        return query.stream()
+        return FirestoreAnalyticsRepository._fs_stream_with_timeout(query)
 
     def get_overview(self, range_key: AnalyticsRange = "4d", *, now_ms: Optional[int] = None, force_refresh: bool = False) -> Dict[str, Any]:
         from firestore_telemetry import record_firestore_op
 
         cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0))
-        if now_ms is None and not force_refresh:
+
+        def _get_cached_hit(*, record_hit: bool) -> Optional[Dict[str, Any]]:
             now_mono = time.monotonic()
             with self._overview_lock:
                 cached = self._overview_cache.get(str(range_key))
                 if cached is not None:
                     payload, exp = cached
                     if now_mono < exp:
-                        self._overview_cache_hits += 1
-                        record_firestore_op(
-                            repository="analytics",
-                            collection="analytics_overview",
-                            op_type="cache_hit",
-                            cache_status="hit",
-                        )
+                        if record_hit:
+                            self._overview_cache_hits += 1
+                            record_firestore_op(
+                                repository="analytics",
+                                collection="analytics_overview",
+                                op_type="cache_hit",
+                                cache_status="hit",
+                            )
                         hit_copy = dict(payload)
                         if isinstance(payload.get("dataQuality"), dict):
                             hit_copy["dataQuality"] = {**payload["dataQuality"], "cacheStatus": "hit"}
                         return hit_copy
                     self._overview_cache.pop(str(range_key), None)
-                self._overview_cache_misses += 1
+            return None
+
+        if now_ms is None and not force_refresh:
+            hit = _get_cached_hit(record_hit=True)
+            if hit is not None:
+                return hit
+
+            def _coalesced_load() -> Dict[str, Any]:
+                inner_hit = _get_cached_hit(record_hit=True)
+                if inner_hit is not None:
+                    return inner_hit
+                with self._overview_lock:
+                    self._overview_cache_misses += 1
                 record_firestore_op(
                     repository="analytics",
                     collection="analytics_overview",
                     op_type="cache_miss",
                     cache_status="miss",
                 )
-        elif now_ms is None:
+                return self._load_overview_uncached(
+                    range_key=range_key,
+                    cache_ttl=cache_ttl,
+                    now_ms=None,
+                    force_refresh=False,
+                )
+
+            res = self._overview_flight.do(f"overview:{range_key}", _coalesced_load)
+            res_copy = dict(res)
+            if isinstance(res.get("dataQuality"), dict):
+                res_copy["dataQuality"] = dict(res["dataQuality"])
+            return res_copy
+
+        if now_ms is None:
             with self._overview_lock:
                 self._overview_cache_misses += 1
             record_firestore_op(
@@ -2212,6 +2263,23 @@ class FirestoreAnalyticsRepository:
                 op_type="cache_miss",
                 cache_status="miss",
             )
+        return self._load_overview_uncached(
+            range_key=range_key,
+            cache_ttl=cache_ttl,
+            now_ms=now_ms,
+            force_refresh=force_refresh,
+        )
+
+    def _load_overview_uncached(
+        self,
+        *,
+        range_key: AnalyticsRange,
+        cache_ttl: float,
+        now_ms: Optional[int],
+        force_refresh: bool,
+    ) -> Dict[str, Any]:
+        from firestore_telemetry import record_firestore_op
+
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
 
@@ -2331,7 +2399,7 @@ class FirestoreAnalyticsRepository:
             lifetime_installs_source = "retention_window_45d"
             try:
                 meta_ref = db.collection(f"{self._prefix}_analytics_meta").document("lifetime_counters")
-                meta_snap = meta_ref.get()
+                meta_snap = self._fs_get_with_timeout(meta_ref)
                 self._fs_reads += 1
                 record_firestore_op(repository="analytics", collection="analytics_meta", op_type="point_read", count=1)
                 meta_doc = meta_snap.to_dict() if getattr(meta_snap, "exists", False) else None
@@ -2383,7 +2451,7 @@ class FirestoreAnalyticsRepository:
             if refs:
                 self._fs_reads += len(refs)
                 record_firestore_op(repository="analytics", collection="analytics_daily", op_type="batch_read", count=len(refs))
-            for snap in db.get_all(refs):
+            for snap in self._fs_get_all_with_timeout(db, refs):
                 if snap.exists:
                     docs_by_day[snap.id] = snap.to_dict() or {}
 
@@ -2631,7 +2699,7 @@ class FirestoreAnalyticsRepository:
         if refs:
             self._fs_reads += len(refs)
             record_firestore_op(repository="analytics", collection="analytics_daily", op_type="batch_read", count=len(refs))
-            for snap in db.get_all(refs):
+            for snap in self._fs_get_all_with_timeout(db, refs):
                 if getattr(snap, "exists", False):
                     docs_by_day[snap.id] = snap.to_dict() or {}
 
@@ -2685,7 +2753,8 @@ class FirestoreAnalyticsRepository:
 
         cache_ttl = max(30.0, float(os.environ.get("LATERBOX_ANALYTICS_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0))
         cache_key = f"installs:{range_key}"
-        if now_ms is None and not force_refresh:
+
+        def _get_cached_installs() -> Optional[Dict[str, Any]]:
             now_mono = time.monotonic()
             with self._overview_lock:
                 cached = self._overview_cache.get(cache_key)
@@ -2694,6 +2763,42 @@ class FirestoreAnalyticsRepository:
                     if now_mono < exp:
                         return payload
                     self._overview_cache.pop(cache_key, None)
+            return None
+
+        if now_ms is None and not force_refresh:
+            hit = _get_cached_installs()
+            if hit is not None:
+                return dict(hit)
+
+            def _coalesced_installs() -> Dict[str, Any]:
+                inner_hit = _get_cached_installs()
+                if inner_hit is not None:
+                    return inner_hit
+                return self._load_installs_history_uncached(
+                    range_key=range_key,
+                    cache_ttl=cache_ttl,
+                    cache_key=cache_key,
+                    now_ms=None,
+                )
+
+            return dict(self._overview_flight.do(cache_key, _coalesced_installs))
+
+        return self._load_installs_history_uncached(
+            range_key=range_key,
+            cache_ttl=cache_ttl,
+            cache_key=cache_key,
+            now_ms=now_ms,
+        )
+
+    def _load_installs_history_uncached(
+        self,
+        *,
+        range_key: InstallHistoryRange,
+        cache_ttl: float,
+        cache_key: str,
+        now_ms: Optional[int],
+    ) -> Dict[str, Any]:
+        from firestore_telemetry import record_firestore_op
 
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
@@ -2724,7 +2829,7 @@ class FirestoreAnalyticsRepository:
                         op_type="batch_read",
                         count=len(refs),
                     )
-                    for snap in db.get_all(refs):
+                    for snap in self._fs_get_all_with_timeout(db, refs):
                         if getattr(snap, "exists", False):
                             d = snap.to_dict() or {}
                             val = int(d.get("newInstalls", 0) or 0)
@@ -2792,7 +2897,7 @@ class FirestoreAnalyticsRepository:
                     op_type="point_read",
                     count=1,
                 )
-                meta_snap = meta_ref.get()
+                meta_snap = self._fs_get_with_timeout(meta_ref)
                 if getattr(meta_snap, "exists", False):
                     meta_dict = meta_snap.to_dict() or {}
                     if meta_dict.get("seededAtMs") is not None:

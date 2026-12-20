@@ -682,7 +682,10 @@ class FirestoreStatusRepository:
                 if self._cached_meta is not None and now_mono < self._cached_meta_exp:
                     return dict(self._cached_meta)
         db = self._db()
-        snap = self._meta_ref(db).get()
+        try:
+            snap = self._meta_ref(db).get(timeout=10.0)
+        except TypeError:
+            snap = self._meta_ref(db).get()
         record_firestore_op(repository="status", collection="system_status_meta", op_type="point_read", count=1)
         data = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
         with self._lock:
@@ -918,9 +921,18 @@ class FirestoreStatusRepository:
         slots: List[Dict[str, Any]] = []
         if refs:
             if hasattr(db, "get_all"):
-                snaps = list(db.get_all(refs))
+                try:
+                    snaps = list(db.get_all(refs, timeout=10.0))
+                except TypeError:
+                    snaps = list(db.get_all(refs))
             else:
-                snaps = [r.get() for r in refs]
+                def _get_one(r: Any) -> Any:
+                    try:
+                        return r.get(timeout=10.0)
+                    except TypeError:
+                        return r.get()
+
+                snaps = [_get_one(r) for r in refs]
             record_firestore_op(repository="status", collection="system_status_days", op_type="batch_read", count=len(refs))
             for snap in snaps:
                 if getattr(snap, "exists", False):

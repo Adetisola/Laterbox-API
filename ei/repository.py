@@ -411,6 +411,15 @@ class FirestoreEiRepository:
                 host=target,
                 credentials=credentials,
             )
+            if hasattr(transport._session, "mount"):
+                try:
+                    from requests.adapters import HTTPAdapter
+
+                    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+                    transport._session.mount("https://", adapter)
+                    transport._session.mount("http://", adapter)
+                except Exception:
+                    pass
             orig_request = transport._session.request
 
             def _bounded_request(method: str, url: str, **kwargs: Any) -> Any:
@@ -429,6 +438,23 @@ class FirestoreEiRepository:
                 transport=transport,
                 client_options=getattr(client, "_client_options", None),
             )
+            wrapped_methods = getattr(transport, "_wrapped_methods", None)
+            if isinstance(wrapped_methods, dict):
+                max_deadline = _FIRESTORE_RPC_TIMEOUT_SEC + 2.0
+                for wrapped in wrapped_methods.values():
+                    cur_timeout = getattr(wrapped, "_timeout", None)
+                    if isinstance(cur_timeout, (int, float)) and cur_timeout > _FIRESTORE_RPC_TIMEOUT_SEC:
+                        wrapped._timeout = _FIRESTORE_RPC_TIMEOUT_SEC
+                    retry_obj = getattr(wrapped, "_retry", None)
+                    if retry_obj is not None and hasattr(retry_obj, "with_deadline"):
+                        cur_deadline = getattr(retry_obj, "_deadline", None)
+                        if cur_deadline is None or (isinstance(cur_deadline, (int, float)) and cur_deadline > max_deadline):
+                            retry_obj = retry_obj.with_deadline(max_deadline)
+                        if hasattr(retry_obj, "with_delay"):
+                            cur_max = getattr(retry_obj, "_maximum", None)
+                            if isinstance(cur_max, (int, float)) and cur_max > 2.0:
+                                retry_obj = retry_obj.with_delay(maximum=2.0)
+                        wrapped._retry = retry_obj
         except Exception as exc:
             logger.warning("Falling back to default Firestore transport: %s", type(exc).__name__)
         return client
