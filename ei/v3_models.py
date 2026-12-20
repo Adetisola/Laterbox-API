@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 EI_V3_SCHEMA_VERSION = 3
+MAX_PROCESSED_EVENT_IDS = 250
 
 SurfaceScopeV3 = Literal["ALL", "MOVIES", "LIBRARY", "HOME", "SEARCH", "PLAYER", "DOWNLOADS"]
 RefreshStatusV3 = Literal["FRESH", "STALE_REFRESHING", "STALE", "PENDING", "DEGRADED", "NON_PERSONALIZED"]
@@ -195,6 +196,26 @@ class SessionIntentStateV3(BaseModel):
     ] = "UNKNOWN"
     updatedAtMs: int = Field(default=0, ge=0)
 
+    @field_validator("recentQueries", mode="before")
+    @classmethod
+    def _clamp_recent_queries(cls, value: Any) -> Any:
+        return value[-20:] if isinstance(value, list) else value
+
+    @field_validator("exploredMediaKeys", mode="before")
+    @classmethod
+    def _clamp_explored_keys(cls, value: Any) -> Any:
+        return value[-32:] if isinstance(value, list) else value
+
+    @field_validator("abandonedMediaKeys", mode="before")
+    @classmethod
+    def _clamp_abandoned_keys(cls, value: Any) -> Any:
+        return value[-16:] if isinstance(value, list) else value
+
+    @field_validator("intentLabel", mode="before")
+    @classmethod
+    def _clamp_intent_label(cls, value: Any) -> Any:
+        return value[:160] if isinstance(value, str) else value
+
 
 class RegionalPreferenceEntryV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -208,6 +229,11 @@ class RegionalPreferenceEntryV3(BaseModel):
     longTermWeight: float = Field(default=0.0, ge=0.0, le=6.0)
     negativeWeight: float = Field(default=0.0, ge=0.0, le=5.0)
     provenance: List[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("provenance", mode="before")
+    @classmethod
+    def _clamp_provenance(cls, value: Any) -> Any:
+        return value[-12:] if isinstance(value, list) else value
 
 
 class UserUnderstandingProfileV3(BaseModel):
@@ -244,7 +270,27 @@ class UserUnderstandingProfileV3(BaseModel):
     emergingInterests: List[EmergingInterestV3] = Field(default_factory=list, max_length=24)
     sessionIntent: SessionIntentStateV3 = Field(default_factory=SessionIntentStateV3)
     evidenceRefs: List[ProfileEvidenceV3] = Field(default_factory=list, max_length=40)
-    processedEventIds: List[str] = Field(default_factory=list, max_length=160)
+    processedEventIds: List[str] = Field(default_factory=list, max_length=MAX_PROCESSED_EVENT_IDS)
+
+    @field_validator("processedEventIds", mode="before")
+    @classmethod
+    def _clamp_processed_event_ids(cls, value: Any) -> Any:
+        return value[-MAX_PROCESSED_EVENT_IDS:] if isinstance(value, list) else value
+
+    @field_validator("evidenceRefs", mode="before")
+    @classmethod
+    def _clamp_evidence_refs(cls, value: Any) -> Any:
+        return value[-40:] if isinstance(value, list) else value
+
+    @field_validator("emergingInterests", mode="before")
+    @classmethod
+    def _clamp_emerging_interests(cls, value: Any) -> Any:
+        return value[:24] if isinstance(value, list) else value
+
+    @field_validator("summaryNarrative", mode="before")
+    @classmethod
+    def _clamp_summary_narrative(cls, value: Any) -> Any:
+        return value[:900] if isinstance(value, str) else value
 
     dirty: bool = False
     dirtySignalCount: int = 0

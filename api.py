@@ -797,7 +797,7 @@ class MovieBoxEngine:
         self.http_backend = "httpx"
         return hx.Client(
             timeout=hx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
-            limits=hx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+            limits=hx.Limits(max_connections=32, max_keepalive_connections=8, keepalive_expiry=15.0),
             follow_redirects=True,
             **proxy_config.httpx_kwargs(self.proxy_url),
         )
@@ -858,7 +858,23 @@ class MovieBoxEngine:
         # Respect explicit per-thread override (used by unit tests and curl_cffi thread-local sessions).
         override = getattr(self._thread_local, "session", None)
         if override is not None:
-            return override
+            # Recycle idle thread-local curl_cffi sessions (>90s idle) so remote-closed
+            # keep-alive sockets do not accumulate in CLOSE_WAIT across worker threads.
+            if self._is_curl_cffi_session(override):
+                last_used = getattr(self._thread_local, "session_last_used", 0.0)
+                now_mono = time.monotonic()
+                if last_used > 0.0 and (now_mono - last_used) > 90.0:
+                    self._thread_local.session = None
+                    if hasattr(override, "close"):
+                        try:
+                            override.close()
+                        except Exception:
+                            pass
+                else:
+                    self._thread_local.session_last_used = now_mono
+                    return override
+            else:
+                return override
         if self._prefer_httpx or _get_curl_cffi_requests() is None:
             client = self._shared_httpx_client
             if client is not None and not getattr(client, "is_closed", False):
@@ -871,9 +887,11 @@ class MovieBoxEngine:
                         self._shared_httpx_client = client
                     else:
                         self._thread_local.session = client
+                        self._thread_local.session_last_used = time.monotonic()
                 return client
         client = self._create_session()
         self._thread_local.session = client
+        self._thread_local.session_last_used = time.monotonic()
         return client
 
     @session.setter
@@ -4274,6 +4292,7 @@ class MovieRuntimeLookupItem(BaseModel):
     release_year: Optional[int] = Field(default=None, ge=1888, le=2100)
     imdb_id: Optional[str] = Field(default=None, max_length=32)
     tmdb_id: Optional[int] = Field(default=None, ge=1)
+    subject_type: Optional[int] = Field(default=None, ge=1, le=20)
     kind: str = Field(default="movie", max_length=32)
 
 
@@ -4522,7 +4541,13 @@ def get_share_title_metadata(
 def post_movie_runtimes(body: MovieRuntimeBatchRequest):
     import metadata_enrichment
 
-    payload_items = [item.model_dump() for item in body.items]
+    payload_items: List[Dict[str, Any]] = []
+    for item in body.items:
+        dumped = item.model_dump()
+        kind_norm = str(dumped.get("kind") or "").strip().lower()
+        if item.subject_type == 2 and kind_norm in ("", "movie"):
+            dumped["kind"] = "tv_series"
+        payload_items.append(dumped)
     runtimes = metadata_enrichment.resolve_movie_runtimes_batch(payload_items, max_items=20)
     return {"runtimes": runtimes}
 

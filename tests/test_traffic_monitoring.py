@@ -23,8 +23,9 @@ from traffic.store import TrafficStore, set_traffic_store_for_testing
 @pytest.mark.parametrize(
     "method,path,expected_kind,expected_id",
     [
+        # Root info page is not a product discovery endpoint; keep visible under unclassified
+        ("GET", "/", "product", "other_unclassified"),
         # Discovery & Catalogue
-        ("GET", "/", "product", "discovery_catalogue"),
         ("GET", "/home", "product", "discovery_catalogue"),
         ("GET", "/search?q=inception&page=1", "product", "discovery_catalogue"),
         ("GET", "/search/suggest?q=bat", "product", "discovery_catalogue"),

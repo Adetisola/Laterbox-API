@@ -1344,6 +1344,8 @@ class FirestoreAnalyticsRepository:
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
         self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
+        self._installs_snapshot_cache: Optional[tuple[List[Dict[str, Any]], int, float]] = None
+        self._windows_snapshot_cache: Optional[tuple[int, List[Dict[str, Any]], int, float]] = None
         from config.service import _SingleFlight
 
         self._overview_flight = _SingleFlight()
@@ -2270,6 +2272,127 @@ class FirestoreAnalyticsRepository:
             force_refresh=force_refresh,
         )
 
+    def _load_installs_snapshot(
+        self,
+        installs_col: Any,
+        *,
+        retention_cutoff: int,
+        now_dt: datetime,
+        cache_ttl: float,
+        now_ms: Optional[int],
+        force_refresh: bool,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        from firestore_telemetry import record_firestore_op
+
+        use_cache = now_ms is None and not force_refresh
+        if use_cache:
+            now_mono = time.monotonic()
+            with self._overview_lock:
+                snap_entry = self._installs_snapshot_cache
+                if snap_entry is not None and now_mono < snap_entry[2]:
+                    record_firestore_op(
+                        repository="analytics",
+                        collection="analytics_installs",
+                        op_type="cache_hit",
+                        cache_status="hit",
+                    )
+                    return list(snap_entry[0]), snap_entry[1]
+
+        def _fetch() -> Tuple[List[Dict[str, Any]], int]:
+            if use_cache:
+                inner_now = time.monotonic()
+                with self._overview_lock:
+                    snap_entry = self._installs_snapshot_cache
+                    if snap_entry is not None and inner_now < snap_entry[2]:
+                        return list(snap_entry[0]), snap_entry[1]
+            docs: List[Dict[str, Any]] = []
+            read_cnt = 0
+            for snap in self._bounded_stream(
+                installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
+                2000,
+                order_by="lastSeenAtMs",
+                descending=True,
+            ):
+                self._fs_reads += 1
+                read_cnt += 1
+                doc = snap.to_dict() or {}
+                if not _is_doc_expired(doc, now_dt):
+                    docs.append(doc)
+            if read_cnt:
+                record_firestore_op(
+                    repository="analytics",
+                    collection="analytics_installs",
+                    op_type="query",
+                    count=read_cnt,
+                )
+            if now_ms is None:
+                ttl = min(cache_ttl, 300.0)
+                with self._overview_lock:
+                    self._installs_snapshot_cache = (list(docs), read_cnt, time.monotonic() + ttl)
+            return docs, read_cnt
+
+        if use_cache:
+            return self._overview_flight.do("installs_snapshot", _fetch)
+        return _fetch()
+
+    def _load_session_windows_snapshot(
+        self,
+        windows_col: Any,
+        *,
+        earliest_start_ms: int,
+        now_dt: datetime,
+        cache_ttl: float,
+        now_ms: Optional[int],
+        force_refresh: bool,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        from firestore_telemetry import record_firestore_op
+
+        use_cache = now_ms is None and not force_refresh
+        if use_cache:
+            now_mono = time.monotonic()
+            with self._overview_lock:
+                win_entry = self._windows_snapshot_cache
+                if win_entry is not None and now_mono < win_entry[3] and win_entry[0] <= earliest_start_ms:
+                    record_firestore_op(
+                        repository="analytics",
+                        collection="analytics_session_windows",
+                        op_type="cache_hit",
+                        cache_status="hit",
+                    )
+                    filtered = [
+                        w for w in win_entry[1]
+                        if int(w.get("endMs", 0) or 0) >= earliest_start_ms
+                    ]
+                    return filtered, win_entry[2]
+
+        docs: List[Dict[str, Any]] = []
+        read_cnt = 0
+        for snap in self._bounded_stream(
+            windows_col.where("endMs", ">=", earliest_start_ms),
+            2000,
+            order_by="endMs",
+            descending=True,
+        ):
+            self._fs_reads += 1
+            read_cnt += 1
+            w_doc = snap.to_dict() or {}
+            if not _is_doc_expired(w_doc, now_dt):
+                docs.append(w_doc)
+        if read_cnt:
+            record_firestore_op(
+                repository="analytics",
+                collection="analytics_session_windows",
+                op_type="query",
+                count=read_cnt,
+            )
+        if now_ms is None:
+            ttl = min(cache_ttl, 300.0)
+            with self._overview_lock:
+                existing = self._windows_snapshot_cache
+                if existing is None or time.monotonic() >= existing[3] or earliest_start_ms <= existing[0]:
+                    self._windows_snapshot_cache = (earliest_start_ms, list(docs), read_cnt, time.monotonic() + ttl)
+        return docs, read_cnt
+
     def _load_overview_uncached(
         self,
         *,
@@ -2339,18 +2462,15 @@ class FirestoreAnalyticsRepository:
             version_entries: Dict[str, Dict[str, Any]] = {}
             missing_version_install_count = 0
 
-            install_read_count = 0
-            for snap in self._bounded_stream(
-                installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
-                2000,
-                order_by="lastSeenAtMs",
-                descending=True,
-            ):
-                self._fs_reads += 1
-                install_read_count += 1
-                doc = snap.to_dict() or {}
-                if _is_doc_expired(doc, now_dt):
-                    continue
+            install_docs, install_read_count = self._load_installs_snapshot(
+                installs_col,
+                retention_cutoff=retention_cutoff,
+                now_dt=now_dt,
+                cache_ttl=cache_ttl,
+                now_ms=now_ms,
+                force_refresh=force_refresh,
+            )
+            for doc in install_docs:
                 last_seen = int(doc.get("lastSeenAtMs", 0) or 0)
                 if last_seen < retention_cutoff:
                     continue
@@ -2389,9 +2509,6 @@ class FirestoreAnalyticsRepository:
                             },
                         )
                         entry["count"] += 1
-
-            if install_read_count:
-                record_firestore_op(repository="analytics", collection="analytics_installs", op_type="query", count=install_read_count)
 
             # Resolve lifetime installation count via single lightweight counter doc (one-time count() seed if absent)
             lifetime_installs_val: Optional[int] = None
@@ -2534,21 +2651,14 @@ class FirestoreAnalyticsRepository:
 
             earliest_start_ms = int(raw_trend[0]["startMs"]) if raw_trend else current_ms
             windows_col = db.collection(f"{self._prefix}_analytics_session_windows")
-            window_docs: List[Dict[str, Any]] = []
-            window_read_count = 0
-            for snap in self._bounded_stream(
-                windows_col.where("endMs", ">=", earliest_start_ms),
-                2000,
-                order_by="endMs",
-                descending=True,
-            ):
-                self._fs_reads += 1
-                window_read_count += 1
-                w_doc = snap.to_dict() or {}
-                if not _is_doc_expired(w_doc, now_dt):
-                    window_docs.append(w_doc)
-            if window_read_count:
-                record_firestore_op(repository="analytics", collection="analytics_session_windows", op_type="query", count=window_read_count)
+            window_docs, window_read_count = self._load_session_windows_snapshot(
+                windows_col,
+                earliest_start_ms=earliest_start_ms,
+                now_dt=now_dt,
+                cache_ttl=cache_ttl,
+                now_ms=now_ms,
+                force_refresh=force_refresh,
+            )
 
             has_prior_session = any(
                 bool(w.get("hasExplicitStart", False)) and int(w.get("startMs", 0) or 0) < earliest_start_ms
@@ -2856,18 +2966,15 @@ class FirestoreAnalyticsRepository:
             # 2. Overlay recent firstSeenAtMs backfill (recorded since 2026-12-12) using max()
             #    so existing installs appear immediately without double-counting once daily docs populate.
             first_seen_overlay: Dict[str, int] = {}
-            install_read_count = 0
-            for snap in self._bounded_stream(
-                installs_col.where("lastSeenAtMs", ">=", retention_cutoff),
-                2000,
-                order_by="lastSeenAtMs",
-                descending=True,
-            ):
-                self._fs_reads += 1
-                install_read_count += 1
-                doc = snap.to_dict() or {}
-                if _is_doc_expired(doc, now_dt):
-                    continue
+            install_docs, _ = self._load_installs_snapshot(
+                installs_col,
+                retention_cutoff=retention_cutoff,
+                now_dt=now_dt,
+                cache_ttl=cache_ttl,
+                now_ms=now_ms,
+                force_refresh=False,
+            )
+            for doc in install_docs:
                 raw_fs = doc.get("firstSeenAtMs")
                 if raw_fs is None:
                     continue
@@ -2876,13 +2983,6 @@ class FirestoreAnalyticsRepository:
                     continue
                 dk = _day_key(fs_ms)
                 first_seen_overlay[dk] = first_seen_overlay.get(dk, 0) + 1
-            if install_read_count > 0:
-                record_firestore_op(
-                    repository="analytics",
-                    collection="analytics_installs",
-                    op_type="query",
-                    count=install_read_count,
-                )
             for dk, cnt in first_seen_overlay.items():
                 counts_by_day[dk] = max(counts_by_day.get(dk, 0), cnt)
 

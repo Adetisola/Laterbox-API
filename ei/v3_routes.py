@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
@@ -35,6 +36,7 @@ from ei.v3_models import (
 from ei.v3_repository import get_ei_v3_repository
 from gateway import get_model_gateway
 
+logger = logging.getLogger("laterbox_ei.v3_routes")
 router = APIRouter(prefix="/ei/v3", tags=["experience-intelligence-v3"])
 
 
@@ -71,6 +73,8 @@ def _translate_v3_persistence_errors() -> Iterator[None]:
                 },
                 headers={"Retry-After": str(backoff)},
             ) from exc
+        cause_name = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
+        logger.warning("EI v3 persistence error (%s): %s", cause_name, str(exc)[:160])
         raise HTTPException(
             status_code=503,
             detail={

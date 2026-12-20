@@ -38,6 +38,69 @@ DOMAIN_LABELS = {
     "system": "System & Alerts",
 }
 
+SUPPRESSION_GROUP_ORDER = (
+    ("policy_suppression", "Policy & anti-fatigue"),
+    ("preference_or_flag", "User toggles & flags"),
+    ("timing_deferral", "Timing deferrals"),
+    ("delivery_blocker", "Device / OS blockers"),
+    ("other", "Other"),
+)
+
+_SUPPRESSION_REASON_TO_GROUP: Dict[str, str] = {
+    "quiet_hours": "policy_suppression",
+    "daily_cap": "policy_suppression",
+    "category_daily_cap": "policy_suppression",
+    "spacing_cooldown": "policy_suppression",
+    "category_spacing_cooldown": "policy_suppression",
+    "global_anti_burst": "policy_suppression",
+    "entity_cooldown": "policy_suppression",
+    "fatigue_cap": "policy_suppression",
+    "low_relevance": "policy_suppression",
+    "already_completed": "policy_suppression",
+    "muted_or_hidden": "policy_suppression",
+    "duplicate_recent": "policy_suppression",
+    "stale_candidate": "policy_suppression",
+    "candidate_expired": "policy_suppression",
+    "user_toggle_disabled": "preference_or_flag",
+    "feature_disabled": "preference_or_flag",
+    "admin_disabled": "preference_or_flag",
+    "global_paused": "preference_or_flag",
+    "domain_disabled": "preference_or_flag",
+    "timing_deferred": "timing_deferral",
+    "os_permission_denied": "delivery_blocker",
+    "permission_denied": "delivery_blocker",
+    "channel_disabled": "delivery_blocker",
+    "missing_push_token": "delivery_blocker",
+    "unspecified": "other",
+    "none": "other",
+}
+
+
+def _build_suppression_groups(suppression_breakdown: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    group_counts: Dict[str, int] = {}
+    for entry in suppression_breakdown:
+        reason = str(entry.get("reason", "unspecified"))
+        cnt = int(entry.get("count", 0) or 0)
+        if cnt <= 0:
+            continue
+        gid = _SUPPRESSION_REASON_TO_GROUP.get(reason, "other")
+        grouped.setdefault(gid, []).append({"reason": reason, "count": cnt})
+        group_counts[gid] = group_counts.get(gid, 0) + cnt
+    labels = dict(SUPPRESSION_GROUP_ORDER)
+    out = [
+        {
+            "group": gid,
+            "label": labels.get(gid, gid.replace("_", " ").title()),
+            "count": group_counts[gid],
+            "reasons": grouped[gid],
+        }
+        for gid, _ in SUPPRESSION_GROUP_ORDER
+        if group_counts.get(gid, 0) > 0
+    ]
+    out.sort(key=lambda item: -item["count"])
+    return out
+
 
 def _get_fb_firestore() -> Any:
     global _fb_firestore_mod
@@ -293,6 +356,7 @@ def _build_overview_from_daily_docs(
         {"reason": reason, "count": cnt}
         for reason, cnt in sorted(suppression_totals.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
+    suppression_groups = _build_suppression_groups(suppression_breakdown)
 
     hourly_performance: List[Dict[str, Any]] = []
     for hr in range(24):
@@ -391,13 +455,24 @@ def _build_overview_from_daily_docs(
             "moviesSpacingSeconds": min_spacing_sec,
             "inboxSpacingSeconds": max(min_spacing_sec, 21600) if policy_cfg is None else min_spacing_sec,
             "sameTitleCooldownSeconds": same_title_cd,
+            "moviesNudgeCooldownSeconds": same_title_cd,
             "minRelevanceThreshold": min_rel_thr,
             "fatigueCooldownMultiplier": fatigue_mult,
+        },
+        "telemetryCapabilities": {
+            "deliveryMechanism": "local_android_only",
+            "pushProviderConfigured": False,
+            "evaluatedEmitted": False,
+            "scheduledEmitted": False,
+            "tier1RemindersReportedOnPost": False,
+            "collectionsImplemented": False,
+            "postedSemantics": "client_reported_local_notify",
         },
         "byDomain": by_domain,
         "byCategory": by_category[:25],
         "byTier": by_tier,
         "suppressionBreakdown": suppression_breakdown,
+        "suppressionGroups": suppression_groups,
         "hourlyPerformance": hourly_performance,
         "trend": trend,
     }
@@ -520,6 +595,7 @@ class FirestoreNotificationsRepository:
         self._overview_lock = threading.Lock()
         self._overview_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
         self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
+        self._cache_generation: int = 0
         self._fs_reads = 0
         self._fs_writes = 0
         self._fs_quota_errors = 0
@@ -595,7 +671,7 @@ class FirestoreNotificationsRepository:
         eager_created_refs: List[Any] = []
         remaining_candidates = list(candidates)
 
-        for attempt in range(2 if use_atomic_batch else 1):
+        for attempt in range(3 if use_atomic_batch else 1):
             new_candidates = []
             per_day = {}
             if use_atomic_batch:
@@ -743,8 +819,9 @@ class FirestoreNotificationsRepository:
                     break
                 except Exception as exc:
                     is_exists = "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower()
-                    if use_atomic_batch and is_exists and attempt == 0:
+                    if use_atomic_batch and is_exists and attempt < 2:
                         remaining_candidates = new_candidates
+                        time.sleep(0.02 * (attempt + 1))
                         continue
                     # Best-effort rollback for fallback path where markers were created eagerly.
                     for ref in eager_created_refs:
@@ -761,6 +838,10 @@ class FirestoreNotificationsRepository:
             for ev, _, _ in new_candidates:
                 self._record_seen_locked(ev.eventId, current_ms)
         accepted = len(new_candidates)
+        if accepted > 0:
+            with self._overview_lock:
+                self._cache_generation += 1
+                self._overview_cache.clear()
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
 
@@ -777,6 +858,9 @@ class FirestoreNotificationsRepository:
                 cached = self._overview_cache.get(str(range_key))
                 if cached and cached[1] > time.monotonic():
                     return copy.deepcopy(cached[0])
+
+        with self._overview_lock:
+            load_generation = self._cache_generation
 
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
@@ -811,8 +895,9 @@ class FirestoreNotificationsRepository:
                     float(os.environ.get("LATERBOX_NOTIF_OVERVIEW_CACHE_TTL_SEC", "600.0") or 600.0),
                 )
                 with self._overview_lock:
-                    self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)
-                    self._stale_overview_cache[str(range_key)] = copy.deepcopy(result)
+                    if self._cache_generation == load_generation:
+                        self._overview_cache[str(range_key)] = (copy.deepcopy(result), time.monotonic() + ttl_sec)
+                        self._stale_overview_cache[str(range_key)] = copy.deepcopy(result)
             return result
         except Exception as exc:
             if _is_quota_or_rate_error(exc):

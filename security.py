@@ -96,6 +96,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/ai/v1/digest"): "chat",
     ("POST", "/ai/v1/transcribe"): "tts",
     ("POST", "/analytics/v1/ingest"): "analytics",
+    ("POST", "/notifications/v1/events"): "notifications",
     ("POST", "/ei/v2/signals/batch"): "ei_signals",
     ("GET", "/ei/v2/understanding/profile"): "ei_understanding",
     ("POST", "/ei/v2/understanding/refresh"): "ei_understanding",
@@ -129,6 +130,7 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "chat": (20, 40, 60.0),
     "ai_manifest": (30, 60, 60.0),
     "analytics": (15, 30, 60.0),
+    "notifications": (15, 30, 60.0),
     "ei_signals": (40, 80, 60.0),
     "ei_understanding": (20, 40, 60.0),
     "ei_media": (40, 80, 60.0),
@@ -625,6 +627,7 @@ _VERSION_POLICY_EXEMPT_PREFIXES = (
     "/ei/v3/internal/",
     "/updates/",
     "/analytics/v1/",
+    "/notifications/v1/",
 )
 
 

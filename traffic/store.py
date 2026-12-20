@@ -1539,6 +1539,26 @@ class TrafficStore:
         total_errors = error_4xx + error_5xx
         error_rate_pct = round((total_errors / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
         success_rate_pct = round((success_requests / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+        server_error_rate_pct = round((error_5xx / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+        client_error_rate_pct = round((error_4xx / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+
+        unclassified = svc_totals["other_unclassified"]
+        unclassified_requests = unclassified["requests"]
+        unclassified_error_requests = unclassified["errorCount"]
+        known_service_requests = max(0, total_requests - unclassified_requests)
+        known_service_client_errors = max(0, error_4xx - unclassified["clientErrorCount"])
+        known_service_server_errors = max(0, error_5xx - unclassified["serverErrorCount"])
+        known_service_errors = max(0, total_errors - unclassified_error_requests)
+        known_service_error_rate_pct = (
+            round((known_service_errors / known_service_requests) * 100.0, 2)
+            if known_service_requests > 0
+            else 0.0
+        )
+        known_service_server_error_rate_pct = (
+            round((known_service_server_errors / known_service_requests) * 100.0, 2)
+            if known_service_requests > 0
+            else 0.0
+        )
 
         services_out: List[Dict[str, Any]] = []
         for entry in svc_totals.values():
@@ -1624,6 +1644,16 @@ class TrafficStore:
                 "serverErrorRequests": error_5xx,
                 "errorRequests": total_errors,
                 "errorRatePercent": error_rate_pct,
+                "serverErrorRatePercent": server_error_rate_pct,
+                "clientErrorRatePercent": client_error_rate_pct,
+                "unclassifiedRequests": unclassified_requests,
+                "unclassifiedErrorRequests": unclassified_error_requests,
+                "knownServiceRequests": known_service_requests,
+                "knownServiceClientErrorRequests": known_service_client_errors,
+                "knownServiceServerErrorRequests": known_service_server_errors,
+                "knownServiceErrorRequests": known_service_errors,
+                "knownServiceErrorRatePercent": known_service_error_rate_pct,
+                "knownServiceServerErrorRatePercent": known_service_server_error_rate_pct,
                 "excludedInternalRequests": excluded_total,
             },
             "statusBreakdown": status_counts,

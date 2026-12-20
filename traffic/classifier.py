@@ -25,7 +25,49 @@ _EXACT_DOCS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.j
 _EXACT_ADMIN = frozenset({"/diagnostics/egress", "/updates/laterbox/cache/invalidate"})
 _EXACT_CRON = frozenset({"/ei/v3/internal/cron", "/config/v1/admin/status/internal-tick"})
 
-_EXACT_DISCOVERY = frozenset({"/", "/home", "/search", "/search/suggest", "/movies", "/movies/metadata/runtimes", "/tv-series"})
+_EXACT_DISCOVERY = frozenset({"/home", "/search", "/search/suggest", "/movies", "/movies/metadata/runtimes", "/tv-series"})
+
+_SCANNER_EXACT_PATHS = frozenset({
+    "/.env",
+    "/.git/head",
+    "/.git/config",
+    "/wp-login.php",
+    "/xmlrpc.php",
+    "/graphql",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/config.json",
+    "/webhook",
+    "/redirect",
+    "/_next/image",
+})
+_SCANNER_PREFIXES = (
+    "/.env",
+    "/.git/",
+    "/wp-admin",
+    "/wp-content",
+    "/wp-includes",
+    "/actuator",
+    "/phpmyadmin",
+    "/api/webhook",
+    "/api/v1/webhooks",
+    "/api/fetch",
+    "/api/proxy",
+    "/api/upload",
+    "/api/import",
+    "/api/screenshot",
+    "/api/preview",
+    "/api/pdf",
+    "/backend/",
+)
+
+
+def is_likely_scanner_path(raw_path: Optional[str]) -> bool:
+    """Identify common unsolicited internet vulnerability-scanner paths without treating arbitrary 404s as scanners."""
+    path = _normalize_path(raw_path)
+    if path in _SCANNER_EXACT_PATHS:
+        return True
+    return any(path.startswith(prefix) for prefix in _SCANNER_PREFIXES)
 _EXACT_APP_CORE = frozenset({"/notices"})
 
 _PREFIX_DISCOVERY = (
@@ -153,4 +195,9 @@ def resolve_deployment_environment() -> TrafficEnvironment:
     prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "").strip().lower()
     if "staging" in prefix or "stage" in prefix:
         return "staging"
+
+    for service_var in ("LATERBOX_SERVICE_NAME", "SERVICE_NAME", "RAILWAY_ENVIRONMENT", "VERCEL_ENV"):
+        raw = os.environ.get(service_var, "").strip().lower()
+        if any(tok in raw for tok in ("staging", "stage", "stg", "preview")):
+            return "staging"
     return "production"

@@ -411,6 +411,7 @@ def test_spotify_returns_no_youtube_match_or_timeout_with_spotify_metadata(monke
     assert resp_nm.json() == {
         "type": "unsupported",
         "reason": "no_youtube_match",
+        "message": "This Spotify link cannot be previewed directly. Open in Spotify instead.",
         "fallback": "open_in_spotify",
         "spotify": {
             "title": "I Wanna Be Yours",
