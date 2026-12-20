@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from ei.v3_models import (
+    MAX_PROCESSED_EVENT_IDS,
     CatalogRecordV3,
     EiV3Event,
     EmergingInterestV3,
@@ -577,7 +578,7 @@ def apply_events_deterministic_v3(
         updatedAtMs=cur_ms,
     )
     updated.evidenceRefs = evidence_refs[-40:]
-    updated.processedEventIds = processed_ids[-250:]
+    updated.processedEventIds = processed_ids[-MAX_PROCESSED_EVENT_IDS:]
     updated.updatedAtMs = cur_ms
     return updated
 

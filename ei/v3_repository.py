@@ -27,6 +27,7 @@ from ei.repository import (
     get_ei_repository,
 )
 from ei.v3_models import (
+    MAX_PROCESSED_EVENT_IDS,
     AccountDataDeletionStatusV3,
     CatalogIndexStatsV3,
     CatalogIngestionStatusV3,
@@ -357,6 +358,8 @@ class EiV3Repository:
     def save_profile(self, scope_key: str, profile: UserUnderstandingProfileV3) -> UserUnderstandingProfileV3:
         stored = profile.model_copy(deep=True)
         stored.scopeKey = scope_key
+        if len(stored.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
+            stored.processedEventIds = stored.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
         new_dump = stored.model_dump(mode="json")
         with self._lock:
             existing_cached = self._profiles_by_scope.get(scope_key)

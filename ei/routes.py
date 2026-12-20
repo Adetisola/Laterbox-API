@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -33,15 +34,46 @@ from ei.models import (
 from ei.repository import EiPersistenceError, get_ei_repository
 from gateway import get_model_gateway
 
+logger = logging.getLogger("laterbox_ei.routes")
 router = APIRouter(prefix="/ei/v2", tags=["experience-intelligence"])
 admin_router = APIRouter(prefix="/config/v1/admin/ei", tags=["remote-config-admin"])
 
 
 @contextmanager
 def _translate_persistence_errors() -> Iterator[None]:
+    from firestore_telemetry import (
+        get_firestore_quota_retry_after,
+        is_firestore_quota_error,
+        trip_firestore_quota_breaker,
+    )
+
+    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "firestore_quota_exceeded",
+                "message": "Experience Intelligence persistence is temporarily throttled due to Firestore quota.",
+                "retry_after_seconds": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
         yield
     except EiPersistenceError as exc:
+        if is_firestore_quota_error(exc):
+            backoff = trip_firestore_quota_breaker(repository="ei_v2", collection="ei_v2")
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Experience Intelligence persistence is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
+        cause_name = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
+        logger.warning("EI v2 persistence error (%s)", cause_name)
         raise HTTPException(
             status_code=503,
             detail={
