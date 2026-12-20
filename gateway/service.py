@@ -149,6 +149,13 @@ class ModelGateway:
             self._daily_requests = 0
             self._daily_tokens = 0
             self._daily_cost_usd = 0.0
+            self._task_counts.clear()
+            self._task_costs.clear()
+            self._fallback_counts.clear()
+            self._error_counts.clear()
+            self._model_stats.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
         if mkey != self._month_key:
             self._month_key = mkey
             self._monthly_tokens = 0
@@ -280,6 +287,46 @@ class ModelGateway:
             ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
             ms["totalLatencyMs"] += latency_ms
         return cost
+
+    def _record_billed_tokens_without_request(
+        self,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+    ) -> None:
+        if input_tokens <= 0 and output_tokens <= 0 and cached_tokens <= 0:
+            return
+        cost = estimate_cost_usd(
+            model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+        )
+        with self._lock:
+            self._roll_periods_if_needed_locked()
+            tot_tok = input_tokens + output_tokens
+            self._daily_tokens += tot_tok
+            self._monthly_tokens += tot_tok
+            self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
+            self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
+            ms = self._model_stats.setdefault(
+                model,
+                {
+                    "requests": 0,
+                    "errors": 0,
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "cachedTokens": 0,
+                    "estimatedCostUsd": 0.0,
+                    "totalLatencyMs": 0,
+                },
+            )
+            ms["inputTokens"] += input_tokens
+            ms["outputTokens"] += output_tokens
+            ms["cachedTokens"] += cached_tokens
+            ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
 
     def _record_failure(self, model: Optional[str], err: GatewayError, policy: GatewayRuntimeConfig) -> None:
         now = time.monotonic()
@@ -497,6 +544,12 @@ class ModelGateway:
                                         retryable=False,
                                         model=model,
                                         provider=provider_id,
+                                    )
+                                    self._record_billed_tokens_without_request(
+                                        model=model,
+                                        input_tokens=in_tok,
+                                        output_tokens=out_tok,
+                                        cached_tokens=cached_tok,
                                     )
                                     self._record_failure(model, schema_err, policy)
                                     last_err = schema_err
@@ -798,7 +851,7 @@ class ModelGateway:
                                 break
 
                             values = [round(float(v), 6) for v in raw_vals]
-                            in_tok = max(1, len(clean_text) // 4)
+                            in_tok = max(1, len(clean_text[:4000]) // 4)
                             if idx > 0:
                                 with self._lock:
                                     self._fallback_counts[options.task] = self._fallback_counts.get(options.task, 0) + 1
@@ -884,6 +937,9 @@ class ModelGateway:
         now = time.monotonic()
         with self._lock:
             self._roll_periods_if_needed_locked()
+            expired_keys = [k for k, (exp, _val) in self._cache.items() if now >= exp]
+            for ek in expired_keys:
+                self._cache.pop(ek, None)
             total_cache = self._cache_hits + self._cache_misses
             hit_rate = round((self._cache_hits / total_cache), 4) if total_cache > 0 else 0.0
             open_circuits = {
@@ -909,6 +965,8 @@ class ModelGateway:
 
             return {
                 "providerConfigured": self._adapters["google_gemini"].is_configured(),
+                "telemetryScope": "worker_process",
+                "costIsEstimated": True,
                 "globalPaused": policy.globalPaused,
                 "pausedReason": policy.pausedReason,
                 "disabledModels": list(policy.disabledModels or []),
@@ -979,7 +1037,7 @@ def _load_policy_from_remote_config() -> GatewayRuntimeConfig:
     try:
         from config import service as config_service
 
-        published = config_service.get_published_cached(allow_stale_fallback=True)[0]
+        published = config_service.get_published_policy_cached()
         raw_intel = getattr(published.config, "intelligence", None)
         if raw_intel is not None:
             return GatewayRuntimeConfig.model_validate(raw_intel.model_dump(mode="json"))

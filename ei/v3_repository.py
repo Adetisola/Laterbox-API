@@ -779,7 +779,8 @@ class EiV3Repository:
                     new_items.append(ev.model_copy(deep=True))
                 if writes:
                     wcount = self._batch_set(db, writes)
-                    self._fs_writes += wcount
+                    with self._lock:
+                        self._fs_writes += wcount
                     record_firestore_op(
                         repository="ei_v3",
                         collection="ei_v3_feedback",
@@ -855,7 +856,9 @@ class EiV3Repository:
                     sb["dismissals"] = sb.get("dismissals", 0) + 1
                 elif ev.action == "playback_start":
                     m.playbackStarts += 1
-                elif ev.action == "playback_complete" or ev.completed:
+                elif ev.action == "playback_complete" or (
+                    ev.completed and ev.action in ("playback_start", "playback_complete")
+                ):
                     m.completions += 1
                     sb["completions"] = sb.get("completions", 0) + 1
                 elif ev.action == "watchlist_add":
@@ -1724,6 +1727,13 @@ class EiV3Repository:
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
             self._serving_pool_records = list(pool_records)
             self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+        if upserted > 0 or removed_records:
+            try:
+                from ei.routes import invalidate_admin_ei_overview_cache
+
+                invalidate_admin_ei_overview_cache()
+            except Exception:
+                pass
         return upserted
 
     def migrate_legacy_catalog_shards(self, *, max_shards: int = CATALOG_SHARD_COUNT) -> Dict[str, Any]:
@@ -2132,8 +2142,10 @@ class EiV3Repository:
         return self.save_catalog_sync_state(state)
 
     def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
-        if self._catalog_shards:
-            shards = self._catalog_shards
+        with self._lock:
+            warm_shards = dict(self._catalog_shards)
+        if warm_shards:
+            shards = warm_shards
             all_recs = [r for s in shards.values() for r in s.records.values()]
             total_records = len(all_recs)
             total_prov = sum(max(1, len(r.providers)) for r in all_recs)
@@ -2151,16 +2163,17 @@ class EiV3Repository:
             emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
         else:
             shards = self._load_catalog_manifests_only()
+            sync_state = self.get_catalog_sync_state()
             total_records = sum(max(s.recordCount, len(s.canonicalIds), len(s.records)) for s in shards.values())
             total_prov = sum(max(len(s.lookupIndex), s.recordCount) for s in shards.values())
             hydrated = 0
-            enriched = 0
-            embedded = 0
+            enriched = int(getattr(sync_state, "enrichedCompletedCount", 0) or 0)
+            embedded = int(getattr(sync_state, "embeddedCount", 0) or 0)
             playable = 0
             unavail = 0
             unknown_stream = 0
             hyd_failures = 0
-            emb_failures = 0
+            emb_failures = int(getattr(sync_state, "enrichedFailedCount", 0) or 0)
         migrated_cnt = sum(1 for s in shards.values() if s.migratedToPerRecordDocs)
         with self._lock:
             return CatalogIndexStatsV3(
@@ -2339,9 +2352,12 @@ class EiV3Repository:
 
         cat_stats = self.get_catalog_index_stats()
         sync_stat_obj = self.get_catalog_sync_state()
+        has_db = self._require_db() is not None
         with self._lock:
             sync_stat = sync_stat_obj.model_dump(mode="json")
             return {
+                "storageBackend": "firestore" if has_db else "in_memory",
+                "statsScope": "worker_process",
                 "catalog": cat_stats.model_dump(mode="json"),
                 "catalogSync": sync_stat,
                 "activeCachedUsers": len(self._profiles_by_scope),
@@ -2374,9 +2390,11 @@ def reset_ei_v3_repository_for_testing(repo: Optional[EiV3Repository] = None) ->
     with _v3_repo_lock:
         _v3_repo_singleton = repo or EiV3Repository()
     try:
+        from ei.routes import invalidate_admin_ei_overview_cache
         from ei.v3_catalog import reset_passive_index_cooldown_for_testing
         from ei.v3_ingestion import reset_stream_outcome_cooldown_for_testing
 
+        invalidate_admin_ei_overview_cache()
         reset_passive_index_cooldown_for_testing()
         reset_stream_outcome_cooldown_for_testing()
     except Exception:

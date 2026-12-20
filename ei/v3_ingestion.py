@@ -560,7 +560,7 @@ async def enrich_catalog_records_selective(
                 )
                 for raw_cl in parsed.cinemaIndustryClusters:
                     clean_cl = raw_cl.strip().upper().replace("-", "_").replace(" ", "_")
-                    if clean_cl and clean_cl not in clusters and clean_cl in v3_regional.KNOWN_CINEMA_CLUSTERS:
+                    if clean_cl and clean_cl not in clusters and clean_cl in v3_regional.ALL_CINEMA_INDUSTRY_CLUSTERS:
                         clusters.append(clean_cl)
                 if clusters:
                     copy.cinemaIndustryClusters = clusters[:6]

@@ -1467,18 +1467,21 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
                 "supportsRemoteConfig": _semver_tuple(version) >= (1, 0, 62),
             }
 
+        top_tag = str(raw_releases[0].get("tag_name") or "").strip() if raw_releases else ""
         with ThreadPoolExecutor(max_workers=8) as pool:
             resolved = [entry for entry in pool.map(_build_entry, raw_releases) if entry is not None]
 
+        top_resolved = bool(resolved and top_tag and resolved[0]["tagName"] == top_tag)
         for idx, item in enumerate(resolved):
-            is_latest = idx == 0
+            is_latest = bool(top_resolved and idx == 0)
             item["isLatest"] = is_latest
             item["releaseStatus"] = "latest" if is_latest else "archived"
 
         payload = {
             "repo": repo,
             "releases": resolved,
-            "latest": resolved[0] if resolved else None,
+            "latest": resolved[0] if top_resolved else None,
+            "latestUnresolvedTag": top_tag if (top_tag and not top_resolved) else None,
         }
         cached_epoch = int(time.time())
         with _state_lock:

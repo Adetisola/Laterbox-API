@@ -100,6 +100,7 @@ def post_notification_events(body: NotificationEventsIngestRequest, request: Req
 @admin_router.get("/overview")
 def get_admin_notifications_overview(
     range: NotificationsRange = Query(default="7d"),
+    refresh: bool = Query(default=False),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
@@ -107,7 +108,10 @@ def get_admin_notifications_overview(
     notif_ctl = config_service.get_notifications_control_if_configured()
     repo = get_notifications_repository()
     try:
-        overview = repo.get_overview(range_key=range)
+        try:
+            overview = repo.get_overview(range_key=range, force_refresh=refresh, policy_cfg=notif_ctl)
+        except TypeError:
+            overview = repo.get_overview(range_key=range)
     except HTTPException:
         raise
     except Exception as exc:
@@ -131,6 +135,7 @@ def get_admin_notifications_overview(
                 "message": "Notification Intelligence store is temporarily unavailable.",
             },
         ) from exc
+    overview = dict(overview)
     overview["globalPaused"] = bool(notif_ctl.globalPaused)
     overview["pausedReason"] = notif_ctl.pausedReason
     overview["policy"] = notif_ctl.model_dump(mode="json")

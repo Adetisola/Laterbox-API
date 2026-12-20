@@ -574,6 +574,18 @@ def get_admin_overview() -> Dict[str, Any]:
     audit_events = repo.list_audit_events(limit=10)
     diff_pending = compute_config_diff(published.config, draft.config)
     enabled_features = sum(1 for v in published.config.features.values() if v)
+    pub_maint = published.config.maintenance
+    maint_window_active = is_notice_active_at(pub_maint.starts_at, pub_maint.ends_at, pub_maint.expires_at)
+    maint_active_now = bool(pub_maint.enabled and pub_maint.mode in ("partial", "full") and maint_window_active)
+    normal_strip_active_now = bool((not pub_maint.enabled) and pub_maint.showBannerInNormalMode and maint_window_active)
+    total_announcements = len(published.config.announcements)
+    active_announcements = sum(
+        1
+        for a in published.config.announcements
+        if a.enabled and is_notice_active_at(a.starts_at, a.ends_at, a.expires_at)
+    )
+    pub_intel = published.config.intelligence
+    pub_notif = published.config.notifications
     return {
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "publishedRevision": published.revision,
@@ -584,13 +596,33 @@ def get_admin_overview() -> Dict[str, Any]:
         "publicCacheTtlSec": int(get_public_config_cache_ttl_sec()),
         "policyCacheTtlSec": int(get_policy_cache_ttl_sec()),
         "draftBaseRevision": draft.baseRevision,
+        "draftIsStale": draft.baseRevision < published.revision,
         "draftUpdatedAt": draft.updatedAt,
         "draftUpdatedByEmail": draft.updatedByEmail,
         "hasUnpublishedChanges": len(diff_pending) > 0,
         "pendingDiff": diff_pending,
-        "maintenance": published.config.maintenance.model_dump(mode="json"),
+        "maintenance": pub_maint.model_dump(mode="json"),
+        "maintenanceActiveNow": maint_active_now,
+        "normalStripActiveNow": normal_strip_active_now,
+        "activeAnnouncementCount": active_announcements,
+        "totalAnnouncementCount": total_announcements,
         "versionPolicy": published.config.versionPolicy.model_dump(mode="json"),
         "analytics": published.config.analytics.model_dump(mode="json"),
+        "intelligenceSummary": {
+            "globalPaused": bool(pub_intel.globalPaused),
+            "pausedReason": pub_intel.pausedReason,
+            "eiV3Enabled": bool(pub_intel.eiV3Enabled),
+            "disabledModelCount": len(pub_intel.disabledModels or []),
+            "dailyTokenBudget": int(pub_intel.dailyTokenBudget),
+            "monthlyCostBudgetUsd": float(pub_intel.monthlyCostBudgetUsd),
+        },
+        "notificationsSummary": {
+            "globalPaused": bool(pub_notif.globalPaused),
+            "pausedReason": pub_notif.pausedReason,
+            "moviesTvNotificationsEnabled": bool(pub_notif.moviesTvNotificationsEnabled),
+            "defaultDailyTier3Cap": int(pub_notif.defaultDailyTier3Cap),
+            "minTier3SpacingSeconds": int(pub_notif.minTier3SpacingSeconds),
+        },
         "enabledFeatureCount": enabled_features,
         "totalFeatureCount": len(ALLOWLISTED_FEATURE_SPECS),
         "recentAudit": [ev.model_dump(mode="json") for ev in audit_events],
@@ -609,6 +641,7 @@ def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[Maintenance
     hard_ttl = get_policy_cache_hard_ttl_sec(policy_ttl)
     now = time.monotonic()
     with _state_lock:
+        _sync_cross_worker_stamp_locked()
         cached = _published_cache
     if cached is None:
         return False, None

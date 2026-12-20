@@ -72,6 +72,7 @@ ALLOWED_SUPPRESSION_REASONS = {
     "candidate_expired",
     "duplicate_recent",
     "stale_candidate",
+    "unspecified",
     "none",
 }
 
@@ -141,6 +142,18 @@ class NotificationEventInput(BaseModel):
             raise ValueError(f"Unsupported suppressionReason: {clean}")
         return clean
 
+    @field_validator("actionType")
+    @classmethod
+    def _validate_action_type(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        clean = value.strip().lower()
+        if not clean:
+            return None
+        if clean not in ALLOWED_ACTION_TYPES:
+            raise ValueError(f"Unsupported actionType: {clean}")
+        return clean
+
     @field_validator("explanation")
     @classmethod
     def _validate_explanation(cls, value: str) -> str:
@@ -152,7 +165,7 @@ class NotificationEventInput(BaseModel):
     @model_validator(mode="after")
     def _validate_outcome_fields(self) -> "NotificationEventInput":
         if self.outcome == "suppressed" and not self.suppressionReason:
-            self.suppressionReason = "low_relevance"
+            self.suppressionReason = "unspecified"
         return self
 
 

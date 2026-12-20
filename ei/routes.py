@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from contextlib import contextmanager
@@ -313,6 +314,12 @@ _ADMIN_EI_OVERVIEW_CACHE: Optional[Tuple[float, int, Dict[str, Any]]] = None
 _ADMIN_EI_OVERVIEW_CACHE_TTL_SEC = 60.0
 
 
+def invalidate_admin_ei_overview_cache() -> None:
+    global _ADMIN_EI_OVERVIEW_CACHE
+    with _ADMIN_EI_OVERVIEW_CACHE_LOCK:
+        _ADMIN_EI_OVERVIEW_CACHE = None
+
+
 @admin_router.get("/overview")
 def get_admin_ei_overview(
     refresh: int = Query(default=0, ge=0, le=1),
@@ -331,7 +338,7 @@ def get_admin_ei_overview(
                 and _ADMIN_EI_OVERVIEW_CACHE[1] == repo_id
                 and now < _ADMIN_EI_OVERVIEW_CACHE[0]
             ):
-                return _ADMIN_EI_OVERVIEW_CACHE[2]
+                return copy.deepcopy(_ADMIN_EI_OVERVIEW_CACHE[2])
 
     gateway_metrics = get_model_gateway().get_metrics_snapshot()
     ei_stats = get_ei_repository().get_operational_stats()
@@ -371,9 +378,10 @@ def get_admin_ei_overview(
             "opens": opn,
             "dismissals": dis,
             "completions": cmp_,
-            "openRate": round(opn / max(1, imp), 4),
-            "completionRate": round(cmp_ / max(1, imp), 4),
+            "openRate": round(opn / imp, 4) if imp > 0 else None,
+            "completionRate": round(cmp_ / imp, 4) if imp > 0 else None,
         }
+    ei_v3_stats["telemetryScope"] = "warm_worker_cache"
     title_likes = 0
     title_dislikes = 0
     episode_likes = 0
@@ -412,4 +420,4 @@ def get_admin_ei_overview(
     }
     with _ADMIN_EI_OVERVIEW_CACHE_LOCK:
         _ADMIN_EI_OVERVIEW_CACHE = (time.monotonic() + _ADMIN_EI_OVERVIEW_CACHE_TTL_SEC, repo_id, payload)
-    return payload
+    return copy.deepcopy(payload)

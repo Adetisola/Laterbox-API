@@ -186,7 +186,7 @@ def get_capabilities_catalog():
 
 @router.post("/admin/session")
 def create_admin_session(request: Request, body: SessionCreateRequest):
-    ip = request.client.host if request.client else "unknown"
+    ip = config_auth._client_ip(request)
     config_auth.check_rate_limit(f"admin_login:{ip}", max_requests=15, window_seconds=300.0)
     principal, session_cookie = config_auth.create_admin_session_cookie(
         body.idToken,
@@ -228,10 +228,12 @@ def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_aut
 @router.get("/admin/releases")
 def list_admin_releases(
     refresh: bool = Query(default=False),
-    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+    principal: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     import updates
 
+    if refresh:
+        config_auth.check_rate_limit(f"admin_releases_refresh:{principal.uid}", max_requests=10, window_seconds=300.0)
     try:
         return updates.get_release_catalogue(force_refresh=refresh)
     except HTTPException:

@@ -147,7 +147,7 @@ def _build_timeline_from_slots(
         for _ in range(seg_count)
     ]
 
-    for slot in slots:
+    for slot in sorted(slots, key=lambda s: int(s.get("ts", 0) or 0)):
         ts = int(slot.get("ts", 0) or 0)
         if ts < window_start_ms or ts >= aligned_end_ms:
             continue
@@ -294,10 +294,38 @@ def _update_incidents(
             inc["resolvedAtMs"] = run.checkedAtMs
             inc["resolvedAtIso"] = run.checkedAtIso
             inc["durationSeconds"] = max(0, (run.checkedAtMs - started_ms) // 1000)
+        elif res.status == "unknown" and open_idx is not None:
+            inc = incidents[open_idx]
+            started_ms = int(inc.get("startedAtMs", run.checkedAtMs) or run.checkedAtMs)
+            if (run.checkedAtMs - started_ms) > 4 * 3_600_000:
+                inc["status"] = "resolved"
+                inc["resolvedAtMs"] = run.checkedAtMs
+                inc["resolvedAtIso"] = run.checkedAtIso
+                inc["durationSeconds"] = max(0, (run.checkedAtMs - started_ms) // 1000)
+                inc["summary"] = sanitize_diagnostic(
+                    f"{inc.get('summary') or ''} (auto-closed after >4h with no telemetry)"
+                )
 
-    # Sort newest first and cap length
-    incidents.sort(key=lambda x: int(x.get("startedAtMs", 0) or 0), reverse=True)
-    return incidents[:MAX_STORED_INCIDENTS]
+    # Prune resolved incidents older than 45d and always retain ongoing incidents before applying cap.
+    prune_cutoff_ms = run.checkedAtMs - 45 * 86_400_000
+    kept = [
+        inc for inc in incidents
+        if inc.get("status") == "ongoing"
+        or int(inc.get("resolvedAtMs") or inc.get("startedAtMs") or 0) >= prune_cutoff_ms
+    ]
+    ongoing = sorted(
+        [inc for inc in kept if inc.get("status") == "ongoing"],
+        key=lambda x: int(x.get("startedAtMs", 0) or 0),
+        reverse=True,
+    )
+    resolved = sorted(
+        [inc for inc in kept if inc.get("status") != "ongoing"],
+        key=lambda x: int(x.get("startedAtMs", 0) or 0),
+        reverse=True,
+    )
+    combined = ongoing + resolved[: max(0, MAX_STORED_INCIDENTS - len(ongoing))]
+    combined.sort(key=lambda x: int(x.get("startedAtMs", 0) or 0), reverse=True)
+    return combined
 
 
 class StatusRepositoryProtocol(Protocol):
@@ -404,10 +432,19 @@ def _assemble_overview_response(
         ei_repo = get_ei_v3_repository()
         sync_state = ei_repo.get_catalog_sync_state()
         stats = ei_repo.get_catalog_index_stats()
-        last_comp = int(getattr(sync_state, "lastCompletedAtMs", 0) or 0)
+        last_comp = int(
+            getattr(sync_state, "lastSuccessfulSyncAtMs", 0)
+            or getattr(sync_state, "lastCompletedAtMs", 0)
+            or 0
+        )
+        sync_status_val = str(
+            getattr(sync_state, "status", None)
+            or getattr(sync_state, "lastStatus", None)
+            or "IDLE"
+        )
         catalog_freshness = {
             "lastCompletedAtIso": _iso_from_ms(last_comp) if last_comp > 0 else None,
-            "lastStatus": str(getattr(sync_state, "lastStatus", "IDLE") or "IDLE"),
+            "lastStatus": sync_status_val,
             "totalRecords": int(getattr(stats, "totalRecords", 0) or 0),
         }
     except Exception:
@@ -457,6 +494,15 @@ class InMemoryStatusRepository:
         self._days: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._refresh_lock_until_ms: int = 0
         self._last_refresh_at_ms: int = 0
+        self._alerted_outage_ids: set[str] = set()
+
+    def get_alerted_outage_ids(self) -> set[str]:
+        with self._lock:
+            return set(self._alerted_outage_ids)
+
+    def set_alerted_outage_ids(self, ids: set[str]) -> None:
+        with self._lock:
+            self._alerted_outage_ids = {str(x) for x in ids if x}
 
     def get_failure_streaks(self) -> Dict[str, int]:
         with self._lock:
@@ -498,7 +544,24 @@ class InMemoryStatusRepository:
             self._latest_run = run
             self._streaks = {sid: res.failureStreak for sid, res in run.services.items()}
             self._incidents = _update_incidents(self._incidents, run)
-            self._days.setdefault(day, {})[slot_key] = encoded
+            day_bucket = self._days.setdefault(day, {})
+            prev_slot = day_bucket.get(slot_key)
+            if isinstance(prev_slot, dict):
+                prev_ov = _platform_to_segment_status(str(prev_slot.get("ov", "unknown")))
+                curr_ov = _platform_to_segment_status(str(encoded.get("ov", "unknown")))
+                merged_sv = dict(prev_slot.get("sv") or {})
+                for sid, sdata in (encoded.get("sv") or {}).items():
+                    ps = merged_sv.get(sid)
+                    if isinstance(ps, dict):
+                        pst = CODE_TO_STATUS.get(str(ps.get("s", "unk")), "unknown")
+                        cst = CODE_TO_STATUS.get(str(sdata.get("s", "unk")), "unknown")
+                        merged_sv[sid] = sdata if worst_service_status(pst, cst) == cst and cst != pst else (ps if worst_service_status(pst, cst) == pst and cst != pst else sdata)
+                    else:
+                        merged_sv[sid] = sdata
+                merged_ov = encoded["ov"] if worst_service_status(prev_ov, curr_ov) == curr_ov else prev_slot["ov"]
+                day_bucket[slot_key] = {**encoded, "ov": merged_ov, "sv": merged_sv}
+            else:
+                day_bucket[slot_key] = encoded
             for old_day in [d for d in self._days if d < cutoff_day]:
                 del self._days[old_day]
             self._last_refresh_at_ms = run.checkedAtMs
@@ -573,6 +636,28 @@ class FirestoreStatusRepository:
         self._cached_meta: Optional[Dict[str, Any]] = None
         self._cached_meta_exp: float = 0.0
         self._cached_overview: Dict[str, Tuple[Dict[str, Any], float]] = {}
+        self._last_seen_remote_refresh_ms: int = 0
+
+    def get_alerted_outage_ids(self) -> set[str]:
+        try:
+            meta = self._read_meta()
+            raw = meta.get("alertedOutageServiceIds")
+            if isinstance(raw, list):
+                return {str(x) for x in raw if x}
+        except Exception:
+            pass
+        return set()
+
+    def set_alerted_outage_ids(self, ids: set[str]) -> None:
+        clean = sorted({str(x) for x in ids if x})
+        try:
+            db = self._db()
+            self._meta_ref(db).set({"alertedOutageServiceIds": clean}, merge=True)
+            with self._lock:
+                if self._cached_meta is not None:
+                    self._cached_meta = {**self._cached_meta, "alertedOutageServiceIds": clean}
+        except Exception as exc:
+            logger.debug("Failed persisting alertedOutageServiceIds: %s", type(exc).__name__)
 
     def _db(self) -> Any:
         if self._db_override is not None:
@@ -647,6 +732,44 @@ class FirestoreStatusRepository:
         try:
             db = self._db()
             meta_ref = self._meta_ref(db)
+            if hasattr(db, "transaction"):
+                from config.repository import _get_fb_firestore
+
+                fb_fs = _get_fb_firestore()
+                txn = db.transaction()
+
+                def _acquire_in_txn(t: Any) -> Tuple[bool, Optional[str], int, int]:
+                    snap = meta_ref.get(transaction=t)
+                    m = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
+                    r_lock = int(m.get("refreshLockUntilMs", 0) or 0)
+                    r_last = int(m.get("lastRefreshAtMs", 0) or 0)
+                    if r_lock > cur:
+                        return (False, "locked", r_lock, r_last)
+                    if r_last > 0 and (cur - r_last) < cooldown:
+                        return (False, "cooldown", r_lock, r_last)
+                    t.set(meta_ref, {"refreshLockUntilMs": cur + REFRESH_LOCK_LEASE_MS}, merge=True)
+                    return (True, None, cur + REFRESH_LOCK_LEASE_MS, r_last)
+
+                if fb_fs is not None and hasattr(txn, "_max_attempts"):
+                    @fb_fs.transactional
+                    def _wrapped(t: Any) -> Tuple[bool, Optional[str], int, int]:
+                        return _acquire_in_txn(t)
+
+                    ok, reason, r_lock, r_last = _wrapped(txn)
+                else:
+                    ok, reason, r_lock, r_last = _acquire_in_txn(txn)
+                record_firestore_op(repository="status", collection="system_status_meta", op_type="point_read", count=1)
+                if not ok:
+                    with self._lock:
+                        self._local_lock_until_ms = r_lock if reason == "locked" else 0
+                        if r_last > self._last_seen_remote_refresh_ms:
+                            self._last_seen_remote_refresh_ms = r_last
+                            self._cached_meta = None
+                            self._cached_overview.clear()
+                    return (False, reason)
+                record_firestore_op(repository="status", collection="system_status_meta", op_type="write", count=1)
+                return (True, None)
+
             meta = self._read_meta(bypass_cache=True)
             remote_lock_until = int(meta.get("refreshLockUntilMs", 0) or 0)
             last_refresh = int(meta.get("lastRefreshAtMs", 0) or 0)
@@ -654,10 +777,18 @@ class FirestoreStatusRepository:
             if remote_lock_until > cur:
                 with self._lock:
                     self._local_lock_until_ms = remote_lock_until
+                    if last_refresh > self._last_seen_remote_refresh_ms:
+                        self._last_seen_remote_refresh_ms = last_refresh
+                        self._cached_meta = None
+                        self._cached_overview.clear()
                 return (False, "locked")
             if last_refresh > 0 and (cur - last_refresh) < cooldown:
                 with self._lock:
                     self._local_lock_until_ms = 0
+                    if last_refresh > self._last_seen_remote_refresh_ms:
+                        self._last_seen_remote_refresh_ms = last_refresh
+                        self._cached_meta = None
+                        self._cached_overview.clear()
                 return (False, "cooldown")
 
             meta_ref.set({"refreshLockUntilMs": cur + REFRESH_LOCK_LEASE_MS}, merge=True)
@@ -695,11 +826,36 @@ class FirestoreStatusRepository:
         existing_incidents = meta.get("incidents") if isinstance(meta.get("incidents"), list) else []
         updated_incidents = _update_incidents(existing_incidents, run)
         next_streaks = {sid: res.failureStreak for sid, res in run.services.items()}
+        existing_alerted = meta.get("alertedOutageServiceIds") if isinstance(meta.get("alertedOutageServiceIds"), list) else []
+
+        # Preserve worst status inside the same 5-minute UTC slot
+        day_ref = self._day_ref(db, day)
+        try:
+            day_snap = day_ref.get()
+            if getattr(day_snap, "exists", False):
+                prev_slot = ((day_snap.to_dict() or {}).get("slots") or {}).get(slot_key)
+                if isinstance(prev_slot, dict):
+                    prev_ov = _platform_to_segment_status(str(prev_slot.get("ov", "unknown")))
+                    curr_ov = _platform_to_segment_status(str(encoded.get("ov", "unknown")))
+                    merged_sv = dict(prev_slot.get("sv") or {})
+                    for sid, sdata in (encoded.get("sv") or {}).items():
+                        ps = merged_sv.get(sid)
+                        if isinstance(ps, dict):
+                            pst = CODE_TO_STATUS.get(str(ps.get("s", "unk")), "unknown")
+                            cst = CODE_TO_STATUS.get(str(sdata.get("s", "unk")), "unknown")
+                            merged_sv[sid] = ps if (worst_service_status(pst, cst) == pst and cst != pst) else sdata
+                        else:
+                            merged_sv[sid] = sdata
+                    merged_ov = encoded["ov"] if worst_service_status(prev_ov, curr_ov) == curr_ov else prev_slot["ov"]
+                    encoded = {**encoded, "ov": merged_ov, "sv": merged_sv}
+        except Exception:
+            pass
 
         new_meta = {
             "latestRun": run.model_dump(mode="json"),
             "streaks": next_streaks,
             "incidents": updated_incidents,
+            "alertedOutageServiceIds": existing_alerted,
             "lastRefreshAtMs": run.checkedAtMs,
             "refreshLockUntilMs": 0,
         }
@@ -713,15 +869,16 @@ class FirestoreStatusRepository:
         if hasattr(db, "batch"):
             batch = db.batch()
             batch.set(self._meta_ref(db), new_meta, merge=False)
-            batch.set(self._day_ref(db, day), day_payload, merge=True)
+            batch.set(day_ref, day_payload, merge=True)
             batch.commit()
         else:
             self._meta_ref(db).set(new_meta, merge=False)
-            self._day_ref(db, day).set(day_payload, merge=True)
+            day_ref.set(day_payload, merge=True)
 
         record_firestore_op(repository="status", collection="system_status_write", op_type="write", count=2)
         with self._lock:
             self._local_lock_until_ms = 0
+            self._last_seen_remote_refresh_ms = max(self._last_seen_remote_refresh_ms, run.checkedAtMs)
             self._cached_meta = new_meta
             self._cached_meta_exp = time.monotonic() + 30.0
             self._cached_overview.clear()

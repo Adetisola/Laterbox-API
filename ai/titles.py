@@ -109,6 +109,9 @@ def generate_conversation_title(
             "contents": [{"role": "user", "parts": [{"text": context_text}]}],
             "generationConfig": {"temperature": 0.3, "maxOutputTokens": 32},
         }
+        import time as _time
+
+        t_attempt = _time.monotonic()
         try:
             with _get_httpx().Client(timeout=5.0) as client:
                 resp = client.post(
@@ -121,6 +124,20 @@ def generate_conversation_title(
                 )
             if resp.is_success:
                 data = resp.json()
+                try:
+                    from gateway import get_model_gateway
+                    u_meta = data.get("usageMetadata") if isinstance(data, dict) else None
+                    in_tok = int((u_meta or {}).get("promptTokenCount") or 0)
+                    out_tok = int((u_meta or {}).get("candidatesTokenCount") or 0)
+                    get_model_gateway().record_external_call(
+                        task="routine_extraction",
+                        model=model,
+                        latency_ms=int((_time.monotonic() - t_attempt) * 1000),
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+                except Exception:
+                    pass
                 candidates = data.get("candidates") or []
                 if candidates:
                     parts = (candidates[0].get("content") or {}).get("parts") or []
@@ -130,7 +147,33 @@ def generate_conversation_title(
                     sanitized = sanitize_title_text(raw_text)
                     if sanitized:
                         return sanitized, "gemini"
+            else:
+                try:
+                    from gateway import GatewayErrorKind, get_model_gateway
+                    err_kind = (
+                        GatewayErrorKind.RATE_LIMITED
+                        if resp.status_code == 429
+                        else GatewayErrorKind.SERVER_ERROR
+                    )
+                    get_model_gateway().record_external_call(
+                        task="routine_extraction",
+                        model=model,
+                        latency_ms=int((_time.monotonic() - t_attempt) * 1000),
+                        error_kind=err_kind,
+                    )
+                except Exception:
+                    pass
         except Exception as exc:
+            try:
+                from gateway import GatewayErrorKind, get_model_gateway
+                get_model_gateway().record_external_call(
+                    task="routine_extraction",
+                    model=model,
+                    latency_ms=int((_time.monotonic() - t_attempt) * 1000),
+                    error_kind=GatewayErrorKind.CONNECTION_ERROR,
+                )
+            except Exception:
+                pass
             logger.debug("Gemini title generation fell back locally: %s", exc)
 
     fallback = extractive_fallback_title(clean_prompt)

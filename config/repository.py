@@ -844,8 +844,13 @@ class FirestoreConfigRepository:
             out: List[RevisionRecord] = []
             for snap in self._stream_with_timeout(query):
                 data = snap.to_dict() or {}
-                cfg, _ = validate_config_payload(data.get("config") or {})
+                cfg, rev_errors = validate_config_payload(data.get("config") or {})
                 if cfg is None:
+                    logger.warning(
+                        "Skipping invalid historical revision %s in list_revisions: %s",
+                        data.get("revision") or getattr(snap, "id", "?"),
+                        rev_errors[:3],
+                    )
                     continue
                 out.append(
                     RevisionRecord(

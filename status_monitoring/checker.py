@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from status_monitoring.models import (
     ServiceCheckResult,
@@ -144,7 +144,7 @@ def _default_stream_and_cdn_probe(
         if not isinstance(streams, list) or not streams:
             return (
                 (False, res_lat, "Synthetic stream resolution returned 0 usable candidates.", "empty_streams"),
-                (False, None, "CDN probe skipped because stream resolution returned no candidates.", "empty_streams"),
+                None,
             )
 
         res_tuple = (True, res_lat, f"Synthetic stream resolution returned {len(streams)} candidate(s) ({res_lat}ms).", None)
@@ -321,6 +321,7 @@ def run_status_check(
     prev_streaks: Optional[Dict[str, int]] = None,
     now_ms: Optional[int] = None,
     analytics_overview: Optional[Dict[str, Any]] = None,
+    traffic_overview: Optional[Dict[str, Any]] = None,
     maintenance_state: Optional[Tuple[bool, str]] = None,
     firestore_telemetry_snapshot: Optional[Dict[str, Any]] = None,
     ei_sync_state: Optional[Dict[str, Any]] = None,
@@ -389,6 +390,15 @@ def run_status_check(
     kpis = (analytics_overview or {}).get("kpis") or {}
     total_events = int(kpis.get("totalEvents", 0) or 0)
 
+    # 2b. Optional backend HTTP traffic overview (avoids reading local SQLite in unit tests injecting mocks)
+    if traffic_overview is None and catalogue_probe_fn is None:
+        try:
+            from traffic.store import get_traffic_store
+
+            traffic_overview = get_traffic_store().get_overview(range_key="1h")
+        except Exception:
+            traffic_overview = None
+
     # 3. Load Firestore telemetry snapshot
     if firestore_telemetry_snapshot is None:
         try:
@@ -401,52 +411,95 @@ def run_status_check(
     results: Dict[str, ServiceCheckResult] = {}
 
     # --- Service 1: Core API ---
-    t_api = time.perf_counter()
     http_errs = err_map.get("api_http_error", 0)
     net_timeouts = err_map.get("network_timeout", 0)
-    api_lat = int((time.perf_counter() - t_api) * 1000)
+    tr_summary = (traffic_overview or {}).get("summary") if isinstance(traffic_overview, dict) else None
+    tr_storage = (traffic_overview or {}).get("storageMode") if isinstance(traffic_overview, dict) else None
+    tr_total = int(tr_summary.get("totalRequests", 0) or 0) if isinstance(tr_summary, dict) else 0
+    tr_5xx = int(tr_summary.get("serverErrorRequests", 0) or 0) if isinstance(tr_summary, dict) else 0
+    tr_services = (traffic_overview or {}).get("services") if isinstance(traffic_overview, dict) else None
+    tr_avg_lat: Optional[int] = None
+    if isinstance(tr_services, list) and tr_total > 0:
+        w_sum = 0.0
+        w_cnt = 0
+        for s in tr_services:
+            if isinstance(s, dict) and s.get("avgLatencyMs") is not None and int(s.get("requests", 0) or 0) > 0:
+                cnt = int(s["requests"])
+                w_sum += float(s["avgLatencyMs"]) * cnt
+                w_cnt += cnt
+        if w_cnt > 0:
+            tr_avg_lat = int(round(w_sum / w_cnt))
+
     if maint_active and maint_mode == "full":
         results["core_api"] = _finalize_service(
             service_id="core_api",
             raw_status="maintenance",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            latency_ms=api_lat,
+            latency_ms=tr_avg_lat,
             diagnostic="Full maintenance mode is currently active.",
             source="maintenance_config",
         )
-    else:
-        http_err_rate = (http_errs / total_events * 100.0) if total_events >= 20 else None
-        timeout_rate = (net_timeouts / total_events * 100.0) if total_events >= 20 else None
-        if http_err_rate is not None and http_errs >= 10 and http_err_rate >= 30.0:
+    elif tr_total >= 10 and tr_storage != "remote_unavailable":
+        tr_5xx_rate = (tr_5xx / tr_total) * 100.0
+        partial_note = " Partial maintenance mode is active." if (maint_active and maint_mode == "partial") else ""
+        if tr_5xx >= 5 and tr_5xx_rate >= 30.0:
             raw_api: ServiceStatus = "outage"
-            diag_api = f"Elevated backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label})."
-            fcat_api: Optional[str] = "api_http_error"
-        elif http_err_rate is not None and http_errs >= 5 and http_err_rate >= 12.0:
+            diag_api = f"Elevated backend HTTP 5xx rate: {tr_5xx}/{tr_total} ({tr_5xx_rate:.1f}% in last 1h).{partial_note}"
+            fcat_api: Optional[str] = "api_http_5xx"
+        elif tr_5xx >= 2 and tr_5xx_rate >= 10.0:
             raw_api = "degraded"
-            diag_api = f"Moderate backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label})."
-            fcat_api = "api_http_error"
-        elif timeout_rate is not None and net_timeouts >= 25 and timeout_rate >= 45.0:
-            raw_api = "degraded"
-            diag_api = (
-                f"API runtime healthy ({http_errs} HTTP errors), but elevated client network timeouts "
-                f"({net_timeouts}/{total_events}, {timeout_rate:.1f}% in {window_label} — may include offline devices)."
-            )
-            fcat_api = "network_timeout"
+            diag_api = f"Moderate backend HTTP 5xx rate: {tr_5xx}/{tr_total} ({tr_5xx_rate:.1f}% in last 1h).{partial_note}"
+            fcat_api = "api_http_5xx"
         else:
             raw_api = "operational"
-            if http_err_rate is not None:
-                t_note = f"; {net_timeouts} client timeouts" if net_timeouts > 0 else ""
-                diag_api = f"API runtime healthy; backend HTTP error rate {http_err_rate:.1f}% ({http_errs}/{total_events} in {window_label}{t_note})."
-            else:
-                diag_api = f"API runtime healthy (low telemetry volume in last {window_label})."
+            diag_api = f"API runtime healthy; server 5xx rate {tr_5xx_rate:.1f}% ({tr_5xx}/{tr_total} in last 1h).{partial_note}"
             fcat_api = None
         results["core_api"] = _finalize_service(
             service_id="core_api",
             raw_status=raw_api,
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            latency_ms=api_lat,
+            latency_ms=tr_avg_lat,
+            success_rate=100.0 - tr_5xx_rate,
+            sample_count=tr_total,
+            diagnostic=diag_api,
+            failure_category=fcat_api,
+            source="traffic_metrics",
+        )
+    else:
+        partial_note = " Partial maintenance mode is active." if (maint_active and maint_mode == "partial") else ""
+        http_err_rate = (http_errs / total_events * 100.0) if total_events >= 20 else None
+        timeout_rate = (net_timeouts / total_events * 100.0) if total_events >= 20 else None
+        if http_err_rate is not None and http_errs >= 10 and http_err_rate >= 30.0:
+            raw_api = "outage"
+            diag_api = f"Elevated backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label}).{partial_note}"
+            fcat_api = "api_http_error"
+        elif http_err_rate is not None and http_errs >= 5 and http_err_rate >= 12.0:
+            raw_api = "degraded"
+            diag_api = f"Moderate backend HTTP error rate: {http_errs}/{total_events} ({http_err_rate:.1f}% in {window_label}).{partial_note}"
+            fcat_api = "api_http_error"
+        elif timeout_rate is not None and net_timeouts >= 25 and timeout_rate >= 45.0:
+            raw_api = "degraded"
+            diag_api = (
+                f"API runtime healthy ({http_errs} HTTP errors), but elevated client network timeouts "
+                f"({net_timeouts}/{total_events}, {timeout_rate:.1f}% in {window_label} — may include offline devices).{partial_note}"
+            )
+            fcat_api = "network_timeout"
+        else:
+            raw_api = "operational"
+            if http_err_rate is not None:
+                t_note = f"; {net_timeouts} client timeouts" if net_timeouts > 0 else ""
+                diag_api = f"API runtime healthy; backend HTTP error rate {http_err_rate:.1f}% ({http_errs}/{total_events} in {window_label}{t_note}).{partial_note}"
+            else:
+                diag_api = f"API runtime healthy (low telemetry volume in last {window_label}).{partial_note}"
+            fcat_api = None
+        results["core_api"] = _finalize_service(
+            service_id="core_api",
+            raw_status=raw_api,
+            prev_streaks=streaks,
+            checked_at_ms=cur_ms,
+            latency_ms=tr_avg_lat,
             success_rate=(100.0 - http_err_rate) if http_err_rate is not None else None,
             sample_count=total_events or None,
             diagnostic=diag_api,
@@ -483,6 +536,9 @@ def run_status_check(
     elif (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
         cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
     ) or (total_events >= 20 and cat_meta_errs / total_events >= 0.15):
+        cat_is_high_lat = (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
+            cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
+        )
         results["catalogue"] = _finalize_service(
             service_id="catalogue",
             raw_status="degraded",
@@ -490,7 +546,7 @@ def run_status_check(
             checked_at_ms=cur_ms,
             latency_ms=cat_lat,
             diagnostic=f"{cat_msg} Elevated latency or metadata errors ({cat_meta_errs} in {window_label}).",
-            failure_category="high_latency" if (cat_lat or 0) > CATALOGUE_DEGRADED_LATENCY_MS else "metadata_fetch_error",
+            failure_category="high_latency" if cat_is_high_lat else "metadata_fetch_error",
             source="synthetic_probe",
         )
     else:
@@ -585,7 +641,7 @@ def run_status_check(
             failure_category=syn_res[3],
             source="synthetic_probe",
         )
-    elif sr_total > 0 and sr_errs >= 2 and (sr_errs / sr_total) >= 0.15:
+    elif sr_total > 0 and ((sr_errs >= 2 and (sr_errs / sr_total) >= 0.15) or (sr_errs >= 1 and (sr_errs / sr_total) >= 0.50)):
         sr_fail_rate = (sr_errs / sr_total) * 100.0
         results["streaming_resolution"] = _finalize_service(
             service_id="streaming_resolution",
@@ -645,7 +701,7 @@ def run_status_check(
             raw_status="unknown",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            diagnostic="No stream-resolution telemetry reported in the last 24h; API health does not confirm stream resolution.",
+            diagnostic=f"No stream-resolution telemetry reported in the last {window_label}; API health does not confirm stream resolution.",
             source="telemetry",
         )
 
@@ -688,7 +744,7 @@ def run_status_check(
             source="monitor_error" if is_mon_err else "synthetic_cdn_probe",
             monitoring_error=is_mon_err,
         )
-    elif pb_total > 0 and pb_errs >= 2 and (pb_errs / pb_total) >= 0.15:
+    elif pb_total > 0 and ((pb_errs >= 2 and (pb_errs / pb_total) >= 0.15) or (pb_errs >= 1 and (pb_errs / pb_total) >= 0.50)):
         pb_fail_rate = (pb_errs / pb_total) * 100.0
         results["streaming_playback"] = _finalize_service(
             service_id="streaming_playback",
@@ -752,7 +808,7 @@ def run_status_check(
             raw_status="unknown",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
-            diagnostic="Unverified — no recent playback telemetry (player_first_frame_ms or playback_error) in the last 24h.",
+            diagnostic=f"Unverified — no recent playback telemetry (player_first_frame_ms or playback_error) in the last {window_label}.",
             source="telemetry",
         )
 
@@ -761,7 +817,7 @@ def run_status_check(
     social_dl_errs = err_map.get("social_download_error", 0)
     retry_dl_errs = err_map.get("download_retry_error", 0)
     dl_uses = feat_map.get("media_download", 0)
-    dl_total = dl_uses + dl_errs
+    dl_total = max(dl_uses, dl_errs)
     extra_notes: List[str] = []
     if social_dl_errs > 0:
         extra_notes.append(f"{social_dl_errs} social-link")
@@ -897,14 +953,23 @@ def run_status_check(
             hard_outage=hard_fs,
         )
     elif (fs_lat is not None and fs_lat > FIRESTORE_DEGRADED_LATENCY_MS) or quota_errors > 0:
+        if quota_errors > 0 and (fs_lat is not None and fs_lat > FIRESTORE_DEGRADED_LATENCY_MS):
+            fs_diag = f"{fs_msg} Elevated latency ({fs_lat}ms) and quota errors ({quota_errors})."
+            fs_cat = "firestore_latency_or_quota"
+        elif quota_errors > 0:
+            fs_diag = f"{fs_msg} Quota errors observed: {quota_errors}."
+            fs_cat = "firestore_quota_exceeded"
+        else:
+            fs_diag = f"{fs_msg} Elevated Firestore latency ({fs_lat}ms > {FIRESTORE_DEGRADED_LATENCY_MS}ms threshold)."
+            fs_cat = "firestore_latency"
         results["firestore"] = _finalize_service(
             service_id="firestore",
             raw_status="degraded",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=fs_lat,
-            diagnostic=f"{fs_msg} Quota errors observed: {quota_errors}.",
-            failure_category="firestore_latency_or_quota",
+            diagnostic=fs_diag,
+            failure_category=fs_cat,
             source="synthetic_probe",
         )
     else:
@@ -937,16 +1002,30 @@ def run_status_check(
 
     ai_errs = err_map.get("ai_request_failed", 0)
     ai_uses = feat_map.get("assistant_chat", 0) + feat_map.get("assistant_action", 0)
+    ai_total = max(ai_uses, ai_errs)
     ai_perf = perf_map.get("ai_first_token_ms")
     ai_lat = int(ai_perf.get("avgMs", 0)) if isinstance(ai_perf, dict) and ai_perf.get("avgMs") is not None else None
     gw_paused = bool((gateway_metrics or {}).get("globalPaused", False))
-    open_breakers = [
-        k
-        for k, v in ((gateway_metrics or {}).get("circuitBreakers") or {}).items()
-        if isinstance(v, dict) and v.get("open")
-    ]
-    last_sync_status = str((ei_sync_state or {}).get("lastStatus") or "").upper()
-    last_sync_at = int((ei_sync_state or {}).get("lastCompletedAtMs") or 0)
+    project_quota_cooldown = float((gateway_metrics or {}).get("projectQuotaCooldownSec") or 0.0)
+    raw_open_circuits = (gateway_metrics or {}).get("openCircuits")
+    if isinstance(raw_open_circuits, dict):
+        open_breakers = [str(k) for k, v in raw_open_circuits.items() if float(v or 0.0) > 0]
+    else:
+        open_breakers = [
+            str(k)
+            for k, v in ((gateway_metrics or {}).get("circuitBreakers") or {}).items()
+            if isinstance(v, dict) and v.get("open")
+        ]
+    last_sync_status = str(
+        (ei_sync_state or {}).get("status")
+        or (ei_sync_state or {}).get("lastStatus")
+        or ""
+    ).upper()
+    last_sync_at = int(
+        (ei_sync_state or {}).get("lastSuccessfulSyncAtMs")
+        or (ei_sync_state or {}).get("lastCompletedAtMs")
+        or 0
+    )
     sync_age_hours = ((cur_ms - last_sync_at) / 3_600_000.0) if last_sync_at > 0 else None
 
     if gw_paused:
@@ -958,15 +1037,20 @@ def run_status_check(
             diagnostic="AI & Model Gateway is intentionally paused via Control Centre.",
             source="gateway_policy",
         )
-    elif open_breakers:
+    elif open_breakers or project_quota_cooldown > 0:
+        detail = (
+            f"Model Gateway circuit breaker open ({len(open_breakers)} route(s))."
+            if open_breakers
+            else f"Model Gateway shared quota cooldown active ({project_quota_cooldown:.0f}s remaining)."
+        )
         results["ei_ai"] = _finalize_service(
             service_id="ei_ai",
             raw_status="degraded",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=ai_lat,
-            diagnostic=f"Model Gateway circuit breaker open ({len(open_breakers)} route(s)).",
-            failure_category="gateway_circuit_open",
+            diagnostic=detail,
+            failure_category="gateway_circuit_open" if open_breakers else "gateway_quota_cooldown",
             source="gateway_metrics",
         )
     elif last_sync_status == "FAILED":
@@ -980,8 +1064,8 @@ def run_status_check(
             failure_category="catalog_sync_failed",
             source="ei_sync_state",
         )
-    elif ai_errs >= 3 and (ai_uses + ai_errs) > 0 and (ai_errs / (ai_uses + ai_errs)) >= 0.35:
-        fail_pct = (ai_errs / (ai_uses + ai_errs)) * 100.0
+    elif ai_errs >= 3 and ai_total > 0 and (ai_errs / ai_total) >= 0.35:
+        fail_pct = (ai_errs / ai_total) * 100.0
         results["ei_ai"] = _finalize_service(
             service_id="ei_ai",
             raw_status="degraded",
@@ -989,8 +1073,8 @@ def run_status_check(
             checked_at_ms=cur_ms,
             latency_ms=ai_lat,
             success_rate=100.0 - fail_pct,
-            sample_count=ai_uses + ai_errs,
-            diagnostic=f"Elevated assistant failure rate ({ai_errs}/{ai_uses + ai_errs}, {fail_pct:.1f}%).",
+            sample_count=ai_total,
+            diagnostic=f"Elevated assistant failure rate ({ai_errs}/{ai_total}, {fail_pct:.1f}%).",
             failure_category="ai_request_failed",
             source="telemetry",
         )
@@ -1006,12 +1090,8 @@ def run_status_check(
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=ai_lat,
-            success_rate=(
-                100.0 - (ai_errs / (ai_uses + ai_errs) * 100.0)
-                if (ai_uses + ai_errs) > 0
-                else None
-            ),
-            sample_count=(ai_uses + ai_errs) or None,
+            success_rate=(100.0 - (ai_errs / ai_total * 100.0)) if ai_total > 0 else None,
+            sample_count=ai_total or None,
             diagnostic=f"EI & Model Gateway healthy (passive check, 0 AI calls).{sync_note}",
             source="gateway_and_ei_state",
         )

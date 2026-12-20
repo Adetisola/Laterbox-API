@@ -949,14 +949,20 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     check_gate = getattr(gw, "_check_gate_and_budget", None)
     if callable(check_gate):
         try:
-            check_gate(gw_policy, "assistant_reasoning")
+            from gateway.models import GatewayRequestOptions, TaskPriority
+
+            gate_opts = GatewayRequestOptions(
+                task="assistant_reasoning",
+                priority=TaskPriority.USER_INTERACTIVE,
+            )
+            check_gate(gate_opts, gw_policy)
         except GatewayError as gate_err:
             yield _format_sse_event(
                 "response_error",
                 {
                     "code": gate_err.kind.value.upper(),
                     "message": gate_err.message or "Laterbox Assistant is temporarily unavailable.",
-                    "retryable": gate_err.kind in (GatewayErrorKind.RATE_LIMITED, GatewayErrorKind.QUOTA_EXHAUSTED, GatewayErrorKind.PAUSED),
+                    "retryable": gate_err.kind in (GatewayErrorKind.RATE_LIMITED, GatewayErrorKind.QUOTA_EXHAUSTED, GatewayErrorKind.GATEWAY_PAUSED),
                 },
             )
             return
@@ -991,6 +997,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     stream_usage_cached = 0
     active_model_used = model_candidates[0]
     stream_started_at = _time.monotonic()
+    attempt_started_at = stream_started_at
 
     backoff_index = 0
     last_status_code: Optional[int] = None
@@ -1035,6 +1042,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
 
                     advance_to_next_model = False
                     while True:
+                        attempt_started_at = _time.monotonic()
                         payload = _build_gemini_payload(
                             request,
                             system_instruction,
@@ -1098,7 +1106,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                                             gw.record_external_call(
                                                 task="assistant_reasoning",
                                                 model=model,
-                                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                                latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                                                 error_kind=fail_kind,
                                             )
                                         yield ": keepalive\n\n"
@@ -1199,7 +1207,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                                     gw.record_external_call(
                                         task="assistant_reasoning",
                                         model=model,
-                                        latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                        latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                                         error_kind=GatewayErrorKind.SERVER_ERROR,
                                     )
                                     yield ": keepalive\n\n"
@@ -1220,7 +1228,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                             gw.record_external_call(
                                 task="assistant_reasoning",
                                 model=model,
-                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                                 error_kind=GatewayErrorKind.TIMEOUT,
                             )
                             if sent_display_len == 0 and idx + 1 < len(model_candidates):
@@ -1236,7 +1244,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                             gw.record_external_call(
                                 task="assistant_reasoning",
                                 model=model,
-                                latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                                latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                                 error_kind=GatewayErrorKind.CONNECTION_ERROR,
                             )
                             if sent_display_len == 0 and idx + 1 < len(model_candidates):
@@ -1282,7 +1290,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
                 gw.record_external_call(
                     task="assistant_reasoning",
                     model=active_model_used,
-                    latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+                    latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                     error_kind=err_kind,
                 )
                 code = "UPSTREAM_RATE_LIMIT" if last_status_code == 429 else "UPSTREAM_ERROR"
@@ -1304,7 +1312,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
         gw.record_external_call(
             task="assistant_reasoning",
             model=active_model_used,
-            latency_ms=int((_time.monotonic() - stream_started_at) * 1000),
+            latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
             input_tokens=stream_usage_in,
             output_tokens=stream_usage_out,
             cached_tokens=stream_usage_cached,
@@ -1469,10 +1477,15 @@ async def summarize_conversation(request: SummarizeThreadRequest) -> Dict[str, A
             "Preserve key topics, user preferences, mentioned movie/TV titles, saved links, decisions, and open questions. "
             "Write plain text bullet points only. No preamble."
         )
+        from gateway.models import GatewayRequestOptions, TaskPriority
+
         res = await gw.generate_structured(
-            task="routine_extraction",
+            options=GatewayRequestOptions(
+                task="routine_extraction",
+                priority=TaskPriority.BACKGROUND,
+            ),
+            contents=[{"role": "user", "parts": [{"text": "\n".join(transcript_lines)}]}],
             system_instruction=system_prompt,
-            user_prompt="\n".join(transcript_lines),
             temperature=0.2,
             max_output_tokens=260,
         )
