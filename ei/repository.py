@@ -474,6 +474,14 @@ class FirestoreEiRepository:
     def _get_client(self) -> Optional[Any]:
         if self._db_override is not None:
             return self._db_override
+        from storage.sqlite_firestore import get_sqlite_firestore_client, is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            with self._lock:
+                if self._client is None:
+                    self._client = get_sqlite_firestore_client()
+                self._last_error = None
+                return self._client
         with self._lock:
             if self._client is not None:
                 return self._client

@@ -7,16 +7,27 @@ GPS coordinates, city/postal history, or per-installation location trails.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from analytics.models import LIVE_SESSION_WINDOW_MS
 
 GEO_LIVE_TTL_MS = 15 * 60 * 1000  # 15 minutes max retention on temporary live-session docs
 GEO_LOCATION_SOURCE = "vercel_ip_country_region"
+GEO_LOCATION_SOURCE_MMDB = "ec2_offline_geoip_mmdb"
+GEO_LOCATION_SOURCE_CLOUDFLARE = "cloudflare_ip_country_region"
+DEFAULT_GEOIP_MMDB_PATH = "/var/lib/laterbox/geoip/dbip-city-lite.mmdb"
+
+_MMDB_LOCK = threading.Lock()
+_MMDB_READER: Optional[Any] = None
+_MMDB_PATH_LOADED: Optional[str] = None
+_MMDB_OPEN_FAILED_PATH: Optional[str] = None
 
 GeoKind = Literal["ng_state", "unmapped", "outside_ng"]
 GeoWindowKey = Literal["live", "2h", "12h", "24h"]
@@ -64,6 +75,35 @@ NIGERIA_STATES: Dict[str, str] = {
 
 assert len(NIGERIA_STATES) == 37
 
+_NIGERIA_STATE_NAME_TO_CODE: Dict[str, str] = {
+    name.lower(): code for code, name in NIGERIA_STATES.items()
+}
+_NIGERIA_STATE_NAME_TO_CODE.update(
+    {
+        "abuja": "NG-FC",
+        "abuja federal capital territory": "NG-FC",
+        "fct": "NG-FC",
+        "fct abuja": "NG-FC",
+        "federal capital territory abuja": "NG-FC",
+        "nassarawa": "NG-NA",
+        "nassarawa state": "NG-NA",
+        "akwa ibom state": "NG-AK",
+        "cross river state": "NG-CR",
+        "lagos state": "NG-LA",
+        "rivers state": "NG-RI",
+        "oyo state": "NG-OY",
+        "ogun state": "NG-OG",
+        "kano state": "NG-KN",
+        "kaduna state": "NG-KD",
+        "enugu state": "NG-EN",
+        "anambra state": "NG-AN",
+        "delta state": "NG-DE",
+        "edo state": "NG-ED",
+        "imo state": "NG-IM",
+        "abia state": "NG-AB",
+    }
+)
+
 _ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 _ISO_REGION_RE = re.compile(r"^[A-Z0-9]{1,4}$")
 
@@ -102,46 +142,165 @@ def is_trusted_vercel_request(headers: Mapping[str, str]) -> bool:
 
 
 def normalize_nigeria_state_code(raw_region: Optional[str]) -> Optional[str]:
-    """Normalize a Vercel `x-vercel-ip-country-region` value (e.g. 'LA' or 'NG-LA') to ISO 3166-2:NG."""
+    """Normalize an ISO subdivision code (e.g. 'LA', 'NG-LA') or state name (e.g. 'Lagos', 'Abuja') to ISO 3166-2:NG."""
     if not raw_region:
         return None
-    clean = str(raw_region).strip().upper()
-    if not clean:
+    raw_str = str(raw_region).strip()
+    if not raw_str:
         return None
+    clean = raw_str.upper()
     if clean.startswith("NG-"):
         clean = clean[3:]
-    if not _ISO_REGION_RE.match(clean):
+    if _ISO_REGION_RE.match(clean):
+        candidate = f"NG-{clean}"
+        if candidate in NIGERIA_STATES:
+            return candidate
+    # Match full or aliased state names returned by offline GeoIP databases (DB-IP Lite / GeoLite2).
+    lowered = re.sub(r"\s+", " ", raw_str.lower()).strip()
+    if lowered in _NIGERIA_STATE_NAME_TO_CODE:
+        return _NIGERIA_STATE_NAME_TO_CODE[lowered]
+    if lowered.endswith(" state"):
+        stripped = lowered[: -len(" state")].strip()
+        if stripped in _NIGERIA_STATE_NAME_TO_CODE:
+            return _NIGERIA_STATE_NAME_TO_CODE[stripped]
+    return None
+
+
+def _get_mmdb_reader() -> Optional[Any]:
+    global _MMDB_READER, _MMDB_PATH_LOADED, _MMDB_OPEN_FAILED_PATH
+    path = os.environ.get("LATERBOX_GEOIP_DB_PATH", DEFAULT_GEOIP_MMDB_PATH).strip()
+    if not path:
         return None
-    candidate = f"NG-{clean}"
-    return candidate if candidate in NIGERIA_STATES else None
+    with _MMDB_LOCK:
+        if _MMDB_READER is not None and _MMDB_PATH_LOADED == path:
+            return _MMDB_READER
+        if _MMDB_OPEN_FAILED_PATH == path:
+            return None
+        if not Path(path).is_file():
+            return None
+        try:
+            import maxminddb
+
+            reader = maxminddb.open_database(path)
+            _MMDB_READER = reader
+            _MMDB_PATH_LOADED = path
+            return reader
+        except Exception:
+            _MMDB_OPEN_FAILED_PATH = path
+            return None
+
+
+def reset_geoip_reader_for_testing() -> None:
+    global _MMDB_READER, _MMDB_PATH_LOADED, _MMDB_OPEN_FAILED_PATH
+    with _MMDB_LOCK:
+        if _MMDB_READER is not None:
+            try:
+                _MMDB_READER.close()
+            except Exception:
+                pass
+        _MMDB_READER = None
+        _MMDB_PATH_LOADED = None
+        _MMDB_OPEN_FAILED_PATH = None
+
+
+def _extract_public_client_ip(headers: Mapping[str, str], client_ip: Optional[str] = None) -> Optional[str]:
+    """Extract the leftmost public client IP for ephemeral in-memory GeoIP lookup (never stored)."""
+    candidates: List[str] = []
+    lower = {str(k).lower(): str(v) for k, v in headers.items()}
+    for hdr in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
+        raw = lower.get(hdr, "").strip()
+        if raw:
+            candidates.extend(part.strip() for part in raw.split(",") if part.strip())
+    if client_ip:
+        candidates.append(str(client_ip).strip())
+    for raw_ip in candidates:
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+            if addr.is_global:
+                return str(addr)
+        except ValueError:
+            continue
+    return None
+
+
+def _lookup_geo_from_mmdb(raw_ip: str) -> GeoContext:
+    reader = _get_mmdb_reader()
+    if reader is None:
+        return UNMAPPED_GEO
+    try:
+        rec = reader.get(raw_ip)
+    except Exception:
+        return UNMAPPED_GEO
+    if not isinstance(rec, dict):
+        return UNMAPPED_GEO
+    country_obj = rec.get("country") or rec.get("registered_country") or {}
+    iso_country = str(country_obj.get("iso_code") or "").strip().upper()
+    if not iso_country or not _ISO_COUNTRY_RE.match(iso_country):
+        return UNMAPPED_GEO
+    if iso_country != "NG":
+        return GeoContext(kind="outside_ng", state_code=None, source=GEO_LOCATION_SOURCE_MMDB)
+    subdivisions = rec.get("subdivisions") or []
+    if isinstance(subdivisions, list):
+        for sub in subdivisions:
+            if not isinstance(sub, dict):
+                continue
+            iso_sub = sub.get("iso_code")
+            code = normalize_nigeria_state_code(iso_sub)
+            if code:
+                return GeoContext(kind="ng_state", state_code=code, source=GEO_LOCATION_SOURCE_MMDB)
+            names = sub.get("names")
+            if isinstance(names, dict):
+                code = normalize_nigeria_state_code(names.get("en"))
+                if code:
+                    return GeoContext(kind="ng_state", state_code=code, source=GEO_LOCATION_SOURCE_MMDB)
+    city_names = (rec.get("city") or {}).get("names")
+    if isinstance(city_names, dict):
+        code = normalize_nigeria_state_code(city_names.get("en"))
+        if code:
+            return GeoContext(kind="ng_state", state_code=code, source=GEO_LOCATION_SOURCE_MMDB)
+    return GeoContext(kind="unmapped", state_code=None, source=GEO_LOCATION_SOURCE_MMDB)
 
 
 def extract_trusted_geo_context(
     headers: Optional[Mapping[str, str]],
     *,
     trust_headers: Optional[bool] = None,
+    client_ip: Optional[str] = None,
 ) -> GeoContext:
-    """Derive a coarse Nigerian state classification from trusted Vercel geolocation headers."""
-    if not headers:
-        return UNMAPPED_GEO
-    trusted = is_trusted_vercel_request(headers) if trust_headers is None else bool(trust_headers)
-    if not trusted:
-        return UNMAPPED_GEO
+    """Derive a coarse Nigerian state classification from Vercel/Cloudflare headers or offline EC2 GeoIP MMDB."""
+    hdrs = headers or {}
+    lower = {str(k).lower(): str(v) for k, v in hdrs.items()}
 
-    lower = {str(k).lower(): str(v) for k, v in headers.items()}
-    raw_country = lower.get("x-vercel-ip-country", "").strip().upper()
-    if not raw_country or not _ISO_COUNTRY_RE.match(raw_country):
-        return UNMAPPED_GEO
+    # 1. Trusted Vercel edge headers
+    trusted_vercel = is_trusted_vercel_request(hdrs) if trust_headers is None else bool(trust_headers)
+    if trusted_vercel:
+        raw_country = lower.get("x-vercel-ip-country", "").strip().upper()
+        if raw_country and _ISO_COUNTRY_RE.match(raw_country):
+            if raw_country != "NG":
+                return GeoContext(kind="outside_ng", state_code=None, source=GEO_LOCATION_SOURCE)
+            state_code = normalize_nigeria_state_code(lower.get("x-vercel-ip-country-region", ""))
+            if state_code is not None:
+                return GeoContext(kind="ng_state", state_code=state_code, source=GEO_LOCATION_SOURCE)
+            return UNMAPPED_GEO
 
-    if raw_country != "NG":
-        return GeoContext(kind="outside_ng", state_code=None)
+    # 2. Cloudflare edge headers (if ever fronted by Cloudflare)
+    cf_country = lower.get("cf-ipcountry", "").strip().upper()
+    if cf_country and _ISO_COUNTRY_RE.match(cf_country) and lower.get("cf-ray", "").strip():
+        if cf_country != "NG":
+            return GeoContext(kind="outside_ng", state_code=None, source=GEO_LOCATION_SOURCE_CLOUDFLARE)
+        state_code = normalize_nigeria_state_code(
+            lower.get("cf-region-code", "") or lower.get("cf-region", "")
+        )
+        if state_code is not None:
+            return GeoContext(kind="ng_state", state_code=state_code, source=GEO_LOCATION_SOURCE_CLOUDFLARE)
 
-    raw_region = lower.get("x-vercel-ip-country-region", "").strip()
-    state_code = normalize_nigeria_state_code(raw_region)
-    if state_code is None:
-        return UNMAPPED_GEO
+    # 3. Offline EC2 GeoIP MMDB lookup using ephemeral in-memory client IP (never stored)
+    if trust_headers is not False:
+        pub_ip = _extract_public_client_ip(hdrs, client_ip=client_ip)
+        if pub_ip:
+            return _lookup_geo_from_mmdb(pub_ip)
 
-    return GeoContext(kind="ng_state", state_code=state_code)
+    return UNMAPPED_GEO
 
 
 def _merge_geo_hourly_bucket(

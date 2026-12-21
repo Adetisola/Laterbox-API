@@ -609,6 +609,14 @@ class FirestoreNotificationsRepository:
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
+        from storage.sqlite_firestore import get_sqlite_firestore_client, is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            with self._lock:
+                if self._client is None:
+                    self._client = get_sqlite_firestore_client()
+                    self._cached_db_id = "sqlite"
+                return self._client
         fb_firestore = _get_fb_firestore()
         if fb_firestore is None:
             raise RuntimeError("firebase_admin.firestore is unavailable")
@@ -927,8 +935,13 @@ def set_notifications_repository_for_testing(repo: Optional[NotificationsReposit
 
 def get_notifications_repository() -> NotificationsRepositoryProtocol:
     global _notifications_repo
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
     with _repo_lock:
         if _notifications_repo is not None:
+            return _notifications_repo
+        if is_sqlite_backend_enabled():
+            _notifications_repo = FirestoreNotificationsRepository()
             return _notifications_repo
         has_creds = bool(
             os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
