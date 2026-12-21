@@ -20,18 +20,22 @@ UiComponentType = Literal[
     "featured_callout_card",
 ]
 UiSurface = Literal[
+    "home",
     "inbox",
-    "collections",
     "movies",
+    "profile",
+    "collections",
     "downloads",
     "archive",
     "assistant",
 ]
 AllowedDestination = Literal[
+    "home",
     "movies",
     "downloads",
     "collections",
     "inbox",
+    "profile",
     "archive",
     "assistant",
     "settings",
@@ -183,10 +187,12 @@ ALLOWLISTED_RAIL_IDS = (
 )
 
 ALLOWLISTED_DESTINATIONS = (
+    "home",
     "movies",
     "downloads",
     "collections",
     "inbox",
+    "profile",
     "archive",
     "assistant",
     "settings",
