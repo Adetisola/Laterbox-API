@@ -156,6 +156,31 @@ def _coerce_confidence(value: Any, *, default: float = 0.75) -> float:
     return default
 
 
+_shared_segments_client: Optional[Any] = None
+_shared_segments_client_lock = threading.Lock()
+
+
+def _get_shared_segments_client() -> httpx.Client:
+    global _shared_segments_client
+    timeout = max(1.0, min(10.0, float(os.getenv("LATERBOX_SEGMENTS_HTTP_TIMEOUT_SEC", "3.5") or "3.5")))
+    client = _shared_segments_client
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    with _shared_segments_client_lock:
+        client = _shared_segments_client
+        if client is not None and not getattr(client, "is_closed", False):
+            return client
+        hx = _get_httpx()
+        client = hx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            limits=hx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0),
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        _shared_segments_client = client
+        return client
+
+
 def default_http_client_factory() -> httpx.Client:
     timeout = float(os.getenv("LATERBOX_SEGMENTS_HTTP_TIMEOUT_SEC", "3.5") or "3.5")
     return _get_httpx().Client(
@@ -193,11 +218,13 @@ def fetch_introdb_segments(
         params["season"] = int(season)
         params["episode"] = int(episode)
 
-    factory = http_client_factory or default_http_client_factory
     hx = _get_httpx()
     try:
-        with factory() as client:
-            resp = client.get(f"{INTRODB_BASE_URL}/segments", params=params)
+        if http_client_factory is not None:
+            with http_client_factory() as client:
+                resp = client.get(f"{INTRODB_BASE_URL}/segments", params=params)
+        else:
+            resp = _get_shared_segments_client().get(f"{INTRODB_BASE_URL}/segments", params=params)
     except hx.TimeoutException as exc:
         raise ProviderTransientError("introdb", f"timeout: {exc}") from exc
     except hx.HTTPError as exc:
@@ -320,11 +347,13 @@ def fetch_skipdb_segments(
     if stream_duration_ms and stream_duration_ms > 0:
         params["duration"] = int(round(stream_duration_ms / 1000.0))
 
-    factory = http_client_factory or default_http_client_factory
     hx = _get_httpx()
     try:
-        with factory() as client:
-            resp = client.get(f"{SKIPDB_BASE_URL}/api/segments", params=params)
+        if http_client_factory is not None:
+            with http_client_factory() as client:
+                resp = client.get(f"{SKIPDB_BASE_URL}/api/segments", params=params)
+        else:
+            resp = _get_shared_segments_client().get(f"{SKIPDB_BASE_URL}/api/segments", params=params)
     except hx.TimeoutException as exc:
         raise ProviderTransientError("skipdb", f"timeout: {exc}") from exc
     except hx.HTTPError as exc:

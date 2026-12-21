@@ -326,11 +326,8 @@ def resolve_season_episode_metadata(
     merged: Dict[int, Dict[str, Any]] = {}
     primary_source: Optional[str] = None
 
-    def _default_client() -> httpx.Client:
-        return _get_httpx().Client(timeout=8.0, follow_redirects=True)
-
-    factory = http_client_factory or _default_client
-    with factory() as client:
+    def _run_season_fetch(client: httpx.Client) -> None:
+        nonlocal primary_source
         if tmdb_key:
             try:
                 tmdb_eps = _fetch_tmdb_season_episodes(client, norm_imdb, season, tmdb_key)
@@ -365,6 +362,12 @@ def resolve_season_episode_metadata(
                                     existing["air_date"] = fallback_ep["air_date"]
             except Exception:
                 pass
+
+    if http_client_factory is not None:
+        with http_client_factory() as client:
+            _run_season_fetch(client)
+    else:
+        _run_season_fetch(_get_shared_enrichment_client())
 
     ordered = [merged[ep] for ep in sorted(merged.keys())]
     payload = {
@@ -650,7 +653,7 @@ def resolve_tmdb_origin_metadata(
         return {}
     norm_imdb = (imdb_id or "").strip() or None
     media_kind = "tv" if str(kind or "").strip().lower() in ("series", "tv", "tv_series", "show") else "movie"
-    norm_title = _normalize_title(title) if title else ""
+    norm_title = _normalize_match_title(title) if title else ""
     valid_year = release_year if isinstance(release_year, int) and 1880 <= release_year <= 2100 else None
     valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
 
@@ -664,12 +667,10 @@ def resolve_tmdb_origin_metadata(
 
     out: Dict[str, Any] = {}
     try:
-        def _default_client() -> httpx.Client:
-            return _get_httpx().Client(timeout=5.0, follow_redirects=True)
-
-        factory = http_client_factory or _default_client
         headers, base_params = _tmdb_request_args(tmdb_key)
-        with factory() as client:
+
+        def _fetch_origin(client: httpx.Client) -> None:
+            nonlocal out
             resolved_id = valid_tmdb
             if not resolved_id and norm_imdb:
                 r = client.get(f"{_TMDB_API_BASE}/find/{norm_imdb}", headers=headers, params={**base_params, "external_source": "imdb_id"})
@@ -688,7 +689,7 @@ def resolve_tmdb_origin_metadata(
                     for cand in results[:5]:
                         if not isinstance(cand, dict):
                             continue
-                        cand_title = _normalize_title(cand.get("name") if media_kind == "tv" else cand.get("title"))
+                        cand_title = _normalize_match_title(cand.get("name") if media_kind == "tv" else cand.get("title"))
                         if cand_title == norm_title and isinstance(cand.get("id"), int):
                             resolved_id = cand["id"]
                             break
@@ -717,6 +718,12 @@ def resolve_tmdb_origin_metadata(
                         "imdb_id": ext_imdb,
                         "original_title": str(d.get("original_name") or d.get("original_title") or "").strip(),
                     }
+
+        if http_client_factory is not None:
+            with http_client_factory() as client:
+                _fetch_origin(client)
+        else:
+            _fetch_origin(_get_shared_enrichment_client())
     except Exception:
         out = {}
 
@@ -783,16 +790,18 @@ def resolve_imdb_id_for_title(
 
     if not resolved_imdb and mtype == "tv":
         try:
-            def _default_client() -> httpx.Client:
-                return _get_httpx().Client(timeout=5.0, follow_redirects=True)
-
-            factory = http_client_factory or _default_client
-            with factory() as client:
-                resp = client.get(
+            def _fetch_tvmaze_imdb(client: httpx.Client):
+                return client.get(
                     f"{_TVMAZE_API_BASE}/singlesearch/shows",
                     params={"q": search_title},
                 )
-                if resp.status_code == 200 and resp.content:
+
+            if http_client_factory is not None:
+                with http_client_factory() as client:
+                    resp = _fetch_tvmaze_imdb(client)
+            else:
+                resp = _fetch_tvmaze_imdb(_get_shared_enrichment_client())
+            if resp.status_code == 200 and resp.content:
                     data = resp.json()
                     if isinstance(data, dict):
                         cand_title = _normalize_match_title(data.get("name"))
