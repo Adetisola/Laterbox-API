@@ -660,7 +660,13 @@ def resolve_segments_for_title(
             ttl = _POSITIVE_CACHE_TTL_SEC if accepted else _NEGATIVE_CACHE_TTL_SEC
             with _cache_lock:
                 if len(_segment_cache) >= _CACHE_MAX_ENTRIES:
-                    _segment_cache.clear()
+                    now_mono = time.monotonic()
+                    expired = [k for k, v in _segment_cache.items() if v[0] <= now_mono]
+                    for k in expired:
+                        _segment_cache.pop(k, None)
+                    if len(_segment_cache) >= _CACHE_MAX_ENTRIES:
+                        oldest = min(_segment_cache.items(), key=lambda kv: kv[1][0])[0]
+                        _segment_cache.pop(oldest, None)
                 _segment_cache[cache_key] = (time.monotonic() + ttl, response_obj)
 
         return response_obj

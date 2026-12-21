@@ -794,10 +794,17 @@ class MovieBoxEngine:
     def _create_httpx_session(self, timeout: Optional[float] = None) -> httpx.Client:
         hx = _get_httpx()
         eff_timeout = float(timeout if timeout is not None else _upstream_timeout())
+        from runtime_env import is_serverless_runtime
+        keepalive_conns = 8 if is_serverless_runtime() else 20
+        keepalive_expiry = 15.0 if is_serverless_runtime() else 30.0
         self.http_backend = "httpx"
         return hx.Client(
             timeout=hx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
-            limits=hx.Limits(max_connections=32, max_keepalive_connections=8, keepalive_expiry=15.0),
+            limits=hx.Limits(
+                max_connections=32,
+                max_keepalive_connections=keepalive_conns,
+                keepalive_expiry=keepalive_expiry,
+            ),
             follow_redirects=True,
             **proxy_config.httpx_kwargs(self.proxy_url),
         )
@@ -1474,7 +1481,8 @@ class MovieBoxEngine:
             if self._native_v4_token and not force:
                 return self._native_v4_token
 
-            timeout = _upstream_timeout()
+            timeout = min(6.0, float(_upstream_timeout()))
+            login_deadline = time.monotonic() + 10.0
             body_str = "{}"
             data_bytes = body_str.encode("utf-8")
             last_status: Optional[int] = None
@@ -1483,6 +1491,10 @@ class MovieBoxEngine:
             start_idx = self._native_v4_host_idx
 
             for offset in range(len(NATIVE_HOST_POOL)):
+                remaining = login_deadline - time.monotonic()
+                if remaining <= 0.2:
+                    break
+                host_timeout = max(0.5, min(timeout, remaining))
                 idx = (start_idx + offset) % len(NATIVE_HOST_POOL)
                 base = NATIVE_HOST_POOL[idx]
                 if self._host_cooldown_remaining(base) > 0:
@@ -1498,7 +1510,7 @@ class MovieBoxEngine:
                     v4_profile=True,
                 )
                 try:
-                    resp = self._http_post(login_url, headers=headers, data=data_bytes, timeout=timeout)
+                    resp = self._http_post(login_url, headers=headers, data=data_bytes, timeout=host_timeout)
                 except Exception as exc:
                     logger.warning("v4 visitor-login transport error host=%s err=%s", _sanitized_host(login_url), type(exc).__name__)
                     continue
@@ -1545,7 +1557,8 @@ class MovieBoxEngine:
         token = self._v4_visitor_login(force=False, rotate_identity=False)
         body_str = json.dumps(body_dict, separators=(",", ":")) if body_dict is not None else None
         data_bytes = body_str.encode("utf-8") if body_str is not None else None
-        timeout = _upstream_timeout()
+        timeout = min(6.0, float(_upstream_timeout()))
+        api_deadline = time.monotonic() + 12.0
         method_upper = method.upper()
         suffix = path_and_query if path_and_query.startswith("/") else f"/{path_and_query}"
         start_idx = self._native_v4_host_idx
@@ -1555,6 +1568,10 @@ class MovieBoxEngine:
         last_status: Optional[int] = None
 
         for offset in range(len(NATIVE_HOST_POOL)):
+            remaining = api_deadline - time.monotonic()
+            if remaining <= 0.2:
+                break
+            host_timeout = max(0.5, min(timeout, remaining))
             idx = (start_idx + offset) % len(NATIVE_HOST_POOL)
             base = NATIVE_HOST_POOL[idx]
             if self._host_cooldown_remaining(base) > 0:
@@ -1571,9 +1588,9 @@ class MovieBoxEngine:
             )
             try:
                 if method_upper == "POST":
-                    resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=timeout)
+                    resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=host_timeout)
                 else:
-                    resp = self._http_get(full_url, headers=headers, timeout=timeout)
+                    resp = self._http_get(full_url, headers=headers, timeout=host_timeout)
             except Exception as exc:
                 logger.warning("v4 api transport error host=%s err=%s", _sanitized_host(full_url), type(exc).__name__)
                 continue
@@ -2910,6 +2927,8 @@ class MovieBoxEngine:
                         return True
                     seen_urls.add(final_url)
                     quality_val, res_str = self._extract_stream_quality(st, default_tag="")
+                    if quality_val == 0 and is_adaptive:
+                        quality_val = 999
                     if quality_val == 0 and is_detector and raw_url:
                         m_res = re.search(r"(\d{3,4})[pP]", raw_url)
                         if m_res:
@@ -2941,6 +2960,7 @@ class MovieBoxEngine:
                 native_saw_stub = False
 
                 # 1. Primary v4 /resource/v2 call (returns genuine cookieless bcdn MP4s when X-Client-Build is attached).
+                res_v2_data: Dict[str, Any] = {}
                 try:
                     if _fut_res_v2 is not None:
                         res_v2_payload, res_v2_err = _fut_res_v2.result(timeout=12.0)
@@ -3107,11 +3127,30 @@ class MovieBoxEngine:
                             native_added = True
 
                 # 2. /play-info/v2 (omits se/ep for movies; preserves adaptive DASH signCookie + markers).
+                has_progressive_now = any(
+                    str(s.get("format") or "").upper() not in ("DASH", "HLS") for s in streams
+                )
+                native_data: Dict[str, Any] = {}
                 if _fut_play_v2 is not None:
-                    play_v2_payload, play_v2_err = _fut_play_v2.result(timeout=12.0)
-                    if play_v2_err is not None:
-                        raise play_v2_err
-                    native_data = play_v2_payload.get("data", {}) if isinstance(play_v2_payload, dict) else {}
+                    play_timeout = (0.0 if _fut_play_v2.done() else 0.4) if has_progressive_now else 12.0
+                    try:
+                        play_v2_payload, play_v2_err = _fut_play_v2.result(timeout=play_timeout)
+                        if isinstance(play_v2_err, HTTPException) and play_v2_err.status_code == 429 and not streams:
+                            raise play_v2_err
+                        if play_v2_err is not None:
+                            if not streams:
+                                raise play_v2_err
+                            play_v2_payload = {}
+                        native_data = play_v2_payload.get("data", {}) if isinstance(play_v2_payload, dict) else {}
+                    except HTTPException as exc:
+                        if exc.status_code == 429 and not streams:
+                            raise
+                        if not streams:
+                            raise
+                    except Exception:
+                        if not has_progressive_now and not streams:
+                            raise
+                        native_data = {}
                 else:
                     native_data = _call_native_v4("GET", play_v2_path).get("data", {})
                 if not isinstance(native_data, dict):
@@ -3542,6 +3581,11 @@ class MovieBoxEngine:
                     raw_streams = self.api_request("GET", native_url).get("data", {}).get("streams", [])
                     if raw_streams and raw_streams[0].get("id"):
                         resolved_stream_id = str(raw_streams[0]["id"])
+                        with self._stream_cache_lock:
+                            self._stream_id_cache[(str(subject_id), int(season), int(episode))] = (
+                                now_inner + self._SUBTITLE_CACHE_TTL_SEC,
+                                resolved_stream_id,
+                            )
                 except Exception:
                     pass
 
@@ -3581,12 +3625,15 @@ class MovieBoxEngine:
 
                 executor = getattr(self, "_shared_executor", None)
                 if resolved_stream_id and executor is not None:
+                    cap_wait = min(10.0, float(_upstream_timeout()))
                     f_stream = executor.submit(_fetch_stream_caps)
                     f_ext = executor.submit(_fetch_ext_caps)
-                    for s in f_stream.result():
-                        _add_sub(s)
-                    for s in f_ext.result():
-                        _add_sub(s)
+                    for fut in (f_stream, f_ext):
+                        try:
+                            for s in fut.result(timeout=cap_wait):
+                                _add_sub(s)
+                        except Exception:
+                            pass
                 else:
                     for s in _fetch_stream_caps():
                         _add_sub(s)
@@ -4640,13 +4687,27 @@ def get_streams(
             detail_path=detail_path,
         )
     except HTTPException as exc:
-        code, transient, category, _ = ei_v3_ingestion._classify_exception(exc)
-        ei_v3_ingestion.observe_stream_outcome_safely(
-            clean_id,
-            playable=(False if not transient and code in (404, 410) else None),
-            failure_category=category,
-            transient=transient,
-        )
+        if ei_v3_ingestion.is_passive_stream_observation_enabled():
+            code, transient, category, _ = ei_v3_ingestion._classify_exception(exc)
+            exec_pool = getattr(current_engine, "_shared_executor", None)
+            if exec_pool is not None:
+                try:
+                    exec_pool.submit(
+                        ei_v3_ingestion.observe_stream_outcome_safely,
+                        clean_id,
+                        playable=(False if not transient and code in (404, 410) else None),
+                        failure_category=category,
+                        transient=transient,
+                    )
+                except Exception:
+                    pass
+            else:
+                ei_v3_ingestion.observe_stream_outcome_safely(
+                    clean_id,
+                    playable=(False if not transient and code in (404, 410) else None),
+                    failure_category=category,
+                    transient=transient,
+                )
         raise
 
     streams = resolved["streams"]
