@@ -738,9 +738,9 @@ def get_capabilities_catalog() -> Dict[str, Any]:
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "features": [spec.model_dump(mode="json") for spec in ALLOWLISTED_FEATURE_SPECS.values()],
         "uiComponentTypes": list(ALLOWLISTED_UI_COMPONENT_TYPES),
-        "surfaces": ["inbox", "collections", "movies", "downloads", "archive", "assistant"],
+        "surfaces": ["home", "inbox", "movies", "profile", "collections", "downloads", "archive", "assistant"],
         "railIds": list(ALLOWLISTED_RAIL_IDS),
-        "destinations": ["movies", "downloads", "collections", "inbox", "archive", "assistant", "settings"],
+        "destinations": ["home", "movies", "downloads", "collections", "inbox", "profile", "archive", "assistant", "settings"],
         "festiveExperience": {
             "supported": True,
             "campaigns": ["christmas", "newYear"],

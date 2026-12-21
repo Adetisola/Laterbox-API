@@ -256,16 +256,25 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
 
 
 def _default_firestore_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
-    """Lightweight single-document Firestore connectivity & latency check (0 scans)."""
+    """Lightweight single-document storage connectivity & latency check (0 scans)."""
     try:
+        import os
+
+        from storage.sqlite_firestore import get_sqlite_firestore_client, is_sqlite_backend_enabled
+
+        prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip() or "laterbox"
+        if is_sqlite_backend_enabled():
+            t0 = time.perf_counter()
+            db = get_sqlite_firestore_client()
+            db.collection(f"{prefix}_system_status_meta").document("latest").get()
+            lat_ms = int((time.perf_counter() - t0) * 1000)
+            return (True, lat_ms, f"Persistent SQLite WAL read succeeded ({lat_ms}ms; Remote Config on Spark).", None)
+
         from status_monitoring.repository import get_status_firestore_client
 
         db = get_status_firestore_client()
         if db is None:
             return (False, None, "Firestore client not configured in this environment.", "not_configured")
-        import os
-
-        prefix = os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip() or "laterbox"
         t0 = time.perf_counter()
         db.collection(f"{prefix}_system_status_meta").document("latest").get()
         from firestore_telemetry import record_firestore_op
@@ -923,17 +932,35 @@ def run_status_check(
     else:
         quota_errors = int((fs_snap.get("totals") or {}).get("quotaErrors", 0) or 0)
     if quota_breaker:
-        results["firestore"] = _finalize_service(
-            service_id="firestore",
-            raw_status="outage",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=fs_lat,
-            diagnostic=f"Firestore quota circuit breaker active ({quota_errors} quota errors).",
-            failure_category="firestore_quota_exceeded",
-            source="firestore_telemetry",
-            hard_outage=True,
-        )
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            results["firestore"] = _finalize_service(
+                service_id="firestore",
+                raw_status="degraded",
+                prev_streaks=streaks,
+                checked_at_ms=cur_ms,
+                latency_ms=fs_lat,
+                diagnostic=(
+                    f"Firestore Spark quota reached ({quota_errors} quota errors); "
+                    "primary stores are running on SQLite WAL and Remote Config is serving cached fallback."
+                ),
+                failure_category="firestore_quota_exceeded",
+                source="firestore_telemetry",
+                hard_outage=False,
+            )
+        else:
+            results["firestore"] = _finalize_service(
+                service_id="firestore",
+                raw_status="outage",
+                prev_streaks=streaks,
+                checked_at_ms=cur_ms,
+                latency_ms=fs_lat,
+                diagnostic=f"Firestore quota circuit breaker active ({quota_errors} quota errors).",
+                failure_category="firestore_quota_exceeded",
+                source="firestore_telemetry",
+                hard_outage=True,
+            )
     elif not fs_ok:
         if fs_err == "not_configured":
             raw_fs: ServiceStatus = "unknown"
