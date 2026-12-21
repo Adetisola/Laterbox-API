@@ -1371,6 +1371,15 @@ class FirestoreAnalyticsRepository:
             }
 
     def _db(self) -> Any:
+        from storage.sqlite_firestore import get_sqlite_firestore_client, is_sqlite_backend_enabled
+
+        with self._db_lock:
+            if self._cached_db is not None:
+                return self._cached_db
+            if is_sqlite_backend_enabled():
+                self._cached_db = get_sqlite_firestore_client()
+                self._cached_db_id = "sqlite"
+                return self._cached_db
         fb_firestore = _get_fb_firestore()
         database_id = os.environ.get("LATERBOX_FIRESTORE_DATABASE_ID", "").strip()
         with self._db_lock:
@@ -3048,8 +3057,13 @@ def set_analytics_repository_for_testing(repo: Optional[AnalyticsRepositoryProto
 
 def get_analytics_repository() -> AnalyticsRepositoryProtocol:
     global _analytics_repository
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
     with _repo_lock:
         if _analytics_repository is not None:
+            return _analytics_repository
+        if is_sqlite_backend_enabled():
+            _analytics_repository = FirestoreAnalyticsRepository()
             return _analytics_repository
         has_creds = bool(
             os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()

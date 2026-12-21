@@ -662,6 +662,10 @@ class FirestoreStatusRepository:
     def _db(self) -> Any:
         if self._db_override is not None:
             return self._db_override
+        from storage.sqlite_firestore import get_sqlite_firestore_client, is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            return get_sqlite_firestore_client()
         client = get_status_firestore_client()
         if client is None:
             raise RuntimeError("Firestore client is unavailable.")
@@ -969,8 +973,13 @@ def set_status_repository_for_testing(repo: Optional[StatusRepositoryProtocol]) 
 
 def get_status_repository() -> StatusRepositoryProtocol:
     global _status_repo
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
     with _repo_lock:
         if _status_repo is not None:
+            return _status_repo
+        if is_sqlite_backend_enabled():
+            _status_repo = FirestoreStatusRepository()
             return _status_repo
         client = get_status_firestore_client()
         if client is not None:

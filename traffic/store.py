@@ -693,6 +693,13 @@ class TrafficStore:
     def _use_firestore(self) -> bool:
         if self._firestore_db_factory is not None:
             return True
+        cloud_sync_env = os.environ.get("LATERBOX_TRAFFIC_CLOUD_SYNC", "").strip().lower()
+        if cloud_sync_env in ("0", "false", "no", "off"):
+            return False
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled() and cloud_sync_env not in ("1", "true", "yes", "on"):
+            return False
         return _has_firestore_creds() and _get_fb_firestore() is not None
 
     def _try_acquire_cloud_lease(self, conn: sqlite3.Connection, now_ms: int) -> bool:
@@ -1147,6 +1154,51 @@ class TrafficStore:
         finally:
             conn.close()
 
+    def _read_external_sqlite_table(
+        self,
+        *,
+        db_path: str,
+        env: TrafficEnvironment,
+        start_ms: int,
+        end_ms: int,
+    ) -> Tuple[
+        List[Tuple[int, str, str, int, float, float, List[int]]],
+        List[Tuple[int, str, str, int]],
+        Optional[int],
+        Optional[int],
+        Optional[int],
+        int,
+    ]:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            prod_rows = [
+                (int(r[0]), str(r[1]), str(r[2]), int(r[3]), float(r[4]), float(r[5]), _decode_hist(r[6]))
+                for r in conn.execute(
+                    "SELECT minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json "
+                    "FROM traffic_minute_buckets WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
+                    (env, start_ms, end_ms),
+                ).fetchall()
+            ]
+            int_rows = [
+                (int(r[0]), str(r[1]), str(r[2]), int(r[3]))
+                for r in conn.execute(
+                    "SELECT minute_ms, category, status_class, count "
+                    "FROM traffic_internal_minute_buckets WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
+                    (env, start_ms, end_ms),
+                ).fetchall()
+            ]
+            meta = conn.execute(
+                "SELECT tracking_started_ms, last_flushed_ms, last_cloud_flush_ms FROM traffic_meta WHERE environment=?",
+                (env,),
+            ).fetchone()
+            started = int(meta[0]) if meta and meta[0] else None
+            last_flushed = int(meta[1]) if meta and meta[1] else None
+            last_cloud = int(meta[2]) if meta and meta[2] else None
+            return prod_rows, int_rows, started, last_flushed, last_cloud, 0
+        finally:
+            conn.close()
+
     def _read_firestore_range(
         self,
         *,
@@ -1420,9 +1472,33 @@ class TrafficStore:
             if self._use_firestore() and self._last_cloud_error:
                 stale = True
         else:
-            # Remote environment requested and Firestore failed/unavailable: report honestly.
-            storage_mode = "remote_unavailable"
-            stale = True
+            # Check for a sibling persistent SQLite WAL file (e.g. api-prod reading
+            # staging's /var/lib/laterbox/traffic-staging.db on the shared host volume).
+            sibling_path = Path(self._db_path).parent / f"traffic-{target_env}.db"
+            if sibling_path.exists() and sibling_path.is_file():
+                try:
+                    storage_mode = "sqlite_local"
+                    p_rows, i_rows, l_started, l_flushed, l_cloud, pending_count = self._read_external_sqlite_table(
+                        db_path=str(sibling_path),
+                        env=target_env,
+                        start_ms=query_start_ms,
+                        end_ms=current_ms,
+                    )
+                    all_prod.extend(p_rows)
+                    all_int.extend(i_rows)
+                    for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
+                        if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
+                            rate_minute_counts.append((ts_ms, cnt))
+                    tracking_started_ms = l_started
+                    last_updated_ms = l_flushed
+                    last_cloud_ms = l_cloud
+                except Exception:
+                    storage_mode = "remote_unavailable"
+                    stale = True
+            else:
+                # Remote environment requested and Firestore failed/unavailable: report honestly.
+                storage_mode = "remote_unavailable"
+                stale = True
 
         # Add calling worker's current in-memory buffer when reading the local environment.
         if is_local_env:
