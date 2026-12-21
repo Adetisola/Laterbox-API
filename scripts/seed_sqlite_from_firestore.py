@@ -18,7 +18,7 @@ import sys
 import time
 from typing import List, Tuple
 
-from config.firebase_admin_app import get_firebase_app
+from config.auth import get_firebase_app
 from config.repository import FirestoreConfigRepository
 from storage.sqlite_firestore import SqliteFirestoreClient
 
@@ -103,8 +103,8 @@ def main() -> int:
         (f"{prefix}_analytics_live_sessions", ()),
         (f"{prefix}_analytics_session_windows", ()),
         (f"{prefix}_analytics_hourly_geo", ()),
-        (f"{notif_prefix}notifications_daily", ()),
-        (f"{notif_prefix}notifications_events", ()),
+        (f"{notif_prefix}notification_daily", ()),
+        (f"{notif_prefix}notification_events_dedup", ()),
         (f"{prefix}_system_status_meta", ()),
         (f"{prefix}_system_status_days", ()),
         (f"{prefix}_ei_profiles", ("signals", "sync_items", "sync_ops")),
