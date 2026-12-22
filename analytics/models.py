@@ -30,7 +30,7 @@ ACTIVITY_EVENT_TYPES = {
 ALLOWED_SCREEN_IDS = {
     "inbox": "Inbox",
     "collections": "Collections",
-    "movies": "Movies & TV",
+    "movies": "Watch Tab",
     "downloads": "Downloads",
     "archive": "Archive",
     "chat": "Laterbox Assistant",
@@ -73,7 +73,7 @@ ALLOWED_ERROR_CATEGORIES = {
 ALLOWED_PERFORMANCE_METRICS = {
     "app_startup_ms": "App Startup Time",
     "config_refresh_ms": "Remote Config Refresh",
-    "catalogue_load_ms": "Movies Catalogue Load",
+    "catalogue_load_ms": "Watch Catalogue Load",
     "stream_resolve_ms": "Stream Resolution",
     "player_first_frame_ms": "Player First Frame",
     "media_inspection_ms": "Media Link Inspection",
