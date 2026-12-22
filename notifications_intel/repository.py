@@ -30,7 +30,7 @@ MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
 RETENTION_WINDOW_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 
 DOMAIN_LABELS = {
-    "movies_tv": "Movies & TV",
+    "movies_tv": "Watch Tab",
     "inbox": "Inbox & Links",
     "collections": "Collections",
     "downloads": "Downloads",

@@ -66,10 +66,10 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
     "movies_tv_enabled": FeatureSpec(
         key="movies_tv_enabled",
         default_enabled=True,
-        description="Controls access to the Movies & TV discovery hub and tab.",
+        description="Controls access to the Watch Tab discovery hub.",
         min_supported_version_code=62,
         safe_to_disable=True,
-        fallback_behaviour="Hides Movies & TV tab while keeping local Inbox, Reader, Collections, and Downloads active.",
+        fallback_behaviour="Hides the Watch Tab while keeping local Home, Inbox, Reader, Collections, and Downloads active.",
     ),
     "provider_moviebox_enabled": FeatureSpec(
         key="provider_moviebox_enabled",
@@ -162,7 +162,7 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
     "contextual_notification_governor_enabled": FeatureSpec(
         key="contextual_notification_governor_enabled",
         default_enabled=True,
-        description="Enables Tier-3 proactive contextual digests, helpful tips, and Movies & TV discovery nudges under NotificationGovernor.",
+        description="Enables Tier-3 proactive contextual digests, helpful tips, and Watch Tab discovery nudges under NotificationGovernor.",
         min_supported_version_code=84,
         safe_to_disable=True,
         fallback_behaviour="Halts Tier-3 proactive nudges while leaving Tier-1 user-scheduled reminders and Tier-2 alerts unaffected.",
