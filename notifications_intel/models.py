@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -18,12 +19,18 @@ NotificationDomain = Literal[
 
 NotificationOutcome = Literal[
     "evaluated",
+    "eligible",
     "scheduled",
+    "deferred",
+    "candidate_expired",
     "posted",
     "opened",
     "dismissed",
     "actioned",
     "suppressed",
+    "resulting_playback",
+    "resulting_qualified_watch",
+    "return_watch",
 ]
 
 NotificationsRange = Literal["24h", "4d", "7d", "30d"]
@@ -39,12 +46,18 @@ ALLOWED_NOTIFICATION_DOMAINS = {
 
 ALLOWED_NOTIFICATION_OUTCOMES = {
     "evaluated",
+    "eligible",
     "scheduled",
+    "deferred",
+    "candidate_expired",
     "posted",
     "opened",
     "dismissed",
     "actioned",
     "suppressed",
+    "resulting_playback",
+    "resulting_qualified_watch",
+    "return_watch",
 }
 
 ALLOWED_SUPPRESSION_REASONS = {
@@ -89,11 +102,40 @@ ALLOWED_ACTION_TYPES = {
     "system_dismiss",
 }
 
+# Actions that should NOT count as positive engagement in openRate
+NON_POSITIVE_ACTION_TYPES = {
+    "not_interested",
+    "remind_later",
+    "remind_when_available",
+    "explicit_dismiss",
+    "system_dismiss",
+}
+
 RETENTION_DAYS = 90
 
 _UUID_OR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,96}$")
+_SAFE_META_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _SAFE_CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_LOCAL_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNSAFE_HTML_RE = re.compile(r"<\s*/?\s*(script|iframe|object|embed|svg|html|style)\b", re.IGNORECASE)
+
+
+def validate_local_day_utc_skew(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    clean = value.strip()
+    if not clean:
+        return None
+    if not _LOCAL_DAY_RE.match(clean):
+        raise ValueError("localDay must use YYYY-MM-DD format.")
+    try:
+        parsed_date = datetime.strptime(clean, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError("localDay must be a valid calendar date.") from exc
+    utc_today = datetime.now(timezone.utc).date()
+    if abs((parsed_date - utc_today).days) > 1:
+        raise ValueError("localDay must be within +/- 1 day of server UTC date.")
+    return clean
 
 
 class NotificationEventInput(BaseModel):
@@ -106,6 +148,12 @@ class NotificationEventInput(BaseModel):
     category: str = Field(min_length=2, max_length=48)
     tier: Literal[1, 2, 3]
     outcome: NotificationOutcome
+    notificationInstanceId: Optional[str] = Field(default=None, max_length=96)
+    localDay: Optional[str] = Field(default=None, max_length=10)
+    policyVersion: Optional[str] = Field(default=None, max_length=32)
+    experimentId: Optional[str] = Field(default=None, max_length=64)
+    experimentArm: Optional[str] = Field(default=None, max_length=32)
+    attributionWindowSec: Optional[int] = Field(default=None, ge=0, le=604800)
     suppressionReason: Optional[str] = Field(default=None, max_length=48)
     actionType: Optional[str] = Field(default=None, max_length=48)
     relevanceScore: Optional[float] = Field(default=None, ge=0.0, le=1.0)
@@ -120,6 +168,35 @@ class NotificationEventInput(BaseModel):
         clean = value.strip()
         if not _UUID_OR_TOKEN_RE.match(clean):
             raise ValueError("Invalid identifier token.")
+        return clean
+
+    @field_validator("notificationInstanceId")
+    @classmethod
+    def _validate_instance_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        clean = value.strip()
+        if not clean:
+            return None
+        if not _UUID_OR_TOKEN_RE.match(clean):
+            raise ValueError("Invalid notificationInstanceId token.")
+        return clean
+
+    @field_validator("localDay")
+    @classmethod
+    def _validate_local_day(cls, value: Optional[str]) -> Optional[str]:
+        return validate_local_day_utc_skew(value)
+
+    @field_validator("policyVersion", "experimentId", "experimentArm")
+    @classmethod
+    def _validate_meta_token(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        clean = value.strip()
+        if not clean:
+            return None
+        if not _SAFE_META_TOKEN_RE.match(clean):
+            raise ValueError("Invalid metadata token.")
         return clean
 
     @field_validator("category")

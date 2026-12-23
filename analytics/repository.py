@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import logging
 import os
 
@@ -31,10 +33,12 @@ from analytics.models import (
     ALLOWED_SCREEN_IDS,
     HEARTBEAT_ONLY_EVENT_TYPES,
     LIVE_SESSION_WINDOW_MS,
+    MIN_COHORT_SIZE,
     RETENTION_DAYS,
     AnalyticsEventInput,
     AnalyticsRange,
     InstallHistoryRange,
+    estimate_histogram_p50_ms,
     estimate_histogram_p95_ms,
     perf_histogram_bucket_key,
 )
@@ -78,6 +82,995 @@ def _normalize_event_ts(ts_ms: int, current_ms: int) -> Optional[int]:
 
 def _day_key(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _hash_install_id(install_id: str) -> str:
+    return hashlib.sha256(install_id.encode("utf-8")).hexdigest()
+
+
+def _position_bucket(pos: Optional[int]) -> str:
+    if pos is None or pos < 0:
+        return ""
+    if pos == 0:
+        return "0"
+    if pos <= 2:
+        return "1-2"
+    if pos <= 5:
+        return "3-5"
+    if pos <= 10:
+        return "6-10"
+    return "11+"
+
+
+def _get_retention_policy_safe() -> Any:
+    try:
+        from config import service as config_service
+
+        return config_service.get_retention_policy_if_configured()
+    except Exception:
+        from config.models import RetentionPolicyConfig
+
+        return RetentionPolicyConfig()
+
+
+def _get_experiments_control_safe() -> Any:
+    try:
+        from config import service as config_service
+
+        return config_service.get_experiments_control_if_configured()
+    except Exception:
+        from config.models import ExperimentControlConfig
+
+        return ExperimentControlConfig()
+
+
+def _is_qualified_watch_event(ev: AnalyticsEventInput, retention_cfg: Any = None) -> bool:
+    if ev.eventType in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+        return True
+    if ev.qualifiedWatch is True:
+        return True
+    if ev.eventType == "meaningful_playback" and ev.actualWatchMs is not None:
+        cfg = retention_cfg if retention_cfg is not None else _get_retention_policy_safe()
+        min_ms = int(getattr(cfg, "qualifiedWatchMinMs", 120000) or 120000)
+        max_ms = int(getattr(cfg, "qualifiedWatchMaxMs", 600000) or 600000)
+        ratio = float(getattr(cfg, "qualifiedWatchRatio", 0.25) or 0.25)
+        if ev.runtimeMs and ev.runtimeMs > 0:
+            threshold = min(max_ms, max(min_ms, int(ev.runtimeMs * ratio)))
+        else:
+            threshold = min_ms
+        return ev.actualWatchMs >= threshold
+    return False
+
+
+_WATCH_EVENT_TO_STAGE: Dict[str, str] = {
+    "recommendation_impression": "impression",
+    "recommendation_opened": "open",
+    "recommendation_selected": "open",
+    "watch_session_started": "playbackStart",
+    "playback_prepared": "prepared",
+    "first_frame_rendered": "firstFrame",
+    "meaningful_playback": "meaningfulWatch",
+    "watch_cycle_qualified": "qualifiedWatch",
+    "rewatch_cycle_qualified": "qualifiedWatch",
+    "playback_completed": "completion",
+    "playback_abandoned": "abandoned",
+}
+
+_COHORT_HORIZONS = (1, 7, 14, 30)
+
+
+def _suppressed_payload(min_cohort: int = MIN_COHORT_SIZE) -> Dict[str, Any]:
+    return {"suppressed": True, "minCohortSize": min_cohort, "rate": None}
+
+
+def _ensure_watch_rollup_tables(db: Any) -> bool:
+    conn = getattr(db, "_conn", None)
+    lock = getattr(db, "_lock", None)
+    if conn is None or lock is None:
+        return False
+    # Aligns 1:1 with storage/sqlite_firestore.py schema
+    with lock:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_watch_qualified_days (
+                install_hash TEXT NOT NULL,
+                local_day TEXT NOT NULL,
+                first_install_day TEXT,
+                first_watch_day TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (install_hash, local_day)
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lb_wqd_local_day ON lb_watch_qualified_days(local_day);"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_watch_install_cohorts (
+                install_hash TEXT PRIMARY KEY,
+                install_day TEXT NOT NULL,
+                first_qualified_watch_day TEXT,
+                last_active_day TEXT,
+                last_qualified_watch_day TEXT,
+                app_version TEXT,
+                api_level INTEGER,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_watch_funnel_daily (
+                local_day TEXT NOT NULL,
+                entry_point TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                experiment_id TEXT NOT NULL,
+                experiment_arm TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (local_day, entry_point, stage, policy_version, experiment_id, experiment_arm)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_playback_qos_daily (
+                local_day TEXT NOT NULL,
+                metric_key TEXT NOT NULL,
+                dimension_key TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                sum_ms INTEGER NOT NULL DEFAULT 0,
+                buckets_json TEXT NOT NULL,
+                PRIMARY KEY (local_day, metric_key, dimension_key)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_ei_quality_daily (
+                local_day TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                rail TEXT NOT NULL,
+                position_bucket TEXT NOT NULL,
+                impressions INTEGER NOT NULL DEFAULT 0,
+                opens INTEGER NOT NULL DEFAULT 0,
+                playback_starts INTEGER NOT NULL DEFAULT 0,
+                first_frames INTEGER NOT NULL DEFAULT 0,
+                meaningful_watches INTEGER NOT NULL DEFAULT 0,
+                qualified_watches INTEGER NOT NULL DEFAULT 0,
+                completions INTEGER NOT NULL DEFAULT 0,
+                watchlist_adds INTEGER NOT NULL DEFAULT 0,
+                dismissals INTEGER NOT NULL DEFAULT 0,
+                likes INTEGER NOT NULL DEFAULT 0,
+                dislikes INTEGER NOT NULL DEFAULT 0,
+                repeat_exposures INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (local_day, strategy, rail, position_bucket)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_ei_reaction_daily (
+                local_day TEXT NOT NULL,
+                reaction_type TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (local_day, reaction_type)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_rollup_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """
+        )
+    return True
+
+
+def _encode_qos_dimension_key(
+    *,
+    media_kind: str,
+    resolve_source: str,
+    failure_category: str,
+    api_level: int,
+    version_code: int,
+    cold_flag: int,
+) -> str:
+    return f"m={media_kind}|s={resolve_source}|f={failure_category}|a={api_level}|v={version_code}|c={cold_flag}"
+
+
+def _decode_qos_dimension_key(dim_key: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "mediaKind": "",
+        "resolveSource": "",
+        "failureCategory": "",
+        "apiLevel": 0,
+        "versionCode": 0,
+        "coldStart": -1,
+    }
+    for part in (dim_key or "").split("|"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k == "m":
+            out["mediaKind"] = v
+        elif k == "s":
+            out["resolveSource"] = v
+        elif k == "f":
+            out["failureCategory"] = v
+        elif k == "a":
+            try:
+                out["apiLevel"] = int(v)
+            except ValueError:
+                out["apiLevel"] = 0
+        elif k == "v":
+            try:
+                out["versionCode"] = int(v)
+            except ValueError:
+                out["versionCode"] = 0
+        elif k == "c":
+            try:
+                out["coldStart"] = int(v)
+            except ValueError:
+                out["coldStart"] = -1
+    return out
+
+
+def _load_notification_effectiveness_section(days: int, now_ms: int) -> Dict[str, Any]:
+    range_key = "24h" if days <= 1 else ("4d" if days <= 4 else ("7d" if days <= 7 else "30d"))
+    try:
+        from notifications_intel.repository import get_notifications_repository
+
+        notif_repo = get_notifications_repository()
+        ov = notif_repo.get_overview(range_key=range_key, now_ms=now_ms)
+        totals = ov.get("totals") or {}
+        sup_by_reason = {
+            str(item.get("reason", "unspecified")): int(item.get("count", 0) or 0)
+            for item in (ov.get("suppressionBreakdown") or [])
+        }
+        return {
+            "evaluated": int(totals.get("evaluated", 0) or 0),
+            "eligible": int(totals.get("eligible", 0) or 0),
+            "suppressed": int(totals.get("suppressed", 0) or 0),
+            "suppressedByReason": sup_by_reason,
+            "deferred": int(totals.get("deferred", 0) or 0),
+            "scheduled": int(totals.get("scheduled", 0) or 0),
+            "postedToOs": int(totals.get("postedToOs", totals.get("posted", 0)) or 0),
+            "opened": int(totals.get("opened", 0) or 0),
+            "actioned": int(totals.get("actioned", 0) or 0),
+            "dismissed": int(totals.get("dismissed", 0) or 0),
+            "attributedPlaybackStarts": int(totals.get("attributedPlaybackStarts", totals.get("resulting_playback", 0)) or 0),
+            "attributedQualifiedWatches": int(totals.get("attributedQualifiedWatches", totals.get("resulting_qualified_watch", 0)) or 0),
+            "returnWatchingAfterNotif": int(totals.get("returnWatchingAfterNotif", totals.get("return_watch", 0)) or 0),
+            "byCategory": list(ov.get("byCategory") or []),
+            "byPolicyVersion": list(ov.get("byPolicyVersion") or []),
+            "attentionNote": ov.get(
+                "attentionNote",
+                "OS notification post (postedToOs) does not prove human attention.",
+            ),
+        }
+    except Exception:
+        return {
+            "evaluated": 0,
+            "eligible": 0,
+            "suppressed": 0,
+            "suppressedByReason": {},
+            "deferred": 0,
+            "scheduled": 0,
+            "postedToOs": 0,
+            "opened": 0,
+            "actioned": 0,
+            "dismissed": 0,
+            "attributedPlaybackStarts": 0,
+            "attributedQualifiedWatches": 0,
+            "returnWatchingAfterNotif": 0,
+            "byCategory": [],
+            "byPolicyVersion": [],
+            "attentionNote": "OS notification post (postedToOs) does not prove human attention.",
+        }
+
+
+def _compute_cohort_summary(
+    cohort_rows: List[Dict[str, Any]],
+    *,
+    anchor_field: str,
+    return_days_field: str,
+    as_of_date: Any,
+    min_cohort: int = MIN_COHORT_SIZE,
+) -> Dict[str, Any]:
+    horizons: Dict[str, Any] = {}
+    for h in _COHORT_HORIZONS:
+        eligible = 0
+        retained = 0
+        for row in cohort_rows:
+            anchor_str = row.get(anchor_field)
+            if not anchor_str:
+                continue
+            try:
+                anchor_dt = datetime.strptime(str(anchor_str), "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if (as_of_date - anchor_dt).days < h:
+                continue
+            eligible += 1
+            target_day = (anchor_dt + timedelta(days=h)).strftime("%Y-%m-%d")
+            ret_days = row.get(return_days_field) or ()
+            if target_day in ret_days:
+                retained += 1
+        if eligible < min_cohort:
+            horizons[f"d{h}"] = {
+                "dayOffset": h,
+                "cohortSize": None,
+                "retained": None,
+                "rate": None,
+                "suppressed": True,
+                "minCohortSize": min_cohort,
+            }
+        else:
+            horizons[f"d{h}"] = {
+                "dayOffset": h,
+                "cohortSize": eligible,
+                "retained": retained,
+                "rate": round(retained / eligible, 4),
+                "suppressed": False,
+                "minCohortSize": min_cohort,
+            }
+
+    # Per-anchor-day rows with strict k>=10 suppression
+    by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for row in cohort_rows:
+        anchor_str = row.get(anchor_field)
+        if anchor_str:
+            by_day.setdefault(str(anchor_str), []).append(row)
+
+    rows_out: List[Dict[str, Any]] = []
+    for day_str in sorted(by_day.keys(), reverse=True)[:30]:
+        members = by_day[day_str]
+        size = len(members)
+        if size < min_cohort:
+            rows_out.append(
+                {
+                    "cohortDay": day_str,
+                    "cohortSize": None,
+                    "suppressed": True,
+                    "minCohortSize": min_cohort,
+                    "d1": _suppressed_payload(min_cohort),
+                    "d7": _suppressed_payload(min_cohort),
+                    "d14": _suppressed_payload(min_cohort),
+                    "d30": _suppressed_payload(min_cohort),
+                }
+            )
+            continue
+        try:
+            anchor_dt = datetime.strptime(day_str, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        entry: Dict[str, Any] = {
+            "cohortDay": day_str,
+            "cohortSize": size,
+            "suppressed": False,
+            "minCohortSize": min_cohort,
+        }
+        for h in _COHORT_HORIZONS:
+            if (as_of_date - anchor_dt).days < h:
+                entry[f"d{h}"] = {"suppressed": True, "minCohortSize": min_cohort, "rate": None, "mature": False}
+                continue
+            target_day = (anchor_dt + timedelta(days=h)).strftime("%Y-%m-%d")
+            ret_cnt = sum(1 for m in members if target_day in (m.get(return_days_field) or ()))
+            entry[f"d{h}"] = {
+                "suppressed": False,
+                "minCohortSize": min_cohort,
+                "mature": True,
+                "retained": ret_cnt,
+                "rate": round(ret_cnt / size, 4),
+            }
+        rows_out.append(entry)
+
+    return {**horizons, "rows": rows_out}
+
+
+def _compute_experiments_section(
+    *,
+    cohort_rows: List[Dict[str, Any]],
+    qualified_days_by_install: Dict[str, set[str]],
+    funnel_rows: List[Dict[str, Any]],
+    days: int,
+    now_dt: datetime,
+    experiments_cfg: Any = None,
+    min_cohort: int = MIN_COHORT_SIZE,
+) -> Dict[str, Any]:
+    cfg = experiments_cfg if experiments_cfg is not None else _get_experiments_control_safe()
+    configured_exps = {
+        exp.id: exp for exp in (getattr(cfg, "experiments", None) or [])
+    }
+    observed_ids: set[str] = set()
+    end_date = now_dt.date()
+    start_7d = (end_date - timedelta(days=6)).strftime("%Y-%m-%d")
+    end_str = end_date.strftime("%Y-%m-%d")
+
+    arm_installs: Dict[Tuple[str, str], set[str]] = {}
+    for row in cohort_rows:
+        eid = str(row.get("experimentId") or "")
+        arm = str(row.get("experimentArm") or "")
+        ih = str(row.get("installHash") or "")
+        if eid and arm and ih:
+            observed_ids.add(eid)
+            arm_installs.setdefault((eid, arm), set()).add(ih)
+
+    arm_failures: Dict[Tuple[str, str], int] = {}
+    arm_starts: Dict[Tuple[str, str], int] = {}
+    for fr in funnel_rows:
+        eid = str(fr.get("experimentId") or "")
+        arm = str(fr.get("experimentArm") or "")
+        stage = str(fr.get("stage") or "")
+        cnt = int(fr.get("count", 0) or 0)
+        if not eid or not arm:
+            continue
+        observed_ids.add(eid)
+        if stage == "playbackStart":
+            arm_starts[(eid, arm)] = arm_starts.get((eid, arm), 0) + cnt
+        elif stage == "abandoned":
+            arm_failures[(eid, arm)] = arm_failures.get((eid, arm), 0) + cnt
+
+    all_ids = sorted(set(configured_exps.keys()) | observed_ids)
+    items: List[Dict[str, Any]] = []
+    for eid in all_ids:
+        spec = configured_exps.get(eid)
+        arms_seen = sorted({a for (x, a) in arm_installs.keys() if x == eid} | set(getattr(spec, "variants", None) or []))
+        min_sample = int(getattr(spec, "minSampleSize", 100) if spec is not None else 100)
+        arms_out: List[Dict[str, Any]] = []
+        arms_meeting_min = 0
+        total_sample = 0
+        for arm in arms_seen:
+            inst_set = arm_installs.get((eid, arm), set())
+            sample_size = len(inst_set)
+            total_sample += sample_size
+            if sample_size >= min_sample:
+                arms_meeting_min += 1
+            if sample_size < min_cohort:
+                arms_out.append(
+                    {
+                        "arm": arm,
+                        "suppressed": True,
+                        "minCohortSize": min_cohort,
+                        "sampleSize": None,
+                        "qualifiedReturnWatchers": None,
+                        "rate": None,
+                        "guardrails": {"suppressed": True, "minCohortSize": min_cohort},
+                    }
+                )
+            else:
+                ret_watchers = sum(
+                    1
+                    for ih in inst_set
+                    if sum(1 for d in qualified_days_by_install.get(ih, set()) if start_7d <= d <= end_str) >= 2
+                )
+                starts = arm_starts.get((eid, arm), 0)
+                fails = arm_failures.get((eid, arm), 0)
+                arms_out.append(
+                    {
+                        "arm": arm,
+                        "suppressed": False,
+                        "minCohortSize": min_cohort,
+                        "sampleSize": sample_size,
+                        "qualifiedReturnWatchers": ret_watchers,
+                        "rate": round(ret_watchers / sample_size, 4),
+                        "guardrails": {
+                            "abandonRate": round(fails / starts, 4) if starts >= min_cohort else None,
+                            "abandonRateSuppressed": starts < min_cohort,
+                        },
+                    }
+                )
+        if total_sample < min_sample or all(a["suppressed"] for a in arms_out):
+            status = "insufficient_sample"
+        elif arms_meeting_min >= 2 or (len(arms_out) == 1 and total_sample >= min_sample * 2):
+            status = "ready"
+        else:
+            status = "directional"
+        items.append(
+            {
+                "id": eid,
+                "name": getattr(spec, "name", eid) if spec is not None else eid,
+                "enabled": bool(getattr(spec, "enabled", False)) if spec is not None else False,
+                "active": bool(getattr(spec, "enabled", False)) if spec is not None else False,
+                "rolloutPercent": int(getattr(spec, "rolloutPercent", 0)) if spec is not None else 0,
+                "primaryMetric": getattr(spec, "primaryMetric", "weekly_qualified_return_watchers") if spec is not None else "weekly_qualified_return_watchers",
+                "guardrails": list(getattr(spec, "guardrails", None) or []) if spec is not None else [],
+                "minSampleSize": min_sample,
+                "policyVersion": getattr(spec, "policyVersion", "v1") if spec is not None else "v1",
+                "status": status,
+                "arms": arms_out,
+            }
+        )
+    return {
+        "days": days,
+        "generatedAt": now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "minCohortSize": min_cohort,
+        "experiments": items,
+    }
+
+
+def _build_watch_retention_response(
+    *,
+    days: int,
+    now_ms: int,
+    storage_backend: str,
+    qualified_days_rows: List[Tuple[str, str]],
+    cohort_rows: List[Dict[str, Any]],
+    funnel_rows: List[Dict[str, Any]],
+    qos_rows: List[Dict[str, Any]],
+    ei_rows: List[Dict[str, Any]],
+    last_pruned_at_ms: Optional[int] = None,
+    ttl_policy_confirmed: bool = False,
+    stale: bool = False,
+    retention_cfg: Any = None,
+    experiments_cfg: Any = None,
+) -> Dict[str, Any]:
+    now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+    as_of_date = now_dt.date()
+    min_cohort = MIN_COHORT_SIZE
+    ret_pol = retention_cfg if retention_cfg is not None else _get_retention_policy_safe()
+    day_window = [(as_of_date - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(days - 1, -1, -1)]
+    day_set = set(day_window)
+
+    # Deduplicated (install_hash, local_day) sets
+    qualified_days_by_install: Dict[str, set[str]] = {}
+    for ih, lday in qualified_days_rows:
+        if ih and lday:
+            qualified_days_by_install.setdefault(str(ih), set()).add(str(lday))
+
+    # 1. North Star: Weekly Qualified Return Watchers (rolling 7d ending today UTC)
+    def _north_star_for_end(end_d: Any) -> Dict[str, Any]:
+        w_start = (end_d - timedelta(days=6)).strftime("%Y-%m-%d")
+        w_end = end_d.strftime("%Y-%m-%d")
+        eligible_set: set[str] = set()
+        return_set: set[str] = set()
+        for ih, dset in qualified_days_by_install.items():
+            in_win = [d for d in dset if w_start <= d <= w_end]
+            if in_win:
+                eligible_set.add(ih)
+                if len(in_win) >= 2:
+                    return_set.add(ih)
+        # Also include active installs with activity in the 7d window if any
+        for row in cohort_rows:
+            ih = str(row.get("installHash") or "")
+            if not ih:
+                continue
+            act_days = row.get("activeDays") or ()
+            if any(w_start <= d <= w_end for d in act_days):
+                eligible_set.add(ih)
+        elig_n = len(eligible_set)
+        ret_n = len(return_set)
+        if elig_n < min_cohort:
+            return {
+                "date": w_end,
+                "weeklyQualifiedReturnWatchers": None,
+                "eligibleInstallations": None,
+                "returnWatcherRate": None,
+                "rate": None,
+                "suppressed": True,
+                "minCohortSize": min_cohort,
+            }
+        rate_val = round(ret_n / elig_n, 4)
+        return {
+            "date": w_end,
+            "weeklyQualifiedReturnWatchers": ret_n,
+            "eligibleInstallations": elig_n,
+            "returnWatcherRate": rate_val,
+            "rate": rate_val,
+            "suppressed": False,
+            "minCohortSize": min_cohort,
+        }
+
+    ns_current = _north_star_for_end(as_of_date)
+    ns_trend = [_north_star_for_end(as_of_date - timedelta(days=off)) for off in range(min(days, 14) - 1, -1, -1)]
+    north_star = {
+        **ns_current,
+        "trend": ns_trend,
+        "qualifiedWatchPolicy": {
+            "qualifiedWatchMinMs": int(getattr(ret_pol, "qualifiedWatchMinMs", 120000)),
+            "qualifiedWatchMaxMs": int(getattr(ret_pol, "qualifiedWatchMaxMs", 600000)),
+            "qualifiedWatchRatio": float(getattr(ret_pol, "qualifiedWatchRatio", 0.25)),
+            "minCohortSize": min_cohort,
+        },
+    }
+
+    # 2. Cohorts (installation vs first qualified watch strictly separated)
+    cohorts = {
+        "installationCohorts": _compute_cohort_summary(
+            cohort_rows,
+            anchor_field="firstSeenDay",
+            return_days_field="activeDays",
+            as_of_date=as_of_date,
+            min_cohort=min_cohort,
+        ),
+        "firstQualifiedWatchCohorts": _compute_cohort_summary(
+            cohort_rows,
+            anchor_field="firstQualifiedDay",
+            return_days_field="qualifiedDays",
+            as_of_date=as_of_date,
+            min_cohort=min_cohort,
+        ),
+    }
+
+    # 3. Watch Funnel
+    stage_totals: Dict[str, int] = {
+        "impression": 0,
+        "open": 0,
+        "playbackStart": 0,
+        "firstFrame": 0,
+        "meaningfulWatch": 0,
+        "qualifiedWatch": 0,
+        "completion": 0,
+        "abandoned": 0,
+    }
+    by_entry_point: Dict[str, Dict[str, int]] = {}
+    for fr in funnel_rows:
+        if fr.get("localDay") not in day_set:
+            continue
+        stage = str(fr.get("stage") or "")
+        cnt = int(fr.get("count", 0) or 0)
+        ep = str(fr.get("entryPoint") or "unspecified")
+        if stage in stage_totals:
+            stage_totals[stage] += cnt
+        ep_entry = by_entry_point.setdefault(
+            ep,
+            {
+                "impression": 0,
+                "open": 0,
+                "playbackStart": 0,
+                "firstFrame": 0,
+                "meaningfulWatch": 0,
+                "qualifiedWatch": 0,
+                "completion": 0,
+                "abandoned": 0,
+            },
+        )
+        if stage in ep_entry:
+            ep_entry[stage] += cnt
+
+    return_day_watchers = sum(
+        1
+        for dset in qualified_days_by_install.values()
+        if sum(1 for d in dset if d in day_set) >= 2
+    )
+    watch_funnel = {
+        **stage_totals,
+        "returnDay": return_day_watchers if len(qualified_days_by_install) >= min_cohort else None,
+        "returnDaySuppressed": len(qualified_days_by_install) < min_cohort,
+        "byEntryPoint": [
+            {"entryPoint": ep, **counts}
+            for ep, counts in sorted(by_entry_point.items(), key=lambda kv: (-kv[1]["playbackStart"], kv[0]))
+        ],
+    }
+
+    # 4. Playback Quality (QoS)
+    metric_agg: Dict[str, Dict[str, Any]] = {}
+    failure_categories: Dict[str, int] = {}
+    fallback_attempts = 0
+    fallback_successes = 0
+    failed_resume_count = 0
+    cold_buckets: Dict[str, int] = {}
+    warm_buckets: Dict[str, int] = {}
+    cold_count = 0
+    warm_count = 0
+    api_level_stats: Dict[int, Dict[str, Any]] = {}
+    app_ver_stats: Dict[int, Dict[str, Any]] = {}
+
+    for qr in qos_rows:
+        if qr.get("localDay") not in day_set:
+            continue
+        m_name = str(qr.get("metricName") or "")
+        cnt = int(qr.get("count", 0) or 0)
+        s_ms = int(qr.get("sumMs", 0) or 0)
+        buckets = qr.get("buckets") or {}
+        fcat = str(qr.get("failureCategory") or "")
+        api_lvl = int(qr.get("apiLevel", 0) or 0)
+        v_code = int(qr.get("versionCode", 0) or 0)
+        cold_flag = int(qr.get("coldStart", -1))
+
+        if fcat:
+            failure_categories[fcat] = failure_categories.get(fcat, 0) + cnt
+        if m_name == "stream_fallback_switch_count":
+            fallback_attempts += cnt
+            if not fcat:
+                fallback_successes += cnt
+        if m_name == "resume_failed":
+            failed_resume_count += cnt
+        if m_name == "fallback_attempt":
+            fallback_attempts += cnt
+        if m_name == "fallback_success":
+            fallback_successes += cnt
+
+        entry = metric_agg.setdefault(m_name, {"count": 0, "sumMs": 0, "buckets": {}})
+        entry["count"] += cnt
+        entry["sumMs"] += s_ms
+        for bk, bv in buckets.items():
+            entry["buckets"][str(bk)] = int(entry["buckets"].get(str(bk), 0) or 0) + int(bv or 0)
+
+        if m_name == "player_first_frame_ms":
+            if cold_flag == 1:
+                cold_count += cnt
+                for bk, bv in buckets.items():
+                    cold_buckets[str(bk)] = cold_buckets.get(str(bk), 0) + int(bv or 0)
+            elif cold_flag == 0:
+                warm_count += cnt
+                for bk, bv in buckets.items():
+                    warm_buckets[str(bk)] = warm_buckets.get(str(bk), 0) + int(bv or 0)
+
+        if api_lvl > 0:
+            al = api_level_stats.setdefault(api_lvl, {"count": 0, "failures": 0, "buckets": {}})
+            al["count"] += cnt
+            if fcat:
+                al["failures"] += cnt
+            if m_name == "player_first_frame_ms":
+                for bk, bv in buckets.items():
+                    al["buckets"][str(bk)] = al["buckets"].get(str(bk), 0) + int(bv or 0)
+        if v_code > 0:
+            av = app_ver_stats.setdefault(v_code, {"count": 0, "failures": 0, "buckets": {}})
+            av["count"] += cnt
+            if fcat:
+                av["failures"] += cnt
+            if m_name == "player_first_frame_ms":
+                for bk, bv in buckets.items():
+                    av["buckets"][str(bk)] = av["buckets"].get(str(bk), 0) + int(bv or 0)
+
+    def _latency_summary(m_key: str) -> Dict[str, Any]:
+        m = metric_agg.get(m_key) or {"count": 0, "sumMs": 0, "buckets": {}}
+        cnt = int(m["count"])
+        if cnt <= 0:
+            return {"count": 0, "p50Ms": None, "p95Ms": None, "avgMs": None}
+        return {
+            "count": cnt,
+            "p50Ms": estimate_histogram_p50_ms(m["buckets"]),
+            "p95Ms": estimate_histogram_p95_ms(m["buckets"]),
+            "avgMs": round(int(m["sumMs"]) / cnt),
+        }
+
+    total_starts = stage_totals["playbackStart"]
+    total_first_frames = stage_totals["firstFrame"]
+    total_failures = sum(failure_categories.values())
+    success_denom = max(total_starts, total_first_frames + total_failures)
+    success_rate = (
+        round(min(1.0, total_first_frames / success_denom), 4)
+        if success_denom >= min_cohort
+        else None
+    )
+
+    by_api_level = []
+    for api_lvl, st in sorted(api_level_stats.items()):
+        if st["count"] < min_cohort:
+            by_api_level.append({"apiLevel": api_lvl, **_suppressed_payload(min_cohort)})
+        else:
+            by_api_level.append(
+                {
+                    "apiLevel": api_lvl,
+                    "suppressed": False,
+                    "minCohortSize": min_cohort,
+                    "sampleCount": st["count"],
+                    "firstFrameP50Ms": estimate_histogram_p50_ms(st["buckets"]),
+                    "firstFrameP95Ms": estimate_histogram_p95_ms(st["buckets"]),
+                    "failureRate": round(st["failures"] / st["count"], 4),
+                }
+            )
+
+    by_app_version = []
+    for v_code, st in sorted(app_ver_stats.items()):
+        if st["count"] < min_cohort:
+            by_app_version.append({"versionCode": v_code, **_suppressed_payload(min_cohort)})
+        else:
+            by_app_version.append(
+                {
+                    "versionCode": v_code,
+                    "suppressed": False,
+                    "minCohortSize": min_cohort,
+                    "sampleCount": st["count"],
+                    "firstFrameP50Ms": estimate_histogram_p50_ms(st["buckets"]),
+                    "firstFrameP95Ms": estimate_histogram_p95_ms(st["buckets"]),
+                    "failureRate": round(st["failures"] / st["count"], 4),
+                }
+            )
+
+    playback_quality = {
+        "streamResolve": _latency_summary("stream_resolve_ms"),
+        "playerPrepare": _latency_summary("player_prepare_ms"),
+        "firstFrame": _latency_summary("player_first_frame_ms"),
+        "rebufferMs": _latency_summary("playback_rebuffer_ms"),
+        "rebufferCount": int((metric_agg.get("playback_rebuffer_count") or {}).get("count", 0)),
+        "successRate": success_rate,
+        "successRateSuppressed": success_denom < min_cohort,
+        "failureCategories": [
+            {"category": k, "count": v}
+            for k, v in sorted(failure_categories.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "earlyExitCount": stage_totals["abandoned"],
+        "fallbackAttempts": fallback_attempts,
+        "fallbackSuccesses": fallback_successes,
+        "failedResumeCount": failed_resume_count,
+        "coldVsWarm": {
+            "cold": {
+                "count": cold_count,
+                "p50Ms": estimate_histogram_p50_ms(cold_buckets) if cold_count else None,
+                "p95Ms": estimate_histogram_p95_ms(cold_buckets) if cold_count else None,
+            },
+            "warm": {
+                "count": warm_count,
+                "p50Ms": estimate_histogram_p50_ms(warm_buckets) if warm_count else None,
+                "p95Ms": estimate_histogram_p95_ms(warm_buckets) if warm_count else None,
+            },
+        },
+        "byApiLevel": by_api_level,
+        "byAppVersion": by_app_version,
+    }
+
+    # 5. Recommendation Quality & 7. Watchlist / Following
+    rec_impressions = 0
+    rec_opens = 0
+    rec_dismissals = 0
+    rec_selected = 0
+    rec_likes = 0
+    rec_dislikes = 0
+    reaction_counts: Dict[str, int] = {}
+    repeat_exposure = 0
+    by_strategy: Dict[str, Dict[str, int]] = {}
+    by_rail_pos: Dict[Tuple[str, str], Dict[str, int]] = {}
+
+    wl_adds = 0
+    wl_removes = 0
+    wl_to_play = 0
+    sf_inferred = 0
+    sf_explicit = 0
+    sf_unfollow = 0
+    rr_opens = 0
+    rr_conversions = 0
+
+    for er in ei_rows:
+        if er.get("localDay") not in day_set:
+            continue
+        et = str(er.get("eventType") or "")
+        ak = str(er.get("actionKey") or "")
+        strat = str(er.get("strategy") or "unspecified")
+        rail = str(er.get("rail") or "")
+        pos_b = str(er.get("positionBucket") or "")
+        cnt = int(er.get("count", 0) or 0)
+
+        if et == "recommendation_impression":
+            rec_impressions += cnt
+            if ak == "repeat_exposure":
+                repeat_exposure += cnt
+        elif et == "recommendation_opened":
+            rec_opens += cnt
+        elif et == "recommendation_selected":
+            rec_selected += cnt
+            rec_opens += cnt
+        elif et == "recommendation_dismissed":
+            rec_dismissals += cnt
+        if ak in ("like", "dislike", "not_interested", "already_watched"):
+            reaction_counts[ak] = reaction_counts.get(ak, 0) + cnt
+            if ak == "like":
+                rec_likes += cnt
+            elif ak == "dislike":
+                rec_dislikes += cnt
+        if et in ("recommendation_impression", "recommendation_opened", "recommendation_selected", "recommendation_dismissed"):
+            s_entry = by_strategy.setdefault(strat, {"impressions": 0, "opens": 0, "dismissals": 0})
+            if et == "recommendation_impression":
+                s_entry["impressions"] += cnt
+            elif et in ("recommendation_opened", "recommendation_selected"):
+                s_entry["opens"] += cnt
+            elif et == "recommendation_dismissed":
+                s_entry["dismissals"] += cnt
+            if rail:
+                rp_entry = by_rail_pos.setdefault((rail, pos_b), {"impressions": 0, "opens": 0, "dismissals": 0})
+                if et == "recommendation_impression":
+                    rp_entry["impressions"] += cnt
+                elif et in ("recommendation_opened", "recommendation_selected"):
+                    rp_entry["opens"] += cnt
+                elif et == "recommendation_dismissed":
+                    rp_entry["dismissals"] += cnt
+
+        if et == "watchlist_changed":
+            if ak == "add":
+                wl_adds += cnt
+            elif ak == "remove":
+                wl_removes += cnt
+        elif et == "series_follow_changed":
+            if ak == "inferred_follow":
+                sf_inferred += cnt
+            elif ak == "follow":
+                sf_explicit += cnt
+            elif ak == "unfollow":
+                sf_unfollow += cnt
+        elif et == "feature_used":
+            if ak == "watchlist_play":
+                wl_to_play += cnt
+            elif ak == "release_radar_open":
+                rr_opens += cnt
+        elif et == "watch_session_started" and ak == "release_radar":
+            rr_conversions += cnt
+
+    recommendation_quality = {
+        "impressions": rec_impressions,
+        "opens": rec_opens,
+        "selected": rec_selected,
+        "playbackStarts": stage_totals["playbackStart"],
+        "firstFrames": stage_totals["firstFrame"],
+        "meaningfulWatches": stage_totals["meaningfulWatch"],
+        "qualifiedWatches": stage_totals["qualifiedWatch"],
+        "completions": stage_totals["completion"],
+        "watchlistAdds": wl_adds,
+        "dismissals": rec_dismissals,
+        "likes": rec_likes,
+        "dislikes": rec_dislikes,
+        "reactionCounts": reaction_counts,
+        "repeatExposure": repeat_exposure,
+        "byStrategy": [
+            {"strategy": st, **vals}
+            for st, vals in sorted(by_strategy.items(), key=lambda kv: (-kv[1]["impressions"], kv[0]))
+        ],
+        "byRailPosition": [
+            {"rail": r, "positionBucket": pb, **vals}
+            for (r, pb), vals in sorted(by_rail_pos.items(), key=lambda kv: (-kv[1]["impressions"], kv[0][0], kv[0][1]))
+        ],
+    }
+
+    watchlist_and_following = {
+        "adds": wl_adds,
+        "removes": wl_removes,
+        "watchlistToPlay": wl_to_play,
+        "inferredFollows": sf_inferred,
+        "explicitFollows": sf_explicit,
+        "unfollows": sf_unfollow,
+        "releaseRadarOpens": rr_opens,
+        "releaseRadarConversions": rr_conversions,
+    }
+
+    # 6. Notification Effectiveness
+    notification_effectiveness = _load_notification_effectiveness_section(days, now_ms)
+
+    # 8. Experiments
+    experiments = _compute_experiments_section(
+        cohort_rows=cohort_rows,
+        qualified_days_by_install=qualified_days_by_install,
+        funnel_rows=[fr for fr in funnel_rows if fr.get("localDay") in day_set],
+        days=days,
+        now_dt=now_dt,
+        experiments_cfg=experiments_cfg,
+        min_cohort=min_cohort,
+    )
+
+    # 9. Data Quality
+    data_quality = {
+        "storageBackend": storage_backend,
+        "ttlPolicyConfirmed": bool(ttl_policy_confirmed),
+        "lastPrunedAtMs": last_pruned_at_ms,
+        "minCohortSize": min_cohort,
+        "snapshotFreshnessSec": 0,
+        "stale": bool(stale),
+        "notes": [
+            f"Cohorts and rates with fewer than {min_cohort} installations are strictly suppressed server-side.",
+            "North Star deduplicates multiple sessions and replayed events by (install_hash, local_day).",
+            "Installation cohorts and first qualified watch cohorts are tracked separately.",
+            "OS notification post (postedToOs) does not prove human attention.",
+        ],
+    }
+
+    return {
+        "days": days,
+        "generatedAt": now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "northStar": north_star,
+        "cohorts": cohorts,
+        "watchFunnel": watch_funnel,
+        "playbackQuality": playback_quality,
+        "recommendationQuality": recommendation_quality,
+        "notificationEffectiveness": notification_effectiveness,
+        "watchlistAndFollowing": watchlist_and_following,
+        "experiments": experiments,
+        "dataQuality": data_quality,
+    }
 
 
 def _hour_key(ts_ms: int) -> str:
@@ -338,6 +1331,119 @@ class InMemoryAnalyticsRepository:
         self._lifetime_install_ids: set[str] = set()
         self._live_sessions: Dict[str, Dict[str, Any]] = {}
         self._session_windows: Dict[str, Dict[str, Any]] = {}
+        # Watch & retention rollup state
+        self._watch_qualified_days: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._watch_install_cohorts: Dict[str, Dict[str, Any]] = {}
+        self._watch_funnel_daily: Dict[Tuple[str, str, str, str, str, str, str, str, str, str], int] = {}
+        self._playback_qos_daily: Dict[Tuple[str, str, str, str, str, int, int, int], Dict[str, Any]] = {}
+        self._ei_quality_daily: Dict[Tuple[str, str, str, str, str, str], int] = {}
+        self._rollup_meta: Dict[str, Any] = {}
+
+    def get_operational_stats(self) -> Dict[str, Any]:
+        return {"storageBackend": "in_memory"}
+
+    def _record_watch_retention_inmem(
+        self,
+        ev: AnalyticsEventInput,
+        effective_ts: int,
+        retention_cfg: Any,
+    ) -> None:
+        if ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES:
+            return
+        ih = _hash_install_id(ev.installId)
+        local_day = ev.localDay or _day_key(effective_ts)
+        media_kind = ev.mediaKind or ""
+        entry_point = ev.entryPoint or ""
+        strategy = ev.strategy or ""
+        rail = ev.rail or ""
+        pos_b = _position_bucket(ev.position)
+        policy_ver = ev.policyVersion or ""
+        exp_id = ev.experimentId or ""
+        exp_arm = ev.experimentArm or ""
+
+        # Cohort tracking (installation vs first qualified watch strictly separated)
+        coh = self._watch_install_cohorts.get(ih)
+        if coh is None:
+            coh = {
+                "installHash": ih,
+                "firstSeenDay": local_day,
+                "firstQualifiedDay": None,
+                "lastSeenDay": local_day,
+                "activeDays": set(),
+                "qualifiedDays": set(),
+                "experimentId": exp_id,
+                "experimentArm": exp_arm,
+            }
+            self._watch_install_cohorts[ih] = coh
+        else:
+            if local_day < coh["firstSeenDay"]:
+                coh["firstSeenDay"] = local_day
+            if local_day > coh["lastSeenDay"]:
+                coh["lastSeenDay"] = local_day
+            if exp_id:
+                coh["experimentId"] = exp_id
+            if exp_arm:
+                coh["experimentArm"] = exp_arm
+        coh["activeDays"].add(local_day)
+
+        if _is_qualified_watch_event(ev, retention_cfg):
+            q_key = (ih, local_day)
+            existing_q = self._watch_qualified_days.get(q_key)
+            if existing_q is None:
+                self._watch_qualified_days[q_key] = {
+                    "installHash": ih,
+                    "localDay": local_day,
+                    "qualifiedEvents": 1,
+                    "actualWatchMs": int(ev.actualWatchMs or 0),
+                }
+            else:
+                existing_q["qualifiedEvents"] += 1
+                existing_q["actualWatchMs"] = max(existing_q["actualWatchMs"], int(ev.actualWatchMs or 0))
+            if coh["firstQualifiedDay"] is None or local_day < coh["firstQualifiedDay"]:
+                coh["firstQualifiedDay"] = local_day
+            coh["qualifiedDays"].add(local_day)
+            # Also ensure funnel qualifiedWatch stage is recorded once per qualified event
+            f_key = (local_day, entry_point, media_kind, "qualifiedWatch", strategy, rail, pos_b, policy_ver, exp_id, exp_arm)
+            if ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                self._watch_funnel_daily[f_key] = self._watch_funnel_daily.get(f_key, 0) + 1
+
+        stage = _WATCH_EVENT_TO_STAGE.get(ev.eventType)
+        if stage:
+            f_key = (local_day, entry_point, media_kind, stage, strategy, rail, pos_b, policy_ver, exp_id, exp_arm)
+            self._watch_funnel_daily[f_key] = self._watch_funnel_daily.get(f_key, 0) + 1
+
+        # QoS rollups
+        cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
+        if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
+            dur = int(ev.durationMs)
+            bkt = perf_histogram_bucket_key(dur)
+            q_key = (local_day, ev.metricName, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
+            q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
+            q_entry["count"] += 1
+            q_entry["sumMs"] += dur
+            q_entry["buckets"][bkt] = q_entry["buckets"].get(bkt, 0) + 1
+        elif ev.failureCategory or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
+            m_name = ev.action if ev.action in ("resume_failed", "fallback_attempt", "fallback_success") else ev.eventType
+            q_key = (local_day, m_name, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
+            q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
+            q_entry["count"] += 1
+
+        # EI quality & library events
+        action_key = ev.action or ""
+        if ev.eventType == "feature_used" and ev.featureId in ("watchlist_play", "release_radar_open"):
+            action_key = ev.featureId
+        elif ev.eventType == "watch_session_started" and entry_point == "release_radar":
+            action_key = "release_radar"
+        if ev.eventType in (
+            "recommendation_impression",
+            "recommendation_opened",
+            "recommendation_selected",
+            "recommendation_dismissed",
+            "watchlist_changed",
+            "series_follow_changed",
+        ) or action_key in ("like", "dislike", "not_interested", "already_watched", "watchlist_play", "release_radar_open", "release_radar"):
+            e_key = (local_day, strategy, rail, pos_b, ev.eventType, action_key)
+            self._ei_quality_daily[e_key] = self._ei_quality_daily.get(e_key, 0) + 1
 
     def _remember_event_id(self, event_id: str) -> bool:
         if event_id in self._seen_set:
@@ -434,6 +1540,7 @@ class InMemoryAnalyticsRepository:
 
                 day = _day_key(effective_ts)
                 hour = _hour_key(effective_ts)
+                self._record_watch_retention_inmem(ev, effective_ts, _get_retention_policy_safe())
                 expire_dt = datetime.fromtimestamp((effective_ts + RETENTION_WINDOW_MS) / 1000.0, tz=timezone.utc)
                 d_bucket = self._daily.setdefault(day, _new_rollup_bucket())
                 h_bucket = self._hourly.setdefault(hour, _new_rollup_bucket())
@@ -966,6 +2073,119 @@ class InMemoryAnalyticsRepository:
             "performanceSummary": perf_summary,
         }
 
+    def get_watch_retention_overview(self, days: int = 30, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        safe_days = max(1, min(90, int(days)))
+        current_ms = now_ms if now_ms is not None else self._clock_ms()
+        with self._lock:
+            q_rows = list(self._watch_qualified_days.keys())
+            coh_rows = [
+                {
+                    "installHash": c["installHash"],
+                    "firstSeenDay": c["firstSeenDay"],
+                    "firstQualifiedDay": c["firstQualifiedDay"],
+                    "lastSeenDay": c["lastSeenDay"],
+                    "activeDays": set(c["activeDays"]),
+                    "qualifiedDays": set(c["qualifiedDays"]),
+                    "experimentId": c["experimentId"],
+                    "experimentArm": c["experimentArm"],
+                }
+                for c in self._watch_install_cohorts.values()
+            ]
+            funnel_rows = [
+                {
+                    "localDay": k[0],
+                    "entryPoint": k[1],
+                    "mediaKind": k[2],
+                    "stage": k[3],
+                    "strategy": k[4],
+                    "rail": k[5],
+                    "positionBucket": k[6],
+                    "policyVersion": k[7],
+                    "experimentId": k[8],
+                    "experimentArm": k[9],
+                    "count": v,
+                }
+                for k, v in self._watch_funnel_daily.items()
+            ]
+            qos_rows = [
+                {
+                    "localDay": k[0],
+                    "metricName": k[1],
+                    "mediaKind": k[2],
+                    "resolveSource": k[3],
+                    "failureCategory": k[4],
+                    "apiLevel": k[5],
+                    "versionCode": k[6],
+                    "coldStart": k[7],
+                    "count": v["count"],
+                    "sumMs": v["sumMs"],
+                    "buckets": dict(v["buckets"]),
+                }
+                for k, v in self._playback_qos_daily.items()
+            ]
+            ei_rows = [
+                {
+                    "localDay": k[0],
+                    "strategy": k[1],
+                    "rail": k[2],
+                    "positionBucket": k[3],
+                    "eventType": k[4],
+                    "actionKey": k[5],
+                    "count": v,
+                }
+                for k, v in self._ei_quality_daily.items()
+            ]
+            last_pruned = self._rollup_meta.get("last_pruned_at_ms")
+        return _build_watch_retention_response(
+            days=safe_days,
+            now_ms=current_ms,
+            storage_backend="in_memory",
+            qualified_days_rows=q_rows,
+            cohort_rows=coh_rows,
+            funnel_rows=funnel_rows,
+            qos_rows=qos_rows,
+            ei_rows=ei_rows,
+            last_pruned_at_ms=last_pruned,
+            ttl_policy_confirmed=False,
+        )
+
+    def get_experiments_overview(self, days: int = 30, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        safe_days = max(1, min(90, int(days)))
+        current_ms = now_ms if now_ms is not None else self._clock_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        as_of_date = now_dt.date()
+        day_set = {(as_of_date - timedelta(days=o)).strftime("%Y-%m-%d") for o in range(safe_days)}
+        with self._lock:
+            q_by_inst: Dict[str, set[str]] = {}
+            for ih, lday in self._watch_qualified_days.keys():
+                q_by_inst.setdefault(ih, set()).add(lday)
+            coh_rows = [
+                {
+                    "installHash": c["installHash"],
+                    "experimentId": c["experimentId"],
+                    "experimentArm": c["experimentArm"],
+                }
+                for c in self._watch_install_cohorts.values()
+            ]
+            funnel_rows = [
+                {
+                    "localDay": k[0],
+                    "stage": k[3],
+                    "experimentId": k[8],
+                    "experimentArm": k[9],
+                    "count": v,
+                }
+                for k, v in self._watch_funnel_daily.items()
+                if k[0] in day_set
+            ]
+        return _compute_experiments_section(
+            cohort_rows=coh_rows,
+            qualified_days_by_install=q_by_inst,
+            funnel_rows=funnel_rows,
+            days=safe_days,
+            now_dt=now_dt,
+        )
+
 
 def _format_overview_response(
     *,
@@ -1358,9 +2578,12 @@ class FirestoreAnalyticsRepository:
 
     def get_operational_stats(self) -> Dict[str, Any]:
         from firestore_telemetry import get_firestore_telemetry_snapshot
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
 
+        backend = "sqlite" if is_sqlite_backend_enabled() else "firestore"
         with self._overview_lock:
             return {
+                "storageBackend": backend,
                 "firestoreReads": self._fs_reads,
                 "firestoreWrites": self._fs_writes,
                 "firestoreBatches": self._fs_batches,
@@ -1974,6 +3197,7 @@ class FirestoreAnalyticsRepository:
                 accepted += 1
                 if ev.eventType not in HEARTBEAT_ONLY_EVENT_TYPES:
                     has_non_heartbeat = True
+            self._persist_watch_retention_rollups(db, activity_candidates, current_ms)
             if has_non_heartbeat:
                 with self._overview_lock:
                     self._overview_cache.clear()
@@ -2154,6 +3378,7 @@ class FirestoreAnalyticsRepository:
                 live_updated += 1
 
         if non_heartbeat_accepted > 0:
+            self._persist_watch_retention_rollups(db, candidate_events, current_ms)
             with self._overview_lock:
                 self._overview_cache.clear()
 
@@ -2162,6 +3387,526 @@ class FirestoreAnalyticsRepository:
             "skippedDuplicates": duplicates,
             "liveUpdated": live_updated,
         }
+
+    def _persist_watch_retention_rollups(
+        self,
+        db: Any,
+        events_with_ts: List[Tuple[AnalyticsEventInput, int]],
+        current_ms: int,
+    ) -> None:
+        if not events_with_ts:
+            return
+        retention_cfg = _get_retention_policy_safe()
+        has_sqlite = _ensure_watch_rollup_tables(db)
+        if has_sqlite:
+            conn = getattr(db, "_conn", None)
+            lock = getattr(db, "_lock", None)
+            if conn is None or lock is None:
+                return
+            meta_patches: Dict[str, Dict[str, Any]] = {}
+            with lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for ev, effective_ts in events_with_ts:
+                        if ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES:
+                            continue
+                        ih = _hash_install_id(ev.installId)
+                        local_day = ev.localDay or _day_key(effective_ts)
+                        media_kind = ev.mediaKind or ""
+                        entry_point = ev.entryPoint or ""
+                        strategy = ev.strategy or ""
+                        rail = ev.rail or ""
+                        pos_b = _position_bucket(ev.position)
+                        policy_ver = ev.policyVersion or ""
+                        exp_id = ev.experimentId or ""
+                        exp_arm = ev.experimentArm or ""
+                        is_qual = _is_qualified_watch_event(ev, retention_cfg)
+
+                        # Upsert lb_watch_install_cohorts (exact schema from storage/sqlite_firestore.py)
+                        row = conn.execute(
+                            "SELECT install_day, first_qualified_watch_day, last_active_day, last_qualified_watch_day "
+                            "FROM lb_watch_install_cohorts WHERE install_hash = ?",
+                            (ih,),
+                        ).fetchone()
+                        if row is None:
+                            install_day = local_day
+                            fq_day = local_day if is_qual else None
+                            conn.execute(
+                                "INSERT INTO lb_watch_install_cohorts("
+                                "install_hash, install_day, first_qualified_watch_day, last_active_day, "
+                                "last_qualified_watch_day, app_version, api_level, updated_at_ms"
+                                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    ih,
+                                    install_day,
+                                    fq_day,
+                                    local_day,
+                                    local_day if is_qual else None,
+                                    ev.versionName,
+                                    ev.apiLevel,
+                                    current_ms,
+                                ),
+                            )
+                        else:
+                            install_day = min(str(row[0]), local_day)
+                            fq_day = row[1]
+                            if is_qual:
+                                fq_day = local_day if not fq_day else min(str(fq_day), local_day)
+                            la_day = max(str(row[2] or local_day), local_day)
+                            lq_day = row[3]
+                            if is_qual:
+                                lq_day = local_day if not lq_day else max(str(lq_day), local_day)
+                            conn.execute(
+                                "UPDATE lb_watch_install_cohorts SET "
+                                "install_day = ?, first_qualified_watch_day = ?, last_active_day = ?, "
+                                "last_qualified_watch_day = ?, app_version = ?, api_level = COALESCE(?, api_level), "
+                                "updated_at_ms = ? WHERE install_hash = ?",
+                                (install_day, fq_day, la_day, lq_day, ev.versionName, ev.apiLevel, current_ms, ih),
+                            )
+
+                        # Track compact activeDays & experiment assignment in lb_docs cohort meta
+                        mp = meta_patches.setdefault(ih, {"activeDays": set(), "experimentId": "", "experimentArm": ""})
+                        mp["activeDays"].add(local_day)
+                        if exp_id:
+                            mp["experimentId"] = exp_id
+                        if exp_arm:
+                            mp["experimentArm"] = exp_arm
+
+                        if is_qual:
+                            conn.execute(
+                                "INSERT INTO lb_watch_qualified_days("
+                                "install_hash, local_day, first_install_day, first_watch_day, updated_at_ms"
+                                ") VALUES (?, ?, ?, ?, ?) "
+                                "ON CONFLICT(install_hash, local_day) DO UPDATE SET "
+                                "first_install_day = MIN(COALESCE(lb_watch_qualified_days.first_install_day, excluded.first_install_day), excluded.first_install_day), "
+                                "first_watch_day = MIN(COALESCE(lb_watch_qualified_days.first_watch_day, excluded.first_watch_day), excluded.first_watch_day), "
+                                "updated_at_ms = excluded.updated_at_ms",
+                                (ih, local_day, install_day, fq_day, current_ms),
+                            )
+                            if ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                                conn.execute(
+                                    "INSERT INTO lb_watch_funnel_daily("
+                                    "local_day, entry_point, stage, policy_version, experiment_id, experiment_arm, count"
+                                    ") VALUES (?, ?, 'qualifiedWatch', ?, ?, ?, 1) "
+                                    "ON CONFLICT(local_day, entry_point, stage, policy_version, experiment_id, experiment_arm) "
+                                    "DO UPDATE SET count = lb_watch_funnel_daily.count + 1",
+                                    (local_day, entry_point, policy_ver, exp_id, exp_arm),
+                                )
+
+                        stage = _WATCH_EVENT_TO_STAGE.get(ev.eventType)
+                        if stage:
+                            conn.execute(
+                                "INSERT INTO lb_watch_funnel_daily("
+                                "local_day, entry_point, stage, policy_version, experiment_id, experiment_arm, count"
+                                ") VALUES (?, ?, ?, ?, ?, ?, 1) "
+                                "ON CONFLICT(local_day, entry_point, stage, policy_version, experiment_id, experiment_arm) "
+                                "DO UPDATE SET count = lb_watch_funnel_daily.count + 1",
+                                (local_day, entry_point, stage, policy_ver, exp_id, exp_arm),
+                            )
+
+                        cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
+                        if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
+                            dur = int(ev.durationMs)
+                            bkt = perf_histogram_bucket_key(dur)
+                            dim_key = _encode_qos_dimension_key(
+                                media_kind=media_kind,
+                                resolve_source=ev.resolveSource or "",
+                                failure_category=ev.failureCategory or "",
+                                api_level=int(ev.apiLevel or 0),
+                                version_code=int(ev.versionCode or 0),
+                                cold_flag=cold_flag,
+                            )
+                            qrow = conn.execute(
+                                "SELECT count, sum_ms, buckets_json FROM lb_playback_qos_daily "
+                                "WHERE local_day = ? AND metric_key = ? AND dimension_key = ?",
+                                (local_day, ev.metricName, dim_key),
+                            ).fetchone()
+                            if qrow is None:
+                                conn.execute(
+                                    "INSERT INTO lb_playback_qos_daily("
+                                    "local_day, metric_key, dimension_key, count, sum_ms, buckets_json"
+                                    ") VALUES (?, ?, ?, 1, ?, ?)",
+                                    (local_day, ev.metricName, dim_key, dur, json.dumps({bkt: 1})),
+                                )
+                            else:
+                                try:
+                                    b_map = json.loads(qrow[2] or "{}")
+                                except Exception:
+                                    b_map = {}
+                                b_map[bkt] = int(b_map.get(bkt, 0) or 0) + 1
+                                conn.execute(
+                                    "UPDATE lb_playback_qos_daily SET count = ?, sum_ms = ?, buckets_json = ? "
+                                    "WHERE local_day = ? AND metric_key = ? AND dimension_key = ?",
+                                    (int(qrow[0]) + 1, int(qrow[1]) + dur, json.dumps(b_map), local_day, ev.metricName, dim_key),
+                                )
+                        elif ev.failureCategory or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
+                            m_key = ev.action if ev.action in ("resume_failed", "fallback_attempt", "fallback_success") else ev.eventType
+                            dim_key = _encode_qos_dimension_key(
+                                media_kind=media_kind,
+                                resolve_source=ev.resolveSource or "",
+                                failure_category=ev.failureCategory or "",
+                                api_level=int(ev.apiLevel or 0),
+                                version_code=int(ev.versionCode or 0),
+                                cold_flag=cold_flag,
+                            )
+                            conn.execute(
+                                "INSERT INTO lb_playback_qos_daily("
+                                "local_day, metric_key, dimension_key, count, sum_ms, buckets_json"
+                                ") VALUES (?, ?, ?, 1, 0, '{}') "
+                                "ON CONFLICT(local_day, metric_key, dimension_key) "
+                                "DO UPDATE SET count = lb_playback_qos_daily.count + 1",
+                                (local_day, m_key, dim_key),
+                            )
+
+                        # EI quality table & reaction/library counters
+                        ei_col = None
+                        if ev.eventType == "recommendation_impression":
+                            ei_col = "repeat_exposures" if ev.action == "repeat_exposure" else "impressions"
+                        elif ev.eventType in ("recommendation_opened", "recommendation_selected"):
+                            ei_col = "opens"
+                        elif ev.eventType == "recommendation_dismissed":
+                            ei_col = "dismissals"
+                        elif ev.eventType == "watch_session_started":
+                            ei_col = "playback_starts"
+                        elif ev.eventType == "first_frame_rendered":
+                            ei_col = "first_frames"
+                        elif ev.eventType == "meaningful_playback":
+                            ei_col = "meaningful_watches"
+                        elif ev.eventType in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                            ei_col = "qualified_watches"
+                        elif ev.eventType == "playback_completed":
+                            ei_col = "completions"
+                        elif ev.eventType == "watchlist_changed" and ev.action == "add":
+                            ei_col = "watchlist_adds"
+                        elif ev.action == "like":
+                            ei_col = "likes"
+                        elif ev.action == "dislike":
+                            ei_col = "dislikes"
+                        if ei_col:
+                            conn.execute(
+                                f"INSERT INTO lb_ei_quality_daily("
+                                f"local_day, strategy, rail, position_bucket, {ei_col}"
+                                f") VALUES (?, ?, ?, ?, 1) "
+                                f"ON CONFLICT(local_day, strategy, rail, position_bucket) "
+                                f"DO UPDATE SET {ei_col} = lb_ei_quality_daily.{ei_col} + 1",
+                                (local_day, strategy, rail, pos_b),
+                            )
+                        # Fine-grained reaction & library/follow/radar counts
+                        reaction_key = None
+                        if ev.eventType == "watchlist_changed" and ev.action in ("add", "remove"):
+                            reaction_key = f"watchlist:{ev.action}"
+                        elif ev.eventType == "series_follow_changed" and ev.action in ("follow", "inferred_follow", "unfollow"):
+                            reaction_key = f"series_follow:{ev.action}"
+                        elif ev.eventType == "feature_used" and ev.featureId in ("watchlist_play", "release_radar_open"):
+                            reaction_key = f"feature:{ev.featureId}"
+                        elif ev.eventType == "watch_session_started" and entry_point == "release_radar":
+                            reaction_key = "watch:release_radar"
+                        elif ev.action in ("like", "dislike", "not_interested", "already_watched"):
+                            reaction_key = ev.action
+                        if reaction_key:
+                            conn.execute(
+                                "INSERT INTO lb_ei_reaction_daily(local_day, reaction_type, count) "
+                                "VALUES (?, ?, 1) "
+                                "ON CONFLICT(local_day, reaction_type) "
+                                "DO UPDATE SET count = lb_ei_reaction_daily.count + 1",
+                                (local_day, reaction_key),
+                            )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            # Store compact activeDays & experiment assignment via lb_docs
+            if meta_patches:
+                try:
+                    fb_fs = _get_fb_firestore()
+                    au = getattr(fb_fs, "ArrayUnion", None) if fb_fs is not None else None
+                    meta_col = db.collection(f"{self._prefix}_watch_cohort_meta")
+                    batch = db.batch()
+                    for ih, mp in meta_patches.items():
+                        patch: Dict[str, Any] = {
+                            "activeDays": au(sorted(mp["activeDays"])) if au is not None else sorted(mp["activeDays"]),
+                        }
+                        if mp["experimentId"]:
+                            patch["experimentId"] = mp["experimentId"]
+                        if mp["experimentArm"]:
+                            patch["experimentArm"] = mp["experimentArm"]
+                        batch.set(meta_col.document(ih), patch, merge=True)
+                    batch.commit()
+                except Exception:
+                    pass
+            return
+
+        # Compact Firestore daily rollup fallback (when SQLite is not active)
+        try:
+            fb_fs = _get_fb_firestore()
+            inc = fb_fs.Increment if fb_fs is not None else (lambda n: n)
+            au = getattr(fb_fs, "ArrayUnion", None) if fb_fs is not None else None
+            wr_col = db.collection(f"{self._prefix}_watch_retention_daily")
+            coh_col = db.collection(f"{self._prefix}_watch_install_cohorts")
+            daily_patches: Dict[str, Dict[str, Any]] = {}
+            cohort_patches: Dict[str, Dict[str, Any]] = {}
+            for ev, effective_ts in events_with_ts:
+                if ev.eventType in HEARTBEAT_ONLY_EVENT_TYPES:
+                    continue
+                ih = _hash_install_id(ev.installId)
+                local_day = ev.localDay or _day_key(effective_ts)
+                is_qual = _is_qualified_watch_event(ev, retention_cfg)
+                stage = _WATCH_EVENT_TO_STAGE.get(ev.eventType)
+                if stage or is_qual:
+                    dp = daily_patches.setdefault(local_day, {"day": local_day, "stages": {}})
+                    if stage:
+                        dp["stages"][stage] = dp["stages"].get(stage, 0) + 1
+                    if is_qual and ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                        dp["stages"]["qualifiedWatch"] = dp["stages"].get("qualifiedWatch", 0) + 1
+                cp = cohort_patches.setdefault(ih, {"installHash": ih, "lastSeenDay": local_day, "activeDays": set(), "qualifiedDays": set()})
+                cp["activeDays"].add(local_day)
+                if is_qual:
+                    cp["qualifiedDays"].add(local_day)
+                if ev.experimentId:
+                    cp["experimentId"] = ev.experimentId
+                if ev.experimentArm:
+                    cp["experimentArm"] = ev.experimentArm
+            for dk, dp in daily_patches.items():
+                wr_col.document(dk).set(
+                    {"day": dk, "stages": {k: inc(v) for k, v in dp["stages"].items()}},
+                    merge=True,
+                )
+            for ih, cp in cohort_patches.items():
+                doc_p: Dict[str, Any] = {
+                    "installHash": ih,
+                    "lastSeenDay": cp["lastSeenDay"],
+                    "activeDays": au(sorted(cp["activeDays"])) if au is not None else sorted(cp["activeDays"]),
+                }
+                if cp["qualifiedDays"]:
+                    doc_p["qualifiedDays"] = au(sorted(cp["qualifiedDays"])) if au is not None else sorted(cp["qualifiedDays"])
+                if cp.get("experimentId"):
+                    doc_p["experimentId"] = cp["experimentId"]
+                if cp.get("experimentArm"):
+                    doc_p["experimentArm"] = cp["experimentArm"]
+                coh_col.document(ih).set(doc_p, merge=True)
+        except Exception as exc:
+            logger.debug("Firestore watch retention fallback write skipped: %s", type(exc).__name__)
+
+    def _load_watch_retention_data(self, db: Any, days: int, now_ms: int) -> Dict[str, Any]:
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        backend = "sqlite" if is_sqlite_backend_enabled() else "firestore"
+        now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+        cutoff_day = (now_dt.date() - timedelta(days=max(days, 35))).strftime("%Y-%m-%d")
+
+        if _ensure_watch_rollup_tables(db):
+            conn = getattr(db, "_conn", None)
+            lock = getattr(db, "_lock", None)
+            if conn is not None and lock is not None:
+                meta_by_ih: Dict[str, Dict[str, Any]] = {}
+                try:
+                    for snap in self._bounded_stream(db.collection(f"{self._prefix}_watch_cohort_meta"), 5000):
+                        meta_by_ih[str(snap.id)] = snap.to_dict() or {}
+                except Exception:
+                    pass
+                with lock:
+                    q_rows = [
+                        (str(r[0]), str(r[1]))
+                        for r in conn.execute(
+                            "SELECT install_hash, local_day FROM lb_watch_qualified_days WHERE local_day >= ?",
+                            (cutoff_day,),
+                        ).fetchall()
+                    ]
+                    q_days_map: Dict[str, set[str]] = {}
+                    for ih, ld in q_rows:
+                        q_days_map.setdefault(ih, set()).add(ld)
+                    coh_rows = []
+                    for r in conn.execute(
+                        "SELECT install_hash, install_day, first_qualified_watch_day, last_active_day "
+                        "FROM lb_watch_install_cohorts"
+                    ).fetchall():
+                        ih = str(r[0])
+                        md = meta_by_ih.get(ih) or {}
+                        act_d = set(md.get("activeDays") or [])
+                        if r[1]:
+                            act_d.add(str(r[1]))
+                        if r[3]:
+                            act_d.add(str(r[3]))
+                        coh_rows.append(
+                            {
+                                "installHash": ih,
+                                "firstSeenDay": str(r[1]),
+                                "firstQualifiedDay": str(r[2]) if r[2] else None,
+                                "lastSeenDay": str(r[3] or r[1]),
+                                "activeDays": act_d,
+                                "qualifiedDays": set(q_days_map.get(ih, set())),
+                                "experimentId": str(md.get("experimentId") or ""),
+                                "experimentArm": str(md.get("experimentArm") or ""),
+                            }
+                        )
+                    funnel_rows = [
+                        {
+                            "localDay": str(r[0]),
+                            "entryPoint": str(r[1]),
+                            "stage": str(r[2]),
+                            "policyVersion": str(r[3]),
+                            "experimentId": str(r[4]),
+                            "experimentArm": str(r[5]),
+                            "count": int(r[6] or 0),
+                        }
+                        for r in conn.execute(
+                            "SELECT local_day, entry_point, stage, policy_version, experiment_id, experiment_arm, count "
+                            "FROM lb_watch_funnel_daily WHERE local_day >= ?",
+                            (cutoff_day,),
+                        ).fetchall()
+                    ]
+                    qos_rows = []
+                    for r in conn.execute(
+                        "SELECT local_day, metric_key, dimension_key, count, sum_ms, buckets_json "
+                        "FROM lb_playback_qos_daily WHERE local_day >= ?",
+                        (cutoff_day,),
+                    ).fetchall():
+                        try:
+                            bkts = json.loads(r[5] or "{}")
+                        except Exception:
+                            bkts = {}
+                        decoded_dim = _decode_qos_dimension_key(str(r[2] or ""))
+                        qos_rows.append(
+                            {
+                                "localDay": str(r[0]),
+                                "metricName": str(r[1]),
+                                **decoded_dim,
+                                "count": int(r[3] or 0),
+                                "sumMs": int(r[4] or 0),
+                                "buckets": bkts,
+                            }
+                        )
+                    ei_rows = []
+                    for r in conn.execute(
+                        "SELECT local_day, strategy, rail, position_bucket, "
+                        "impressions, opens, dismissals, likes, dislikes, repeat_exposures "
+                        "FROM lb_ei_quality_daily WHERE local_day >= ?",
+                        (cutoff_day,),
+                    ).fetchall():
+                        ld, strat, rail, pb = str(r[0]), str(r[1]), str(r[2]), str(r[3])
+                        if r[4]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_impression", "actionKey": "", "count": int(r[4])})
+                        if r[5]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_opened", "actionKey": "", "count": int(r[5])})
+                        if r[6]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_dismissed", "actionKey": "", "count": int(r[6])})
+                        if r[7]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "like", "count": int(r[7])})
+                        if r[8]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "dislike", "count": int(r[8])})
+                        if r[9]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_impression", "actionKey": "repeat_exposure", "count": int(r[9])})
+                    for r in conn.execute(
+                        "SELECT local_day, reaction_type, count FROM lb_ei_reaction_daily WHERE local_day >= ?",
+                        (cutoff_day,),
+                    ).fetchall():
+                        ld, rt, cnt = str(r[0]), str(r[1]), int(r[2] or 0)
+                        if rt.startswith("watchlist:"):
+                            ei_rows.append({"localDay": ld, "strategy": "", "rail": "", "positionBucket": "", "eventType": "watchlist_changed", "actionKey": rt.split(":", 1)[1], "count": cnt})
+                        elif rt.startswith("series_follow:"):
+                            ei_rows.append({"localDay": ld, "strategy": "", "rail": "", "positionBucket": "", "eventType": "series_follow_changed", "actionKey": rt.split(":", 1)[1], "count": cnt})
+                        elif rt.startswith("feature:"):
+                            ei_rows.append({"localDay": ld, "strategy": "", "rail": "", "positionBucket": "", "eventType": "feature_used", "actionKey": rt.split(":", 1)[1], "count": cnt})
+                        elif rt == "watch:release_radar":
+                            ei_rows.append({"localDay": ld, "strategy": "", "rail": "", "positionBucket": "", "eventType": "watch_session_started", "actionKey": "release_radar", "count": cnt})
+                        elif rt in ("not_interested", "already_watched"):
+                            ei_rows.append({"localDay": ld, "strategy": "", "rail": "", "positionBucket": "", "eventType": "recommendation_feedback", "actionKey": rt, "count": cnt})
+
+                    meta_row = conn.execute(
+                        "SELECT meta_value FROM lb_rollup_meta WHERE meta_key = 'last_pruned_at_ms'"
+                    ).fetchone()
+                    try:
+                        last_pruned = int(meta_row[0]) if (meta_row and meta_row[0] is not None) else None
+                    except (TypeError, ValueError):
+                        last_pruned = None
+                return {
+                    "backend": backend,
+                    "q_rows": q_rows,
+                    "coh_rows": coh_rows,
+                    "funnel_rows": funnel_rows,
+                    "qos_rows": qos_rows,
+                    "ei_rows": ei_rows,
+                    "last_pruned": last_pruned,
+                }
+
+        # Firestore fallback read
+        q_rows = []
+        coh_rows = []
+        funnel_rows = []
+        try:
+            wr_col = db.collection(f"{self._prefix}_watch_retention_daily")
+            day_keys = [(now_dt.date() - timedelta(days=o)).strftime("%Y-%m-%d") for o in range(days)]
+            for snap in self._fs_get_all_with_timeout(db, [wr_col.document(dk) for dk in day_keys]):
+                if getattr(snap, "exists", False):
+                    d = snap.to_dict() or {}
+                    for stage, cnt in (d.get("stages") or {}).items():
+                        funnel_rows.append({"localDay": snap.id, "stage": stage, "count": int(cnt or 0)})
+            coh_col = db.collection(f"{self._prefix}_watch_install_cohorts")
+            for snap in self._bounded_stream(coh_col, 2000):
+                d = snap.to_dict() or {}
+                act_d = set(d.get("activeDays") or [])
+                qual_d = set(d.get("qualifiedDays") or [])
+                ih = str(d.get("installHash") or snap.id)
+                for ld in qual_d:
+                    q_rows.append((ih, str(ld)))
+                coh_rows.append(
+                    {
+                        "installHash": ih,
+                        "firstSeenDay": min(act_d) if act_d else str(d.get("lastSeenDay") or ""),
+                        "firstQualifiedDay": min(qual_d) if qual_d else None,
+                        "lastSeenDay": str(d.get("lastSeenDay") or ""),
+                        "activeDays": act_d,
+                        "qualifiedDays": qual_d,
+                        "experimentId": str(d.get("experimentId") or ""),
+                        "experimentArm": str(d.get("experimentArm") or ""),
+                    }
+                )
+        except Exception as exc:
+            logger.debug("Firestore watch retention fallback read skipped: %s", type(exc).__name__)
+        return {
+            "backend": backend,
+            "q_rows": q_rows,
+            "coh_rows": coh_rows,
+            "funnel_rows": funnel_rows,
+            "qos_rows": [],
+            "ei_rows": [],
+            "last_pruned": None,
+        }
+
+    def get_watch_retention_overview(self, days: int = 30, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        safe_days = max(1, min(90, int(days)))
+        current_ms = now_ms if now_ms is not None else _utc_now_ms()
+        db = self._db()
+        loaded = self._load_watch_retention_data(db, safe_days, current_ms)
+        return _build_watch_retention_response(
+            days=safe_days,
+            now_ms=current_ms,
+            storage_backend=loaded["backend"],
+            qualified_days_rows=loaded["q_rows"],
+            cohort_rows=loaded["coh_rows"],
+            funnel_rows=loaded["funnel_rows"],
+            qos_rows=loaded["qos_rows"],
+            ei_rows=loaded["ei_rows"],
+            last_pruned_at_ms=loaded["last_pruned"],
+            ttl_policy_confirmed=(loaded["backend"] == "sqlite"),
+        )
+
+    def get_experiments_overview(self, days: int = 30, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        safe_days = max(1, min(90, int(days)))
+        current_ms = now_ms if now_ms is not None else _utc_now_ms()
+        now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        db = self._db()
+        loaded = self._load_watch_retention_data(db, safe_days, current_ms)
+        q_by_inst: Dict[str, set[str]] = {}
+        for ih, lday in loaded["q_rows"]:
+            q_by_inst.setdefault(ih, set()).add(lday)
+        return _compute_experiments_section(
+            cohort_rows=loaded["coh_rows"],
+            qualified_days_by_install=q_by_inst,
+            funnel_rows=loaded["funnel_rows"],
+            days=safe_days,
+            now_dt=now_dt,
+        )
 
     @staticmethod
     def _fs_stream_with_timeout(query: Any, timeout: float = 10.0) -> Iterable[Any]:

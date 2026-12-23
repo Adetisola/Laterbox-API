@@ -167,6 +167,78 @@ ALLOWLISTED_FEATURE_SPECS: Dict[str, FeatureSpec] = {
         safe_to_disable=True,
         fallback_behaviour="Halts Tier-3 proactive nudges while leaving Tier-1 user-scheduled reminders and Tier-2 alerts unaffected.",
     ),
+    "next_best_watch_enabled": FeatureSpec(
+        key="next_best_watch_enabled",
+        default_enabled=True,
+        description="Enables Next Best Watch continuation and resumption hero card on Watch Tab.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Falls back to the standard Continue Watching rail order.",
+    ),
+    "tonights_three_enabled": FeatureSpec(
+        key="tonights_three_enabled",
+        default_enabled=True,
+        description="Enables the Tonight's Three curated pick module reducing watch decision paralysis.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Hides Tonight's Three while leaving standard discovery shelves intact.",
+    ),
+    "mood_intent_filters_enabled": FeatureSpec(
+        key="mood_intent_filters_enabled",
+        default_enabled=True,
+        description="Enables mood and session-length intent filter chips on Watch Tab.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Shows unfiltered catalogue shelves.",
+    ),
+    "personalised_notification_ranking_enabled": FeatureSpec(
+        key="personalised_notification_ranking_enabled",
+        default_enabled=True,
+        description="Enables personalised relevance and timing ranking for proactive notifications.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Uses deterministic default notification priority and spacing.",
+    ),
+    "series_following_enabled": FeatureSpec(
+        key="series_following_enabled",
+        default_enabled=True,
+        description="Enables explicit and inferred series following controls for returning shows.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Hides Follow controls while keeping Watchlist intact.",
+    ),
+    "release_radar_enabled": FeatureSpec(
+        key="release_radar_enabled",
+        default_enabled=True,
+        description="Enables Release Radar view for upcoming episodes and followed series drops.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Hides Release Radar entry points cleanly.",
+    ),
+    "watch_week_enabled": FeatureSpec(
+        key="watch_week_enabled",
+        default_enabled=True,
+        description="Enables weekly Watch Week recap view and shareable summary card.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Hides Watch Week recap without affecting Viewing History.",
+    ),
+    "recommendation_feedback_v2_enabled": FeatureSpec(
+        key="recommendation_feedback_v2_enabled",
+        default_enabled=True,
+        description="Enables structured recommendation feedback (like, dislike, not interested, already watched).",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Falls back to legacy dismiss/reaction handling.",
+    ),
+    "retention_analytics_enabled": FeatureSpec(
+        key="retention_analytics_enabled",
+        default_enabled=True,
+        description="Enables privacy-safe watch, funnel, QoS, and retention cohort telemetry.",
+        min_supported_version_code=84,
+        safe_to_disable=True,
+        fallback_behaviour="Pauses watch retention telemetry without affecting core playback or app use.",
+    ),
 }
 
 ALLOWLISTED_UI_COMPONENT_TYPES = (
@@ -405,12 +477,47 @@ class NotificationIntelligenceControlConfig(BaseModel):
     timingPersonalizationEnabled: bool = True
     moviesTvNotificationsEnabled: bool = True
     defaultDailyTier3Cap: int = Field(default=2, ge=0, le=10)
+    dailyTier3Cap: int = Field(default=4, ge=0, le=20)
+    dailyMoviesTvCap: int = Field(default=3, ge=0, le=10)
+    dailyInboxCap: int = Field(default=2, ge=0, le=10)
     minTier3SpacingSeconds: int = Field(default=21600, ge=300, le=604800)
+    minMoviesTvSpacingSeconds: int = Field(default=14400, ge=300, le=604800)
+    minInboxSpacingSeconds: int = Field(default=21600, ge=300, le=604800)
+    globalAntiBurstSpacingSeconds: int = Field(default=7200, ge=0, le=86400)
     moviesNudgeCooldownSeconds: int = Field(default=64800, ge=3600, le=2592000)
     fatigueCooldownMultiplier: float = Field(default=1.5, ge=1.0, le=5.0)
     minRelevanceThreshold: float = Field(default=0.45, ge=0.0, le=1.0)
     maxPendingDeferredPerCategory: int = Field(default=2, ge=1, le=10)
     categoryWeights: NotificationCategoryWeights = Field(default_factory=NotificationCategoryWeights)
+
+
+class RetentionPolicyConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    qualifiedWatchMinMs: int = Field(default=120000, ge=10000, le=3600000)
+    qualifiedWatchMaxMs: int = Field(default=600000, ge=30000, le=7200000)
+    qualifiedWatchRatio: float = Field(default=0.25, ge=0.05, le=1.0)
+    minCohortSize: int = Field(default=10, ge=10, le=1000)
+
+
+class ExperimentPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=2, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    name: str = Field(min_length=1, max_length=120)
+    enabled: bool = False
+    rolloutPercent: int = Field(default=0, ge=0, le=100)
+    variants: List[str] = Field(default_factory=lambda: ["control", "treatment"], min_length=1, max_length=8)
+    primaryMetric: str = Field(default="weekly_qualified_return_watchers", max_length=80)
+    guardrails: List[str] = Field(default_factory=list, max_length=12)
+    minSampleSize: int = Field(default=100, ge=10, le=1_000_000)
+    policyVersion: str = Field(default="v1", max_length=32)
+
+
+class ExperimentControlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiments: List[ExperimentPolicy] = Field(default_factory=list, max_length=32)
 
 
 class SeasonalCategoryRule(BaseModel):
@@ -516,6 +623,8 @@ class ConfigPayload(BaseModel):
     notifications: NotificationIntelligenceControlConfig = Field(
         default_factory=NotificationIntelligenceControlConfig
     )
+    retention: RetentionPolicyConfig = Field(default_factory=RetentionPolicyConfig)
+    experiments: ExperimentControlConfig = Field(default_factory=ExperimentControlConfig)
     announcements: List[AnnouncementItem] = Field(default_factory=list, max_length=5)
     seasonalCategoryRules: List[SeasonalCategoryRule] = Field(default_factory=list, max_length=24)
     festiveExperience: FestiveExperienceConfig = Field(default_factory=FestiveExperienceConfig)
@@ -604,6 +713,8 @@ def default_config_payload() -> ConfigPayload:
         maintenance=MaintenanceConfig(),
         analytics=AnalyticsControlConfig(),
         notifications=NotificationIntelligenceControlConfig(),
+        retention=RetentionPolicyConfig(),
+        experiments=ExperimentControlConfig(),
         announcements=[],
         festiveExperience=FestiveExperienceConfig(),
         features=default_features_map(),

@@ -272,6 +272,31 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     if _contains_unsafe_markup(parsed.intelligence.pausedReason):
         errors.append({"field": "intelligence.pausedReason", "message": "HTML/script markup is not permitted."})
 
+    # Validate retention policy semantics
+    ret_pol = parsed.retention
+    if ret_pol.qualifiedWatchMinMs > ret_pol.qualifiedWatchMaxMs:
+        errors.append(
+            {
+                "field": "retention.qualifiedWatchMinMs",
+                "message": "qualifiedWatchMinMs cannot exceed qualifiedWatchMaxMs.",
+            }
+        )
+
+    # Validate experiments policy list
+    seen_exp_ids: Set[str] = set()
+    for e_idx, exp in enumerate(parsed.experiments.experiments):
+        if exp.id in seen_exp_ids:
+            errors.append({"field": f"experiments.experiments[{e_idx}].id", "message": f"Duplicate experiment id '{exp.id}'."})
+        seen_exp_ids.add(exp.id)
+        if (
+            _contains_unsafe_markup(exp.name)
+            or _contains_unsafe_markup(exp.primaryMetric)
+            or _contains_unsafe_markup(exp.policyVersion)
+            or any(_contains_unsafe_markup(v) for v in exp.variants)
+            or any(_contains_unsafe_markup(g) for g in exp.guardrails)
+        ):
+            errors.append({"field": f"experiments.experiments[{e_idx}]", "message": "HTML/script markup is not permitted."})
+
     now_dt = datetime.now(timezone.utc)
 
     # Validate maintenance semantics
@@ -589,6 +614,16 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
                 f"notifications: updated {preview_keys}{suffix} "
                 f"(globalPaused={candidate.notifications.globalPaused}, dailyCap={candidate.notifications.defaultDailyTier3Cap})"
             )
+    if previous.retention != candidate.retention:
+        changes.append(
+            f"retention: min={previous.retention.qualifiedWatchMinMs}->{candidate.retention.qualifiedWatchMinMs}ms, "
+            f"max={previous.retention.qualifiedWatchMaxMs}->{candidate.retention.qualifiedWatchMaxMs}ms, "
+            f"ratio={previous.retention.qualifiedWatchRatio}->{candidate.retention.qualifiedWatchRatio}"
+        )
+    if previous.experiments != candidate.experiments:
+        changes.append(
+            f"experiments: {len(previous.experiments.experiments)}->{len(candidate.experiments.experiments)} experiment(s)"
+        )
     if previous.maintenance != candidate.maintenance:
         if (
             previous.maintenance.mode == candidate.maintenance.mode
@@ -660,6 +695,24 @@ def filter_config_for_client(
     """
     data = config.model_dump(mode="json")
     data.pop("intelligence", None)
+    # Expose only safe, non-secret active experiment definitions to clients
+    raw_exps = (data.get("experiments") or {}).get("experiments") or []
+    active_exps = [
+        {
+            "id": exp["id"],
+            "name": exp["name"],
+            "enabled": True,
+            "rolloutPercent": exp.get("rolloutPercent", 0),
+            "variants": list(exp.get("variants") or []),
+            "primaryMetric": exp.get("primaryMetric", "weekly_qualified_return_watchers"),
+            "guardrails": list(exp.get("guardrails") or []),
+            "minSampleSize": exp.get("minSampleSize", 100),
+            "policyVersion": exp.get("policyVersion", "v1"),
+        }
+        for exp in raw_exps
+        if isinstance(exp, dict) and exp.get("enabled")
+    ]
+    data["experiments"] = {"experiments": active_exps}
     vcode = client_version_code if client_version_code and client_version_code > 0 else None
     current_dt = now or datetime.now(timezone.utc)
 
