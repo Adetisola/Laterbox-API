@@ -21,9 +21,10 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 try:
     from google.api_core.exceptions import AlreadyExists as _GoogleAlreadyExists
@@ -39,6 +40,41 @@ except Exception:  # pragma: no cover - fallback when google-api-core isn't inst
 _DATETIME_TAG = "__lb_dt__"
 _CLIENT_LOCK = threading.Lock()
 _CLIENTS: Dict[str, "SqliteFirestoreClient"] = {}
+_PRUNE_INTERVAL_MS = 3_600_000  # 1 hour
+_NOTIF_RETENTION_MS = 120 * 86_400_000  # 120 days
+_PRUNE_SCAN_CHUNK = 500
+_PRUNE_MAX_DELETES = 5_000
+_META_LAST_PRUNED_AT_MS = "last_pruned_at_ms"
+
+
+def _extract_expire_at_ms(doc: Dict[str, Any]) -> Optional[int]:
+    """Extract expireAt timestamp from a decoded or raw JSON document as epoch ms."""
+    exp = doc.get("expireAt")
+    if exp is None or isinstance(exp, bool):
+        return None
+    if isinstance(exp, dict) and _DATETIME_TAG in exp and isinstance(exp[_DATETIME_TAG], str):
+        exp = exp[_DATETIME_TAG]
+    if isinstance(exp, datetime):
+        dt = exp if exp.tzinfo is not None else exp.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    if isinstance(exp, (int, float)):
+        # Treat values >= 1e12 as epoch milliseconds, otherwise epoch seconds.
+        val = float(exp)
+        return int(val if val >= 1_000_000_000_000 else val * 1000)
+    if isinstance(exp, str):
+        raw = exp.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    return None
 
 
 def is_sqlite_backend_enabled() -> bool:
@@ -311,7 +347,9 @@ class SqliteDocumentRef:
     def collection(self, subcollection_name: str) -> "SqliteCollectionRef":
         return SqliteCollectionRef(self._client, f"{self.path}/{subcollection_name}")
 
-    def get(self, *args: Any, **kwargs: Any) -> SqliteDocumentSnapshot:
+    def get(self, *args: Any, transaction: Any = None, **kwargs: Any) -> SqliteDocumentSnapshot:
+        if isinstance(transaction, SqliteTransaction):
+            return transaction.get(self)
         return self._client._get_doc(self._collection_path, self.id, ref=self)
 
     def create(self, document_data: Dict[str, Any], *args: Any, **kwargs: Any) -> None:
@@ -480,6 +518,150 @@ class SqliteWriteBatch:
         return []
 
 
+class SqliteTransaction:
+    """Firestore-compatible atomic transaction backed by SQLite BEGIN IMMEDIATE.
+
+    Supports three usage styles:
+    - Context manager: `with db.transaction() as tx:`
+    - `@google.cloud.firestore.transactional` decorator (implements `_max_attempts`,
+      `_read_only`, `_id`, `_clean_up`, `_begin`, `_commit`, `_rollback`)
+    - Callable runner: `db.transaction().run(fn)`
+    """
+
+    def __init__(
+        self,
+        client: "SqliteFirestoreClient",
+        *,
+        max_attempts: int = 5,
+        read_only: bool = False,
+    ) -> None:
+        self._client = client
+        self._max_attempts = max(1, int(max_attempts))
+        self._read_only = bool(read_only)
+        self._id: Optional[bytes] = None
+        self._in_tx = False
+        self._lock_held = False
+
+    def _release_lock(self) -> None:
+        if self._lock_held:
+            self._lock_held = False
+            self._client._lock.release()
+
+    def _clean_up(self) -> None:
+        if self._in_tx:
+            self._rollback()
+        else:
+            self._release_lock()
+        self._id = None
+
+    def _begin(self, retry_id: Optional[bytes] = None) -> None:
+        if self._in_tx:
+            return
+        self._client._lock.acquire()
+        self._lock_held = True
+        try:
+            self._client._conn.execute("BEGIN IMMEDIATE")
+            self._in_tx = True
+            self._id = retry_id if retry_id is not None else os.urandom(8)
+        except Exception:
+            self._in_tx = False
+            self._id = None
+            self._release_lock()
+            raise
+
+    def _commit(self) -> None:
+        if not self._in_tx:
+            self._release_lock()
+            return
+        try:
+            self._client._conn.execute("COMMIT")
+            self._in_tx = False
+            self._id = None
+        except Exception:
+            try:
+                self._client._conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            self._in_tx = False
+            self._id = None
+            raise
+        finally:
+            self._release_lock()
+
+    def _rollback(self) -> None:
+        if self._in_tx:
+            try:
+                self._client._conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            self._in_tx = False
+        self._id = None
+        self._release_lock()
+
+    def commit(self) -> None:
+        self._commit()
+
+    def rollback(self) -> None:
+        self._rollback()
+
+    def __enter__(self) -> "SqliteTransaction":
+        self._begin()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if exc_type is not None:
+            self._rollback()
+        else:
+            self._commit()
+        return False
+
+    def run(self, fn: Callable[["SqliteTransaction"], Any], *args: Any, **kwargs: Any) -> Any:
+        with self:
+            return fn(self, *args, **kwargs)
+
+    def get(self, doc_ref: SqliteDocumentRef) -> SqliteDocumentSnapshot:
+        if self._in_tx:
+            row = self._client._conn.execute(
+                "SELECT data_json FROM lb_docs WHERE collection = ? AND doc_id = ?",
+                (doc_ref._collection_path, doc_ref.id),
+            ).fetchone()
+            data = _loads_doc(row[0]) if row is not None else None
+            return SqliteDocumentSnapshot(doc_ref.id, data, reference=doc_ref)
+        return self._client._get_doc(doc_ref._collection_path, doc_ref.id, ref=doc_ref)
+
+    def create(self, doc_ref: SqliteDocumentRef, document_data: Dict[str, Any]) -> None:
+        if self._in_tx:
+            self._client._apply_op_in_tx(
+                "create", doc_ref._collection_path, doc_ref.id, document_data, False, int(time.time() * 1000)
+            )
+            return
+        self._client._create_doc(doc_ref._collection_path, doc_ref.id, document_data)
+
+    def set(self, doc_ref: SqliteDocumentRef, document_data: Dict[str, Any], merge: bool = False) -> None:
+        if self._in_tx:
+            self._client._apply_op_in_tx(
+                "set", doc_ref._collection_path, doc_ref.id, document_data, bool(merge), int(time.time() * 1000)
+            )
+            return
+        self._client._set_doc(doc_ref._collection_path, doc_ref.id, document_data, merge=bool(merge))
+
+    def update(self, doc_ref: SqliteDocumentRef, field_updates: Dict[str, Any]) -> None:
+        if self._in_tx:
+            self._client._apply_op_in_tx(
+                "update", doc_ref._collection_path, doc_ref.id, field_updates, True, int(time.time() * 1000)
+            )
+            return
+        self._client._update_doc(doc_ref._collection_path, doc_ref.id, field_updates)
+
+    def delete(self, doc_ref: SqliteDocumentRef) -> None:
+        if self._in_tx:
+            self._client._apply_op_in_tx(
+                "delete", doc_ref._collection_path, doc_ref.id, None, False, int(time.time() * 1000)
+            )
+            return
+        self._client._delete_doc(doc_ref._collection_path, doc_ref.id)
+
+
 class SqliteFirestoreClient:
     """Thread-safe, multi-process-safe SQLite WAL Firestore-compatible client."""
 
@@ -515,6 +697,155 @@ class SqliteFirestoreClient:
                 "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection ON lb_docs(collection);"
             )
 
+            # Dedicated indexed analytics / EI / notification rollup tables.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_qualified_days (
+                    install_hash TEXT NOT NULL,
+                    local_day TEXT NOT NULL,
+                    first_install_day TEXT,
+                    first_watch_day TEXT,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (install_hash, local_day)
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wqd_local_day ON lb_watch_qualified_days(local_day);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wqd_first_install_day ON lb_watch_qualified_days(first_install_day);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wqd_first_watch_day ON lb_watch_qualified_days(first_watch_day);"
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_install_cohorts (
+                    install_hash TEXT PRIMARY KEY,
+                    install_day TEXT NOT NULL,
+                    first_qualified_watch_day TEXT,
+                    last_active_day TEXT,
+                    last_qualified_watch_day TEXT,
+                    app_version TEXT,
+                    api_level INTEGER,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wic_install_day ON lb_watch_install_cohorts(install_day);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wic_first_qualified_watch_day ON lb_watch_install_cohorts(first_qualified_watch_day);"
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_funnel_daily (
+                    local_day TEXT NOT NULL,
+                    entry_point TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    experiment_arm TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (local_day, entry_point, stage, policy_version, experiment_id, experiment_arm)
+                );
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_playback_qos_daily (
+                    local_day TEXT NOT NULL,
+                    metric_key TEXT NOT NULL,
+                    dimension_key TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    sum_ms INTEGER NOT NULL DEFAULT 0,
+                    buckets_json TEXT NOT NULL,
+                    PRIMARY KEY (local_day, metric_key, dimension_key)
+                );
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_ei_quality_daily (
+                    local_day TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    rail TEXT NOT NULL,
+                    position_bucket TEXT NOT NULL,
+                    impressions INTEGER NOT NULL DEFAULT 0,
+                    opens INTEGER NOT NULL DEFAULT 0,
+                    playback_starts INTEGER NOT NULL DEFAULT 0,
+                    first_frames INTEGER NOT NULL DEFAULT 0,
+                    meaningful_watches INTEGER NOT NULL DEFAULT 0,
+                    qualified_watches INTEGER NOT NULL DEFAULT 0,
+                    completions INTEGER NOT NULL DEFAULT 0,
+                    watchlist_adds INTEGER NOT NULL DEFAULT 0,
+                    dismissals INTEGER NOT NULL DEFAULT 0,
+                    likes INTEGER NOT NULL DEFAULT 0,
+                    dislikes INTEGER NOT NULL DEFAULT 0,
+                    repeat_exposures INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (local_day, strategy, rail, position_bucket)
+                );
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_notif_instances (
+                    instance_id TEXT PRIMARY KEY,
+                    local_day TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    experiment_arm TEXT NOT NULL,
+                    evaluated INTEGER NOT NULL DEFAULT 0,
+                    eligible INTEGER NOT NULL DEFAULT 0,
+                    suppressed INTEGER NOT NULL DEFAULT 0,
+                    deferred INTEGER NOT NULL DEFAULT 0,
+                    scheduled INTEGER NOT NULL DEFAULT 0,
+                    posted INTEGER NOT NULL DEFAULT 0,
+                    opened INTEGER NOT NULL DEFAULT 0,
+                    actioned INTEGER NOT NULL DEFAULT 0,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    playback_started INTEGER NOT NULL DEFAULT 0,
+                    qualified_watch INTEGER NOT NULL DEFAULT 0,
+                    return_watch INTEGER NOT NULL DEFAULT 0,
+                    suppression_reason TEXT,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_ei_reaction_daily (
+                    local_day TEXT NOT NULL,
+                    reaction_type TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (local_day, reaction_type)
+                );
+                """
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_rollup_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -530,6 +861,162 @@ class SqliteFirestoreClient:
 
     def batch(self) -> SqliteWriteBatch:
         return SqliteWriteBatch(self)
+
+    def transaction(self, max_attempts: int = 5, read_only: bool = False) -> SqliteTransaction:
+        return SqliteTransaction(self, max_attempts=max_attempts, read_only=read_only)
+
+    def get_connection(self) -> sqlite3.Connection:
+        """Return the underlying SQLite WAL connection (callers should coordinate via sql_transaction/execute_sql)."""
+        return self._conn
+
+    @contextmanager
+    def sql_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
+
+    def execute_sql(self, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
+        """Execute a single SQL statement safely under the client lock and return fetched rows."""
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(params))
+            return cur.fetchall()
+
+    def executemany_sql(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> int:
+        """Execute a parameterized SQL statement for many rows inside BEGIN IMMEDIATE."""
+        rows = [tuple(p) for p in seq_of_params]
+        if not rows:
+            return 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.executemany(sql, rows)
+                self._conn.execute("COMMIT")
+                return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows))
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
+
+    def get_last_pruned_at_ms(self) -> Optional[int]:
+        """Return the epoch-ms timestamp of the most recent prune run from lb_rollup_meta, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM lb_rollup_meta WHERE meta_key = ?",
+                (_META_LAST_PRUNED_AT_MS,),
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    def prune_expired_docs(self, now_ms: Optional[int] = None, force: bool = False) -> Dict[str, Any]:
+        """Delete expired lb_docs (expireAt < now_ms) and lb_notif_instances (>120d).
+
+        Throttled to at most once per hour unless `force=True`. Updates
+        `last_pruned_at_ms` in `lb_rollup_meta`.
+        """
+        current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        last_pruned = self.get_last_pruned_at_ms()
+        if not force and last_pruned is not None and (current_ms - last_pruned) < _PRUNE_INTERVAL_MS:
+            return {
+                "pruned": False,
+                "skipped": True,
+                "reason": "throttled",
+                "docs_deleted": 0,
+                "notif_instances_deleted": 0,
+                "last_pruned_at_ms": last_pruned,
+            }
+
+        docs_deleted = 0
+        last_rowid = 0
+        while docs_deleted < _PRUNE_MAX_DELETES:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT rowid, collection, doc_id, data_json FROM lb_docs "
+                    "WHERE rowid > ? AND data_json LIKE ? ORDER BY rowid ASC LIMIT ?",
+                    (last_rowid, '%"expireAt"%', _PRUNE_SCAN_CHUNK),
+                ).fetchall()
+            if not rows:
+                break
+            expired_keys: List[Tuple[str, str]] = []
+            for rowid, col, doc_id, raw_json in rows:
+                last_rowid = int(rowid)
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                exp_ms = _extract_expire_at_ms(parsed)
+                if exp_ms is not None and exp_ms < current_ms:
+                    expired_keys.append((col, doc_id))
+            if expired_keys:
+                remaining = _PRUNE_MAX_DELETES - docs_deleted
+                if len(expired_keys) > remaining:
+                    expired_keys = expired_keys[:remaining]
+                with self._lock:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        cur = self._conn.executemany(
+                            "DELETE FROM lb_docs WHERE collection = ? AND doc_id = ?",
+                            expired_keys,
+                        )
+                        self._conn.execute("COMMIT")
+                        docs_deleted += int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(expired_keys))
+                    except Exception:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except sqlite3.OperationalError:
+                            pass
+                        raise
+            if len(rows) < _PRUNE_SCAN_CHUNK:
+                break
+
+        cutoff_ms = current_ms - _NOTIF_RETENTION_MS
+        cutoff_day = datetime.fromtimestamp(cutoff_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM lb_notif_instances WHERE updated_at_ms < ? OR local_day < ?",
+                    (cutoff_ms, cutoff_day),
+                )
+                notif_deleted = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+                self._conn.execute(
+                    "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at_ms = excluded.updated_at_ms",
+                    (_META_LAST_PRUNED_AT_MS, str(current_ms), current_ms),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
+
+        return {
+            "pruned": True,
+            "skipped": False,
+            "reason": "completed",
+            "docs_deleted": docs_deleted,
+            "notif_instances_deleted": notif_deleted,
+            "last_pruned_at_ms": current_ms,
+        }
 
     def get_all(self, references: Sequence[SqliteDocumentRef], *args: Any, **kwargs: Any) -> List[SqliteDocumentSnapshot]:
         refs = list(references)

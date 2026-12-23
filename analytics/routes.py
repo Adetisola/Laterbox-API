@@ -44,18 +44,20 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
         is_firestore_quota_error,
         trip_firestore_quota_breaker,
     )
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Firebase Firestore quota is currently exhausted.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    if not is_sqlite_backend_enabled():
+        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
 
     ctl = config_service.get_authoritative_analytics_control_for_ingest()
     if not ctl.collectionEnabled:
