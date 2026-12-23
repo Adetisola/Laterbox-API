@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MIN_COHORT_SIZE = 10
 
 ALLOWED_EVENT_TYPES = {
     "app_session_started",
@@ -16,6 +19,22 @@ ALLOWED_EVENT_TYPES = {
     "application_version_seen",
     "app_error_observed",
     "performance_metric",
+    # Watch & retention lifecycle
+    "watch_session_started",
+    "playback_prepared",
+    "first_frame_rendered",
+    "meaningful_playback",
+    "playback_abandoned",
+    "playback_completed",
+    "watch_cycle_qualified",
+    "rewatch_cycle_qualified",
+    # Recommendation & library lifecycle
+    "recommendation_impression",
+    "recommendation_opened",
+    "recommendation_dismissed",
+    "recommendation_selected",
+    "watchlist_changed",
+    "series_follow_changed",
 }
 
 HEARTBEAT_ONLY_EVENT_TYPES = {"app_session_heartbeat"}
@@ -39,6 +58,12 @@ ALLOWED_SCREEN_IDS = {
     "movie_detail": "Title Details",
     "player": "Video Player",
     "collection_detail": "Collection Detail",
+    "watchlist": "Watchlist",
+    "viewing_history": "Viewing History",
+    "catalogue": "Catalogue",
+    "profile": "Profile",
+    "weekly_recap": "Weekly Recap",
+    "release_radar": "Release Radar",
 }
 
 ALLOWED_FEATURE_IDS = {
@@ -51,6 +76,15 @@ ALLOWED_FEATURE_IDS = {
     "deep_link_open": "App Deep Link",
     "pip_playback": "Picture-in-Picture",
     "mini_player": "Mini-Player",
+    "continue_watching_resume": "Continue Watching Resume",
+    "tonights_three_pick": "Tonight's Three Pick",
+    "mood_intent_filter": "Mood / Intent Filter",
+    "recommendation_feedback": "Recommendation Feedback",
+    "series_follow": "Series Follow",
+    "release_radar_open": "Release Radar Open",
+    "watch_week_open": "Watch Week Open",
+    "watch_week_share": "Watch Week Share",
+    "watchlist_play": "Watchlist Play",
 }
 
 ALLOWED_ERROR_CATEGORIES = {
@@ -76,6 +110,10 @@ ALLOWED_PERFORMANCE_METRICS = {
     "catalogue_load_ms": "Watch Catalogue Load",
     "stream_resolve_ms": "Stream Resolution",
     "player_first_frame_ms": "Player First Frame",
+    "player_prepare_ms": "Player Prepare Time",
+    "playback_rebuffer_ms": "Playback Rebuffer Time",
+    "playback_rebuffer_count": "Playback Rebuffer Count",
+    "stream_fallback_switch_count": "Stream Fallback Switches",
     "media_inspection_ms": "Media Link Inspection",
     "transcript_extract_ms": "Transcript Extraction",
     "ai_first_token_ms": "Assistant First Response",
@@ -83,8 +121,8 @@ ALLOWED_PERFORMANCE_METRICS = {
 
 MAX_PERFORMANCE_DURATION_MS = 600_000
 
-# Fixed privacy-safe latency histogram upper bounds (ms) for bounded Firestore storage
-# and approximate p95 percentile estimation without storing raw per-event durations.
+# Fixed privacy-safe latency histogram upper bounds (ms) for bounded storage
+# and approximate p50/p95 percentile estimation without storing raw per-event durations.
 PERF_HISTOGRAM_BOUNDS_MS = (
     25,
     50,
@@ -116,10 +154,10 @@ def perf_histogram_bucket_key(duration_ms: int) -> str:
     return f"le_{MAX_PERFORMANCE_DURATION_MS}"
 
 
-def estimate_histogram_p95_ms(buckets: Dict[str, int]) -> Optional[int]:
+def estimate_histogram_percentile_ms(buckets: Dict[str, int], percentile: float) -> Optional[int]:
     """
-    Estimates the 95th-percentile latency (ms) from fixed histogram bucket counts.
-    Returns the upper bound of the bucket containing the 95th-percentile rank, or None
+    Estimates a percentile latency (ms) from fixed histogram bucket counts.
+    Returns the upper bound of the bucket containing the target rank, or None
     when no valid bucket samples exist (never fabricates a percentile).
     """
     if not buckets:
@@ -133,8 +171,8 @@ def estimate_histogram_p95_ms(buckets: Dict[str, int]) -> Optional[int]:
             total += cnt
     if total <= 0:
         return None
-    # 1-indexed rank for ceil(0.95 * total)
-    target_rank = max(1, (95 * total + 99) // 100)
+    pct = max(0.0, min(100.0, float(percentile)))
+    target_rank = max(1, int((pct * total + 99) // 100))
     cumulative = 0
     for bound, cnt in counts_by_bound:
         cumulative += cnt
@@ -143,11 +181,46 @@ def estimate_histogram_p95_ms(buckets: Dict[str, int]) -> Optional[int]:
     return counts_by_bound[-1][0]
 
 
+def estimate_histogram_p95_ms(buckets: Dict[str, int]) -> Optional[int]:
+    """
+    Estimates the 95th-percentile latency (ms) from fixed histogram bucket counts.
+    Returns the upper bound of the bucket containing the 95th-percentile rank, or None
+    when no valid bucket samples exist (never fabricates a percentile).
+    """
+    return estimate_histogram_percentile_ms(buckets, 95.0)
+
+
+def estimate_histogram_p50_ms(buckets: Dict[str, int]) -> Optional[int]:
+    """Estimates the median (p50) latency (ms) from fixed histogram bucket counts."""
+    return estimate_histogram_percentile_ms(buckets, 50.0)
+
+
 _UUID_OR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_SAFE_ENUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_LOCAL_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 LIVE_SESSION_WINDOW_MS = 5 * 60 * 1000
 RETENTION_DAYS = 45
+
+AllowedActionKey = Literal[
+    "add",
+    "remove",
+    "follow",
+    "inferred_follow",
+    "unfollow",
+    "like",
+    "dislike",
+    "not_interested",
+    "already_watched",
+    "clear",
+    "resume_failed",
+    "fallback_attempt",
+    "fallback_success",
+    "cold_start",
+    "warm_start",
+    "repeat_exposure",
+]
 
 
 class AnalyticsEventInput(BaseModel):
@@ -169,6 +242,23 @@ class AnalyticsEventInput(BaseModel):
     timestampMs: int = Field(ge=1_600_000_000_000, le=4_102_444_800_000)
     isOfflineReplay: bool = False
     coldStart: Optional[bool] = None
+    # Safe, non-PII watch / retention / experimentation dimensions
+    localDay: Optional[str] = Field(default=None, max_length=10)
+    entryPoint: Optional[str] = Field(default=None, max_length=48)
+    policyVersion: Optional[str] = Field(default=None, max_length=32)
+    experimentId: Optional[str] = Field(default=None, max_length=64)
+    experimentArm: Optional[str] = Field(default=None, max_length=32)
+    actualWatchMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
+    runtimeMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
+    qualifiedWatch: Optional[bool] = None
+    mediaKind: Optional[Literal["movie", "series", "episode", "video", "other"]] = None
+    resolveSource: Optional[str] = Field(default=None, max_length=48)
+    failureCategory: Optional[str] = Field(default=None, max_length=48)
+    apiLevel: Optional[int] = Field(default=None, ge=19, le=50)
+    rail: Optional[str] = Field(default=None, max_length=64)
+    position: Optional[int] = Field(default=None, ge=0, le=500)
+    strategy: Optional[str] = Field(default=None, max_length=64)
+    action: Optional[AllowedActionKey] = None
 
     @field_validator("eventId", "installId", "sessionId")
     @classmethod
@@ -234,6 +324,46 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError(f"Unsupported metricName: {clean}")
         return clean
 
+    @field_validator("localDay")
+    @classmethod
+    def _validate_local_day(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        if not clean:
+            return None
+        if not _LOCAL_DAY_RE.match(clean):
+            raise ValueError("localDay must use YYYY-MM-DD format.")
+        try:
+            parsed_date = datetime.strptime(clean, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("localDay must be a valid calendar date.") from exc
+        utc_today = datetime.now(timezone.utc).date()
+        if abs((parsed_date - utc_today).days) > 1:
+            raise ValueError("localDay must be within +/- 1 day of server UTC date.")
+        return clean
+
+    @field_validator(
+        "entryPoint",
+        "policyVersion",
+        "experimentId",
+        "experimentArm",
+        "resolveSource",
+        "failureCategory",
+        "rail",
+        "strategy",
+    )
+    @classmethod
+    def _validate_safe_dimension_token(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        if not clean:
+            return None
+        if not _SAFE_ENUM_TOKEN_RE.match(clean):
+            raise ValueError("Invalid dimension token format.")
+        return clean
+
     @model_validator(mode="after")
     def _validate_event_requirements(self) -> "AnalyticsEventInput":
         if self.eventType == "screen_viewed" and not self.screenId:
@@ -244,8 +374,14 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError("errorCategory is required when eventType is app_error_observed.")
         if self.httpStatus is not None and self.eventType != "app_error_observed":
             raise ValueError("httpStatus is only supported when eventType is app_error_observed.")
-        if self.coldStart is not None and self.eventType != "app_session_started":
-            raise ValueError("coldStart is only supported when eventType is app_session_started.")
+        if self.coldStart is not None and self.eventType not in (
+            "app_session_started",
+            "watch_session_started",
+            "playback_prepared",
+        ):
+            raise ValueError(
+                "coldStart is only supported for app_session_started, watch_session_started, or playback_prepared."
+            )
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
         return self

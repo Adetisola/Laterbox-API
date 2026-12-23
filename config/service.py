@@ -23,11 +23,13 @@ from config.models import (
     CONFIG_SCHEMA_VERSION,
     ConfigPayload,
     DraftConfigRecord,
+    ExperimentControlConfig,
     FestiveExperienceConfig,
     HeroAssetMetadata,
     MaintenanceConfig,
     NotificationIntelligenceControlConfig,
     PublishedConfigRecord,
+    RetentionPolicyConfig,
     RevisionRecord,
     VersionPolicy,
 )
@@ -447,6 +449,14 @@ def build_client_published_payload(
             "notifications",
             NotificationIntelligenceControlConfig().model_dump(mode="json"),
         ),
+        "retention": filtered_cfg.get(
+            "retention",
+            RetentionPolicyConfig().model_dump(mode="json"),
+        ),
+        "experiments": filtered_cfg.get(
+            "experiments",
+            ExperimentControlConfig().model_dump(mode="json"),
+        ),
         "announcements": filtered_cfg["announcements"],
         "seasonalCategoryRules": filtered_cfg.get("seasonalCategoryRules", []),
         "festiveExperience": filtered_cfg.get(
@@ -710,6 +720,28 @@ def get_notifications_control_if_configured() -> NotificationIntelligenceControl
     except Exception:
         return NotificationIntelligenceControlConfig()
     return record.config.notifications
+
+
+def get_retention_policy_if_configured() -> RetentionPolicyConfig:
+    """Return authoritative RetentionPolicyConfig (defaulting safely if unconfigured)."""
+    if not _is_repo_configured_fast():
+        return RetentionPolicyConfig()
+    try:
+        record = get_published_policy_cached()
+    except Exception:
+        return RetentionPolicyConfig()
+    return record.config.retention
+
+
+def get_experiments_control_if_configured() -> ExperimentControlConfig:
+    """Return authoritative ExperimentControlConfig (defaulting safely if unconfigured)."""
+    if not _is_repo_configured_fast():
+        return ExperimentControlConfig()
+    try:
+        record = get_published_policy_cached()
+    except Exception:
+        return ExperimentControlConfig()
+    return record.config.experiments
 
 
 def get_enforcement_version_policy_if_configured() -> Optional[VersionPolicy]:

@@ -15,6 +15,7 @@ from config.auth import get_firebase_app
 from firestore_telemetry import record_firestore_op
 from notifications_intel.models import (
     ALLOWED_NOTIFICATION_DOMAINS,
+    NON_POSITIVE_ACTION_TYPES,
     RETENTION_DAYS,
     NotificationEventInput,
     NotificationsRange,
@@ -143,17 +144,92 @@ def _range_days_count(range_key: NotificationsRange) -> int:
     return 30
 
 
+ALL_OUTCOME_KEYS = (
+    "evaluated",
+    "eligible",
+    "scheduled",
+    "deferred",
+    "candidate_expired",
+    "posted",
+    "opened",
+    "dismissed",
+    "actioned",
+    "negativeActions",
+    "nonPositiveActions",
+    "suppressed",
+    "resulting_playback",
+    "resulting_qualified_watch",
+    "return_watch",
+)
+
+MAX_DAILY_INLINE_INSTANCES = 500
+_ATTENTION_NOTE = "OS notification post (postedToOs) does not prove human attention."
+
+
+def _ensure_notif_instances_table(db: Any) -> bool:
+    conn = getattr(db, "_conn", None)
+    lock = getattr(db, "_lock", None)
+    if conn is None or lock is None:
+        return False
+    # Aligns 1:1 with storage/sqlite_firestore.py schema
+    with lock:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lb_notif_instances (
+                instance_id TEXT PRIMARY KEY,
+                local_day TEXT NOT NULL,
+                category TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                experiment_id TEXT NOT NULL,
+                experiment_arm TEXT NOT NULL,
+                evaluated INTEGER NOT NULL DEFAULT 0,
+                eligible INTEGER NOT NULL DEFAULT 0,
+                suppressed INTEGER NOT NULL DEFAULT 0,
+                deferred INTEGER NOT NULL DEFAULT 0,
+                scheduled INTEGER NOT NULL DEFAULT 0,
+                posted INTEGER NOT NULL DEFAULT 0,
+                opened INTEGER NOT NULL DEFAULT 0,
+                actioned INTEGER NOT NULL DEFAULT 0,
+                dismissed INTEGER NOT NULL DEFAULT 0,
+                playback_started INTEGER NOT NULL DEFAULT 0,
+                qualified_watch INTEGER NOT NULL DEFAULT 0,
+                return_watch INTEGER NOT NULL DEFAULT 0,
+                suppression_reason TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
+        )
+    return True
+
+
+def _apply_instance_event(inst: Dict[str, Any], ev: NotificationEventInput, day_str: str, is_negative: bool, is_positive_action: bool) -> Dict[str, Any]:
+    inst["instanceId"] = ev.notificationInstanceId
+    inst.setdefault("localDay", day_str)
+    inst["domain"] = ev.domain
+    inst["category"] = ev.category
+    inst["tier"] = int(ev.tier)
+    if ev.policyVersion:
+        inst["policyVersion"] = ev.policyVersion
+    if ev.experimentId:
+        inst["experimentId"] = ev.experimentId
+    if ev.experimentArm:
+        inst["experimentArm"] = ev.experimentArm
+    outcome = ev.outcome
+    inst[outcome] = 1
+    if is_negative:
+        inst["negative_actioned"] = 1
+    if is_positive_action:
+        inst["positive_actioned"] = 1
+    return inst
+
+
 def _new_day_bucket() -> Dict[str, Any]:
-    return {
+    bucket: Dict[str, Any] = {
         "eventsCount": 0,
-        "evaluated": 0,
-        "scheduled": 0,
-        "posted": 0,
-        "opened": 0,
-        "dismissed": 0,
-        "actioned": 0,
-        "negativeActions": 0,
-        "suppressed": 0,
         "relevanceSumScaled": 0,
         "relevanceCount": 0,
         "fatigueSumScaled": 0,
@@ -163,7 +239,12 @@ def _new_day_bucket() -> Dict[str, Any]:
         "suppressions": {},
         "hours": {},
         "tiers": {},
+        "policyVersions": {},
+        "instances": {},
     }
+    for key in ALL_OUTCOME_KEYS:
+        bucket[key] = 0
+    return bucket
 
 
 def _safe_rate(num: int, den: int) -> float:
@@ -178,28 +259,10 @@ def _merge_outcome_dict(dest: Dict[str, Dict[str, Any]], src: Dict[str, Any], ex
             continue
         entry = dest.setdefault(
             str(k),
-            {
-                "evaluated": 0,
-                "scheduled": 0,
-                "posted": 0,
-                "opened": 0,
-                "dismissed": 0,
-                "actioned": 0,
-                "negativeActions": 0,
-                "suppressed": 0,
-            },
+            {outcome: 0 for outcome in ALL_OUTCOME_KEYS},
         )
-        for outcome in (
-            "evaluated",
-            "scheduled",
-            "posted",
-            "opened",
-            "dismissed",
-            "actioned",
-            "negativeActions",
-            "suppressed",
-        ):
-            entry[outcome] += int(raw.get(outcome, 0) or 0)
+        for outcome in ALL_OUTCOME_KEYS:
+            entry[outcome] = int(entry.get(outcome, 0) or 0) + int(raw.get(outcome, 0) or 0)
         for f in extra_fields:
             if f in raw and raw[f]:
                 entry[f] = raw[f]
@@ -225,17 +288,9 @@ def _build_overview_from_daily_docs(
     now_dt: datetime,
     *,
     policy_cfg: Optional[Any] = None,
+    instances: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    totals = {
-        "evaluated": 0,
-        "scheduled": 0,
-        "posted": 0,
-        "opened": 0,
-        "dismissed": 0,
-        "actioned": 0,
-        "negativeActions": 0,
-        "suppressed": 0,
-    }
+    totals = {outcome: 0 for outcome in ALL_OUTCOME_KEYS}
     relevance_sum_scaled = 0
     relevance_count = 0
     fatigue_sum_scaled = 0
@@ -243,30 +298,17 @@ def _build_overview_from_daily_docs(
 
     domain_totals: Dict[str, Dict[str, Any]] = {}
     category_totals: Dict[str, Dict[str, Any]] = {}
+    policy_version_totals: Dict[str, Dict[str, Any]] = {}
     suppression_totals: Dict[str, int] = {}
     hour_totals: Dict[str, Dict[str, Any]] = {}
     tier_totals: Dict[str, Dict[str, Any]] = {}
     trend: List[Dict[str, Any]] = []
+    inline_instances_by_id: Dict[str, Dict[str, Any]] = {}
 
     for dk in day_keys:
         doc = docs_by_day.get(dk) or {}
-        day_posted = int(doc.get("posted", 0) or 0)
-        day_opened = int(doc.get("opened", 0) or 0)
-        day_dismissed = int(doc.get("dismissed", 0) or 0)
-        day_actioned = int(doc.get("actioned", 0) or 0)
-        day_negative = int(doc.get("negativeActions", 0) or 0)
-        day_suppressed = int(doc.get("suppressed", 0) or 0)
-        day_evaluated = int(doc.get("evaluated", 0) or 0)
-        day_scheduled = int(doc.get("scheduled", 0) or 0)
-
-        totals["evaluated"] += day_evaluated
-        totals["scheduled"] += day_scheduled
-        totals["posted"] += day_posted
-        totals["opened"] += day_opened
-        totals["dismissed"] += day_dismissed
-        totals["actioned"] += day_actioned
-        totals["negativeActions"] += day_negative
-        totals["suppressed"] += day_suppressed
+        for outcome in ALL_OUTCOME_KEYS:
+            totals[outcome] += int(doc.get(outcome, 0) or 0)
 
         relevance_sum_scaled += int(doc.get("relevanceSumScaled", 0) or 0)
         relevance_count += int(doc.get("relevanceCount", 0) or 0)
@@ -275,26 +317,98 @@ def _build_overview_from_daily_docs(
 
         _merge_outcome_dict(domain_totals, doc.get("domains") or {})
         _merge_outcome_dict(category_totals, doc.get("categories") or {}, extra_fields=("domain",))
+        _merge_outcome_dict(policy_version_totals, doc.get("policyVersions") or {})
         _merge_outcome_dict(hour_totals, doc.get("hours") or {})
         _merge_outcome_dict(tier_totals, doc.get("tiers") or {})
 
         for reason, cnt in (doc.get("suppressions") or {}).items():
             suppression_totals[str(reason)] = suppression_totals.get(str(reason), 0) + int(cnt or 0)
 
+        for inst_id, raw_inst in (doc.get("instances") or {}).items():
+            if not isinstance(raw_inst, dict):
+                continue
+            merged_inst = inline_instances_by_id.setdefault(str(inst_id), {})
+            for k, v in raw_inst.items():
+                if isinstance(v, (int, bool)):
+                    merged_inst[k] = 1 if (merged_inst.get(k) or v) else 0
+                elif v:
+                    merged_inst[k] = v
+
+        day_posted = int(doc.get("posted", 0) or 0)
         trend.append(
             {
                 "date": dk,
                 "posted": day_posted,
-                "opened": day_opened,
-                "dismissed": day_dismissed,
-                "actioned": day_actioned,
-                "suppressed": day_suppressed,
+                "postedToOs": day_posted,
+                "delivered": day_posted,
+                "opened": int(doc.get("opened", 0) or 0),
+                "dismissed": int(doc.get("dismissed", 0) or 0),
+                "actioned": int(doc.get("actioned", 0) or 0),
+                "suppressed": int(doc.get("suppressed", 0) or 0),
+                "deferred": int(doc.get("deferred", 0) or 0),
             }
         )
 
-    positive_actioned = max(0, totals["actioned"] - totals["negativeActions"])
-    engaged = totals["opened"] + positive_actioned
+    # Combine explicit SQLite/InMemory instance records with inline Firestore instances (dedup by id)
+    joined_instances: Dict[str, Dict[str, Any]] = dict(inline_instances_by_id)
+    if instances:
+        for row in instances:
+            iid = str(row.get("instanceId") or row.get("instance_id") or "")
+            if not iid:
+                continue
+            prev = joined_instances.get(iid, {})
+            merged = dict(prev)
+            for k, v in row.items():
+                if k in ("positive_actioned", "negative_actioned") and prev.get(k) and not v:
+                    continue
+                if v not in (None, ""):
+                    merged[k] = v
+            joined_instances[iid] = merged
+
+    instance_posted = 0
+    instance_opened = 0
+    instance_actioned = 0
+    instance_dismissed = 0
+    instance_non_positive = 0
+    instance_engaged_or_dismissed = 0
+    instance_positive_engaged = 0
+    for inst in joined_instances.values():
+        p = bool(inst.get("posted"))
+        o = bool(inst.get("opened"))
+        a = bool(inst.get("actioned"))
+        d = bool(inst.get("dismissed"))
+        pos_a = bool(inst.get("positive_actioned"))
+        neg_a = bool(inst.get("negative_actioned"))
+        if p:
+            instance_posted += 1
+            if o or a or d:
+                instance_engaged_or_dismissed += 1
+            if o or pos_a:
+                instance_positive_engaged += 1
+        if o:
+            instance_opened += 1
+        if a:
+            instance_actioned += 1
+        if d:
+            instance_dismissed += 1
+        if neg_a or (a and not pos_a):
+            instance_non_positive += 1
+
+    # Fallback non-instance counts for legacy events without notificationInstanceId
+    legacy_posted = max(0, totals["posted"] - instance_posted)
+    legacy_opened = max(0, totals["opened"] - instance_opened)
+    legacy_actioned = max(0, totals["actioned"] - instance_actioned)
+    legacy_dismissed = max(0, totals["dismissed"] - instance_dismissed)
+    legacy_non_positive = max(0, totals["nonPositiveActions"] - instance_non_positive)
+    legacy_positive_actioned = max(0, legacy_actioned - legacy_non_positive)
+    legacy_unengaged = max(0, legacy_posted - legacy_opened - legacy_actioned - legacy_dismissed)
+
+    unengaged_count = max(0, instance_posted - instance_engaged_or_dismissed) + legacy_unengaged
+    engaged = instance_positive_engaged + legacy_opened + legacy_positive_actioned
     decision_denom = totals["posted"] + totals["suppressed"]
+
+    def _row_non_positive(stats: Dict[str, Any]) -> int:
+        return int(stats.get("nonPositiveActions", stats.get("negativeActions", 0)) or 0)
 
     by_domain: List[Dict[str, Any]] = []
     for dom in sorted(
@@ -309,6 +423,7 @@ def _build_overview_from_daily_docs(
         d_opened = int(stats.get("opened", 0) or 0)
         d_actioned = int(stats.get("actioned", 0) or 0)
         d_negative = int(stats.get("negativeActions", 0) or 0)
+        d_non_pos = _row_non_positive(stats)
         d_dismissed = int(stats.get("dismissed", 0) or 0)
         d_suppressed = int(stats.get("suppressed", 0) or 0)
         by_domain.append(
@@ -316,12 +431,15 @@ def _build_overview_from_daily_docs(
                 "domain": dom,
                 "label": DOMAIN_LABELS.get(dom, dom.replace("_", " ").title()),
                 "posted": d_posted,
+                "postedToOs": d_posted,
+                "delivered": d_posted,
                 "opened": d_opened,
                 "actioned": d_actioned,
                 "negativeActions": d_negative,
                 "dismissed": d_dismissed,
                 "suppressed": d_suppressed,
-                "openRate": _safe_rate(d_opened + max(0, d_actioned - d_negative), d_posted),
+                "deferred": int(stats.get("deferred", 0) or 0),
+                "openRate": _safe_rate(d_opened + max(0, d_actioned - d_non_pos), d_posted),
                 "dismissalRate": _safe_rate(d_dismissed, d_posted),
             }
         )
@@ -335,19 +453,30 @@ def _build_overview_from_daily_docs(
         c_opened = int(stats.get("opened", 0) or 0)
         c_actioned = int(stats.get("actioned", 0) or 0)
         c_negative = int(stats.get("negativeActions", 0) or 0)
+        c_non_pos = _row_non_positive(stats)
         c_dismissed = int(stats.get("dismissed", 0) or 0)
         c_suppressed = int(stats.get("suppressed", 0) or 0)
         by_category.append(
             {
                 "category": cat_key,
                 "domain": stats.get("domain", "system"),
+                "evaluated": int(stats.get("evaluated", 0) or 0),
+                "eligible": int(stats.get("eligible", 0) or 0),
+                "scheduled": int(stats.get("scheduled", 0) or 0),
+                "deferred": int(stats.get("deferred", 0) or 0),
+                "candidateExpired": int(stats.get("candidate_expired", 0) or 0),
                 "posted": c_posted,
+                "postedToOs": c_posted,
+                "delivered": c_posted,
                 "opened": c_opened,
                 "actioned": c_actioned,
                 "negativeActions": c_negative,
                 "dismissed": c_dismissed,
                 "suppressed": c_suppressed,
-                "openRate": _safe_rate(c_opened + max(0, c_actioned - c_negative), c_posted),
+                "attributedPlaybackStarts": int(stats.get("resulting_playback", 0) or 0),
+                "attributedQualifiedWatches": int(stats.get("resulting_qualified_watch", 0) or 0),
+                "returnWatchingAfterNotif": int(stats.get("return_watch", 0) or 0),
+                "openRate": _safe_rate(c_opened + max(0, c_actioned - c_non_pos), c_posted),
                 "dismissalRate": _safe_rate(c_dismissed, c_posted),
             }
         )
@@ -364,18 +493,19 @@ def _build_overview_from_daily_docs(
         h_posted = int(stats.get("posted", 0) or 0)
         h_opened = int(stats.get("opened", 0) or 0)
         h_actioned = int(stats.get("actioned", 0) or 0)
-        h_negative = int(stats.get("negativeActions", 0) or 0)
+        h_non_pos = _row_non_positive(stats)
         h_dismissed = int(stats.get("dismissed", 0) or 0)
         h_suppressed = int(stats.get("suppressed", 0) or 0)
         hourly_performance.append(
             {
                 "hour": hr,
                 "posted": h_posted,
+                "postedToOs": h_posted,
                 "opened": h_opened,
                 "actioned": h_actioned,
                 "dismissed": h_dismissed,
                 "suppressed": h_suppressed,
-                "openRate": _safe_rate(h_opened + max(0, h_actioned - h_negative), h_posted),
+                "openRate": _safe_rate(h_opened + max(0, h_actioned - h_non_pos), h_posted),
             }
         )
 
@@ -385,32 +515,53 @@ def _build_overview_from_daily_docs(
         t_posted = int(stats.get("posted", 0) or 0)
         t_opened = int(stats.get("opened", 0) or 0)
         t_actioned = int(stats.get("actioned", 0) or 0)
-        t_negative = int(stats.get("negativeActions", 0) or 0)
+        t_non_pos = _row_non_positive(stats)
         t_dismissed = int(stats.get("dismissed", 0) or 0)
         t_suppressed = int(stats.get("suppressed", 0) or 0)
         by_tier.append(
             {
                 "tier": tier_num,
                 "posted": t_posted,
+                "postedToOs": t_posted,
                 "opened": t_opened,
                 "actioned": t_actioned,
                 "dismissed": t_dismissed,
                 "suppressed": t_suppressed,
-                "openRate": _safe_rate(t_opened + max(0, t_actioned - t_negative), t_posted),
+                "openRate": _safe_rate(t_opened + max(0, t_actioned - t_non_pos), t_posted),
             }
         )
 
+    by_policy_version: List[Dict[str, Any]] = [
+        {
+            "policyVersion": pv,
+            "evaluated": int(stats.get("evaluated", 0) or 0),
+            "eligible": int(stats.get("eligible", 0) or 0),
+            "postedToOs": int(stats.get("posted", 0) or 0),
+            "opened": int(stats.get("opened", 0) or 0),
+            "actioned": int(stats.get("actioned", 0) or 0),
+            "dismissed": int(stats.get("dismissed", 0) or 0),
+            "suppressed": int(stats.get("suppressed", 0) or 0),
+            "deferred": int(stats.get("deferred", 0) or 0),
+            "attributedPlaybackStarts": int(stats.get("resulting_playback", 0) or 0),
+            "attributedQualifiedWatches": int(stats.get("resulting_qualified_watch", 0) or 0),
+            "returnWatchingAfterNotif": int(stats.get("return_watch", 0) or 0),
+        }
+        for pv, stats in sorted(policy_version_totals.items())
+    ]
+
     avg_relevance = round((relevance_sum_scaled / 1000.0) / relevance_count, 3) if relevance_count > 0 else None
     avg_fatigue = round((fatigue_sum_scaled / 1000.0) / fatigue_count, 3) if fatigue_count > 0 else None
-
     domain_suppressed_sum = sum(int(d.get("suppressed", 0) or 0) for d in by_domain)
-    unengaged_count = max(0, totals["posted"] - totals["opened"] - totals["actioned"] - totals["dismissed"])
 
-    daily_tier3_cap = int(getattr(policy_cfg, "defaultDailyTier3Cap", 2) or 2) if policy_cfg is not None else 2
-    min_spacing_sec = int(getattr(policy_cfg, "minTier3SpacingSeconds", 14400) or 14400) if policy_cfg is not None else 14400
-    same_title_cd = int(getattr(policy_cfg, "moviesNudgeCooldownSeconds", 64800) or 64800) if policy_cfg is not None else 64800
-    min_rel_thr = float(getattr(policy_cfg, "minRelevanceThreshold", 0.42) or 0.42) if policy_cfg is not None else 0.42
-    fatigue_mult = float(getattr(policy_cfg, "fatigueCooldownMultiplier", 1.25) or 1.25) if policy_cfg is not None else 1.25
+    daily_tier3_cap = int(getattr(policy_cfg, "dailyTier3Cap", 4) if policy_cfg is not None else 4)
+    daily_movies_cap = int(getattr(policy_cfg, "dailyMoviesTvCap", 3) if policy_cfg is not None else 3)
+    daily_inbox_cap = int(getattr(policy_cfg, "dailyInboxCap", 2) if policy_cfg is not None else 2)
+    min_movies_spacing = int(getattr(policy_cfg, "minMoviesTvSpacingSeconds", 14400) if policy_cfg is not None else 14400)
+    min_inbox_spacing = int(getattr(policy_cfg, "minInboxSpacingSeconds", 21600) if policy_cfg is not None else 21600)
+    global_anti_burst = int(getattr(policy_cfg, "globalAntiBurstSpacingSeconds", 7200) if policy_cfg is not None else 7200)
+    same_title_cd = int(getattr(policy_cfg, "moviesNudgeCooldownSeconds", 64800) if policy_cfg is not None else 64800)
+    min_rel_thr = float(getattr(policy_cfg, "minRelevanceThreshold", 0.45) if policy_cfg is not None else 0.45)
+    fatigue_mult = float(getattr(policy_cfg, "fatigueCooldownMultiplier", 1.5) if policy_cfg is not None else 1.5)
 
     window_start_iso = f"{day_keys[0]}T00:00:00Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     window_end_iso = f"{day_keys[-1]}T23:59:59Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -421,39 +572,59 @@ def _build_overview_from_daily_docs(
         "windowStartIso": window_start_iso,
         "windowEndIso": window_end_iso,
         "generatedAt": now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "attentionNote": _ATTENTION_NOTE,
         "totals": {
             **totals,
+            "postedToOs": totals["posted"],
+            "delivered": totals["posted"],
             "unengaged": unengaged_count,
             "openRate": _safe_rate(engaged, totals["posted"]),
             "dismissalRate": _safe_rate(totals["dismissed"], totals["posted"]),
             "suppressionRate": _safe_rate(totals["suppressed"], decision_denom),
             "avgRelevanceScore": avg_relevance,
             "avgFatigueScore": avg_fatigue,
+            "attributedPlaybackStarts": totals["resulting_playback"],
+            "attributedQualifiedWatches": totals["resulting_qualified_watch"],
+            "returnWatchingAfterNotif": totals["return_watch"],
         },
         "funnel": {
             "evaluated": totals["evaluated"],
+            "eligible": totals["eligible"],
             "scheduled": totals["scheduled"],
+            "deferred": totals["deferred"],
+            "candidate_expired": totals["candidate_expired"],
             "posted": totals["posted"],
+            "postedToOs": totals["posted"],
+            "delivered": totals["posted"],
             "opened": totals["opened"],
             "actioned": totals["actioned"],
             "negativeActions": totals["negativeActions"],
             "dismissed": totals["dismissed"],
             "unengaged": unengaged_count,
             "suppressed": totals["suppressed"],
+            "resulting_playback": totals["resulting_playback"],
+            "resulting_qualified_watch": totals["resulting_qualified_watch"],
+            "return_watch": totals["return_watch"],
+            "joinedInstanceCount": len(joined_instances),
         },
         "reconciliation": {
             "countingUnit": "deduplicated_notification_events",
+            "instanceJoinUsed": len(joined_instances) > 0,
             "globalSuppressed": totals["suppressed"],
             "domainSuppressedSum": domain_suppressed_sum,
             "reconciled": totals["suppressed"] == domain_suppressed_sum,
         },
         "effectivePolicy": {
             "independentCategoryBudgets": True,
-            "dailyMoviesTvCap": daily_tier3_cap,
-            "dailyInboxCap": daily_tier3_cap,
-            "globalAntiBurstSeconds": 7200,
-            "moviesSpacingSeconds": min_spacing_sec,
-            "inboxSpacingSeconds": max(min_spacing_sec, 21600) if policy_cfg is None else min_spacing_sec,
+            "dailyTier3Cap": daily_tier3_cap,
+            "dailyMoviesTvCap": daily_movies_cap,
+            "dailyInboxCap": daily_inbox_cap,
+            "minMoviesTvSpacingSeconds": min_movies_spacing,
+            "minInboxSpacingSeconds": min_inbox_spacing,
+            "globalAntiBurstSpacingSeconds": global_anti_burst,
+            "globalAntiBurstSeconds": global_anti_burst,
+            "moviesSpacingSeconds": min_movies_spacing,
+            "inboxSpacingSeconds": min_inbox_spacing,
             "sameTitleCooldownSeconds": same_title_cd,
             "moviesNudgeCooldownSeconds": same_title_cd,
             "minRelevanceThreshold": min_rel_thr,
@@ -463,14 +634,18 @@ def _build_overview_from_daily_docs(
             "deliveryMechanism": "local_android_only",
             "pushProviderConfigured": False,
             "evaluatedEmitted": False,
-            "scheduledEmitted": False,
-            "tier1RemindersReportedOnPost": False,
+            "scheduledEmitted": True,
+            "tier1RemindersReportedOnPost": True,
+            "instanceAttributionSupported": True,
+            "deferredEmitted": True,
             "collectionsImplemented": False,
             "postedSemantics": "client_reported_local_notify",
+            "osPostAttentionNote": _ATTENTION_NOTE,
         },
         "byDomain": by_domain,
         "byCategory": by_category[:25],
         "byTier": by_tier,
+        "byPolicyVersion": by_policy_version,
         "suppressionBreakdown": suppression_breakdown,
         "suppressionGroups": suppression_groups,
         "hourlyPerformance": hourly_performance,
@@ -483,6 +658,7 @@ class InMemoryNotificationsRepository:
         self._lock = threading.RLock()
         self._dedup_events: Dict[str, int] = {}
         self._daily_docs: Dict[str, Dict[str, Any]] = {}
+        self._instances: Dict[str, Dict[str, Any]] = {}
 
     def ingest_events(self, events: List[NotificationEventInput], now_ms: Optional[int] = None) -> Dict[str, Any]:
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
@@ -509,13 +685,18 @@ class InMemoryNotificationsRepository:
                     continue
                 self._dedup_events[ev.eventId] = effective_ts
 
-                dk = _day_key(effective_ts)
+                dk = ev.localDay or _day_key(effective_ts)
                 bucket = self._daily_docs.setdefault(dk, _new_day_bucket())
-                is_negative_action = ev.outcome == "actioned" and (ev.actionType or "").strip().lower() == "not_interested"
+                action_clean = (ev.actionType or "").strip().lower()
+                is_negative_action = ev.outcome == "actioned" and action_clean == "not_interested"
+                is_non_positive_action = ev.outcome == "actioned" and action_clean in NON_POSITIVE_ACTION_TYPES
+                is_positive_action = ev.outcome == "actioned" and not is_non_positive_action
                 bucket["eventsCount"] += 1
                 bucket[ev.outcome] = int(bucket.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     bucket["negativeActions"] = int(bucket.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    bucket["nonPositiveActions"] = int(bucket.get("nonPositiveActions", 0) or 0) + 1
 
                 if ev.relevanceScore is not None:
                     bucket["relevanceSumScaled"] += int(round(ev.relevanceScore * 1000))
@@ -528,17 +709,29 @@ class InMemoryNotificationsRepository:
                 dom_entry[ev.outcome] = int(dom_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     dom_entry["negativeActions"] = int(dom_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    dom_entry["nonPositiveActions"] = int(dom_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 cat_entry = bucket["categories"].setdefault(ev.category, {"domain": ev.domain})
                 cat_entry["domain"] = ev.domain
                 cat_entry[ev.outcome] = int(cat_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     cat_entry["negativeActions"] = int(cat_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    cat_entry["nonPositiveActions"] = int(cat_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 tier_entry = bucket["tiers"].setdefault(f"tier_{ev.tier}", {})
                 tier_entry[ev.outcome] = int(tier_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     tier_entry["negativeActions"] = int(tier_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    tier_entry["nonPositiveActions"] = int(tier_entry.get("nonPositiveActions", 0) or 0) + 1
+
+                if ev.policyVersion:
+                    pv_entry = bucket["policyVersions"].setdefault(ev.policyVersion, {})
+                    pv_entry[ev.outcome] = int(pv_entry.get(ev.outcome, 0) or 0) + 1
+                    if is_non_positive_action:
+                        pv_entry["nonPositiveActions"] = int(pv_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 if ev.outcome == "suppressed" and ev.suppressionReason:
                     bucket["suppressions"][ev.suppressionReason] = (
@@ -551,6 +744,14 @@ class InMemoryNotificationsRepository:
                     h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
                     if is_negative_action:
                         h_entry["negativeActions"] = int(h_entry.get("negativeActions", 0) or 0) + 1
+                    if is_non_positive_action:
+                        h_entry["nonPositiveActions"] = int(h_entry.get("nonPositiveActions", 0) or 0) + 1
+
+                if ev.notificationInstanceId:
+                    inst = self._instances.setdefault(ev.notificationInstanceId, {})
+                    _apply_instance_event(inst, ev, dk, is_negative_action, is_positive_action)
+                    if len(self._instances) > 50_000:
+                        self._instances.pop(next(iter(self._instances)), None)
 
                 accepted += 1
 
@@ -572,9 +773,17 @@ class InMemoryNotificationsRepository:
             (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in range(days_count - 1, -1, -1)
         ]
+        day_set = set(day_keys)
         with self._lock:
             docs_copy = {dk: copy.deepcopy(self._daily_docs.get(dk) or {}) for dk in day_keys}
-        return _build_overview_from_daily_docs(range_key, day_keys, docs_copy, now_dt, policy_cfg=policy_cfg)
+            inst_copy = [
+                copy.deepcopy(inst)
+                for inst in self._instances.values()
+                if inst.get("localDay") in day_set
+            ]
+        return _build_overview_from_daily_docs(
+            range_key, day_keys, docs_copy, now_dt, policy_cfg=policy_cfg, instances=inst_copy
+        )
 
 
 def _is_quota_or_rate_error(exc: Exception) -> bool:
@@ -717,13 +926,18 @@ class FirestoreNotificationsRepository:
                     new_candidates.append((ev, effective_ts, dedup_ref))
 
             for ev, effective_ts, _ in new_candidates:
-                dk = _day_key(effective_ts)
+                dk = ev.localDay or _day_key(effective_ts)
                 day_acc = per_day.setdefault(dk, _new_day_bucket())
-                is_negative_action = ev.outcome == "actioned" and (ev.actionType or "").strip().lower() == "not_interested"
+                action_clean = (ev.actionType or "").strip().lower()
+                is_negative_action = ev.outcome == "actioned" and action_clean == "not_interested"
+                is_non_positive_action = ev.outcome == "actioned" and action_clean in NON_POSITIVE_ACTION_TYPES
+                is_positive_action = ev.outcome == "actioned" and not is_non_positive_action
                 day_acc["eventsCount"] += 1
-                day_acc[ev.outcome] += 1
+                day_acc[ev.outcome] = int(day_acc.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     day_acc["negativeActions"] += 1
+                if is_non_positive_action:
+                    day_acc["nonPositiveActions"] += 1
 
                 if ev.relevanceScore is not None:
                     day_acc["relevanceSumScaled"] += int(round(ev.relevanceScore * 1000))
@@ -736,17 +950,29 @@ class FirestoreNotificationsRepository:
                 dom_entry[ev.outcome] = int(dom_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     dom_entry["negativeActions"] = int(dom_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    dom_entry["nonPositiveActions"] = int(dom_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 cat_entry = day_acc["categories"].setdefault(ev.category, {"domain": ev.domain})
                 cat_entry["domain"] = ev.domain
                 cat_entry[ev.outcome] = int(cat_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     cat_entry["negativeActions"] = int(cat_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    cat_entry["nonPositiveActions"] = int(cat_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 tier_entry = day_acc["tiers"].setdefault(f"tier_{ev.tier}", {})
                 tier_entry[ev.outcome] = int(tier_entry.get(ev.outcome, 0) or 0) + 1
                 if is_negative_action:
                     tier_entry["negativeActions"] = int(tier_entry.get("negativeActions", 0) or 0) + 1
+                if is_non_positive_action:
+                    tier_entry["nonPositiveActions"] = int(tier_entry.get("nonPositiveActions", 0) or 0) + 1
+
+                if ev.policyVersion:
+                    pv_entry = day_acc["policyVersions"].setdefault(ev.policyVersion, {})
+                    pv_entry[ev.outcome] = int(pv_entry.get(ev.outcome, 0) or 0) + 1
+                    if is_non_positive_action:
+                        pv_entry["nonPositiveActions"] = int(pv_entry.get("nonPositiveActions", 0) or 0) + 1
 
                 if ev.outcome == "suppressed" and ev.suppressionReason:
                     day_acc["suppressions"][ev.suppressionReason] = (
@@ -759,8 +985,15 @@ class FirestoreNotificationsRepository:
                     h_entry[ev.outcome] = int(h_entry.get(ev.outcome, 0) or 0) + 1
                     if is_negative_action:
                         h_entry["negativeActions"] = int(h_entry.get("negativeActions", 0) or 0) + 1
+                    if is_non_positive_action:
+                        h_entry["nonPositiveActions"] = int(h_entry.get("nonPositiveActions", 0) or 0) + 1
+
+                if ev.notificationInstanceId and len(day_acc["instances"]) < MAX_DAILY_INLINE_INSTANCES:
+                    inst = day_acc["instances"].setdefault(ev.notificationInstanceId, {})
+                    _apply_instance_event(inst, ev, dk, is_negative_action, is_positive_action)
 
             if per_day:
+                has_sqlite_instances = _ensure_notif_instances_table(db)
                 batch = db.batch()
                 if use_atomic_batch:
                     for _, _, dedup_ref in new_candidates:
@@ -773,19 +1006,13 @@ class FirestoreNotificationsRepository:
                         "date": dk,
                         "expireAt": expire_dt,
                         "eventsCount": increment(acc["eventsCount"]),
-                        "evaluated": increment(acc["evaluated"]),
-                        "scheduled": increment(acc["scheduled"]),
-                        "posted": increment(acc["posted"]),
-                        "opened": increment(acc["opened"]),
-                        "dismissed": increment(acc["dismissed"]),
-                        "actioned": increment(acc["actioned"]),
-                        "negativeActions": increment(acc["negativeActions"]),
-                        "suppressed": increment(acc["suppressed"]),
                         "relevanceSumScaled": increment(acc["relevanceSumScaled"]),
                         "relevanceCount": increment(acc["relevanceCount"]),
                         "fatigueSumScaled": increment(acc["fatigueSumScaled"]),
                         "fatigueCount": increment(acc["fatigueCount"]),
                     }
+                    for key in ALL_OUTCOME_KEYS:
+                        doc_payload[key] = increment(acc[key])
                     if acc["domains"]:
                         doc_payload["domains"] = {
                             dom: {k: increment(v) for k, v in stats.items()}
@@ -804,6 +1031,11 @@ class FirestoreNotificationsRepository:
                             t_key: {k: increment(v) for k, v in stats.items()}
                             for t_key, stats in acc["tiers"].items()
                         }
+                    if acc["policyVersions"]:
+                        doc_payload["policyVersions"] = {
+                            pv: {k: increment(v) for k, v in stats.items()}
+                            for pv, stats in acc["policyVersions"].items()
+                        }
                     if acc["suppressions"]:
                         doc_payload["suppressions"] = {
                             reason: increment(cnt) for reason, cnt in acc["suppressions"].items()
@@ -813,9 +1045,14 @@ class FirestoreNotificationsRepository:
                             hr: {k: increment(v) for k, v in stats.items()}
                             for hr, stats in acc["hours"].items()
                         }
+                    # Persist compact per-day instance flags inline (also carries positive/negative action flags for SQLite)
+                    if acc["instances"]:
+                        doc_payload["instances"] = acc["instances"]
                     batch.set(daily_col.document(dk), doc_payload, merge=True)
                 try:
                     batch.commit()
+                    if has_sqlite_instances:
+                        self._upsert_sqlite_instances(db, new_candidates, current_ms)
                     written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
                     self._fs_writes += written_docs
                     record_firestore_op(
@@ -852,6 +1089,136 @@ class FirestoreNotificationsRepository:
                 self._overview_cache.clear()
 
         return {"acceptedCount": accepted, "skippedDuplicates": skipped}
+
+    @staticmethod
+    def _upsert_sqlite_instances(
+        db: Any,
+        candidates: List[Tuple[NotificationEventInput, int, Any]],
+        current_ms: int,
+    ) -> None:
+        conn = getattr(db, "_conn", None)
+        lock = getattr(db, "_lock", None)
+        if conn is None or lock is None:
+            return
+        inst_events = [(ev, ts) for ev, ts, _ in candidates if ev.notificationInstanceId]
+        if not inst_events:
+            return
+        with lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for ev, ts in inst_events:
+                    dk = ev.localDay or _day_key(ts)
+                    outcome_col = ev.outcome
+                    conn.execute(
+                        """
+                        INSERT INTO lb_notif_instances(
+                            instance_id, local_day, category, domain,
+                            policy_version, experiment_id, experiment_arm,
+                            evaluated, eligible, suppressed, deferred, scheduled,
+                            posted, opened, actioned, dismissed,
+                            playback_started, qualified_watch, return_watch,
+                            suppression_reason, updated_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(instance_id) DO UPDATE SET
+                            category = COALESCE(NULLIF(excluded.category, ''), lb_notif_instances.category),
+                            domain = COALESCE(NULLIF(excluded.domain, ''), lb_notif_instances.domain),
+                            policy_version = COALESCE(NULLIF(excluded.policy_version, ''), lb_notif_instances.policy_version),
+                            experiment_id = COALESCE(NULLIF(excluded.experiment_id, ''), lb_notif_instances.experiment_id),
+                            experiment_arm = COALESCE(NULLIF(excluded.experiment_arm, ''), lb_notif_instances.experiment_arm),
+                            evaluated = MAX(lb_notif_instances.evaluated, excluded.evaluated),
+                            eligible = MAX(lb_notif_instances.eligible, excluded.eligible),
+                            suppressed = MAX(lb_notif_instances.suppressed, excluded.suppressed),
+                            deferred = MAX(lb_notif_instances.deferred, excluded.deferred),
+                            scheduled = MAX(lb_notif_instances.scheduled, excluded.scheduled),
+                            posted = MAX(lb_notif_instances.posted, excluded.posted),
+                            opened = MAX(lb_notif_instances.opened, excluded.opened),
+                            actioned = MAX(lb_notif_instances.actioned, excluded.actioned),
+                            dismissed = MAX(lb_notif_instances.dismissed, excluded.dismissed),
+                            playback_started = MAX(lb_notif_instances.playback_started, excluded.playback_started),
+                            qualified_watch = MAX(lb_notif_instances.qualified_watch, excluded.qualified_watch),
+                            return_watch = MAX(lb_notif_instances.return_watch, excluded.return_watch),
+                            suppression_reason = COALESCE(NULLIF(excluded.suppression_reason, ''), lb_notif_instances.suppression_reason),
+                            updated_at_ms = excluded.updated_at_ms
+                        """,
+                        (
+                            ev.notificationInstanceId,
+                            dk,
+                            ev.category,
+                            ev.domain,
+                            ev.policyVersion or "",
+                            ev.experimentId or "",
+                            ev.experimentArm or "",
+                            1 if outcome_col == "evaluated" else 0,
+                            1 if outcome_col == "eligible" else 0,
+                            1 if outcome_col == "suppressed" else 0,
+                            1 if outcome_col == "deferred" else 0,
+                            1 if outcome_col == "scheduled" else 0,
+                            1 if outcome_col == "posted" else 0,
+                            1 if outcome_col == "opened" else 0,
+                            1 if outcome_col == "actioned" else 0,
+                            1 if outcome_col == "dismissed" else 0,
+                            1 if outcome_col == "resulting_playback" else 0,
+                            1 if outcome_col == "resulting_qualified_watch" else 0,
+                            1 if outcome_col == "return_watch" else 0,
+                            ev.suppressionReason or None,
+                            current_ms,
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _load_sqlite_instances(db: Any, day_keys: List[str]) -> List[Dict[str, Any]]:
+        if not day_keys or not _ensure_notif_instances_table(db):
+            return []
+        conn = getattr(db, "_conn", None)
+        lock = getattr(db, "_lock", None)
+        if conn is None or lock is None:
+            return []
+        placeholders = ",".join("?" for _ in day_keys)
+        with lock:
+            rows = conn.execute(
+                f"""
+                SELECT instance_id, local_day, category, domain,
+                       policy_version, experiment_id, experiment_arm,
+                       evaluated, eligible, suppressed, deferred, scheduled,
+                       posted, opened, actioned, dismissed,
+                       playback_started, qualified_watch, return_watch,
+                       suppression_reason
+                FROM lb_notif_instances
+                WHERE local_day IN ({placeholders})
+                """,
+                tuple(day_keys),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "instanceId": r[0],
+                    "localDay": r[1],
+                    "category": r[2],
+                    "domain": r[3],
+                    "policyVersion": r[4],
+                    "experimentId": r[5],
+                    "experimentArm": r[6],
+                    "evaluated": r[7],
+                    "eligible": r[8],
+                    "suppressed": r[9],
+                    "deferred": r[10],
+                    "scheduled": r[11],
+                    "posted": r[12],
+                    "opened": r[13],
+                    "actioned": r[14],
+                    "dismissed": r[15],
+                    "resulting_playback": r[16],
+                    "resulting_qualified_watch": r[17],
+                    "return_watch": r[18],
+                    "suppressionReason": r[19],
+                }
+            )
+        return out
 
     def get_overview(
         self,
@@ -896,7 +1263,15 @@ class FirestoreNotificationsRepository:
                     data = snap.to_dict() or {}
                     docs_by_day[snap.id] = data
 
-            result = _build_overview_from_daily_docs(range_key, day_keys, docs_by_day, now_dt, policy_cfg=policy_cfg)
+            sqlite_instances = self._load_sqlite_instances(db, day_keys)
+            result = _build_overview_from_daily_docs(
+                range_key,
+                day_keys,
+                docs_by_day,
+                now_dt,
+                policy_cfg=policy_cfg,
+                instances=sqlite_instances,
+            )
             if now_ms is None:
                 ttl_sec = max(
                     10.0,

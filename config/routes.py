@@ -225,6 +225,38 @@ def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_aut
     return _run_admin_op("loading overview", config_service.get_admin_overview)
 
 
+@router.get("/admin/analytics/watch-retention")
+def get_admin_watch_retention_analytics(
+    days: int = Query(default=30, ge=1, le=90),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    from analytics.repository import get_analytics_repository
+
+    def _load():
+        repo = get_analytics_repository()
+        if hasattr(repo, "get_watch_retention_overview"):
+            return repo.get_watch_retention_overview(days=days)
+        raise HTTPException(status_code=501, detail="Watch retention analytics unavailable on this repository.")
+
+    return _run_admin_op("loading watch retention analytics", _load)
+
+
+@router.get("/admin/analytics/experiments")
+def get_admin_experiments_analytics(
+    days: int = Query(default=30, ge=1, le=90),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+):
+    from analytics.repository import get_analytics_repository
+
+    def _load():
+        repo = get_analytics_repository()
+        if hasattr(repo, "get_experiments_overview"):
+            return repo.get_experiments_overview(days=days)
+        raise HTTPException(status_code=501, detail="Experiments analytics unavailable on this repository.")
+
+    return _run_admin_op("loading experiments analytics", _load)
+
+
 @router.get("/admin/releases")
 def list_admin_releases(
     refresh: bool = Query(default=False),
