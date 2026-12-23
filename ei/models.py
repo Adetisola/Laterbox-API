@@ -299,6 +299,7 @@ class SyncEntityEnvelope(BaseModel):
         "link_collection_ref",
         "movie_watchlist",
         "movie_watch_history",
+        "movie_watch_cycle",
         "movie_recently_viewed",
         "movie_series_pref",
         "media_collection_ref",

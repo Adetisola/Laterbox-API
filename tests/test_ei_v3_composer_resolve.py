@@ -31,6 +31,12 @@ from gateway import GatewayRuntimeConfig, ModelGateway, reset_model_gateway_for_
 from tests.test_model_gateway import _MockAdapter
 
 
+def _opt_in(repo: EiV3Repository, scope: str) -> None:
+    from ei.v3_models import ConsentUpdateRequestV3
+
+    repo.set_consent(scope, ConsentUpdateRequestV3(cloudPersonalizationConsent=True, consentSource="test_opt_in"))
+
+
 def _setup(monkeypatch, *, adapter=None):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "1")
@@ -38,6 +44,7 @@ def _setup(monkeypatch, *, adapter=None):
     monkeypatch.setenv("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", "false")
     set_ei_repository_for_testing(InMemoryEiRepository())
     repo = reset_ei_v3_repository_for_testing(EiV3Repository())
+    v3_composer._NON_PERS_CACHE.clear()
     pol = GatewayRuntimeConfig()
     gw = reset_model_gateway_for_testing(
         ModelGateway(adapter=adapter or _MockAdapter(), policy_loader=lambda: pol)
@@ -117,6 +124,7 @@ def test_compose_fast_path_skips_catalog_load_and_populates_enriched_rail_items(
     repo.record_provider_stream_outcome("moviebox", "kr_99", playable=True)
 
     scope = "install:inst-cmp-1"
+    _opt_in(repo, scope)
     prof = v3_understanding.apply_events_deterministic_v3(
         UserUnderstandingProfileV3(scopeKey=scope),
         [
@@ -267,6 +275,7 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
         adapter = _MockAdapter()
         repo, _, _ = _setup(monkeypatch, adapter=adapter)
         scope = "install:inst-bounds-0"
+        _opt_in(repo, scope)
         res0 = await v3_composer.compose_homepage_v3(scope, ComposeRequestV3(refresh=True))
         assert res0.composition.rails == []
         assert res0.composition.eiHeroPicks == []
@@ -338,6 +347,7 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
                 )
 
         scope2 = "install:inst-bounds-main"
+        _opt_in(repo2, scope2)
         res = await v3_composer.compose_homepage_v3(
             scope2,
             ComposeRequestV3(
@@ -417,6 +427,7 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
         repo3.upsert_catalog_records(small_recs)
         for i in range(1, 6):
             repo3.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
+        _opt_in(repo3, "install:inst-bounds-5")
         res_small = await v3_composer.compose_homepage_v3("install:inst-bounds-5", ComposeRequestV3(refresh=True))
         assert len(res_small.composition.rails) == 1
         assert len(res_small.composition.rails[0].items) == 5
@@ -431,12 +442,14 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
         repo4.upsert_catalog_records(seven_recs)
         for i in range(1, 8):
             repo4.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
+        _opt_in(repo4, "install:inst-bounds-7")
         res_7 = await v3_composer.compose_homepage_v3("install:inst-bounds-7", ComposeRequestV3(refresh=True))
         assert len(res_7.composition.rails[0].items) == 7
 
         eight_recs = [_make_catalog_rec(i) for i in range(1, 9)]
         repo4.upsert_catalog_records(eight_recs)
         repo4.record_provider_stream_outcome("moviebox", "item_8", playable=True)
+        _opt_in(repo4, "install:inst-bounds-8")
         res_8 = await v3_composer.compose_homepage_v3("install:inst-bounds-8", ComposeRequestV3(refresh=True))
         assert len(res_8.composition.rails[0].items) == 8
 
@@ -488,6 +501,7 @@ def test_byw_eligibility_blocks_incomplete_or_partial_anchors_in_v2_and_v3(monke
             repo.record_provider_stream_outcome("moviebox", f"item_{i}", playable=True)
 
         scope = "install:inst-byw-gate"
+        _opt_in(repo, scope)
         # Case A: item_1 is only in watchHistoryKeys (partial) and completedKeys is empty -> byw_partial MUST be dropped
         res_partial = await v3_composer.compose_homepage_v3(
             scope,

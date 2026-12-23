@@ -135,9 +135,17 @@ def _setup_synthetic_env(monkeypatch):
 
 
 def test_ei2_full_pipeline_signals_understanding_media_recommendations_and_assistant(monkeypatch):
+    from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
+
     _setup_synthetic_env(monkeypatch)
+    reset_ei_v3_repository_for_testing(EiV3Repository())
     client = TestClient(api.app)
     headers = {"X-Laterbox-Install-Id": "synth-install-1"}
+    assert client.post(
+        "/ei/v3/consent",
+        headers=headers,
+        json={"cloudPersonalizationConsent": True, "consentSource": "test_opt_in"},
+    ).status_code == 200
     now_ms = int(time.time() * 1000)
 
     # 1. Signal ingestion + deduplication + synthetic Cloud User Understanding

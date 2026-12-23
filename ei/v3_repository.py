@@ -104,6 +104,10 @@ class EiV3Repository:
         self._catalog_sync_status: CatalogIngestionStatusV3 = CatalogIngestionStatusV3()
         self._deletion_records: Dict[str, AccountDataDeletionStatusV3] = {}
         self._refresh_timestamps_by_scope: Dict[str, List[int]] = {}
+        self._daily_stats_by_day: Dict[str, Dict[str, Any]] = {}
+        self._aggregate_quality_rollup: Dict[str, Any] = {}
+        self._daily_stats_cache_exp: float = 0.0
+        self._aggregate_quality_cache_exp: float = 0.0
 
         # Bounded caches with TTL (profile/consent doc vs snapshot doc tracked separately)
         self._user_cache_exp: Dict[str, float] = {}
@@ -155,6 +159,12 @@ class EiV3Repository:
 
     def _meta_doc(self, db: Any, scope_key: str, doc_name: str):
         return self._user_doc(db, scope_key).collection("meta").document(doc_name)
+
+    def _daily_stats_col(self, db: Any):
+        return db.collection(f"{self._prefix}_ei_v3_daily_stats")
+
+    def _global_meta_doc(self, db: Any, doc_name: str):
+        return db.collection(f"{self._prefix}_ei_v3_meta").document(doc_name)
 
     def _catalog_col(self, db: Any):
         return db.collection(f"{self._prefix}_ei_v3_catalog")
@@ -279,7 +289,11 @@ class EiV3Repository:
                 if not getattr(snap, "exists", False):
                     self._consent_by_scope.setdefault(
                         scope_key,
-                        ConsentStateV3(scopeKey=scope_key, cloudPersonalizationConsent=True),
+                        ConsentStateV3(
+                            scopeKey=scope_key,
+                            cloudPersonalizationConsent=False,
+                            consentExplicitlySet=False,
+                        ),
                     )
                     return {}
                 data = snap.to_dict() or {}
@@ -302,7 +316,11 @@ class EiV3Repository:
         with self._lock:
             c = self._consent_by_scope.get(scope_key)
             if c is None:
-                c = ConsentStateV3(scopeKey=scope_key, cloudPersonalizationConsent=True)
+                c = ConsentStateV3(
+                    scopeKey=scope_key,
+                    cloudPersonalizationConsent=False,
+                    consentExplicitlySet=False,
+                )
                 self._consent_by_scope[scope_key] = c
             return c.model_copy(deep=True)
 
@@ -511,6 +529,16 @@ class EiV3Repository:
                 for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
                     self._recent_events_cache.pop(ck, None)
             self.save_profile(scope_key, prof)
+            _sig_to_reaction = {
+                "TITLE_LIKE": "explicit_like",
+                "TITLE_DISLIKE": "explicit_dislike",
+                "EPISODE_LIKE": "episode_like",
+                "EPISODE_DISLIKE": "episode_dislike",
+            }
+            for ev in newly_accepted:
+                mapped_action = _sig_to_reaction.get(ev.signalType.strip().upper())
+                if mapped_action:
+                    self.record_daily_reaction_rollup(scope_key, action=mapped_action, now_ms=ev.createdAtMs)
         return accepted_ids, deduped_ids, rejected, newly_accepted, prof.model_copy(deep=True)
 
     def list_recent_events(self, scope_key: str, limit: int = 120) -> List[EiV3Event]:
@@ -813,6 +841,8 @@ class EiV3Repository:
                         bucket.pop(ok, None)
 
         metrics = self._apply_feedback_to_metrics(scope_key, new_items, mirror_to_bucket=(db is not None))
+        if new_items:
+            self.record_aggregate_quality_rollup(scope_key, new_items)
         if db is not None and new_items:
             try:
                 self._meta_doc(db, scope_key, "metrics").set(metrics.model_dump(mode="json"))
@@ -914,6 +944,359 @@ class EiV3Repository:
                 pass
         with self._lock:
             return self._metrics_by_scope.get(scope_key, EvaluationMetricsV3()).model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Durable Aggregate Rollups & Immediate Snapshot Pruning
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _utc_day_key(now_ms: Optional[int] = None) -> str:
+        ts_sec = ((now_ms if now_ms and now_ms > 0 else _utc_now_ms()) / 1000.0)
+        return time.strftime("%Y-%m-%d", time.gmtime(ts_sec))
+
+    @staticmethod
+    def _anon_scope_hash(scope_key: str) -> str:
+        return hashlib.sha256((scope_key or "").encode("utf-8")).hexdigest()[:16]
+
+    def record_daily_reaction_rollup(
+        self,
+        scope_key: str,
+        *,
+        action: str,
+        now_ms: Optional[int] = None,
+    ) -> None:
+        field_map = {
+            "explicit_like": "titleLikes",
+            "explicit_dislike": "titleDislikes",
+            "episode_like": "episodeLikes",
+            "episode_dislike": "episodeDislikes",
+            "dismiss": "dismissals",
+            "unhide": "unhides",
+            "reaction_cleared": "reactionsCleared",
+        }
+        norm_action = (action or "").strip().lower()
+        target_field = field_map.get(norm_action)
+        if not target_field:
+            return
+        cur_ms = now_ms if now_ms and now_ms > 0 else _utc_now_ms()
+        day = self._utc_day_key(cur_ms)
+        scope_hash = self._anon_scope_hash(scope_key)
+        db = self._require_db()
+
+        doc: Dict[str, Any] = {}
+        with self._lock:
+            existing = self._daily_stats_by_day.get(day)
+            if existing is None:
+                existing = {
+                    "day": day,
+                    "titleLikes": 0,
+                    "titleDislikes": 0,
+                    "episodeLikes": 0,
+                    "episodeDislikes": 0,
+                    "dismissals": 0,
+                    "unhides": 0,
+                    "reactionsCleared": 0,
+                    "scopeHashes": [],
+                    "updatedAtMs": cur_ms,
+                }
+            else:
+                existing = dict(existing)
+                existing["scopeHashes"] = list(existing.get("scopeHashes") or [])
+            doc = existing
+
+        if db is not None:
+            try:
+                snap = self._daily_stats_col(db).document(day).get()
+                with self._lock:
+                    self._fs_reads += 1
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    remote = snap.to_dict() or {}
+                    for k in ("titleLikes", "titleDislikes", "episodeLikes", "episodeDislikes", "dismissals", "unhides", "reactionsCleared"):
+                        doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
+                    merged_hashes = list(dict.fromkeys([*(remote.get("scopeHashes") or []), *(doc.get("scopeHashes") or [])]))
+                    doc["scopeHashes"] = merged_hashes[-5000:]
+            except Exception as exc:
+                logger.debug("Daily reaction rollup read skipped (%s): %s", day, type(exc).__name__)
+
+        doc[target_field] = int(doc.get(target_field) or 0) + 1
+        hashes = list(doc.get("scopeHashes") or [])
+        if scope_hash and scope_hash not in hashes:
+            hashes.append(scope_hash)
+            doc["scopeHashes"] = hashes[-5000:]
+        doc["scopesWithReactions"] = len(doc["scopeHashes"])
+        doc["updatedAtMs"] = max(int(doc.get("updatedAtMs") or 0), cur_ms)
+
+        if db is not None:
+            try:
+                self._daily_stats_col(db).document(day).set(doc, merge=True)
+                with self._lock:
+                    self._fs_writes += 1
+            except Exception as exc:
+                logger.debug("Daily reaction rollup write skipped (%s): %s", day, type(exc).__name__)
+
+        with self._lock:
+            self._daily_stats_by_day[day] = doc
+            if len(self._daily_stats_by_day) > 90:
+                oldest = sorted(self._daily_stats_by_day.keys())[:-90]
+                for ok in oldest:
+                    self._daily_stats_by_day.pop(ok, None)
+            self._daily_stats_cache_exp = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+
+    def record_aggregate_quality_rollup(
+        self,
+        scope_key: str,
+        events: List[FeedbackEventV3],
+    ) -> None:
+        if not events:
+            return
+        cur_ms = _utc_now_ms()
+        scope_hash = self._anon_scope_hash(scope_key)
+        db = self._require_db()
+
+        with self._lock:
+            doc = dict(self._aggregate_quality_rollup) if self._aggregate_quality_rollup else {}
+            doc["activeScopeHashes"] = list(doc.get("activeScopeHashes") or [])
+
+        if db is not None:
+            try:
+                snap = self._global_meta_doc(db, "aggregate_quality").get()
+                with self._lock:
+                    self._fs_reads += 1
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    remote = snap.to_dict() or {}
+                    for k in ("impressions", "opens", "dismissals", "playbackStarts", "completions", "watchlistAdds", "explicitLikes", "explicitDislikes", "reactionsCleared", "unhides"):
+                        doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
+                    merged_hashes = list(dict.fromkeys([*(remote.get("activeScopeHashes") or []), *(doc.get("activeScopeHashes") or [])]))
+                    doc["activeScopeHashes"] = merged_hashes[-5000:]
+            except Exception as exc:
+                logger.debug("Aggregate quality rollup read skipped: %s", type(exc).__name__)
+
+        for ev in events:
+            if ev.action == "impression":
+                doc["impressions"] = int(doc.get("impressions") or 0) + 1
+            elif ev.action == "open":
+                doc["opens"] = int(doc.get("opens") or 0) + 1
+            elif ev.action == "dismiss":
+                doc["dismissals"] = int(doc.get("dismissals") or 0) + 1
+            elif ev.action == "playback_start":
+                doc["playbackStarts"] = int(doc.get("playbackStarts") or 0) + 1
+            elif ev.action == "playback_complete" or (ev.completed and ev.action in ("playback_start", "playback_complete")):
+                doc["completions"] = int(doc.get("completions") or 0) + 1
+            elif ev.action == "watchlist_add":
+                doc["watchlistAdds"] = int(doc.get("watchlistAdds") or 0) + 1
+            elif ev.action == "explicit_like":
+                doc["explicitLikes"] = int(doc.get("explicitLikes") or 0) + 1
+            elif ev.action == "explicit_dislike":
+                doc["explicitDislikes"] = int(doc.get("explicitDislikes") or 0) + 1
+            elif ev.action == "reaction_cleared":
+                doc["reactionsCleared"] = int(doc.get("reactionsCleared") or 0) + 1
+            elif ev.action == "unhide":
+                doc["unhides"] = int(doc.get("unhides") or 0) + 1
+
+        hashes = list(doc.get("activeScopeHashes") or [])
+        if scope_hash and scope_hash not in hashes:
+            hashes.append(scope_hash)
+            doc["activeScopeHashes"] = hashes[-5000:]
+        imp = int(doc.get("impressions") or 0)
+        opn = int(doc.get("opens") or 0)
+        cmp_ = int(doc.get("completions") or 0)
+        doc["activeScopesSampled"] = len(doc["activeScopeHashes"])
+        doc["openRate"] = round(opn / imp, 4) if imp > 0 else None
+        doc["completionRate"] = round(cmp_ / imp, 4) if imp > 0 else None
+        doc["updatedAtMs"] = cur_ms
+
+        if db is not None:
+            try:
+                self._global_meta_doc(db, "aggregate_quality").set(doc, merge=True)
+                with self._lock:
+                    self._fs_writes += 1
+            except Exception as exc:
+                logger.debug("Aggregate quality rollup write skipped: %s", type(exc).__name__)
+
+        with self._lock:
+            self._aggregate_quality_rollup = doc
+            self._aggregate_quality_cache_exp = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+
+    def get_durable_reaction_rollups(self, days: int = 30) -> Dict[str, Any]:
+        db = self._require_db()
+        now = time.monotonic()
+        with self._lock:
+            local_days = {k: dict(v) for k, v in self._daily_stats_by_day.items()}
+            cache_fresh = now < self._daily_stats_cache_exp
+
+        if db is not None and not cache_fresh:
+            try:
+                col = self._daily_stats_col(db)
+                snaps = list(col.limit(max(1, min(days, 90))).stream()) if hasattr(col, "limit") else list(col.stream())
+                with self._lock:
+                    self._fs_reads += max(1, len(snaps))
+                for s in snaps:
+                    d = s.to_dict() if hasattr(s, "to_dict") else None
+                    if isinstance(d, dict) and d.get("day"):
+                        day_key = str(d["day"])
+                        cur = local_days.get(day_key)
+                        if cur is None or int(d.get("updatedAtMs") or 0) >= int(cur.get("updatedAtMs") or 0):
+                            local_days[day_key] = dict(d)
+                with self._lock:
+                    self._daily_stats_by_day.update(local_days)
+                    self._daily_stats_cache_exp = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+            except Exception as exc:
+                logger.debug("Durable reaction rollup fetch skipped: %s", type(exc).__name__)
+
+        title_likes = 0
+        title_dislikes = 0
+        episode_likes = 0
+        episode_dislikes = 0
+        dismissals = 0
+        unhides = 0
+        reactions_cleared = 0
+        all_scope_hashes: Set[str] = set()
+        for d in local_days.values():
+            title_likes += int(d.get("titleLikes") or 0)
+            title_dislikes += int(d.get("titleDislikes") or 0)
+            episode_likes += int(d.get("episodeLikes") or 0)
+            episode_dislikes += int(d.get("episodeDislikes") or 0)
+            dismissals += int(d.get("dismissals") or 0)
+            unhides += int(d.get("unhides") or 0)
+            reactions_cleared += int(d.get("reactionsCleared") or 0)
+            for sh in d.get("scopeHashes") or []:
+                if isinstance(sh, str) and sh:
+                    all_scope_hashes.add(sh)
+
+        return {
+            "titleLikes": title_likes,
+            "titleDislikes": title_dislikes,
+            "episodeLikes": episode_likes,
+            "episodeDislikes": episode_dislikes,
+            "dismissals": dismissals,
+            "unhides": unhides,
+            "reactionsCleared": reactions_cleared,
+            "total": title_likes + title_dislikes + episode_likes + episode_dislikes,
+            "scopesWithReactions": len(all_scope_hashes),
+            "daysSampled": len(local_days),
+        }
+
+    def get_durable_aggregate_quality(self) -> Dict[str, Any]:
+        db = self._require_db()
+        now = time.monotonic()
+        with self._lock:
+            local = dict(self._aggregate_quality_rollup)
+            cache_fresh = now < self._aggregate_quality_cache_exp
+
+        if db is not None and not cache_fresh:
+            try:
+                snap = self._global_meta_doc(db, "aggregate_quality").get()
+                with self._lock:
+                    self._fs_reads += 1
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    remote = snap.to_dict() or {}
+                    local = dict(remote)
+                    with self._lock:
+                        self._aggregate_quality_rollup = dict(remote)
+                        self._aggregate_quality_cache_exp = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+            except Exception as exc:
+                logger.debug("Durable aggregate quality fetch skipped: %s", type(exc).__name__)
+
+        if not local:
+            return {}
+        imp = int(local.get("impressions") or 0)
+        opn = int(local.get("opens") or 0)
+        dis = int(local.get("dismissals") or 0)
+        cmp_ = int(local.get("completions") or 0)
+        return {
+            "activeScopesSampled": int(local.get("activeScopesSampled") or len(local.get("activeScopeHashes") or [])),
+            "impressions": imp,
+            "opens": opn,
+            "dismissals": dis,
+            "completions": cmp_,
+            "openRate": round(opn / imp, 4) if imp > 0 else None,
+            "completionRate": round(cmp_ / imp, 4) if imp > 0 else None,
+        }
+
+    def prune_titles_from_snapshot(self, scope_key: str, media_keys: Set[str]) -> bool:
+        """Immediately prunes dismissed/disliked titles from cached snapshot (Next Best Watch, Tonight's 3, Backups, Rails)."""
+        clean_keys = {k.strip() for k in media_keys if k and k.strip()}
+        if not clean_keys:
+            return False
+        snap = self.get_snapshot(scope_key)
+        if snap is None:
+            return False
+
+        def _matches(item: Any) -> bool:
+            mk = getattr(item, "mediaKey", "") or ""
+            cid = getattr(item, "canonicalId", "") or ""
+            return (mk in clean_keys) or (bool(cid) and cid in clean_keys)
+
+        changed = False
+        updated = snap.model_copy(deep=True)
+
+        # Prune rails
+        new_rails = []
+        for rail in updated.rails:
+            kept = [it for it in rail.items if not _matches(it)]
+            if len(kept) != len(rail.items):
+                changed = True
+            if kept:
+                rail.items = kept
+                new_rails.append(rail)
+            elif rail.items:
+                changed = True
+        updated.rails = new_rails
+
+        # Prune eiHeroPicks and surpriseMe
+        new_hero = [it for it in updated.eiHeroPicks if not _matches(it)]
+        if len(new_hero) != len(updated.eiHeroPicks):
+            changed = True
+            updated.eiHeroPicks = new_hero
+        if updated.surpriseMe is not None and _matches(updated.surpriseMe):
+            changed = True
+            updated.surpriseMe = None
+
+        # Prune tonightsBackups & tonightsThree (promote from backups if needed)
+        orig_backups = list(updated.tonightsBackups)
+        kept_backups = [p for p in orig_backups if not _matches(p)]
+        if len(kept_backups) != len(orig_backups):
+            changed = True
+
+        orig_t3 = list(updated.tonightsThree)
+        kept_t3 = [p for p in orig_t3 if not _matches(p)]
+        if len(kept_t3) != len(orig_t3):
+            changed = True
+            while len(kept_t3) < 3 and kept_backups:
+                promoted = kept_backups.pop(0)
+                kept_t3.append(promoted)
+        updated.tonightsThree = kept_t3
+        updated.tonightsBackups = kept_backups
+
+        # Prune nextBestWatch (promote first remaining tonight pick if needed)
+        if updated.nextBestWatch is not None and _matches(updated.nextBestWatch):
+            changed = True
+            if updated.tonightsThree:
+                p0 = updated.tonightsThree[0]
+                from ei.v3_models import NextBestWatchDecisionV3
+
+                updated.nextBestWatch = NextBestWatchDecisionV3(
+                    mediaKey=p0.mediaKey,
+                    canonicalId=p0.canonicalId,
+                    title=p0.title,
+                    posterUrl=p0.posterUrl,
+                    backdropUrl=p0.backdropUrl,
+                    kind=p0.kind,
+                    runtimeMinutes=p0.runtimeMinutes,
+                    genres=list(p0.genres),
+                    moodTags=list(p0.moodTags),
+                    streamStatus=p0.streamStatus,
+                    whyThisReason=p0.whyThisReason,
+                    evidenceType=p0.evidenceType,
+                    confidence=p0.confidence,
+                    score=p0.score,
+                )
+            else:
+                updated.nextBestWatch = None
+
+        if changed:
+            self.save_snapshot(scope_key, updated)
+        return changed
 
     # ------------------------------------------------------------------
     # Sharded Canonical Content Intelligence Index (8 Shards)
@@ -1242,33 +1625,74 @@ class EiV3Repository:
             return None
         return self._fetch_single_catalog_record(cid)
 
-    def resolve_catalog_records_batch(self, keys_or_ids: Sequence[str]) -> Dict[str, CatalogRecordV3]:
-        """Resolves multiple media/provider/canonical/external keys using manifest index + bounded point reads."""
+    @staticmethod
+    def _extract_alias_candidates(primary_key: str, meta: Optional[Dict[str, Any]]) -> List[str]:
+        aliases: List[str] = [primary_key]
+        if not isinstance(meta, dict):
+            return aliases
+        for field in ("providerKey", "compositeId", "mediaKey", "canonicalId"):
+            val = str(meta.get(field) or "").strip()
+            if val and val not in aliases:
+                aliases.append(val)
+        imdb_id = str(meta.get("imdbId") or "").strip()
+        if imdb_id:
+            norm_imdb = imdb_id if imdb_id.lower().startswith("imdb:") else f"imdb:{imdb_id}"
+            if norm_imdb not in aliases:
+                aliases.append(norm_imdb)
+        tmdb_id = str(meta.get("tmdbId") or "").strip()
+        if tmdb_id:
+            norm_tmdb = tmdb_id if tmdb_id.lower().startswith("tmdb:") else f"tmdb:{tmdb_id}"
+            if norm_tmdb not in aliases:
+                aliases.append(norm_tmdb)
+        prov = str(meta.get("providerId") or "").strip()
+        tid = str(meta.get("titleId") or meta.get("providerItemId") or "").strip()
+        if prov and tid:
+            combo = f"{prov}:{tid}"
+            if combo not in aliases:
+                aliases.append(combo)
+        return aliases
+
+    def resolve_catalog_records_batch(
+        self,
+        keys_or_ids: Sequence[str],
+        *,
+        metadata_by_key: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, CatalogRecordV3]:
+        """Resolves multiple media/provider/canonical/external keys using manifest index + bounded point reads.
+        Falls back to alias metadata (`providerKey`, `compositeId`, `imdbId`, `tmdbId`) when primary key is a device-local UUID.
+        """
         cleaned = [str(k).strip() for k in keys_or_ids if str(k).strip()]
         if not cleaned:
             return {}
+        meta_map = metadata_by_key if isinstance(metadata_by_key, dict) else {}
+        key_aliases: Dict[str, List[str]] = {
+            k: self._extract_alias_candidates(k, meta_map.get(k))
+            for k in dict.fromkeys(cleaned)
+        }
         now = time.monotonic()
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
                 resolved: Dict[str, CatalogRecordV3] = {}
-                for key in cleaned:
+                for key, candidates in key_aliases.items():
                     if key in resolved:
                         continue
-                    cid = key if any(key in s.records for s in self._catalog_shards.values()) else None
-                    if cid is None:
-                        cid = self._provider_to_canonical.get(key) or self._ext_id_to_canonical.get(key.lower())
-                    if not cid:
-                        continue
-                    sid = _shard_id_for_media_key(cid)
-                    shard = self._catalog_shards.get(sid)
-                    rec = shard.records.get(cid) if shard else None
-                    if rec is None:
-                        for s in self._catalog_shards.values():
-                            if cid in s.records:
-                                rec = s.records[cid]
-                                break
-                    if rec is not None:
-                        resolved[key] = rec.model_copy(deep=True)
+                    for cand in candidates:
+                        cid = cand if any(cand in s.records for s in self._catalog_shards.values()) else None
+                        if cid is None:
+                            cid = self._provider_to_canonical.get(cand) or self._ext_id_to_canonical.get(cand.lower())
+                        if not cid:
+                            continue
+                        sid = _shard_id_for_media_key(cid)
+                        shard = self._catalog_shards.get(sid)
+                        rec = shard.records.get(cid) if shard else None
+                        if rec is None:
+                            for s in self._catalog_shards.values():
+                                if cid in s.records:
+                                    rec = s.records[cid]
+                                    break
+                        if rec is not None:
+                            resolved[key] = rec.model_copy(deep=True)
+                            break
                 return resolved
 
         self._load_catalog_manifests_only()
@@ -1276,20 +1700,25 @@ class EiV3Repository:
         key_to_cid: Dict[str, str] = {}
         missing_cids: List[str] = []
         with self._lock:
-            for key in cleaned:
+            for key, candidates in key_aliases.items():
                 if key in key_to_cid:
                     continue
-                cid = self._provider_to_canonical.get(key) or self._ext_id_to_canonical.get(key.lower())
-                if cid is None and ":" in key:
-                    cid = key
-                if not cid:
+                chosen_cid: Optional[str] = None
+                for cand in candidates:
+                    cid = self._provider_to_canonical.get(cand) or self._ext_id_to_canonical.get(cand.lower())
+                    if cid is None and ":" in cand:
+                        cid = cand
+                    if cid:
+                        chosen_cid = cid
+                        break
+                if not chosen_cid:
                     continue
-                key_to_cid[key] = cid
-                cached = self._point_record_cache.get(cid)
+                key_to_cid[key] = chosen_cid
+                cached = self._point_record_cache.get(chosen_cid)
                 if cached is not None and now < cached[1]:
                     resolved_out[key] = cached[0].model_copy(deep=True)
-                elif cid not in missing_cids:
-                    missing_cids.append(cid)
+                elif chosen_cid not in missing_cids:
+                    missing_cids.append(chosen_cid)
 
         db = self._require_db()
         if db is not None and missing_cids:
@@ -2224,6 +2653,24 @@ class EiV3Repository:
         if not guest_scope or not account_scope or guest_scope == account_scope:
             return {"movedEvents": 0, "movedFeedback": 0, "profileMerged": 0}
 
+        # Preserve explicit guest opt-in only when the destination account has not explicitly set consent.
+        guest_consent = self.get_consent(guest_scope)
+        acc_consent = self.get_consent(account_scope)
+        if (
+            guest_consent.consentExplicitlySet
+            and guest_consent.cloudPersonalizationConsent
+            and not acc_consent.consentExplicitlySet
+            and not acc_consent.cloudPersonalizationConsent
+        ):
+            self.set_consent(
+                account_scope,
+                ConsentUpdateRequestV3(
+                    cloudPersonalizationConsent=True,
+                    consentSource="guest_link_migration",
+                    invalidateSnapshot=False,
+                ),
+            )
+
         guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
         moved_events = 0
         if guest_events:
@@ -2371,11 +2818,21 @@ class EiV3Repository:
 
         cat_stats = self.get_catalog_index_stats()
         sync_stat_obj = self.get_catalog_sync_state()
-        has_db = self._require_db() is not None
+        db = self._require_db()
+        backend = "in_memory"
+        if db is not None:
+            backend = "firestore"
+            try:
+                from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+                if is_sqlite_backend_enabled():
+                    backend = "sqlite"
+            except Exception:
+                pass
         with self._lock:
             sync_stat = sync_stat_obj.model_dump(mode="json")
             return {
-                "storageBackend": "firestore" if has_db else "in_memory",
+                "storageBackend": backend,
                 "statsScope": "worker_process",
                 "catalog": cat_stats.model_dump(mode="json"),
                 "catalogSync": sync_stat,

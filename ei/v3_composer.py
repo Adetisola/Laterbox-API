@@ -10,12 +10,13 @@ Uses:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,6 +28,8 @@ from ei.v3_models import (
     HomepageCompositionV3,
     HomepageRailItemV3,
     HomepageRailV3,
+    NextBestWatchDecisionV3,
+    TonightsPickV3,
 )
 from ei.v3_repository import get_ei_v3_repository
 from ei.v3_understanding import synthesize_user_understanding_v3
@@ -55,6 +58,31 @@ _ALLOWED_STRATEGIES = {
 }
 
 
+_POLICY_VERSION = "v3.1-retention"
+_EXPERIMENT_ID = "ei_v3_nbw_t3"
+
+_BACKGROUND_SWR_TASKS: Set[asyncio.Task[Any]] = set()
+_ACTIVE_SWR_SCOPES: Set[str] = set()
+
+_UNGROUNDED_WATCH_CLAIM_PHRASES = (
+    "because you watched",
+    "you watched",
+    "you finished",
+    "since you loved",
+    "since you watched",
+    "you rewatched",
+    "you've watched",
+    "based on your watch history",
+)
+_UNGROUNDED_EPISODE_CLAIM_PHRASES = (
+    "new episode",
+    "latest episode",
+    "just dropped",
+    "just aired",
+    "episode just",
+)
+
+
 class _GeminiRailPlan(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -72,6 +100,413 @@ class _GeminiHomepagePlan(BaseModel):
     rails: List[_GeminiRailPlan] = Field(default_factory=list, max_length=8)
     surpriseMediaKey: Optional[str] = Field(default=None, max_length=160)
     surpriseReason: str = Field(default="", max_length=220)
+    nextBestWatchKey: Optional[str] = Field(default=None, max_length=160)
+    nextBestWatchReason: str = Field(default="", max_length=220)
+    tonightsThreeKeys: List[str] = Field(default_factory=list, max_length=3)
+    tonightsThreeReasons: List[str] = Field(default_factory=list, max_length=3)
+    tonightsBackupKeys: List[str] = Field(default_factory=list, max_length=3)
+    tonightsBackupReasons: List[str] = Field(default_factory=list, max_length=3)
+
+
+def _best_stream_status(rec: CatalogRecordV3) -> str:
+    if any(p.streamStatus == "PLAYABLE" for p in rec.providers.values()):
+        return "PLAYABLE"
+    if rec.providers and all(p.streamStatus == "UNAVAILABLE" for p in rec.providers.values()):
+        return "UNAVAILABLE"
+    return "UNKNOWN"
+
+
+def _deterministic_evidence_reason(
+    rec: CatalogRecordV3,
+    *,
+    profile: Optional[Any],
+    personalized: bool,
+    watchlist_keys: Set[str],
+    has_new_episode: bool,
+) -> Tuple[str, str]:
+    primary_genre = rec.genres[0] if rec.genres else (rec.format.title() or "pick")
+    if has_new_episode:
+        return f"New episode available for {rec.title[:60]}.", "new_episode"
+    if personalized and profile is not None:
+        if rec.mediaKey in watchlist_keys or (rec.canonicalId and rec.canonicalId in watchlist_keys):
+            return "Ready on your watchlist for tonight.", "watchlist"
+        dims = _matched_dimensions_for_record(rec, profile)
+        human_dims: List[str] = []
+        seen_dim: Set[str] = set()
+        for d in dims:
+            lbl = _humanize_dimension_label(d)
+            if lbl and lbl.lower() not in seen_dim:
+                seen_dim.add(lbl.lower())
+                human_dims.append(lbl)
+        if human_dims:
+            return f"Matches your {' & '.join(human_dims[:2])} taste.", "taste_match"
+        if rec.imdbRating and rec.imdbRating >= 7.5:
+            return f"Highly rated {primary_genre} ({rec.imdbRating:.1f}) fit for your queue.", "top_rated"
+        return f"Strong {primary_genre} pick from our catalogue.", "catalogue_popular"
+
+    # Non-personalized copy: NEVER make personal user-specific claims
+    if rec.imdbRating and rec.imdbRating >= 7.8:
+        return f"Top-rated {primary_genre} ({rec.imdbRating:.1f}) on Laterbox.", "top_rated"
+    return f"Popular {primary_genre} pick on Laterbox right now.", "catalogue_popular"
+
+
+def _validate_or_fallback_reason(
+    raw_reason: str,
+    rec: CatalogRecordV3,
+    *,
+    profile: Optional[Any],
+    personalized: bool,
+    completed_keys: Set[str],
+    watchlist_keys: Set[str],
+    has_watch_evidence: bool,
+    verified_episode_keys: Set[str],
+) -> Tuple[str, str]:
+    has_new_ep = rec.mediaKey in verified_episode_keys or (bool(rec.canonicalId) and rec.canonicalId in verified_episode_keys)
+    clean = (raw_reason or "").strip()
+    low = clean.lower()
+
+    if not personalized:
+        det_reason, det_ev = _deterministic_evidence_reason(
+            rec,
+            profile=None,
+            personalized=False,
+            watchlist_keys=set(),
+            has_new_episode=has_new_ep,
+        )
+        return det_reason, det_ev
+
+    ungrounded = False
+    if len(clean) < 10:
+        ungrounded = True
+    elif any(p in low for p in _UNGROUNDED_WATCH_CLAIM_PHRASES) and not (has_watch_evidence or completed_keys):
+        ungrounded = True
+    elif any(p in low for p in _UNGROUNDED_EPISODE_CLAIM_PHRASES) and not has_new_ep:
+        ungrounded = True
+    elif ("your watchlist" in low or "on your list" in low) and not (
+        rec.mediaKey in watchlist_keys or (rec.canonicalId and rec.canonicalId in watchlist_keys)
+    ):
+        ungrounded = True
+
+    if ungrounded:
+        return _deterministic_evidence_reason(
+            rec,
+            profile=profile,
+            personalized=True,
+            watchlist_keys=watchlist_keys,
+            has_new_episode=has_new_ep,
+        )
+
+    ev_type = "model_grounded"
+    if has_new_ep and ("episode" in low):
+        ev_type = "new_episode"
+    elif rec.mediaKey in watchlist_keys or (rec.canonicalId and rec.canonicalId in watchlist_keys):
+        ev_type = "watchlist"
+    elif _matched_dimensions_for_record(rec, profile):
+        ev_type = "taste_match"
+    return clean[:240], ev_type
+
+
+def _to_nbw_decision(
+    rec: CatalogRecordV3,
+    *,
+    reason: str,
+    evidence_type: str,
+    confidence: float,
+    score: float,
+) -> NextBestWatchDecisionV3:
+    return NextBestWatchDecisionV3(
+        mediaKey=rec.mediaKey,
+        canonicalId=rec.canonicalId or rec.mediaKey,
+        title=rec.title,
+        posterUrl=rec.posterUrl,
+        backdropUrl=rec.backdropUrl,
+        kind=rec.format,
+        runtimeMinutes=rec.runtimeMinutes,
+        genres=rec.genres[:6],
+        moodTags=rec.themes[:6],
+        streamStatus=_best_stream_status(rec),  # type: ignore[arg-type]
+        whyThisReason=reason[:240],
+        evidenceType=evidence_type,
+        confidence=round(max(0.0, min(1.0, confidence)), 3),
+        score=round(float(score), 3),
+    )
+
+
+def _to_tonights_pick(
+    rec: CatalogRecordV3,
+    *,
+    slot_role: str,
+    reason_tag: str,
+    reason: str,
+    evidence_type: str,
+    confidence: float,
+    score: float,
+) -> TonightsPickV3:
+    return TonightsPickV3(
+        mediaKey=rec.mediaKey,
+        canonicalId=rec.canonicalId or rec.mediaKey,
+        title=rec.title,
+        posterUrl=rec.posterUrl,
+        backdropUrl=rec.backdropUrl,
+        kind=rec.format,
+        runtimeMinutes=rec.runtimeMinutes,
+        genres=rec.genres[:6],
+        moodTags=rec.themes[:6],
+        streamStatus=_best_stream_status(rec),  # type: ignore[arg-type]
+        whyThisReason=reason[:240],
+        evidenceType=evidence_type,
+        confidence=round(max(0.0, min(1.0, confidence)), 3),
+        score=round(float(score), 3),
+        slotRole=slot_role,
+        reasonTag=reason_tag,
+    )
+
+
+def _build_next_best_watch_and_tonights_picks(
+    *,
+    candidates: List[CatalogRecordV3],
+    candidates_by_key: Dict[str, CatalogRecordV3],
+    gemini_plan: Optional[_GeminiHomepagePlan],
+    profile: Optional[Any],
+    personalized: bool,
+    excluded_keys: Set[str],
+    d1_rejected: Set[str],
+    d1_fit_scores: Dict[str, float],
+    completed_keys: Set[str],
+    watchlist_keys: Set[str],
+    has_watch_evidence: bool,
+    verified_episode_keys: Set[str],
+) -> Tuple[Optional[NextBestWatchDecisionV3], List[TonightsPickV3], List[TonightsPickV3]]:
+    """Builds Next Best Watch, Tonight's 3 (diverse), and 3 distinct backups from the already-retrieved pool."""
+    eligible = [
+        c
+        for c in candidates
+        if c.mediaKey not in excluded_keys
+        and c.canonicalId not in excluded_keys
+        and c.mediaKey not in d1_rejected
+        and c.canonicalId not in d1_rejected
+    ]
+    if not eligible:
+        return None, [], []
+
+    def _base_score(rec: CatalogRecordV3) -> float:
+        s = float(rec.popularityScore or 0.0) * 0.02 + float(rec.imdbRating or 6.5) * 0.5
+        if personalized and profile is not None:
+            s += len(_matched_dimensions_for_record(rec, profile)) * 0.85
+            if rec.mediaKey in watchlist_keys or (rec.canonicalId and rec.canonicalId in watchlist_keys):
+                s += 0.6
+        if rec.mediaKey in d1_fit_scores:
+            s += d1_fit_scores[rec.mediaKey] * 1.4
+        if _best_stream_status(rec) == "PLAYABLE":
+            s += 0.35
+        return s
+
+    ranked = sorted(eligible, key=_base_score, reverse=True)
+
+    def _is_dup(rec: CatalogRecordV3, seen_m: Set[str], seen_c: Set[str], seen_t: Set[str]) -> bool:
+        nt = _norm_title_key(rec.title)
+        return (
+            rec.mediaKey in seen_m
+            or (bool(rec.canonicalId) and rec.canonicalId in seen_c)
+            or (bool(nt) and nt in seen_t)
+        )
+
+    def _mark(rec: CatalogRecordV3, seen_m: Set[str], seen_c: Set[str], seen_t: Set[str]) -> None:
+        seen_m.add(rec.mediaKey)
+        if rec.canonicalId:
+            seen_c.add(rec.canonicalId)
+        nt = _norm_title_key(rec.title)
+        if nt:
+            seen_t.add(nt)
+
+    # 1. Next Best Watch
+    nbw_rec: Optional[CatalogRecordV3] = None
+    nbw_raw_reason = ""
+    if personalized and gemini_plan and gemini_plan.nextBestWatchKey:
+        cand = candidates_by_key.get(gemini_plan.nextBestWatchKey)
+        if cand is not None and cand.mediaKey not in excluded_keys and cand.mediaKey not in d1_rejected:
+            nbw_rec = cand
+            nbw_raw_reason = gemini_plan.nextBestWatchReason
+    if nbw_rec is None:
+        nbw_rec = ranked[0]
+
+    nbw_reason, nbw_ev = _validate_or_fallback_reason(
+        nbw_raw_reason,
+        nbw_rec,
+        profile=profile,
+        personalized=personalized,
+        completed_keys=completed_keys,
+        watchlist_keys=watchlist_keys,
+        has_watch_evidence=has_watch_evidence,
+        verified_episode_keys=verified_episode_keys,
+    )
+    nbw_conf = d1_fit_scores.get(nbw_rec.mediaKey, 0.84 if personalized else 0.58)
+    nbw = _to_nbw_decision(
+        nbw_rec,
+        reason=nbw_reason,
+        evidence_type=nbw_ev,
+        confidence=nbw_conf,
+        score=_base_score(nbw_rec),
+    )
+
+    # 2. Tonight's 3 (distinct picks with genre/format variety)
+    used_m: Set[str] = set()
+    used_c: Set[str] = set()
+    used_t: Set[str] = set()
+    primary_genres_used: Set[str] = set()
+    tonights_three: List[TonightsPickV3] = []
+    slot_roles = ["tonight_anchor", "mood_fit", "wild_card"]
+    reason_tags = ["top_pick", "quick_watch", "discovery"]
+
+    def _append_t3(rec: CatalogRecordV3, raw_r: str) -> None:
+        idx = len(tonights_three)
+        reason_txt, ev_t = _validate_or_fallback_reason(
+            raw_r,
+            rec,
+            profile=profile,
+            personalized=personalized,
+            completed_keys=completed_keys,
+            watchlist_keys=watchlist_keys,
+            has_watch_evidence=has_watch_evidence,
+            verified_episode_keys=verified_episode_keys,
+        )
+        role = slot_roles[min(idx, len(slot_roles) - 1)]
+        tag = reason_tags[min(idx, len(reason_tags) - 1)]
+        if rec.runtimeMinutes is not None and 0 < rec.runtimeMinutes <= 105 and idx > 0:
+            tag = "quick_watch"
+        elif ev_t == "watchlist":
+            tag = "watchlist"
+        elif ev_t == "new_episode":
+            tag = "new_episode"
+        elif not personalized:
+            tag = "popular" if idx == 0 else ("top_rated" if idx == 1 else "fresh_pick")
+        tonights_three.append(
+            _to_tonights_pick(
+                rec,
+                slot_role=role,
+                reason_tag=tag,
+                reason=reason_txt,
+                evidence_type=ev_t,
+                confidence=d1_fit_scores.get(rec.mediaKey, 0.8 if personalized else 0.55),
+                score=_base_score(rec),
+            )
+        )
+        _mark(rec, used_m, used_c, used_t)
+        if rec.genres:
+            primary_genres_used.add(rec.genres[0].lower())
+
+    if personalized and gemini_plan and gemini_plan.tonightsThreeKeys:
+        for i, mk in enumerate(gemini_plan.tonightsThreeKeys):
+            if len(tonights_three) >= 3:
+                break
+            cand = candidates_by_key.get(mk)
+            if cand is None or cand.mediaKey in excluded_keys or cand.mediaKey in d1_rejected:
+                continue
+            if _is_dup(cand, used_m, used_c, used_t):
+                continue
+            raw_r = gemini_plan.tonightsThreeReasons[i] if i < len(gemini_plan.tonightsThreeReasons) else ""
+            _append_t3(cand, raw_r)
+
+    # First fill pass prefers distinct primary genres for variety
+    if len(tonights_three) < 3:
+        for cand in ranked:
+            if len(tonights_three) >= 3:
+                break
+            if _is_dup(cand, used_m, used_c, used_t):
+                continue
+            pg = cand.genres[0].lower() if cand.genres else ""
+            if pg and pg in primary_genres_used:
+                continue
+            _append_t3(cand, "")
+    # Second fill pass relaxes genre uniqueness if pool is small
+    if len(tonights_three) < 3:
+        for cand in ranked:
+            if len(tonights_three) >= 3:
+                break
+            if _is_dup(cand, used_m, used_c, used_t):
+                continue
+            _append_t3(cand, "")
+
+    # 3. Tonight's Backups (up to 3 distinct swap picks NOT in Tonight's 3 or NBW)
+    backup_used_m = set(used_m)
+    backup_used_c = set(used_c)
+    backup_used_t = set(used_t)
+    _mark(nbw_rec, backup_used_m, backup_used_c, backup_used_t)
+    tonights_backups: List[TonightsPickV3] = []
+
+    def _append_backup(rec: CatalogRecordV3, raw_r: str) -> None:
+        reason_txt, ev_t = _validate_or_fallback_reason(
+            raw_r,
+            rec,
+            profile=profile,
+            personalized=personalized,
+            completed_keys=completed_keys,
+            watchlist_keys=watchlist_keys,
+            has_watch_evidence=has_watch_evidence,
+            verified_episode_keys=verified_episode_keys,
+        )
+        tonights_backups.append(
+            _to_tonights_pick(
+                rec,
+                slot_role="backup",
+                reason_tag="swap_option" if personalized else "popular",
+                reason=reason_txt,
+                evidence_type=ev_t,
+                confidence=d1_fit_scores.get(rec.mediaKey, 0.74 if personalized else 0.52),
+                score=_base_score(rec),
+            )
+        )
+        _mark(rec, backup_used_m, backup_used_c, backup_used_t)
+
+    if personalized and gemini_plan and gemini_plan.tonightsBackupKeys:
+        for i, mk in enumerate(gemini_plan.tonightsBackupKeys):
+            if len(tonights_backups) >= 3:
+                break
+            cand = candidates_by_key.get(mk)
+            if cand is None or cand.mediaKey in excluded_keys or cand.mediaKey in d1_rejected:
+                continue
+            if _is_dup(cand, backup_used_m, backup_used_c, backup_used_t):
+                continue
+            raw_r = gemini_plan.tonightsBackupReasons[i] if i < len(gemini_plan.tonightsBackupReasons) else ""
+            _append_backup(cand, raw_r)
+
+    if len(tonights_backups) < 3:
+        for cand in ranked:
+            if len(tonights_backups) >= 3:
+                break
+            if _is_dup(cand, backup_used_m, backup_used_c, backup_used_t):
+                continue
+            _append_backup(cand, "")
+
+    return nbw, tonights_three, tonights_backups
+
+
+def _schedule_background_swr_refresh(scope_key: str, req: ComposeRequestV3) -> bool:
+    """Schedules a bounded non-blocking SWR refresh protected by single-flight tracking and refresh lease."""
+    if scope_key in _ACTIVE_SWR_SCOPES:
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+
+    refresh_req = req.model_copy(update={"refresh": True})
+    _ACTIVE_SWR_SCOPES.add(scope_key)
+
+    async def _runner() -> None:
+        try:
+            # Yield immediately so the caller returns STALE snapshot before background refresh begins.
+            await asyncio.sleep(0)
+            await compose_homepage_v3(scope_key, refresh_req)
+        except Exception as exc:
+            logger.debug("Background SWR refresh failed (%s): %s", scope_key, type(exc).__name__)
+        finally:
+            _ACTIVE_SWR_SCOPES.discard(scope_key)
+
+    task = loop.create_task(_runner())
+    _BACKGROUND_SWR_TASKS.add(task)
+    task.add_done_callback(lambda t: _BACKGROUND_SWR_TASKS.discard(t))
+    return True
 
 
 def _matched_dimensions_for_record(
@@ -323,6 +758,20 @@ def _build_non_personalized_composition(
             )
         )
     surprise_pick = _take_unique(by_popular, 1)
+    nbw, t3, backups = _build_next_best_watch_and_tonights_picks(
+        candidates=eligible,
+        candidates_by_key={r.mediaKey: r for r in eligible},
+        gemini_plan=None,
+        profile=None,
+        personalized=False,
+        excluded_keys=excluded_keys,
+        d1_rejected=set(),
+        d1_fit_scores={},
+        completed_keys=set(),
+        watchlist_keys=set(),
+        has_watch_evidence=False,
+        verified_episode_keys=set(),
+    )
 
     return HomepageCompositionV3(
         snapshotId=f"snap_{uuid.uuid4().hex[:12]}",
@@ -340,6 +789,12 @@ def _build_non_personalized_composition(
         catalogSource="cloud_catalog",
         rails=rails,
         surpriseMe=_to_rail_item(surprise_pick[0], recommendation_id="rec_np_surprise", confidence=0.5) if surprise_pick else None,
+        nextBestWatch=nbw,
+        tonightsThree=t3,
+        tonightsBackups=backups,
+        experimentId=_EXPERIMENT_ID,
+        experimentArm="non_personalized",
+        policyVersion=_POLICY_VERSION,
     )
 
 
@@ -349,6 +804,7 @@ def _hash_list(values: List[str]) -> str:
 
 _NON_PERS_CACHE: Dict[Tuple[str, bool, str], Tuple[HomepageCompositionV3, float]] = {}
 _NON_PERS_CACHE_TTL_SEC = 120.0
+_NON_PERS_EMPTY_CACHE_TTL_SEC = 10.0
 
 
 def _get_or_build_non_personalized_cached(
@@ -383,7 +839,8 @@ def _get_or_build_non_personalized_cached(
     if not excluded_keys:
         if len(_NON_PERS_CACHE) >= 8:
             _NON_PERS_CACHE.clear()
-        _NON_PERS_CACHE[cache_key] = (comp, now_mono + _NON_PERS_CACHE_TTL_SEC)
+        ttl = _NON_PERS_CACHE_TTL_SEC if (comp.rails or comp.nextBestWatch is not None) else _NON_PERS_EMPTY_CACHE_TTL_SEC
+        _NON_PERS_CACHE[cache_key] = (comp, now_mono + ttl)
     return comp
 
 
@@ -432,10 +889,12 @@ async def compose_homepage_v3(
                 refreshTriggered=False,
             )
         if now_ms < cached_snapshot.staleUntilMs:
+            needs_refresh = bool(is_dirty or now_ms >= cached_snapshot.expiresAtMs)
+            triggered = _schedule_background_swr_refresh(scope_key, req) if needs_refresh else False
             return ComposeResponseV3(
                 composition=cached_snapshot.model_copy(update={"refreshStatus": "STALE"}),
                 servedFromCache=True,
-                refreshTriggered=bool(is_dirty or now_ms >= cached_snapshot.expiresAtMs),
+                refreshTriggered=bool(triggered or needs_refresh),
             )
 
     # Refresh needed: acquire distributed Firestore single-flight lease
@@ -644,8 +1103,10 @@ async def compose_homepage_v3(
                 "cinemaIndustries (do not treat English-dubbed anime/K-drama as English-original cinema). Avoid repeating identical "
                 "titles across adjacent rails, avoid items in RECENT_WATCH_HISTORY_KEYS unless strong rewatch fit, avoid heavy single-genre or single-region monotony unless session intent clearly focuses on it, "
                 "avoid items in negative/completed lists unless strong rewatch fit, ground every reasoning sentence strictly in actual plot, "
-                "theme, genre, or verified regional attributes (never fabricate watch history or unsupported facts), and pick one unexpected "
-                "surpriseMediaKey. Return valid JSON matching _GeminiHomepagePlan."
+                "theme, genre, or verified regional attributes (never fabricate watch history or unsupported facts), pick one unexpected "
+                "surpriseMediaKey, and in the same pass pick one nextBestWatchKey (+ short grounded nextBestWatchReason), "
+                "up to 3 diverse tonightsThreeKeys (+ matching tonightsThreeReasons), and up to 3 distinct tonightsBackupKeys "
+                "(+ matching tonightsBackupReasons). Return valid JSON matching _GeminiHomepagePlan."
             )
             try:
                 comp_cache_key = gw.make_cache_key(
@@ -1051,6 +1512,28 @@ async def compose_homepage_v3(
             if cand.canonicalId:
                 used_canonicals.add(cand.canonicalId)
 
+        watchlist_keys_set: Set[str] = set(req.watchlistKeys or ())
+        has_watch_evidence = bool(req.watchHistoryKeys or completed_keys)
+        verified_ep_keys: Set[str] = {
+            ev.targetKey
+            for ev in recent_events
+            if ev.targetKey and ev.signalType.strip().upper() in ("EPISODE_RELEASED", "NEW_EPISODE_VERIFIED")
+        }
+        nbw_decision, tonights_three, tonights_backups = _build_next_best_watch_and_tonights_picks(
+            candidates=candidates,
+            candidates_by_key=candidates_by_key,
+            gemini_plan=gemini_plan,
+            profile=profile,
+            personalized=True,
+            excluded_keys=excluded_keys,
+            d1_rejected=d1_rejected,
+            d1_fit_scores=d1_fit_scores,
+            completed_keys=completed_keys,
+            watchlist_keys=watchlist_keys_set,
+            has_watch_evidence=has_watch_evidence,
+            verified_episode_keys=verified_ep_keys,
+        )
+
         sess_sig = hashlib.sha256(
             f"{profile.sessionIntent.classification}:{','.join(profile.sessionIntent.recentQueries[-3:])}".encode("utf-8")
         ).hexdigest()[:12]
@@ -1073,6 +1556,12 @@ async def compose_homepage_v3(
             rails=validated_rails,
             eiHeroPicks=ei_hero_picks,
             surpriseMe=surprise_item,
+            nextBestWatch=nbw_decision,
+            tonightsThree=tonights_three,
+            tonightsBackups=tonights_backups,
+            experimentId=_EXPERIMENT_ID,
+            experimentArm="personalized_v1",
+            policyVersion=_POLICY_VERSION,
         )
         saved = repo.save_snapshot(scope_key, composition)
         return ComposeResponseV3(composition=saved, servedFromCache=False, refreshTriggered=True)

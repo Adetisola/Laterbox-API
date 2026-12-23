@@ -504,9 +504,16 @@ def test_firestore_configure_rest_transport_sets_host_and_bounded_timeout(monkey
 
 
 def test_fail_closed_503_on_firestore_errors_and_required_persistent_storage(monkeypatch) -> None:
+    from ei.v3_models import ConsentUpdateRequestV3
+    from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
+
     fake_db = _FakeFirestoreDb()
     repo = FirestoreEiRepository(collection_prefix="test", db_override=fake_db)
     client = _setup_api_env(monkeypatch, repo)
+    # Opt test scope into cloud personalization using a separate clean in-memory v3 repo
+    # so consent lookup succeeds while v2 Firestore operations trigger fail-closed 503.
+    v3_consent_repo = reset_ei_v3_repository_for_testing(EiV3Repository(db_override=_FakeFirestoreDb()))
+    v3_consent_repo.set_consent("user:acct_fail", ConsentUpdateRequestV3(cloudPersonalizationConsent=True))
     monkeypatch.setattr(
         security,
         "resolve_ei_identity",
@@ -584,7 +591,7 @@ def test_fail_closed_503_on_firestore_errors_and_required_persistent_storage(mon
     assert missing_fs_res.status_code == 503
 
     stats = strict_repo.get_operational_stats()
-    assert stats["storageBackend"] == "in_memory_fallback"
+    assert stats["storageBackend"] == "in_memory"
     assert stats["firestoreConfigured"] is False
     assert stats["persistentStorageRequired"] is True
     assert "lastPersistenceError" in stats

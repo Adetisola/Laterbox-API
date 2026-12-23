@@ -234,10 +234,48 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
         if not consent.cloudPersonalizationConsent:
             return FeedbackBatchResponseV3(scopeKey=identity.scope_key)
         accepted, deduped, _ = repo.ingest_feedback(identity.scope_key, body.events)
-        prof = repo.get_profile(identity.scope_key)
-        if accepted and prof is not None:
-            prof.dirty = True
-            repo.save_profile(identity.scope_key, prof)
+        if accepted:
+            accepted_set = set(accepted)
+            accepted_events = [ev for ev in body.events if ev.feedbackId in accepted_set]
+            mutating_events = [
+                ev
+                for ev in accepted_events
+                if ev.action in ("explicit_like", "explicit_dislike", "dismiss", "reaction_cleared", "unhide")
+            ]
+            if mutating_events:
+                from ei.v3_models import UserUnderstandingProfileV3
+
+                prof = repo.get_profile(identity.scope_key) or UserUnderstandingProfileV3(
+                    scopeKey=identity.scope_key,
+                    consentActive=True,
+                )
+                cat_map = repo.resolve_catalog_records_batch([ev.mediaKey for ev in mutating_events if ev.mediaKey])
+                updated_prof, titles_to_prune, _ = v3_understanding.apply_feedback_events_to_profile_v3(
+                    prof,
+                    mutating_events,
+                    catalog_by_key=cat_map,
+                )
+                repo.save_profile(identity.scope_key, updated_prof)
+                if titles_to_prune and hasattr(repo, "prune_titles_from_snapshot"):
+                    repo.prune_titles_from_snapshot(identity.scope_key, titles_to_prune)
+                if hasattr(repo, "record_daily_reaction_rollup"):
+                    for ev in mutating_events:
+                        repo.record_daily_reaction_rollup(
+                            identity.scope_key,
+                            action=ev.action,
+                            now_ms=ev.createdAtMs,
+                        )
+            else:
+                prof = repo.get_profile(identity.scope_key)
+                if prof is not None:
+                    prof.dirty = True
+                    repo.save_profile(identity.scope_key, prof)
+            try:
+                from ei.routes import invalidate_admin_ei_overview_cache
+
+                invalidate_admin_ei_overview_cache()
+            except Exception:
+                pass
     return FeedbackBatchResponseV3(
         scopeKey=identity.scope_key,
         acceptedIds=accepted,

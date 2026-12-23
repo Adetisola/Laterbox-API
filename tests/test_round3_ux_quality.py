@@ -106,6 +106,9 @@ def test_admin_overview_includes_in_memory_reaction_counts():
         "titleDislikes": 1,
         "episodeLikes": 1,
         "episodeDislikes": 1,
+        "dismissals": 0,
+        "unhides": 0,
+        "reactionsCleared": 0,
         "total": 4,
         "scopesWithReactions": 2,
     }
