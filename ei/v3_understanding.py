@@ -19,9 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ei.v3_models import (
     MAX_PROCESSED_EVENT_IDS,
+    MAX_SEMANTIC_DEDUPE_KEYS,
     CatalogRecordV3,
     EiV3Event,
     EmergingInterestV3,
+    FeedbackEventV3,
     ProfileEvidenceV3,
     RegionalPreferenceEntryV3,
     SessionIntentStateV3,
@@ -196,6 +198,63 @@ def _merge_regional_map_from_llm(
     return out
 
 
+_SEMANTIC_DEDUPE_SIGNALS = {
+    "REWATCH",
+    "WATCH_COMPLETED",
+    "SERIES_COMPLETED",
+    "STORY_COMPLETED",
+    "EPISODE_COMPLETED",
+}
+
+
+def _build_semantic_dedupe_key(
+    ev: EiV3Event,
+    cat_rec: Optional[CatalogRecordV3],
+    base_target_key: str,
+) -> Optional[str]:
+    stype = ev.signalType.strip().upper()
+    if stype not in _SEMANTIC_DEDUPE_SIGNALS:
+        return None
+    meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+    resolved_target = (
+        (cat_rec.canonicalId or cat_rec.mediaKey)
+        if cat_rec is not None
+        else (
+            str(meta.get("canonicalId") or meta.get("providerKey") or meta.get("compositeId") or base_target_key).strip()
+        )
+    )
+    if not resolved_target:
+        return None
+    cycle_id = str(meta.get("cycleId") or meta.get("watchCycleId") or "").strip()
+    season = ev.seasonNumber if ev.seasonNumber is not None else meta.get("seasonNumber")
+    episode = ev.episodeNumber if ev.episodeNumber is not None else meta.get("episodeNumber")
+    s_part = "" if season is None else str(season)
+    e_part = "" if episode is None else str(episode)
+    return f"{stype}|{resolved_target}|{cycle_id}|{s_part}|{e_part}"
+
+
+def _is_legacy_unverified_rewatch(ev: EiV3Event) -> bool:
+    meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+    if meta.get("isLegacyUnverified") is True:
+        return True
+    stype = ev.signalType.strip().upper()
+    if "legacyRewatchCount" in meta and meta.get("legacyRewatchCount") not in (None, False, 0, ""):
+        if stype == "REWATCH" or not str(meta.get("cycleId") or meta.get("watchCycleId") or "").strip():
+            return True
+    return False
+
+
+def _collect_event_alias_metadata(events: List[EiV3Event]) -> Dict[str, Dict[str, Any]]:
+    meta_by_key: Dict[str, Dict[str, Any]] = {}
+    for ev in events:
+        if ev.targetKey and isinstance(ev.metadata, dict) and ev.metadata:
+            base_k = re.sub(r":s\d+:e\d+$", "", ev.targetKey, flags=re.IGNORECASE)
+            meta_by_key.setdefault(ev.targetKey, ev.metadata)
+            if base_k and base_k != ev.targetKey:
+                meta_by_key.setdefault(base_k, ev.metadata)
+    return meta_by_key
+
+
 def apply_events_deterministic_v3(
     profile: UserUnderstandingProfileV3,
     events: List[EiV3Event],
@@ -210,6 +269,7 @@ def apply_events_deterministic_v3(
         return updated
 
     seen_ids = set(updated.processedEventIds)
+    seen_semantic_keys = set(updated.processedSemanticKeys)
     new_events = [
         ev for ev in sorted(events, key=lambda e: e.createdAtMs)
         if not ev.eventId or ev.eventId not in seen_ids
@@ -225,7 +285,15 @@ def apply_events_deterministic_v3(
         ]
         if lookup_keys:
             try:
-                resolved_catalog = get_ei_v3_repository().resolve_catalog_records_batch(lookup_keys)
+                repo = get_ei_v3_repository()
+                meta_by_key = _collect_event_alias_metadata(new_events)
+                try:
+                    resolved_catalog = repo.resolve_catalog_records_batch(
+                        lookup_keys,
+                        metadata_by_key=meta_by_key,
+                    )
+                except TypeError:
+                    resolved_catalog = repo.resolve_catalog_records_batch(lookup_keys)
             except Exception:
                 resolved_catalog = {}
 
@@ -239,6 +307,7 @@ def apply_events_deterministic_v3(
     abandoned: List[str] = list(updated.sessionIntent.abandonedMediaKeys)
     evidence_refs: List[ProfileEvidenceV3] = list(updated.evidenceRefs)
     processed_ids: List[str] = list(updated.processedEventIds)
+    processed_semantic_keys: List[str] = list(updated.processedSemanticKeys)
     session_id = updated.sessionIntent.sessionId
 
     _REGIONAL_ENGAGEMENT_SIGNALS = {
@@ -276,6 +345,18 @@ def apply_events_deterministic_v3(
         meta = ev.metadata if isinstance(ev.metadata, dict) else {}
         base_target_key = re.sub(r":s\d+:e\d+$", "", ev.targetKey, flags=re.IGNORECASE) if ev.targetKey else ""
         cat_rec = (resolved_catalog.get(ev.targetKey) or resolved_catalog.get(base_target_key)) if ev.targetKey else None
+
+        # Ignore legacy unverified rewatch counters in EI weight reinforcement
+        if _is_legacy_unverified_rewatch(ev):
+            continue
+
+        # Cycle-scoped semantic deduplication prevents double-counting even if processedEventIds rolls over
+        sem_key = _build_semantic_dedupe_key(ev, cat_rec, base_target_key)
+        if sem_key is not None:
+            if sem_key in seen_semantic_keys:
+                continue
+            processed_semantic_keys.append(sem_key)
+            seen_semantic_keys.add(sem_key)
 
         if stype in _SEARCH_SIGNALS and ev.searchQuery:
             q = ev.searchQuery.strip()[:120]
@@ -579,8 +660,83 @@ def apply_events_deterministic_v3(
     )
     updated.evidenceRefs = evidence_refs[-40:]
     updated.processedEventIds = processed_ids[-MAX_PROCESSED_EVENT_IDS:]
+    updated.processedSemanticKeys = processed_semantic_keys[-MAX_SEMANTIC_DEDUPE_KEYS:]
     updated.updatedAtMs = cur_ms
     return updated
+
+
+def apply_feedback_events_to_profile_v3(
+    profile: UserUnderstandingProfileV3,
+    events: List[FeedbackEventV3],
+    *,
+    catalog_by_key: Optional[Dict[str, CatalogRecordV3]] = None,
+    now_ms: Optional[int] = None,
+) -> Tuple[UserUnderstandingProfileV3, set[str], set[str]]:
+    """Synchronously applies explicit reactions, dismiss, undo/clear, and unhide actions to profile.
+
+    Returns (updated_profile, titles_to_prune, titles_unhidden).
+    """
+    cur_ms = now_ms or int(time.time() * 1000)
+    updated = profile.model_copy(deep=True)
+    titles_to_prune: set[str] = set()
+    titles_unhidden: set[str] = set()
+    cat_map = catalog_by_key or {}
+
+    for ev in events:
+        action = (ev.action or "").strip().lower()
+        if action not in ("explicit_like", "explicit_dislike", "dismiss", "reaction_cleared", "unhide"):
+            continue
+        mk = (ev.mediaKey or "").strip()
+        if not mk:
+            continue
+        cat_rec = cat_map.get(mk)
+        keys = [mk]
+        if cat_rec is not None and cat_rec.canonicalId and cat_rec.canonicalId != mk:
+            keys.append(cat_rec.canonicalId)
+        topics = list(ev.genres[:6]) + list(ev.themes[:4])
+        if not topics and cat_rec is not None:
+            topics = list(cat_rec.genres[:4]) + list(cat_rec.themes[:3])
+
+        if action == "explicit_like":
+            for k in keys:
+                updated.explicitPreferences[f"title:{k}"] = round(max(updated.explicitPreferences.get(f"title:{k}", 0.0), 1.6), 3)
+                updated.negativePreferences.pop(f"title:{k}", None)
+                titles_unhidden.add(k)
+                titles_to_prune.discard(k)
+            for t in topics[:8]:
+                ct = _clean_key(t)
+                if ct:
+                    updated.explicitPreferences[ct] = round(_clamp(updated.explicitPreferences.get(ct, 0.0) + 0.65, -5.0, 5.0), 3)
+        elif action == "explicit_dislike":
+            for k in keys:
+                updated.negativePreferences[f"title:{k}"] = round(max(updated.negativePreferences.get(f"title:{k}", 0.0), 1.6), 3)
+                updated.explicitPreferences.pop(f"title:{k}", None)
+                titles_to_prune.add(k)
+                titles_unhidden.discard(k)
+            for t in topics[:6]:
+                ct = _clean_key(t)
+                if ct:
+                    updated.negativePreferences[ct] = round(min(4.0, updated.negativePreferences.get(ct, 0.0) + 0.4), 3)
+        elif action == "dismiss":
+            for k in keys:
+                updated.negativePreferences[f"title:{k}"] = round(max(updated.negativePreferences.get(f"title:{k}", 0.0), 1.1), 3)
+                titles_to_prune.add(k)
+                titles_unhidden.discard(k)
+        elif action == "reaction_cleared":
+            for k in keys:
+                updated.explicitPreferences.pop(f"title:{k}", None)
+                updated.negativePreferences.pop(f"title:{k}", None)
+                titles_unhidden.add(k)
+                titles_to_prune.discard(k)
+        elif action == "unhide":
+            for k in keys:
+                updated.negativePreferences.pop(f"title:{k}", None)
+                titles_unhidden.add(k)
+                titles_to_prune.discard(k)
+
+    updated.dirty = True
+    updated.updatedAtMs = cur_ms
+    return updated, titles_to_prune, titles_unhidden
 
 
 async def synthesize_user_understanding_v3(
@@ -607,9 +763,12 @@ async def synthesize_user_understanding_v3(
         return existing, False
 
     recent_events = repo.list_recent_events(scope_key, limit=120)
-    catalog_by_key = repo.resolve_catalog_records_batch(
-        [ev.targetKey for ev in recent_events if ev.targetKey]
-    )
+    meta_by_key = _collect_event_alias_metadata(recent_events)
+    lookup_keys = [ev.targetKey for ev in recent_events if ev.targetKey]
+    try:
+        catalog_by_key = repo.resolve_catalog_records_batch(lookup_keys, metadata_by_key=meta_by_key)
+    except TypeError:
+        catalog_by_key = repo.resolve_catalog_records_batch(lookup_keys)
     updated = apply_events_deterministic_v3(
         existing,
         recent_events[-40:] if recent_events else [],

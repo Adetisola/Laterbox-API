@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 EI_V3_SCHEMA_VERSION = 3
 MAX_PROCESSED_EVENT_IDS = 250
+MAX_SEMANTIC_DEDUPE_KEYS = 500
 
 SurfaceScopeV3 = Literal["ALL", "MOVIES", "LIBRARY", "HOME", "SEARCH", "PLAYER", "DOWNLOADS"]
 RefreshStatusV3 = Literal["FRESH", "STALE_REFRESHING", "STALE", "PENDING", "DEGRADED", "NON_PERSONALIZED"]
@@ -22,7 +23,15 @@ FeedbackActionV3 = Literal[
     "watchlist_remove",
     "explicit_like",
     "explicit_dislike",
+    "reaction_cleared",
+    "unhide",
 ]
+
+_LEGACY_FEEDBACK_ACTION_MAP: Dict[str, str] = {
+    "like": "explicit_like",
+    "dislike": "explicit_dislike",
+    "hide": "dismiss",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -34,7 +43,7 @@ class ConsentStateV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     scopeKey: str = ""
-    cloudPersonalizationConsent: bool = True
+    cloudPersonalizationConsent: bool = False
     consentExplicitlySet: bool = False
     consentUpdatedAtMs: int = Field(default=0, ge=0)
     consentSource: str = Field(default="default", max_length=64)
@@ -271,11 +280,17 @@ class UserUnderstandingProfileV3(BaseModel):
     sessionIntent: SessionIntentStateV3 = Field(default_factory=SessionIntentStateV3)
     evidenceRefs: List[ProfileEvidenceV3] = Field(default_factory=list, max_length=40)
     processedEventIds: List[str] = Field(default_factory=list, max_length=MAX_PROCESSED_EVENT_IDS)
+    processedSemanticKeys: List[str] = Field(default_factory=list, max_length=MAX_SEMANTIC_DEDUPE_KEYS)
 
     @field_validator("processedEventIds", mode="before")
     @classmethod
     def _clamp_processed_event_ids(cls, value: Any) -> Any:
         return value[-MAX_PROCESSED_EVENT_IDS:] if isinstance(value, list) else value
+
+    @field_validator("processedSemanticKeys", mode="before")
+    @classmethod
+    def _clamp_processed_semantic_keys(cls, value: Any) -> Any:
+        return value[-MAX_SEMANTIC_DEDUPE_KEYS:] if isinstance(value, list) else value
 
     @field_validator("evidenceRefs", mode="before")
     @classmethod
@@ -637,6 +652,30 @@ class HomepageRailV3(BaseModel):
     items: List[HomepageRailItemV3] = Field(default_factory=list, max_length=50)
 
 
+class NextBestWatchDecisionV3(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mediaKey: str = Field(min_length=1, max_length=160)
+    canonicalId: str = Field(default="", max_length=160)
+    title: str = Field(default="", max_length=240)
+    posterUrl: str = Field(default="", max_length=512)
+    backdropUrl: str = Field(default="", max_length=512)
+    kind: str = Field(default="movie", max_length=32)
+    runtimeMinutes: Optional[int] = None
+    genres: List[str] = Field(default_factory=list, max_length=12)
+    moodTags: List[str] = Field(default_factory=list, max_length=12)
+    streamStatus: StreamStatusV3 = "UNKNOWN"
+    whyThisReason: str = Field(default="", max_length=240)
+    evidenceType: str = Field(default="catalogue_popular", max_length=64)
+    confidence: float = Field(default=0.6, ge=0.0, le=1.0)
+    score: float = Field(default=0.0)
+
+
+class TonightsPickV3(NextBestWatchDecisionV3):
+    slotRole: str = Field(default="tonight_anchor", max_length=64)
+    reasonTag: str = Field(default="", max_length=64)
+
+
 class HomepageCompositionV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -660,6 +699,12 @@ class HomepageCompositionV3(BaseModel):
     rails: List[HomepageRailV3] = Field(default_factory=list, max_length=20)
     eiHeroPicks: List[HomepageRailItemV3] = Field(default_factory=list, max_length=4)
     surpriseMe: Optional[HomepageRailItemV3] = None
+    nextBestWatch: Optional[NextBestWatchDecisionV3] = None
+    tonightsThree: List[TonightsPickV3] = Field(default_factory=list, max_length=6)
+    tonightsBackups: List[TonightsPickV3] = Field(default_factory=list, max_length=6)
+    experimentId: Optional[str] = None
+    experimentArm: Optional[str] = None
+    policyVersion: Optional[str] = None
 
 
 class ComposeRequestV3(BaseModel):
@@ -712,6 +757,14 @@ class FeedbackEventV3(BaseModel):
     genres: List[str] = Field(default_factory=list, max_length=12)
     themes: List[str] = Field(default_factory=list, max_length=12)
     createdAtMs: int = Field(ge=0)
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _normalize_legacy_action(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            return _LEGACY_FEEDBACK_ACTION_MAP.get(norm, norm)
+        return value
 
 
 class FeedbackBatchRequestV3(BaseModel):

@@ -108,6 +108,167 @@ def _utc_now_ms() -> int:
     return int(time.time() * 1000)
 
 
+_WATCH_CYCLE_STATUS_RANK: Dict[str, int] = {
+    "ACTIVE": 1,
+    "IN_PROGRESS": 1,
+    "PAUSED": 1,
+    "ABANDONED": 2,
+    "COMPLETED": 3,
+}
+
+
+def _safe_nonneg_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+        return iv if iv >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge_single_cycle_dict(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    ex_status = str(existing.get("status") or "").strip().upper()
+    in_status = str(incoming.get("status") or "").strip().upper()
+    ex_rank = _WATCH_CYCLE_STATUS_RANK.get(ex_status, 0)
+    in_rank = _WATCH_CYCLE_STATUS_RANK.get(in_status, 0)
+    ex_ts = _safe_nonneg_int(existing.get("updatedAtMs") or existing.get("completedAtMs") or existing.get("startedAtMs")) or 0
+    in_ts = _safe_nonneg_int(incoming.get("updatedAtMs") or incoming.get("completedAtMs") or incoming.get("startedAtMs")) or 0
+
+    if ex_rank > in_rank:
+        base = dict(existing)
+        other = incoming
+    elif in_rank > ex_rank:
+        base = dict(incoming)
+        other = existing
+    elif in_ts >= ex_ts:
+        base = dict(incoming)
+        other = existing
+    else:
+        base = dict(existing)
+        other = incoming
+
+    for k, v in other.items():
+        if base.get(k) is None and v is not None:
+            base[k] = v
+
+    if ex_rank >= 3 or in_rank >= 3:
+        base["status"] = "COMPLETED"
+    completed_vals = [
+        x for x in (_safe_nonneg_int(existing.get("completedAtMs")), _safe_nonneg_int(incoming.get("completedAtMs"))) if x is not None
+    ]
+    if completed_vals:
+        base["completedAtMs"] = max(completed_vals)
+    rewatch_vals = [
+        x for x in (_safe_nonneg_int(existing.get("verifiedRewatchCount")), _safe_nonneg_int(incoming.get("verifiedRewatchCount"))) if x is not None
+    ]
+    if rewatch_vals:
+        base["verifiedRewatchCount"] = max(rewatch_vals)
+    if ex_ts or in_ts:
+        base["updatedAtMs"] = max(ex_ts, in_ts)
+    return base
+
+
+def _merge_sync_entity_dicts(
+    existing: Optional[Dict[str, Any]],
+    incoming: Dict[str, Any],
+) -> Tuple[bool, Dict[str, Any]]:
+    """Merges sync envelopes with monotonic guarantees for movie_watch_cycle and movie_watch_history."""
+    if existing is None:
+        return True, dict(incoming)
+
+    etype = str(incoming.get("entityType") or existing.get("entityType") or "")
+    ex_ts = int(existing.get("updatedAtMs") or 0)
+    in_ts = int(incoming.get("updatedAtMs") or 0)
+
+    if etype == "movie_watch_cycle":
+        ex_payload = existing.get("payload") if isinstance(existing.get("payload"), dict) else {}
+        in_payload = incoming.get("payload") if isinstance(incoming.get("payload"), dict) else {}
+        ex_cycles_raw = ex_payload.get("cycles")
+        in_cycles_raw = in_payload.get("cycles")
+
+        if isinstance(ex_cycles_raw, list) or isinstance(in_cycles_raw, list):
+            cycle_map: Dict[str, Dict[str, Any]] = {}
+            for src_list in (ex_cycles_raw or [], in_cycles_raw or []):
+                if not isinstance(src_list, list):
+                    continue
+                for entry in src_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("cycleId") or entry.get("id") or "").strip()
+                    if not cid:
+                        continue
+                    if cid in cycle_map:
+                        cycle_map[cid] = _merge_single_cycle_dict(cycle_map[cid], entry)
+                    else:
+                        cycle_map[cid] = dict(entry)
+            merged_env = dict(incoming if in_ts >= ex_ts else existing)
+            merged_payload = dict(ex_payload)
+            merged_payload.update(in_payload if in_ts >= ex_ts else {})
+            merged_payload["cycles"] = list(cycle_map.values())
+            merged_env["payload"] = merged_payload
+            merged_env["updatedAtMs"] = max(ex_ts, in_ts)
+            merged_env["deleted"] = False
+            if merged_env == existing:
+                return False, existing
+            return True, merged_env
+
+        # Single-cycle envelope keyed by entityId/cycleId
+        merged_payload = _merge_single_cycle_dict(ex_payload, in_payload)
+        ex_status = str(ex_payload.get("status") or "").strip().upper()
+        ex_rank = _WATCH_CYCLE_STATUS_RANK.get(ex_status, 0)
+        merged_env = dict(incoming if in_ts >= ex_ts else existing)
+        merged_env["payload"] = merged_payload
+        merged_env["updatedAtMs"] = max(ex_ts, in_ts)
+        # Never wipe a COMPLETED cycle via delete tombstone
+        merged_env["deleted"] = False if ex_rank >= 3 else bool(incoming.get("deleted") if in_ts >= ex_ts else existing.get("deleted"))
+        if merged_env == existing:
+            return False, existing
+        return True, merged_env
+
+    if etype == "movie_watch_history":
+        ex_payload = existing.get("payload") if isinstance(existing.get("payload"), dict) else {}
+        in_payload = incoming.get("payload") if isinstance(incoming.get("payload"), dict) else {}
+        ex_rw = _safe_nonneg_int(ex_payload.get("verifiedRewatchCount"))
+        in_rw = _safe_nonneg_int(in_payload.get("verifiedRewatchCount"))
+        max_rw = max(v for v in (ex_rw, in_rw) if v is not None) if (ex_rw is not None or in_rw is not None) else None
+
+        if ex_ts > in_ts:
+            if max_rw is not None and (ex_rw is None or max_rw > ex_rw):
+                merged_env = dict(existing)
+                merged_payload = dict(ex_payload)
+                merged_payload["verifiedRewatchCount"] = max_rw
+                merged_env["payload"] = merged_payload
+                return True, merged_env
+            return False, existing
+
+        merged_env = dict(incoming)
+        if max_rw is not None:
+            merged_payload = dict(in_payload)
+            merged_payload["verifiedRewatchCount"] = max_rw
+            merged_env["payload"] = merged_payload
+        return True, merged_env
+
+    if ex_ts > in_ts:
+        return False, existing
+    return True, dict(incoming)
+
+
+def _envelope_from_dict(data: Dict[str, Any]) -> SyncEntityEnvelope:
+    try:
+        return SyncEntityEnvelope.model_validate(data)
+    except Exception:
+        if data.get("entityType") == "movie_watch_cycle":
+            return SyncEntityEnvelope.model_construct(
+                entityType=data.get("entityType"),
+                entityId=str(data.get("entityId") or ""),
+                updatedAtMs=int(data.get("updatedAtMs") or 0),
+                deleted=bool(data.get("deleted", False)),
+                payload=dict(data.get("payload")) if isinstance(data.get("payload"), dict) else {},
+            )
+        raise
+
+
 class EiRepositoryProtocol(Protocol):
     def get_profile(self, scope_key: str) -> Optional[CloudUserProfile]: ...
     def save_profile(self, scope_key: str, profile: CloudUserProfile) -> CloudUserProfile: ...
@@ -216,9 +377,12 @@ class InMemoryEiRepository:
             for item in items:
                 key = f"{item.entityType}:{item.entityId}"
                 existing = bucket.get(key)
-                if existing is not None and existing.updatedAtMs > item.updatedAtMs:
+                ex_dict = existing.model_dump(mode="json") if existing is not None else None
+                in_dict = item.model_dump(mode="json")
+                should_write, merged_dict = _merge_sync_entity_dicts(ex_dict, in_dict)
+                if not should_write:
                     continue
-                normalized = item.model_copy(deep=True)
+                normalized = _envelope_from_dict(merged_dict)
                 bucket[key] = normalized
                 applied += 1
                 if normalized.updatedAtMs > max_ts:
@@ -294,8 +458,10 @@ class InMemoryEiRepository:
                 acc_sync = self._sync_items.setdefault(account_scope_key, {})
                 for key, item in guest_sync.items():
                     existing = acc_sync.get(key)
-                    if existing is None or item.updatedAtMs > existing.updatedAtMs:
-                        acc_sync[key] = item.model_copy(deep=True)
+                    ex_dict = existing.model_dump(mode="json") if existing is not None else None
+                    should_write, merged_dict = _merge_sync_entity_dicts(ex_dict, item.model_dump(mode="json"))
+                    if should_write:
+                        acc_sync[key] = _envelope_from_dict(merged_dict)
                         moved_items += 1
 
             self._sync_cursors[account_scope_key] = max(
@@ -908,35 +1074,41 @@ class FirestoreEiRepository:
                     self._last_error = None
                     return cached_applied, cached_cursor
 
-            # Deduplicate identical entity keys within the incoming batch (keep highest timestamp).
-            deduped: Dict[str, SyncEntityEnvelope] = {}
+            # Merge identical entity keys within the incoming batch monotonically.
+            deduped: Dict[str, Dict[str, Any]] = {}
             for item in items:
                 ekey = f"{item.entityType}:{item.entityId}"
+                in_dict = item.model_dump(mode="json")
                 prev = deduped.get(ekey)
-                if prev is None or item.updatedAtMs >= prev.updatedAtMs:
-                    deduped[ekey] = item
+                if prev is None:
+                    deduped[ekey] = in_dict
+                else:
+                    changed, merged = _merge_sync_entity_dicts(prev, in_dict)
+                    if changed:
+                        deduped[ekey] = merged
 
             ordered_items = list(deduped.items())
             refs = [col.document(_safe_doc_id(ekey)) for ekey, _ in ordered_items]
             existing_snaps = self._batch_get(db, refs)
-            existing_by_doc: Dict[str, int] = {}
+            existing_by_doc: Dict[str, Dict[str, Any]] = {}
             for ref, snap in zip(refs, existing_snaps):
                 if getattr(snap, "exists", False):
                     doc_data = snap.to_dict() or {}
-                    existing_by_doc[getattr(ref, "id", "")] = int(doc_data.get("updatedAtMs") or 0)
+                    existing_by_doc[getattr(ref, "id", "")] = doc_data
 
             max_ts = now_ms
             writes: List[Tuple[Any, Dict[str, Any], bool]] = []
-            for (ekey, item), ref in zip(ordered_items, refs):
+            for (ekey, item_dict), ref in zip(ordered_items, refs):
                 doc_id = _safe_doc_id(ekey)
-                existing_ts = existing_by_doc.get(doc_id, 0)
-                if existing_ts > item.updatedAtMs:
+                existing_doc = existing_by_doc.get(doc_id)
+                should_write, merged_payload = _merge_sync_entity_dicts(existing_doc, item_dict)
+                if not should_write:
                     continue
-                payload = item.model_dump(mode="json")
-                payload["entityKey"] = ekey
-                writes.append((ref, payload, False))
-                if item.updatedAtMs > max_ts:
-                    max_ts = item.updatedAtMs
+                merged_payload["entityKey"] = ekey
+                writes.append((ref, merged_payload, False))
+                merged_ts = int(merged_payload.get("updatedAtMs") or 0)
+                if merged_ts > max_ts:
+                    max_ts = merged_ts
 
             fs_applied = len(writes)
             profile_ref = self._profiles_col(db).document(_safe_doc_id(scope_key))
@@ -1004,7 +1176,7 @@ class FirestoreEiRepository:
                 for snap in snaps_iter:
                     data = snap.to_dict()
                     if isinstance(data, dict):
-                        out.append(SyncEntityEnvelope.model_validate(data))
+                        out.append(_envelope_from_dict(data))
                 return out
 
             def _sort_key(item: SyncEntityEnvelope) -> Tuple[int, str]:
@@ -1178,9 +1350,18 @@ class FirestoreEiRepository:
     def get_operational_stats(self) -> Dict[str, Any]:
         stats = self._fallback.get_operational_stats()
         db = self._get_client()
-        is_firestore = db is not None
-        stats["storageBackend"] = "firestore" if is_firestore else "in_memory_fallback"
-        stats["firestoreConfigured"] = is_firestore
+        backend = "in_memory"
+        if db is not None:
+            backend = "firestore"
+            try:
+                from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+                if is_sqlite_backend_enabled():
+                    backend = "sqlite"
+            except Exception:
+                pass
+        stats["storageBackend"] = backend
+        stats["firestoreConfigured"] = backend == "firestore"
         stats["persistentStorageRequired"] = _requires_persistent_storage()
         stats["restTransportTimeoutSec"] = _FIRESTORE_RPC_TIMEOUT_SEC
         if self._last_error:

@@ -83,6 +83,12 @@ def _translate_persistence_errors() -> Iterator[None]:
         ) from exc
 
 
+def _has_ei_cloud_consent(scope_key: str) -> bool:
+    from ei.v3_repository import get_ei_v3_repository
+
+    return bool(get_ei_v3_repository().get_consent(scope_key).cloudPersonalizationConsent)
+
+
 @router.post("/signals/batch", dependencies=[Depends(security.require_api_auth)])
 async def post_signals_batch(
     request: Request,
@@ -91,6 +97,17 @@ async def post_signals_batch(
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
     with _translate_persistence_errors():
+        if not _has_ei_cloud_consent(identity.scope_key):
+            from ei.models import CloudUserProfile
+
+            return SignalBatchPushResponse(
+                scopeKey=identity.scope_key,
+                acceptedCount=0,
+                deduplicatedCount=0,
+                profileVersion=0,
+                synthesizedWithCloudModel=False,
+                profile=CloudUserProfile(scopeKey=identity.scope_key),
+            )
         accepted, deduped, newly_accepted = repo.ingest_signals(identity.scope_key, body.events)
 
         synthesized_cloud = False
@@ -119,15 +136,25 @@ async def post_signals_batch(
     )
 
 
+@router.get("/understanding", dependencies=[Depends(security.require_api_auth)])
 @router.get("/understanding/profile", dependencies=[Depends(security.require_api_auth)])
 def get_understanding_profile(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     repo = get_ei_repository()
     with _translate_persistence_errors():
+        if not _has_ei_cloud_consent(identity.scope_key):
+            return {
+                "scopeKey": identity.scope_key,
+                "authKind": identity.auth_kind,
+                "consentActive": False,
+                "exists": False,
+                "profile": None,
+            }
         profile = repo.get_profile(identity.scope_key)
     return {
         "scopeKey": identity.scope_key,
         "authKind": identity.auth_kind,
+        "consentActive": True,
         "exists": profile is not None,
         "profile": profile.model_dump(mode="json") if profile is not None else None,
     }
@@ -140,6 +167,15 @@ async def post_understanding_refresh(
 ) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
+        if not _has_ei_cloud_consent(identity.scope_key):
+            from ei.models import CloudUserProfile
+
+            return {
+                "scopeKey": identity.scope_key,
+                "consentActive": False,
+                "synthesizedWithCloudModel": False,
+                "profile": CloudUserProfile(scopeKey=identity.scope_key).model_dump(mode="json"),
+            }
         profile, cloud_used = await user_understanding.synthesize_user_understanding(
             identity.scope_key,
             new_events=[],
@@ -148,18 +184,24 @@ async def post_understanding_refresh(
         )
     return {
         "scopeKey": identity.scope_key,
+        "consentActive": True,
         "synthesizedWithCloudModel": cloud_used,
         "profile": profile.model_dump(mode="json"),
     }
 
 
 @router.post("/media/analyze", dependencies=[Depends(security.require_api_auth)])
-async def post_media_analyze(body: MediaAnalyzeRequest) -> MediaAnalyzeResponse:
+async def post_media_analyze(
+    request: Request,
+    body: MediaAnalyzeRequest,
+) -> MediaAnalyzeResponse:
+    identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
+        allow_cloud = _has_ei_cloud_consent(identity.scope_key)
         return await media_understanding.analyze_media_batch(
             body.items,
-            force_refresh=body.forceRefresh,
-            use_cloud_enrichment=body.useCloudEnrichment,
+            force_refresh=body.forceRefresh if allow_cloud else False,
+            use_cloud_enrichment=(body.useCloudEnrichment and allow_cloud),
         )
 
 
@@ -184,6 +226,55 @@ async def post_recommendations_v2(
 ) -> RecommendationResponseV2:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
+        if not _has_ei_cloud_consent(identity.scope_key):
+            from ei.models import RankedRecommendationItem
+
+            excluded = set(body.hiddenKeys) | set(body.mutedKeys)
+            eligible = [c for c in body.candidates if c.mediaKey not in excluded]
+            by_pop = sorted(
+                eligible,
+                key=lambda c: (1 if c.isPopular else 0, c.imdbRating or 0.0),
+                reverse=True,
+            )
+            by_recent = sorted(
+                eligible,
+                key=lambda c: (c.releaseDate or "", c.addedAtMs or 0),
+                reverse=True,
+            )
+            picked = [
+                RankedRecommendationItem(
+                    mediaKey=c.mediaKey,
+                    score=round((1.0 if c.isPopular else 0.4) + (c.imdbRating or 0.0) * 0.1, 3),
+                    deterministicScore=round((1.0 if c.isPopular else 0.4) + (c.imdbRating or 0.0) * 0.1, 3),
+                    confidence=0.5,
+                    internalReason="popular_non_personalized",
+                    matchedDimensions=["popular_baseline"],
+                )
+                for c in by_pop[:12]
+            ]
+            recent = [
+                RankedRecommendationItem(
+                    mediaKey=c.mediaKey,
+                    score=round((c.imdbRating or 6.0) * 0.1, 3),
+                    deterministicScore=round((c.imdbRating or 6.0) * 0.1, 3),
+                    confidence=0.5,
+                    internalReason="recent_non_personalized",
+                    matchedDimensions=["recent_baseline"],
+                )
+                for c in by_recent[:12]
+            ]
+            return RecommendationResponseV2(
+                rankingVersion="ei-rec-2.0-non-personalized",
+                profileVersion=0,
+                usedCloudModel=False,
+                usedDecision1=False,
+                degradedToDeterministic=True,
+                pickedForYou=picked,
+                becauseYouWatchedGroups=[],
+                surpriseMe=picked[-1] if picked else None,
+                recentlyAdded=recent,
+                enrichedProfiles=[],
+            )
         return await recommendations.compute_recommendations_v2(identity.scope_key, body)
 
 
@@ -206,6 +297,21 @@ async def post_sync_push(
                 applied_items, cursor_ms = repo.upsert_sync_items(identity.scope_key, body.items)
         else:
             applied_items, cursor_ms = repo.upsert_sync_items(identity.scope_key, body.items)
+
+        # Allow plain library/watchlist/history/watch-cycle backup sync regardless of consent,
+        # but strictly strip localProfileSnapshot and skip cloud EI synthesis when consent is False.
+        if not _has_ei_cloud_consent(identity.scope_key):
+            from ei.models import CloudUserProfile
+
+            return AccountSyncPushResponse(
+                scopeKey=identity.scope_key,
+                serverCursorMs=cursor_ms,
+                appliedItems=applied_items,
+                acceptedSignals=0,
+                profileVersion=0,
+                profile=CloudUserProfile(scopeKey=identity.scope_key),
+            )
+
         accepted_signals, _, newly = repo.ingest_signals(identity.scope_key, body.events)
 
         profile, _ = await user_understanding.synthesize_user_understanding(
@@ -248,11 +354,12 @@ def get_sync_pull(
                 limit=limit,
             )
             next_token = None
-        profile = repo.get_profile(identity.scope_key)
+        consent_active = _has_ei_cloud_consent(identity.scope_key)
+        profile = repo.get_profile(identity.scope_key) if consent_active else None
     if profile is None:
         from ei.models import CloudUserProfile
 
-        profile = CloudUserProfile(scopeKey=identity.scope_key)
+        profile = CloudUserProfile(scopeKey=identity.scope_key, profileVersion=0)
     return AccountSyncPullResponse(
         scopeKey=identity.scope_key,
         serverCursorMs=cursor_ms,
@@ -399,13 +506,31 @@ def get_admin_ei_overview(
             "cinemaClusterKnown": cluster_known,
             "coveragePct": round((orig_known / len(all_recs)) * 100.0, 1),
         }
-    if metrics_vals:
-        imp = sum(m.impressions for m in metrics_vals)
-        opn = sum(m.opens for m in metrics_vals)
-        dis = sum(m.dismissals for m in metrics_vals)
-        cmp_ = sum(m.completions for m in metrics_vals)
+    durable_quality: Dict[str, Any] = {}
+    durable_reactions: Dict[str, Any] = {}
+    if hasattr(repo_v3, "get_durable_aggregate_quality"):
+        try:
+            durable_quality = repo_v3.get_durable_aggregate_quality() or {}
+        except Exception:
+            durable_quality = {}
+    if hasattr(repo_v3, "get_durable_reaction_rollups"):
+        try:
+            durable_reactions = repo_v3.get_durable_reaction_rollups() or {}
+        except Exception:
+            durable_reactions = {}
+
+    warm_imp = sum(m.impressions for m in metrics_vals)
+    warm_opn = sum(m.opens for m in metrics_vals)
+    warm_dis = sum(m.dismissals for m in metrics_vals)
+    warm_cmp = sum(m.completions for m in metrics_vals)
+    if metrics_vals or durable_quality:
+        imp = max(warm_imp, int(durable_quality.get("impressions") or 0))
+        opn = max(warm_opn, int(durable_quality.get("opens") or 0))
+        dis = max(warm_dis, int(durable_quality.get("dismissals") or 0))
+        cmp_ = max(warm_cmp, int(durable_quality.get("completions") or 0))
+        scopes_sampled = max(len(metrics_vals), int(durable_quality.get("activeScopesSampled") or 0))
         ei_v3_stats["aggregateQuality"] = {
-            "activeScopesSampled": len(metrics_vals),
+            "activeScopesSampled": scopes_sampled,
             "impressions": imp,
             "opens": opn,
             "dismissals": dis,
@@ -413,7 +538,9 @@ def get_admin_ei_overview(
             "openRate": round(opn / imp, 4) if imp > 0 else None,
             "completionRate": round(cmp_ / imp, 4) if imp > 0 else None,
         }
-    ei_v3_stats["telemetryScope"] = "warm_worker_cache"
+    ei_v3_stats["telemetryScope"] = (
+        "durable_rollup+warm_worker_cache" if (durable_quality or durable_reactions.get("daysSampled")) else "warm_worker_cache"
+    )
     title_likes = 0
     title_dislikes = 0
     episode_likes = 0
@@ -437,13 +564,22 @@ def get_admin_ei_overview(
                 scope_has_reaction = True
         if scope_has_reaction:
             scopes_with_reactions += 1
+
+    merged_tl = max(title_likes, int(durable_reactions.get("titleLikes") or 0))
+    merged_td = max(title_dislikes, int(durable_reactions.get("titleDislikes") or 0))
+    merged_el = max(episode_likes, int(durable_reactions.get("episodeLikes") or 0))
+    merged_ed = max(episode_dislikes, int(durable_reactions.get("episodeDislikes") or 0))
+    merged_scopes = max(scopes_with_reactions, int(durable_reactions.get("scopesWithReactions") or 0))
     ei_v3_stats["reactionCounts"] = {
-        "titleLikes": title_likes,
-        "titleDislikes": title_dislikes,
-        "episodeLikes": episode_likes,
-        "episodeDislikes": episode_dislikes,
-        "total": title_likes + title_dislikes + episode_likes + episode_dislikes,
-        "scopesWithReactions": scopes_with_reactions,
+        "titleLikes": merged_tl,
+        "titleDislikes": merged_td,
+        "episodeLikes": merged_el,
+        "episodeDislikes": merged_ed,
+        "dismissals": int(durable_reactions.get("dismissals") or 0),
+        "unhides": int(durable_reactions.get("unhides") or 0),
+        "reactionsCleared": int(durable_reactions.get("reactionsCleared") or 0),
+        "total": merged_tl + merged_td + merged_el + merged_ed,
+        "scopesWithReactions": merged_scopes,
     }
     payload = {
         "gateway": gateway_metrics,

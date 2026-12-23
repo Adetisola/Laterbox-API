@@ -318,6 +318,12 @@ def test_guest_ei_v3_routes_maintenance_exemption_and_v3_guest_linking(monkeypat
 
     client = TestClient(api.app)
     guest_headers = {"X-Firebase-Auth": "fake-guest-jwt"}
+    opt_in_res = client.post(
+        "/ei/v3/consent",
+        headers=guest_headers,
+        json={"cloudPersonalizationConsent": True, "consentSource": "test_opt_in"},
+    )
+    assert opt_in_res.status_code == 200
     r_ingest = client.post(
         "/ei/v3/ingest",
         headers=guest_headers,

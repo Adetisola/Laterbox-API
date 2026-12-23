@@ -36,10 +36,20 @@ def _setup_test_env(monkeypatch, *, adapter=None):
     return repo_v3, gw, {"X-API-Key": "test-api-key", "X-Laterbox-Install-Id": "inst-test-1"}
 
 
+def _opt_in(client: TestClient, headers: Dict[str, str]) -> None:
+    r = client.post(
+        "/ei/v3/consent",
+        headers=headers,
+        json={"cloudPersonalizationConsent": True, "consentSource": "test_opt_in"},
+    )
+    assert r.status_code == 200
+
+
 def test_v3_ingest_idempotency_partial_batch_and_no_inline_gemini(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
+    _opt_in(client, headers)
 
     now = int(time.time() * 1000)
     batch1 = {
@@ -109,6 +119,7 @@ def test_v3_consent_withdrawal_and_cascade_deletion_enforcement(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
+    _opt_in(client, headers)
     now = int(time.time() * 1000)
 
     # Seed catalog & ingest search event
@@ -238,6 +249,7 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
     adapter.decide_handler = smart_decide
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
+    _opt_in(client, headers)
 
     # Index catalog titles passively (without any client candidate submission!)
     v3_catalog.index_upstream_payload_safely({
@@ -319,6 +331,7 @@ def test_v3_gemini_failure_retains_last_valid_snapshot_and_v2_stays_operational(
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
+    _opt_in(client, headers)
 
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
     v3_catalog.index_upstream_payload_safely({
@@ -371,6 +384,8 @@ def test_cron_requires_auth_and_isolation_between_users(monkeypatch):
     ok_cron = client.post("/ei/v3/internal/cron", headers={"Authorization": "Bearer cron-secret-123"})
     assert ok_cron.status_code == 200
 
+    _opt_in(client, headers_a)
+    _opt_in(client, headers_b)
     now = int(time.time() * 1000)
     client.post("/ei/v3/ingest", headers=headers_a, json={
         "deviceId": "a",
@@ -388,6 +403,7 @@ def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypat
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
+    _opt_in(client, headers)
 
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
     v3_catalog.index_upstream_payload_safely({
@@ -423,23 +439,25 @@ def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypat
     assert r_fresh.json()["refreshTriggered"] is False
     assert len(adapter.calls) == 0
 
-    # 2. Expired snapshot inside staleUntilMs returns STALE with refreshTriggered=True
+    # 2. Expired snapshot inside staleUntilMs returns STALE with refreshTriggered=True and triggers background SWR
     stale_snap = snap.model_copy(update={"expiresAtMs": now - 1000})
     repo_v3.save_snapshot(scope_key, stale_snap)
     r_stale = client.post("/ei/v3/compose", headers=headers, json={"refresh": False})
     assert r_stale.status_code == 200
     assert r_stale.json()["composition"]["refreshStatus"] == "STALE"
     assert r_stale.json()["refreshTriggered"] is True
-    assert len(adapter.calls) == 0
+    calls_after_swr = len(adapter.calls)
+    # Reset refresh timestamps after SWR tick so hourly limit test below exercises deterministic cap=2
+    repo_v3._refresh_timestamps_by_scope.pop(scope_key, None)
 
-    # 3. Forced refresh while another worker holds lease -> STALE_REFRESHING & leaseActive=True, zero Gemini calls
+    # 3. Forced refresh while another worker holds lease -> STALE_REFRESHING & leaseActive=True, zero extra Gemini calls
     acquired, _ = repo_v3.try_acquire_refresh_lease(scope_key, owner_id="other_worker", ttl_sec=30.0, max_per_hour=12)
     assert acquired is True
     r_held = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
     assert r_held.status_code == 200
     assert r_held.json()["composition"]["refreshStatus"] == "STALE_REFRESHING"
     assert r_held.json()["leaseActive"] is True
-    assert len(adapter.calls) == 0
+    assert len(adapter.calls) == calls_after_swr
     repo_v3.release_refresh_lease(scope_key, owner_id="other_worker")
 
     # 4. Hourly rate limit blocks additional refreshes beyond max_per_hour
