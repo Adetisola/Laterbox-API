@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -67,9 +68,15 @@ _ACTIVE_SWR_SCOPES: Set[str] = set()
 _UNGROUNDED_WATCH_CLAIM_PHRASES = (
     "because you watched",
     "you watched",
+    "you loved",
+    "you completed",
+    "you followed",
     "you finished",
     "since you loved",
     "since you watched",
+    "since you finished",
+    "since you completed",
+    "since you followed",
     "you rewatched",
     "you've watched",
     "based on your watch history",
@@ -94,12 +101,15 @@ class _GeminiRailPlan(BaseModel):
     mediaKeys: List[str] = Field(default_factory=list, max_length=24)
 
 
-class _GeminiHomepagePlan(BaseModel):
+class _GeminiHomepagePlanCore(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     rails: List[_GeminiRailPlan] = Field(default_factory=list, max_length=8)
     surpriseMediaKey: Optional[str] = Field(default=None, max_length=160)
     surpriseReason: str = Field(default="", max_length=220)
+
+
+class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
     nextBestWatchKey: Optional[str] = Field(default=None, max_length=160)
     nextBestWatchReason: str = Field(default="", max_length=220)
     tonightsThreeKeys: List[str] = Field(default_factory=list, max_length=3)
@@ -290,7 +300,8 @@ def _build_next_best_watch_and_tonights_picks(
         return None, [], []
 
     def _base_score(rec: CatalogRecordV3) -> float:
-        s = float(rec.popularityScore or 0.0) * 0.02 + float(rec.imdbRating or 6.5) * 0.5
+        bounded_pop = min(0.45, math.log1p(max(0.0, float(rec.popularityScore or 0.0))) / 8.0)
+        s = bounded_pop + float(rec.imdbRating or 6.5) * 0.5
         if personalized and profile is not None:
             s += len(_matched_dimensions_for_record(rec, profile)) * 0.85
             if rec.mediaKey in watchlist_keys or (rec.canonicalId and rec.canonicalId in watchlist_keys):
@@ -677,6 +688,7 @@ def _build_non_personalized_composition(
     status: str = "NON_PERSONALIZED",
     profile_version: int = 0,
     now_ms: Optional[int] = None,
+    include_tonights_three: bool = False,
 ) -> HomepageCompositionV3:
     cur_ms = now_ms or int(time.time() * 1000)
     eligible = [
@@ -758,20 +770,23 @@ def _build_non_personalized_composition(
             )
         )
     surprise_pick = _take_unique(by_popular, 1)
-    nbw, t3, backups = _build_next_best_watch_and_tonights_picks(
-        candidates=eligible,
-        candidates_by_key={r.mediaKey: r for r in eligible},
-        gemini_plan=None,
-        profile=None,
-        personalized=False,
-        excluded_keys=excluded_keys,
-        d1_rejected=set(),
-        d1_fit_scores={},
-        completed_keys=set(),
-        watchlist_keys=set(),
-        has_watch_evidence=False,
-        verified_episode_keys=set(),
-    )
+    if include_tonights_three:
+        nbw, t3, backups = _build_next_best_watch_and_tonights_picks(
+            candidates=eligible,
+            candidates_by_key={r.mediaKey: r for r in eligible},
+            gemini_plan=None,
+            profile=None,
+            personalized=False,
+            excluded_keys=excluded_keys,
+            d1_rejected=set(),
+            d1_fit_scores={},
+            completed_keys=set(),
+            watchlist_keys=set(),
+            has_watch_evidence=False,
+            verified_episode_keys=set(),
+        )
+    else:
+        nbw, t3, backups = None, [], []
 
     return HomepageCompositionV3(
         snapshotId=f"snap_{uuid.uuid4().hex[:12]}",
@@ -802,7 +817,7 @@ def _hash_list(values: List[str]) -> str:
     return hashlib.sha256("|".join(values).encode("utf-8")).hexdigest()[:12]
 
 
-_NON_PERS_CACHE: Dict[Tuple[str, bool, str], Tuple[HomepageCompositionV3, float]] = {}
+_NON_PERS_CACHE: Dict[Tuple[str, bool, str, bool], Tuple[HomepageCompositionV3, float]] = {}
 _NON_PERS_CACHE_TTL_SEC = 120.0
 _NON_PERS_EMPTY_CACHE_TTL_SEC = 10.0
 
@@ -815,9 +830,10 @@ def _get_or_build_non_personalized_cached(
     consent_active: bool,
     status: str,
     now_ms: int,
+    include_tonights_three: bool = False,
 ) -> HomepageCompositionV3:
     now_mono = time.monotonic()
-    cache_key = ("global", consent_active, status)
+    cache_key = ("global", consent_active, status, include_tonights_three)
     if not excluded_keys:
         cached = _NON_PERS_CACHE.get(cache_key)
         if cached is not None and now_mono < cached[1]:
@@ -835,9 +851,10 @@ def _get_or_build_non_personalized_cached(
         consent_active=consent_active,
         status=status,
         now_ms=now_ms,
+        include_tonights_three=include_tonights_three,
     )
     if not excluded_keys:
-        if len(_NON_PERS_CACHE) >= 8:
+        if len(_NON_PERS_CACHE) >= 16:
             _NON_PERS_CACHE.clear()
         ttl = _NON_PERS_CACHE_TTL_SEC if (comp.rails or comp.nextBestWatch is not None) else _NON_PERS_EMPTY_CACHE_TTL_SEC
         _NON_PERS_CACHE[cache_key] = (comp, now_mono + ttl)
@@ -854,6 +871,12 @@ async def compose_homepage_v3(
     policy = gw.get_policy()
     now_ms = int(time.time() * 1000)
 
+    include_tonights_three = (
+        bool(req.includeTonightsThree)
+        if req.includeTonightsThree is not None
+        else bool(getattr(policy, "includeTonightsThreeInCompose", False))
+    )
+
     consent = repo.get_consent(scope_key)
     excluded_keys: Set[str] = set(req.hiddenKeys) | set(req.mutedKeys)
     completed_keys: Set[str] = set(req.completedKeys or ())
@@ -867,6 +890,7 @@ async def compose_homepage_v3(
             consent_active=consent.cloudPersonalizationConsent,
             status="NON_PERSONALIZED",
             now_ms=now_ms,
+            include_tonights_three=include_tonights_three,
         )
         return ComposeResponseV3(composition=non_pers, servedFromCache=True, refreshTriggered=False)
 
@@ -1094,6 +1118,13 @@ async def compose_homepage_v3(
                 },
                 ensure_ascii=False,
             )
+            tonights_three_inst = (
+                " and in the same pass pick one nextBestWatchKey (+ short grounded nextBestWatchReason), "
+                "up to 3 diverse tonightsThreeKeys (+ matching tonightsThreeReasons), and up to 3 distinct tonightsBackupKeys "
+                "(+ matching tonightsBackupReasons). Return valid JSON matching _GeminiHomepagePlan."
+                if include_tonights_three
+                else ". Return valid JSON matching _GeminiHomepagePlanCore."
+            )
             system_inst = (
                 "You are Laterbox's Cloud Homepage Composer. Design a personalized discovery layout using ONLY the provided "
                 "AVAILABLE_CATALOG mediaKeys. Choose 3 to 6 relevant rails from strategies: picked_for_you, because_you_enjoyed, "
@@ -1104,10 +1135,10 @@ async def compose_homepage_v3(
                 "titles across adjacent rails, avoid items in RECENT_WATCH_HISTORY_KEYS unless strong rewatch fit, avoid heavy single-genre or single-region monotony unless session intent clearly focuses on it, "
                 "avoid items in negative/completed lists unless strong rewatch fit, ground every reasoning sentence strictly in actual plot, "
                 "theme, genre, or verified regional attributes (never fabricate watch history or unsupported facts), pick one unexpected "
-                "surpriseMediaKey, and in the same pass pick one nextBestWatchKey (+ short grounded nextBestWatchReason), "
-                "up to 3 diverse tonightsThreeKeys (+ matching tonightsThreeReasons), and up to 3 distinct tonightsBackupKeys "
-                "(+ matching tonightsBackupReasons). Return valid JSON matching _GeminiHomepagePlan."
+                "surpriseMediaKey"
+                + tonights_three_inst
             )
+            schema_model = _GeminiHomepagePlan if include_tonights_three else _GeminiHomepagePlanCore
             try:
                 comp_cache_key = gw.make_cache_key(
                     "compose_v3",
@@ -1124,6 +1155,7 @@ async def compose_homepage_v3(
                             sorted([*orig_lang_summary.keys(), *industry_summary.keys()])
                         ),
                         "refresh": req.refresh,
+                        "t3": include_tonights_three,
                         "cands": [c.mediaKey for c in candidates[:20]],
                     },
                 )
@@ -1136,9 +1168,9 @@ async def compose_homepage_v3(
                     ),
                     system_instruction=system_inst,
                     contents=[{"role": "user", "parts": [{"text": prompt_payload}]}],
-                    response_schema_model=_GeminiHomepagePlan,
+                    response_schema_model=schema_model,
                     temperature=0.25,
-                    max_output_tokens=2400,
+                    max_output_tokens=2400 if include_tonights_three else 1800,
                 )
                 if isinstance(gen_res.parsedJson, dict):
                     gemini_plan = _GeminiHomepagePlan.model_validate(gen_res.parsedJson)
@@ -1151,6 +1183,27 @@ async def compose_homepage_v3(
                 logger.debug("Gemini homepage composition parse error (%s): %s", scope_key, type(exc).__name__)
 
         # Step 7-8: Validate Gemini output against catalog IDs, exclusions, and optional Decision 1 check
+        watchlist_keys_set: Set[str] = set(req.watchlistKeys or ())
+        has_watch_evidence = bool(req.watchHistoryKeys or completed_keys)
+        verified_ep_keys: Set[str] = {
+            ev.targetKey
+            for ev in recent_events
+            if ev.targetKey and ev.signalType.strip().upper() in ("EPISODE_RELEASED", "NEW_EPISODE_VERIFIED")
+        }
+        profile_has_signals = bool(
+            any(v > 0.1 for v in (profile.longTermInterests or {}).values())
+            or any(v > 0.1 for v in (profile.recentInterests or {}).values())
+            or any(v > 0.1 for k, v in (profile.explicitPreferences or {}).items() if not k.startswith("title:"))
+            or any(v > 0.1 for v in (profile.inferredPreferences or {}).values())
+            or any(v > 0.1 for v in (profile.creatorAffinities or {}).values())
+            or any(v > 0.1 for v in (profile.franchiseAffinities or {}).values())
+            or any(e.weight > 0.1 for e in (profile.originalLanguagePreferences or {}).values())
+            or any(e.weight > 0.1 for e in (profile.productionCountryPreferences or {}).values())
+            or any(e.weight > 0.1 for e in (profile.cinemaIndustryPreferences or {}).values())
+            or bool(req.recentSearchHints)
+            or bool(profile.sessionIntent.recentQueries)
+        )
+
         validated_rails: List[HomepageRailV3] = []
         used_item_keys: Set[str] = set()
         used_canonicals_early: Set[str] = set()
@@ -1177,12 +1230,22 @@ async def compose_homepage_v3(
                         or (nt and (nt in used_titles_early or nt in rail_titles_added))
                     ):
                         continue
+                    item_reason, _ = _validate_or_fallback_reason(
+                        rplan.reasoning,
+                        cand,
+                        profile=profile,
+                        personalized=True,
+                        completed_keys=completed_keys,
+                        watchlist_keys=watchlist_keys_set,
+                        has_watch_evidence=has_watch_evidence,
+                        verified_episode_keys=verified_ep_keys,
+                    )
                     valid_items.append(
                         _to_rail_item(
                             cand,
                             recommendation_id=rec_id,
                             confidence=0.82,
-                            reason=rplan.reasoning,
+                            reason=item_reason,
                             matched_dimensions=_matched_dimensions_for_record(cand, profile),
                         )
                     )
@@ -1234,6 +1297,20 @@ async def compose_homepage_v3(
                     for tmk in rail_top_candidates:
                         if len(top_keys_for_validation) < 8:
                             top_keys_for_validation.append(tmk)
+                    rail_reasoning_clean = (rplan.reasoning or "").strip()
+                    if rail_reasoning_clean and valid_items:
+                        rail_rec_for_check = candidates_by_key.get(valid_items[0].mediaKey)
+                        if rail_rec_for_check is not None:
+                            rail_reasoning_clean, _ = _validate_or_fallback_reason(
+                                rail_reasoning_clean,
+                                rail_rec_for_check,
+                                profile=profile,
+                                personalized=True,
+                                completed_keys=completed_keys,
+                                watchlist_keys=watchlist_keys_set,
+                                has_watch_evidence=has_watch_evidence,
+                                verified_episode_keys=verified_ep_keys,
+                            )
                     validated_rails.append(
                         HomepageRailV3(
                             id=_sanitize_id(rplan.id) or f"rail_{len(validated_rails) + 1}",
@@ -1242,7 +1319,7 @@ async def compose_homepage_v3(
                             priority=(len(validated_rails) + 1) * 10,
                             maxItems=10,
                             recommendationId=rec_id,
-                            reasoning=rplan.reasoning[:280],
+                            reasoning=rail_reasoning_clean[:280],
                             anchorMediaKey=resolved_anchor_key,
                             items=valid_items,
                         )
@@ -1358,8 +1435,32 @@ async def compose_homepage_v3(
                 rail_seen_keys: Set[str] = {it.mediaKey for it in rail.items}
                 rail_rec_id = rail.recommendationId or f"rec_{_sanitize_id(rail.id)}_{uuid.uuid4().hex[:8]}"
 
+                def _affinity_score(cand: CatalogRecordV3) -> float:
+                    dims = _matched_dimensions_for_record(cand, profile)
+                    score = float(len(dims)) * 1.25
+                    if cand.mediaKey in watchlist_keys_set or (cand.canonicalId and cand.canonicalId in watchlist_keys_set):
+                        score += 1.5
+                    if cand.mediaKey in d1_fit_scores:
+                        score += float(d1_fit_scores[cand.mediaKey])
+                    if req.recentSearchHints:
+                        hay = f"{cand.title} {' '.join(cand.genres)} {' '.join(cand.themes)}".lower()
+                        for hint in req.recentSearchHints:
+                            h = (hint or "").strip().lower()
+                            if h and h in hay:
+                                score += 1.0
+                    return score
+
                 def _try_append_pool(pool: List[CatalogRecordV3], allow_watched: bool) -> None:
-                    for cand in pool:
+                    ranked_pool = sorted(
+                        pool,
+                        key=lambda r: (
+                            _affinity_score(r),
+                            min(0.45, math.log1p(max(0.0, float(r.popularityScore or 0.0))) / 8.0),
+                            float(r.imdbRating or 0.0),
+                        ),
+                        reverse=True,
+                    )
+                    for cand in ranked_pool:
                         if len(rail.items) >= 8:
                             break
                         mk = cand.mediaKey
@@ -1376,15 +1477,28 @@ async def compose_homepage_v3(
                             continue
                         if not allow_watched and (mk in watch_avoid or (cand.canonicalId and cand.canonicalId in watch_avoid)):
                             continue
+                        aff = _affinity_score(cand)
+                        if profile_has_signals and aff <= 0.0:
+                            continue
                         conf = 0.72
                         if mk in d1_fit_scores:
                             conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
+                        bf_reason, _ = _validate_or_fallback_reason(
+                            rail.reasoning or "Matched to your discovery profile.",
+                            cand,
+                            profile=profile,
+                            personalized=True,
+                            completed_keys=completed_keys,
+                            watchlist_keys=watchlist_keys_set,
+                            has_watch_evidence=has_watch_evidence,
+                            verified_episode_keys=verified_ep_keys,
+                        )
                         rail.items.append(
                             _to_rail_item(
                                 cand,
                                 recommendation_id=rail_rec_id,
                                 confidence=conf,
-                                reason=rail.reasoning or "Matched to your discovery profile.",
+                                reason=bf_reason,
                                 matched_dimensions=_matched_dimensions_for_record(cand, profile),
                             )
                         )
@@ -1408,7 +1522,14 @@ async def compose_homepage_v3(
                             )
                             if ok_elig:
                                 eligible_extra.append(rec)
-                        eligible_extra.sort(key=lambda r: -(r.popularityScore or 0.0))
+                        eligible_extra.sort(
+                            key=lambda r: (
+                                _affinity_score(r),
+                                min(0.45, math.log1p(max(0.0, float(r.popularityScore or 0.0))) / 8.0),
+                                float(r.imdbRating or 0.0),
+                            ),
+                            reverse=True,
+                        )
                         fallback_catalog = eligible_extra
                     _try_append_pool(fallback_catalog, allow_watched=False)
                     if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
@@ -1443,11 +1564,21 @@ async def compose_homepage_v3(
                 and (not s_cand.canonicalId or s_cand.canonicalId not in used_canonicals)
                 and (not s_nt or s_nt not in used_titles)
             ):
+                surprise_reason, _ = _validate_or_fallback_reason(
+                    gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
+                    s_cand,
+                    profile=profile,
+                    personalized=True,
+                    completed_keys=completed_keys,
+                    watchlist_keys=watchlist_keys_set,
+                    has_watch_evidence=has_watch_evidence,
+                    verified_episode_keys=verified_ep_keys,
+                )
                 surprise_item = _to_rail_item(
                     s_cand,
                     recommendation_id=f"rec_surprise_{uuid.uuid4().hex[:8]}",
                     confidence=0.78,
-                    reason=gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
+                    reason=surprise_reason,
                 )
                 used_item_keys.add(s_cand.mediaKey)
                 if s_cand.canonicalId:
@@ -1491,10 +1622,20 @@ async def compose_homepage_v3(
                 if lbl and lbl.lower() not in seen_dim_labels:
                     seen_dim_labels.add(lbl.lower())
                     human_dims.append(lbl)
-            hero_reason = (
+            raw_hero_reason = (
                 f"For you — matches your {', '.join(human_dims[:2])} taste."
                 if human_dims
                 else "Picked for you based on your viewing taste."
+            )
+            hero_reason, _ = _validate_or_fallback_reason(
+                raw_hero_reason,
+                cand,
+                profile=profile,
+                personalized=True,
+                completed_keys=completed_keys,
+                watchlist_keys=watchlist_keys_set,
+                has_watch_evidence=has_watch_evidence,
+                verified_episode_keys=verified_ep_keys,
             )
             ei_hero_picks.append(
                 _to_rail_item(
@@ -1512,27 +1653,23 @@ async def compose_homepage_v3(
             if cand.canonicalId:
                 used_canonicals.add(cand.canonicalId)
 
-        watchlist_keys_set: Set[str] = set(req.watchlistKeys or ())
-        has_watch_evidence = bool(req.watchHistoryKeys or completed_keys)
-        verified_ep_keys: Set[str] = {
-            ev.targetKey
-            for ev in recent_events
-            if ev.targetKey and ev.signalType.strip().upper() in ("EPISODE_RELEASED", "NEW_EPISODE_VERIFIED")
-        }
-        nbw_decision, tonights_three, tonights_backups = _build_next_best_watch_and_tonights_picks(
-            candidates=candidates,
-            candidates_by_key=candidates_by_key,
-            gemini_plan=gemini_plan,
-            profile=profile,
-            personalized=True,
-            excluded_keys=excluded_keys,
-            d1_rejected=d1_rejected,
-            d1_fit_scores=d1_fit_scores,
-            completed_keys=completed_keys,
-            watchlist_keys=watchlist_keys_set,
-            has_watch_evidence=has_watch_evidence,
-            verified_episode_keys=verified_ep_keys,
-        )
+        if include_tonights_three:
+            nbw_decision, tonights_three, tonights_backups = _build_next_best_watch_and_tonights_picks(
+                candidates=candidates,
+                candidates_by_key=candidates_by_key,
+                gemini_plan=gemini_plan,
+                profile=profile,
+                personalized=True,
+                excluded_keys=excluded_keys,
+                d1_rejected=d1_rejected,
+                d1_fit_scores=d1_fit_scores,
+                completed_keys=completed_keys,
+                watchlist_keys=watchlist_keys_set,
+                has_watch_evidence=has_watch_evidence,
+                verified_episode_keys=verified_ep_keys,
+            )
+        else:
+            nbw_decision, tonights_three, tonights_backups = None, [], []
 
         sess_sig = hashlib.sha256(
             f"{profile.sessionIntent.classification}:{','.join(profile.sessionIntent.recentQueries[-3:])}".encode("utf-8")

@@ -697,7 +697,26 @@ def apply_feedback_events_to_profile_v3(
         if not topics and cat_rec is not None:
             topics = list(cat_rec.genres[:4]) + list(cat_rec.themes[:3])
 
+        def _reverse_negative_attribution(target_keys: List[str]) -> None:
+            deltas_to_reverse: Dict[str, float] = {}
+            for k in target_keys:
+                attr = updated.negativeGenreAttribution.pop(k, None)
+                if isinstance(attr, dict):
+                    for ct, delta in attr.items():
+                        # Deduplicate alias keys sharing the same dislike attribution by taking max delta per topic.
+                        val = max(0.0, float(delta))
+                        if val > deltas_to_reverse.get(ct, 0.0):
+                            deltas_to_reverse[ct] = val
+            for ct, delta in deltas_to_reverse.items():
+                if ct in updated.negativePreferences:
+                    new_w = round(max(0.0, updated.negativePreferences[ct] - delta), 3)
+                    if new_w <= 0.0:
+                        updated.negativePreferences.pop(ct, None)
+                    else:
+                        updated.negativePreferences[ct] = new_w
+
         if action == "explicit_like":
+            _reverse_negative_attribution(keys)
             for k in keys:
                 updated.explicitPreferences[f"title:{k}"] = round(max(updated.explicitPreferences.get(f"title:{k}", 0.0), 1.6), 3)
                 updated.negativePreferences.pop(f"title:{k}", None)
@@ -708,27 +727,40 @@ def apply_feedback_events_to_profile_v3(
                 if ct:
                     updated.explicitPreferences[ct] = round(_clamp(updated.explicitPreferences.get(ct, 0.0) + 0.65, -5.0, 5.0), 3)
         elif action == "explicit_dislike":
+            already_attributed = any(k in updated.negativeGenreAttribution for k in keys)
             for k in keys:
                 updated.negativePreferences[f"title:{k}"] = round(max(updated.negativePreferences.get(f"title:{k}", 0.0), 1.6), 3)
                 updated.explicitPreferences.pop(f"title:{k}", None)
                 titles_to_prune.add(k)
                 titles_unhidden.discard(k)
-            for t in topics[:6]:
-                ct = _clean_key(t)
-                if ct:
-                    updated.negativePreferences[ct] = round(min(4.0, updated.negativePreferences.get(ct, 0.0) + 0.4), 3)
+            if not already_attributed:
+                deltas: Dict[str, float] = {}
+                for t in topics[:6]:
+                    ct = _clean_key(t)
+                    if ct:
+                        prev_w = float(updated.negativePreferences.get(ct, 0.0))
+                        new_w = round(min(4.0, prev_w + 0.4), 3)
+                        updated.negativePreferences[ct] = new_w
+                        added = round(max(0.0, new_w - prev_w), 3)
+                        if added > 0.0:
+                            deltas[ct] = round(deltas.get(ct, 0.0) + added, 3)
+                if deltas:
+                    for k in keys:
+                        updated.negativeGenreAttribution[k] = dict(deltas)
         elif action == "dismiss":
             for k in keys:
                 updated.negativePreferences[f"title:{k}"] = round(max(updated.negativePreferences.get(f"title:{k}", 0.0), 1.1), 3)
                 titles_to_prune.add(k)
                 titles_unhidden.discard(k)
         elif action == "reaction_cleared":
+            _reverse_negative_attribution(keys)
             for k in keys:
                 updated.explicitPreferences.pop(f"title:{k}", None)
                 updated.negativePreferences.pop(f"title:{k}", None)
                 titles_unhidden.add(k)
                 titles_to_prune.discard(k)
         elif action == "unhide":
+            _reverse_negative_attribution(keys)
             for k in keys:
                 updated.negativePreferences.pop(f"title:{k}", None)
                 titles_unhidden.add(k)

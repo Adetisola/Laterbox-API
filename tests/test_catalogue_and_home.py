@@ -54,7 +54,7 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
         body = r_movies.json()
         assert body["filters_applied"] == {
             "channel_id": 1,
-            "sort": "Hottest",
+            "sort": "ForYou",
             "genre": "Action",
             "country": "United States",
             "year": "2024",
@@ -62,7 +62,7 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
         }
         assert captured_posts[-1][1] == {
             "channelId": 1,
-            "sort": "Hottest",
+            "sort": "ForYou",
             "page": 2,
             "perPage": 12,
             "genre": "Action",

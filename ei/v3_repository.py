@@ -764,6 +764,25 @@ class EiV3Repository:
             self._evict_if_needed_locked()
         return stored.model_copy(deep=True)
 
+    def invalidate_snapshot(self, scope_key: str) -> bool:
+        """Deletes persisted snapshot (if any) and evicts in-memory snapshot cache for scope_key."""
+        removed = False
+        db = self._require_db()
+        if db is not None:
+            try:
+                self._meta_doc(db, scope_key, "snapshot").delete()
+                with self._lock:
+                    self._fs_writes += 1
+                removed = True
+            except Exception as exc:
+                logger.debug("Snapshot delete skipped (%s): %s", scope_key, type(exc).__name__)
+        with self._lock:
+            if scope_key in self._snapshots_by_scope:
+                self._snapshots_by_scope.pop(scope_key, None)
+                removed = True
+            self._snapshot_cache_exp.pop(scope_key, None)
+        return removed
+
     # ------------------------------------------------------------------
     # Feedback & Evaluation Loop (Idempotent + Pre-Aggregated Metrics)
     # ------------------------------------------------------------------
@@ -773,6 +792,9 @@ class EiV3Repository:
         scope_key: str,
         events: List[FeedbackEventV3],
     ) -> Tuple[List[str], List[str], EvaluationMetricsV3]:
+        consent = self.get_consent(scope_key)
+        if not consent.cloudPersonalizationConsent:
+            return [], [], self.get_evaluation_metrics(scope_key)
         if not events:
             return [], [], self.get_evaluation_metrics(scope_key)
 
@@ -2353,13 +2375,111 @@ class EiV3Repository:
         available_recs.sort(
             key=lambda r: (
                 1 if r.hydrationStatus == "COMPLETE" else 0,
+                1 if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()) else 0,
                 float(r.popularityScore or 0.0),
                 float(r.imdbRating or 0.0),
                 r.canonicalId,
             ),
             reverse=True,
         )
-        selected = available_recs[: max(1, max_records)]
+        target = max(1, max_records)
+        if len(available_recs) <= target:
+            selected = available_recs
+        else:
+            def _primary_genre(rec: CatalogRecordV3) -> str:
+                return rec.genres[0].strip().lower() if rec.genres and rec.genres[0].strip() else "_other"
+
+            def _primary_region(rec: CatalogRecordV3) -> str:
+                if rec.productionCountries and rec.productionCountries[0].strip():
+                    return rec.productionCountries[0].strip().upper()
+                if rec.country and rec.country.strip():
+                    return rec.country.strip().upper()
+                if rec.originalLanguageCode and rec.originalLanguageCode.strip():
+                    return rec.originalLanguageCode.strip().lower()
+                return "_unknown"
+
+            def _kind(rec: CatalogRecordV3) -> str:
+                return (rec.contentType or rec.format or "movie").strip().lower()
+
+            selected = []
+            selected_ids: Set[str] = set()
+            genre_counts: Dict[str, int] = {}
+            region_counts: Dict[str, int] = {}
+            kind_counts: Dict[str, int] = {}
+
+            def _pick(rec: CatalogRecordV3) -> None:
+                selected.append(rec)
+                selected_ids.add(rec.canonicalId or rec.mediaKey)
+                g = _primary_genre(rec)
+                rg = _primary_region(rec)
+                k = _kind(rec)
+                genre_counts[g] = genre_counts.get(g, 0) + 1
+                region_counts[rg] = region_counts.get(rg, 0) + 1
+                kind_counts[k] = kind_counts.get(k, 0) + 1
+
+            # Group by region and genre (lists preserve quality sort order)
+            by_region: Dict[str, List[CatalogRecordV3]] = {}
+            by_genre: Dict[str, List[CatalogRecordV3]] = {}
+            by_kind: Dict[str, List[CatalogRecordV3]] = {}
+            for rec in available_recs:
+                by_region.setdefault(_primary_region(rec), []).append(rec)
+                by_genre.setdefault(_primary_genre(rec), []).append(rec)
+                by_kind.setdefault(_kind(rec), []).append(rec)
+
+            # Pass 1: Round-robin across countries/regions so niche/regional catalogs are preserved
+            num_regions = max(1, len(by_region))
+            region_quota = max(2, min(12, (target // 2) // num_regions + 1))
+            region_keys = sorted(by_region.keys(), key=lambda rk: (-len(by_region[rk]), rk))
+            for round_idx in range(region_quota):
+                if len(selected) >= target:
+                    break
+                for rk in region_keys:
+                    if len(selected) >= target:
+                        break
+                    bucket = by_region[rk]
+                    if round_idx < len(bucket):
+                        rec = bucket[round_idx]
+                        rid = rec.canonicalId or rec.mediaKey
+                        if rid not in selected_ids:
+                            _pick(rec)
+
+            # Pass 2: Round-robin across primary genres with soft movie/series balance
+            num_genres = max(1, len(by_genre))
+            genre_cap = max(3, int(target * 0.25)) if num_genres >= 4 else target
+            kind_soft_cap = max(1, int(target * 0.65)) if len(by_kind) >= 2 else target
+            genre_keys = sorted(by_genre.keys(), key=lambda gk: (-len(by_genre[gk]), gk))
+            genre_cursors: Dict[str, int] = {gk: 0 for gk in genre_keys}
+            made_progress = True
+            while len(selected) < target and made_progress:
+                made_progress = False
+                for gk in genre_keys:
+                    if len(selected) >= target:
+                        break
+                    if genre_counts.get(gk, 0) >= genre_cap:
+                        continue
+                    bucket = by_genre[gk]
+                    cur = genre_cursors[gk]
+                    while cur < len(bucket):
+                        cand = bucket[cur]
+                        cur += 1
+                        rid = cand.canonicalId or cand.mediaKey
+                        if rid in selected_ids:
+                            continue
+                        if kind_counts.get(_kind(cand), 0) >= kind_soft_cap:
+                            continue
+                        _pick(cand)
+                        made_progress = True
+                        break
+                    genre_cursors[gk] = cur
+
+            # Pass 3: Fill remaining slots up to target in quality order
+            if len(selected) < target:
+                for rec in available_recs:
+                    if len(selected) >= target:
+                        break
+                    rid = rec.canonicalId or rec.mediaKey
+                    if rid not in selected_ids:
+                        _pick(rec)
 
         serialized: List[Dict[str, Any]] = []
         kept_records: List[CatalogRecordV3] = []

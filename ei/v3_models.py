@@ -265,6 +265,7 @@ class UserUnderstandingProfileV3(BaseModel):
     explicitPreferences: Dict[str, float] = Field(default_factory=dict)
     inferredPreferences: Dict[str, float] = Field(default_factory=dict)
     negativePreferences: Dict[str, float] = Field(default_factory=dict)
+    negativeGenreAttribution: Dict[str, Dict[str, float]] = Field(default_factory=dict)
     storytellingStyles: Dict[str, float] = Field(default_factory=dict)
     pacingPreferences: Dict[str, float] = Field(default_factory=dict)
     moodPreferences: Dict[str, float] = Field(default_factory=dict)
@@ -636,6 +637,11 @@ class HomepageRailItemV3(BaseModel):
     available: bool = True
     streamStatus: StreamStatusV3 = "UNKNOWN"
     providers: Dict[str, ProviderPresenceV3] = Field(default_factory=dict)
+    seasonNumber: Optional[int] = None
+    episodeNumber: Optional[int] = None
+    episodeId: Optional[str] = None
+    episodeTitle: Optional[str] = None
+    airDate: Optional[str] = None
 
 
 class HomepageRailV3(BaseModel):
@@ -719,6 +725,7 @@ class ComposeRequestV3(BaseModel):
     hiddenKeys: List[str] = Field(default_factory=list, max_length=200)
     mutedKeys: List[str] = Field(default_factory=list, max_length=200)
     recentSearchHints: List[str] = Field(default_factory=list, max_length=12)
+    includeTonightsThree: Optional[bool] = None
 
 
 class ComposeResponseV3(BaseModel):

@@ -4833,6 +4833,8 @@ VERIFIED_CATALOGUE_COUNTRIES = (
     "United Kingdom",
     "Japan",
     "Nigeria",
+    "China",
+    "Thailand",
 )
 _COUNTRY_ALLOWLIST_MAP = {
     **{c.lower(): c for c in VERIFIED_CATALOGUE_COUNTRIES},
@@ -5234,8 +5236,8 @@ def _fetch_filter_catalogue(
     validated_year = _validate_year(year)
     validated_classify = _validate_classify(classify)
 
-    # Upstream subject/filter returns 0 items for genre="Western" combined with sort="Hottest" (M0 probe).
-    if validated_genre == "Western" and validated_sort == "Hottest":
+    # Upstream subject/filter returns 0 items for genre="Western" or country filters combined with sort="Hottest".
+    if validated_sort == "Hottest" and (validated_genre == "Western" or validated_country is not None):
         validated_sort = "ForYou"
 
     upstream_genre = validated_genre

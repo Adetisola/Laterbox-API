@@ -130,6 +130,7 @@ class GatewayRuntimeConfig(BaseModel):
     streamVerificationMaxChecksPerCompose: int = Field(default=2, ge=0, le=8)
     streamVerificationCronBudget: int = Field(default=4, ge=0, le=25)
     allowUnknownStreamStatusInRecommendations: bool = True
+    includeTonightsThreeInCompose: bool = False
     catalogProviders: Dict[str, Dict[str, Any]] = Field(
         default_factory=lambda: {
             "moviebox": {

@@ -200,6 +200,7 @@ def test_batch_catalog_resolve_and_admin_overview_regional_quality_metrics(monke
     )
     assert r1 is not None
     repo.upsert_catalog_records([r1])
+    _opt_in(repo, "user:anon1")
     repo.ingest_feedback(
         "user:anon1",
         [

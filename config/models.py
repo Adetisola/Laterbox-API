@@ -256,6 +256,7 @@ ALLOWLISTED_RAIL_IDS = (
     "recently_added",
     "top_rated",
     "discovery_sections",
+    "new_episodes",
 )
 
 ALLOWLISTED_DESTINATIONS = (
