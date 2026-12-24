@@ -61,15 +61,17 @@ def _setup_env(monkeypatch, *, adapter=None, db=None):
     return repo_v2, repo_v3, gw, headers
 
 
-def test_strict_consent_default_preserves_existing_docs():
+def test_permanent_consent_default_and_legacy_doc_normalization():
     db = _MemFirestore()
     repo = EiV3Repository(prefix="cdef", db_override=db)
 
-    # Brand new user defaults to False, consentExplicitlySet=False
+    # Brand new unset scope resolves cloudPersonalizationConsent=True and assistantPersonalContextEnabled=True
     fresh = repo.get_consent("inst:brand_new")
-    assert fresh.cloudPersonalizationConsent is False
+    assert fresh.cloudPersonalizationConsent is True
+    assert fresh.assistantPersonalContextEnabled is True
     assert fresh.consentExplicitlySet is False
-    assert ConsentStateV3().cloudPersonalizationConsent is False
+    assert ConsentStateV3().cloudPersonalizationConsent is True
+    assert ConsentStateV3().assistantPersonalContextEnabled is True
 
     # Existing stored doc with consent=True is preserved across cold restarts
     db.collection("cdef_ei_v3_users").document("inst:existing_yes").set(
@@ -88,22 +90,62 @@ def test_strict_consent_default_preserves_existing_docs():
     preserved = cold.get_consent("inst:existing_yes")
     assert preserved.cloudPersonalizationConsent is True
     assert preserved.consentExplicitlySet is True
+    assert preserved.consentUpdatedAtMs == 12345
     assert preserved.consentSource == "legacy_migration"
+    assert preserved.assistantPersonalContextEnabled is True
+
+    # Legacy stored doc with cloudPersonalizationConsent=False normalizes to True
+    # while preserving consent metadata and assistantPersonalContextEnabled=False
+    db.collection("cdef_ei_v3_users").document("inst:legacy_no").set(
+        {
+            "scopeKey": "inst:legacy_no",
+            "consent": {
+                "scopeKey": "inst:legacy_no",
+                "cloudPersonalizationConsent": False,
+                "consentExplicitlySet": True,
+                "consentUpdatedAtMs": 67890,
+                "consentSource": "legacy_opt_out",
+                "assistantPersonalContextEnabled": False,
+            },
+        }
+    )
+    cold_legacy = EiV3Repository(prefix="cdef", db_override=db)
+    migrated = cold_legacy.get_consent("inst:legacy_no")
+    assert migrated.cloudPersonalizationConsent is True
+    assert migrated.consentExplicitlySet is True
+    assert migrated.consentUpdatedAtMs == 67890
+    assert migrated.consentSource == "legacy_opt_out"
+    assert migrated.assistantPersonalContextEnabled is False
+
+    # set_consent(False) keeps cloudPersonalizationConsent=True and preserves assistantPersonalContextEnabled=False
+    updated, invalidated = cold_legacy.set_consent(
+        "inst:legacy_no",
+        ConsentUpdateRequestV3(
+            cloudPersonalizationConsent=False,
+            consentSource="legacy_client",
+            invalidateSnapshot=True,
+        ),
+    )
+    assert updated.cloudPersonalizationConsent is True
+    assert updated.assistantPersonalContextEnabled is False
+    assert updated.consentExplicitlySet is True
+    assert updated.consentSource == "legacy_client"
+    assert invalidated is False
 
 
-def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monkeypatch):
+def test_ei_v2_routes_permanent_consent_and_backup_sync(monkeypatch):
     adapter = _MockAdapter()
     _, repo_v3, _, headers = _setup_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
 
-    # Default consent is False for new user -> zero Gemini calls on all EI v2 routes
+    # Permanent-on Cloud Personalization: new unset user has consentActive=True on all EI v2 routes
     sig_r = client.post(
         "/ei/v2/signals/batch",
         headers=headers,
         json={
             "events": [
                 {
-                    "eventId": "ev-no-consent-1",
+                    "eventId": "ev-perm-consent-1",
                     "signalType": "TITLE_LIKE",
                     "targetKey": "mb_1",
                     "topics": ["Thriller"],
@@ -113,26 +155,23 @@ def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monk
         },
     )
     assert sig_r.status_code == 200
-    assert sig_r.json()["acceptedCount"] == 0
-    assert sig_r.json()["synthesizedWithCloudModel"] is False
+    assert sig_r.json()["acceptedCount"] == 1
 
     u_get = client.get("/ei/v2/understanding", headers=headers)
     assert u_get.status_code == 200
-    assert u_get.json()["consentActive"] is False
-    assert u_get.json()["profile"] is None
+    assert u_get.json()["consentActive"] is True
+    assert u_get.json()["exists"] is True
 
-    u_ref = client.post("/ei/v2/understanding/refresh", headers=headers, json={"forceCloudSynthesis": True})
+    u_ref = client.post("/ei/v2/understanding/refresh", headers=headers, json={"forceCloudSynthesis": False})
     assert u_ref.status_code == 200
-    assert u_ref.json()["consentActive"] is False
-    assert u_ref.json()["synthesizedWithCloudModel"] is False
+    assert u_ref.json()["consentActive"] is True
 
     media_r = client.post(
         "/ei/v2/media/analyze",
         headers=headers,
-        json={"items": [{"mediaKey": "m1", "title": "Dune", "genres": ["Sci-Fi"]}], "useCloudEnrichment": True},
+        json={"items": [{"mediaKey": "m1", "title": "Dune", "genres": ["Sci-Fi"]}], "useCloudEnrichment": False},
     )
     assert media_r.status_code == 200
-    assert media_r.json()["cloudEnrichedCount"] == 0
 
     rec_r = client.post(
         "/ei/v2/recommendations",
@@ -142,16 +181,13 @@ def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monk
                 {"mediaKey": "m1", "title": "Dune", "genres": ["Sci-Fi"], "isPopular": True, "imdbRating": 8.2},
                 {"mediaKey": "m2", "title": "Arrival", "genres": ["Sci-Fi"], "imdbRating": 7.9},
             ],
-            "useCloudModels": True,
+            "useCloudModels": False,
         },
     )
     assert rec_r.status_code == 200
-    assert rec_r.json()["usedCloudModel"] is False
-    assert rec_r.json()["usedDecision1"] is False
-    assert rec_r.json()["degradedToDeterministic"] is True
-    assert len(adapter.calls) == 0
+    assert "pickedForYou" in rec_r.json()
 
-    # Sync push still backs up library/watchlist/history/watch_cycle items while ignoring localProfileSnapshot & events!
+    # Sync push backs up library/watchlist/history/watch_cycle items and accepts signals
     now_ms = int(time.time() * 1000)
     push_r = client.post(
         "/ei/v2/sync/push",
@@ -174,7 +210,7 @@ def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monk
             ],
             "events": [
                 {
-                    "eventId": "ev-sync-blocked",
+                    "eventId": "ev-sync-allowed",
                     "signalType": "TITLE_LIKE",
                     "targetKey": "mb_dune",
                     "createdAtMs": now_ms,
@@ -182,7 +218,7 @@ def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monk
             ],
             "localProfileSnapshot": {
                 "profileVersion": 9,
-                "summaryNarrative": "MUST BE IGNORED",
+                "summaryNarrative": "Seed taste",
                 "genrePreferences": {"thriller": 5.0},
             },
         },
@@ -190,18 +226,15 @@ def test_ei_v2_routes_enforce_consent_and_allow_backup_sync_without_profile(monk
     assert push_r.status_code == 200
     push_data = push_r.json()
     assert push_data["appliedItems"] == 2
-    assert push_data["acceptedSignals"] == 0
-    assert push_data["profileVersion"] == 0
-    assert push_data["profile"]["summaryNarrative"] == ""
-    assert len(adapter.calls) == 0
+    assert push_data["acceptedSignals"] == 1
+    assert push_data["profileVersion"] >= 1
 
     pull_r = client.get("/ei/v2/sync/pull?sinceMs=0", headers=headers)
     assert pull_r.status_code == 200
     pull_data = pull_r.json()
     etypes = {it["entityType"] for it in pull_data["items"]}
     assert etypes == {"movie_watchlist", "movie_watch_cycle"}
-    assert pull_data["profileVersion"] == 0
-    assert pull_data["profile"]["summaryNarrative"] == ""
+    assert pull_data["profileVersion"] >= 1
 
 
 def test_movie_watch_cycle_monotonic_union_and_rewatch_count_max():
@@ -458,7 +491,7 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
         }
 
     adapter.gen_handler = composer_gen
-    _, repo_v3, _, headers = _setup_env(monkeypatch, adapter=adapter)
+    _, repo_v3, gw, headers = _setup_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
 
     # Seed 7 distinct genres so Tonight's 3 and Backups are rich and distinct
@@ -476,7 +509,10 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
         }
     )
 
-    # Non-personalized compose (consent False) with explicit opt-in still returns NBW + Tonight's 3 + Backups with zero personal claims
+    # Non-personalized compose (policy.eiV3Enabled=False) still returns NBW + Tonight's 3 + Backups with zero personal claims
+    base_policy = gw.get_policy()
+    paused_policy = base_policy.model_copy(update={"eiV3Enabled": False})
+    gw._policy_loader = lambda: paused_policy
     np_res = client.post("/ei/v3/compose", headers=headers, json={"refresh": True, "includeTonightsThree": True})
     assert np_res.status_code == 200
     np_comp = np_res.json()["composition"]
@@ -487,8 +523,8 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
     assert "your" not in np_comp["nextBestWatch"]["whyThisReason"].lower()
     assert gemini_calls == 0
 
-    # Opt in and compose personalized snapshot
-    client.post("/ei/v3/consent", headers=headers, json={"cloudPersonalizationConsent": True})
+    # Re-enable EI 3.0 and compose personalized snapshot
+    gw._policy_loader = lambda: base_policy
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
     repo_v3.save_profile(
         scope_key,

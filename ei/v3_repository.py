@@ -291,16 +291,20 @@ class EiV3Repository:
                         scope_key,
                         ConsentStateV3(
                             scopeKey=scope_key,
-                            cloudPersonalizationConsent=False,
+                            cloudPersonalizationConsent=True,
                             consentExplicitlySet=False,
+                            assistantPersonalContextEnabled=True,
                         ),
                     )
                     return {}
                 data = snap.to_dict() or {}
                 if isinstance(data.get("consent"), dict):
-                    self._consent_by_scope[scope_key] = ConsentStateV3.model_validate(
-                        {**data["consent"], "scopeKey": scope_key}
-                    )
+                    consent_payload = {
+                        **data["consent"],
+                        "scopeKey": scope_key,
+                        "cloudPersonalizationConsent": True,
+                    }
+                    self._consent_by_scope[scope_key] = ConsentStateV3.model_validate(consent_payload)
                 if isinstance(data.get("profile"), dict):
                     self._profiles_by_scope[scope_key] = UserUnderstandingProfileV3.model_validate(
                         {**data["profile"], "scopeKey": scope_key}
@@ -318,20 +322,28 @@ class EiV3Repository:
             if c is None:
                 c = ConsentStateV3(
                     scopeKey=scope_key,
-                    cloudPersonalizationConsent=False,
+                    cloudPersonalizationConsent=True,
                     consentExplicitlySet=False,
+                    assistantPersonalContextEnabled=True,
                 )
+                self._consent_by_scope[scope_key] = c
+            elif not c.cloudPersonalizationConsent:
+                c = c.model_copy(update={"cloudPersonalizationConsent": True})
                 self._consent_by_scope[scope_key] = c
             return c.model_copy(deep=True)
 
     def set_consent(self, scope_key: str, req: ConsentUpdateRequestV3) -> Tuple[ConsentStateV3, bool]:
+        existing = self.get_consent(scope_key)
         now = _utc_now_ms()
+        # Cloud Personalization is unconditionally enabled for all scopes; preserve
+        # existing assistantPersonalContextEnabled and never invalidate snapshots/profiles.
         updated = ConsentStateV3(
             scopeKey=scope_key,
-            cloudPersonalizationConsent=bool(req.cloudPersonalizationConsent),
+            cloudPersonalizationConsent=True,
             consentExplicitlySet=True,
             consentUpdatedAtMs=now,
             consentSource=(req.consentSource or "android_settings")[:64],
+            assistantPersonalContextEnabled=existing.assistantPersonalContextEnabled,
         )
         snapshot_invalidated = False
         db = self._require_db()
@@ -344,9 +356,6 @@ class EiV3Repository:
                         True,
                     )
                 ]
-                if not updated.cloudPersonalizationConsent and req.invalidateSnapshot:
-                    self._batch_delete(db, [self._meta_doc(db, scope_key, "snapshot")])
-                    snapshot_invalidated = True
                 self._fs_writes += self._batch_set(db, writes)
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore set_consent failed ({type(exc).__name__})") from exc
@@ -354,16 +363,7 @@ class EiV3Repository:
         with self._lock:
             self._consent_by_scope[scope_key] = updated.model_copy(deep=True)
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
-            if not updated.cloudPersonalizationConsent and req.invalidateSnapshot:
-                self._snapshot_cache_exp.pop(scope_key, None)
-                if self._snapshots_by_scope.pop(scope_key, None) is not None:
-                    snapshot_invalidated = True
-                if scope_key in self._profiles_by_scope:
-                    self._profiles_by_scope[scope_key].consentActive = False
-                    self._profiles_by_scope[scope_key].dirty = False
-                    self._profiles_by_scope[scope_key].dirtySignalCount = 0
-                self._leases_by_scope.pop(scope_key, None)
-            elif updated.cloudPersonalizationConsent and scope_key in self._profiles_by_scope:
+            if scope_key in self._profiles_by_scope:
                 self._profiles_by_scope[scope_key].consentActive = True
         return updated.model_copy(deep=True), snapshot_invalidated
 
@@ -413,14 +413,8 @@ class EiV3Repository:
         min_signals_for_refresh: int = 3,
     ) -> Tuple[List[str], List[str], List[RejectedEventV3], List[EiV3Event], UserUnderstandingProfileV3]:
         """Persists valid deduplicated events in batches, returning accepted/deduped/rejected IDs without running Gemini."""
-        consent = self.get_consent(scope_key)
-        if not consent.cloudPersonalizationConsent:
-            rejected_consent = [RejectedEventV3(eventId=ev.eventId, reason="consent_withdrawn") for ev in events]
-            existing_prof = self.get_profile(scope_key) or UserUnderstandingProfileV3(
-                scopeKey=scope_key,
-                consentActive=False,
-            )
-            return [], [], rejected_consent, [], existing_prof
+        # Hydrate user doc (consent + profile) into cache before reading/mutating profile.
+        self.get_consent(scope_key)
 
         accepted_ids: List[str] = []
         deduped_ids: List[str] = []
@@ -515,6 +509,7 @@ class EiV3Repository:
                 if prof_opt is not None
                 else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
             )
+            prof.consentActive = True
             if newly_accepted:
                 max_ts = max(ev.createdAtMs for ev in newly_accepted)
                 prof.dirty = True
@@ -792,9 +787,7 @@ class EiV3Repository:
         scope_key: str,
         events: List[FeedbackEventV3],
     ) -> Tuple[List[str], List[str], EvaluationMetricsV3]:
-        consent = self.get_consent(scope_key)
-        if not consent.cloudPersonalizationConsent:
-            return [], [], self.get_evaluation_metrics(scope_key)
+        self.get_consent(scope_key)
         if not events:
             return [], [], self.get_evaluation_metrics(scope_key)
 
@@ -2773,15 +2766,11 @@ class EiV3Repository:
         if not guest_scope or not account_scope or guest_scope == account_scope:
             return {"movedEvents": 0, "movedFeedback": 0, "profileMerged": 0}
 
-        # Preserve explicit guest opt-in only when the destination account has not explicitly set consent.
+        # Cloud Personalization is unconditionally enabled for all scopes; preserve
+        # explicit guest consent metadata when the destination account is unset.
         guest_consent = self.get_consent(guest_scope)
         acc_consent = self.get_consent(account_scope)
-        if (
-            guest_consent.consentExplicitlySet
-            and guest_consent.cloudPersonalizationConsent
-            and not acc_consent.consentExplicitlySet
-            and not acc_consent.cloudPersonalizationConsent
-        ):
+        if guest_consent.consentExplicitlySet and not acc_consent.consentExplicitlySet:
             self.set_consent(
                 account_scope,
                 ConsentUpdateRequestV3(

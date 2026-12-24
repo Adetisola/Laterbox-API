@@ -531,21 +531,21 @@ def test_compose_backfill_skips_zero_affinity_and_sanitizes_ungrounded_reasons_a
     assert comp.nextBestWatch.mediaKey.startswith("moviebox:sf")
 
 
-def test_ingest_feedback_defense_in_depth_requires_consent(monkeypatch):
+def test_ingest_feedback_allowed_for_unset_scope_with_permanent_consent(monkeypatch):
     repo_v3, _, _ = _setup_env(monkeypatch)
-    scope = "inst:no_consent_fb"
+    scope = "inst:unset_scope_fb"
     now_ms = int(time.time() * 1000)
     ev = FeedbackEventV3(
-        feedbackId="fb-blocked-1",
+        feedbackId="fb-allowed-1",
         recommendationId="rec-1",
         mediaKey="moviebox:m1",
         action="open",
         createdAtMs=now_ms,
     )
     accepted, deduped, metrics = repo_v3.ingest_feedback(scope, [ev])
-    assert accepted == []
+    assert accepted == ["fb-allowed-1"]
     assert deduped == []
-    assert metrics.opens == 0
+    assert metrics.opens == 1
 
 
 def test_feedback_reversal_reverses_genre_penalties_and_invalidates_snapshot(monkeypatch):

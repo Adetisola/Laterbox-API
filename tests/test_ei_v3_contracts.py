@@ -246,6 +246,9 @@ def test_ei_v3_models_validate_full_contracts():
     )
     assert fb.events[0].action == "open"
 
+    default_consent = ConsentStateV3()
+    assert default_consent.cloudPersonalizationConsent is True
+    assert default_consent.assistantPersonalContextEnabled is True
     consent = ConsentStateV3(scopeKey="uid:u1", cloudPersonalizationConsent=True)
     profile = UserUnderstandingProfileV3(scopeKey="uid:u1", longTermInterests={"thriller": 2.4})
     shard = CatalogShardV3(

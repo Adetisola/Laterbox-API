@@ -108,7 +108,7 @@ def update_consent_v3(request: Request, body: ConsentUpdateRequestV3) -> Consent
 
 @router.post("/ingest", dependencies=[Depends(security.require_api_auth)])
 def post_ingest_v3(request: Request, body: IngestBatchRequestV3) -> IngestBatchResponseV3:
-    """Fast decoupled behavioural event ingestion: validates, enforces consent, deduplicates, persists, marks dirty."""
+    """Fast decoupled behavioural event ingestion: validates, deduplicates, persists, marks dirty."""
     identity = security.resolve_ei_identity(request)
     policy = get_model_gateway().get_policy()
     if not policy.eiV3Enabled:

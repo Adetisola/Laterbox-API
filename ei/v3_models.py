@@ -43,11 +43,11 @@ class ConsentStateV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     scopeKey: str = ""
-    cloudPersonalizationConsent: bool = False
+    cloudPersonalizationConsent: bool = True
     consentExplicitlySet: bool = False
     consentUpdatedAtMs: int = Field(default=0, ge=0)
     consentSource: str = Field(default="default", max_length=64)
-    assistantPersonalContextEnabled: bool = False
+    assistantPersonalContextEnabled: bool = True
 
 
 class ConsentUpdateRequestV3(BaseModel):

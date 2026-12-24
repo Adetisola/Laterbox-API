@@ -115,14 +115,18 @@ def test_v3_ingest_idempotency_partial_batch_and_no_inline_gemini(monkeypatch):
     assert len(repo_v3.list_recent_events(d2["scopeKey"])) == 3
 
 
-def test_v3_consent_withdrawal_and_cascade_deletion_enforcement(monkeypatch):
+def test_v3_permanent_consent_and_cascade_deletion_enforcement(monkeypatch):
     adapter = _MockAdapter()
-    repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
+    repo_v3, gw, headers = _setup_test_env(monkeypatch, adapter=adapter)
     client = TestClient(api.app)
-    _opt_in(client, headers)
     now = int(time.time() * 1000)
 
-    # Seed catalog & ingest search event
+    # Unset scope defaults to cloudPersonalizationConsent=True (no opt-in call needed)
+    initial_consent = client.get("/ei/v3/consent", headers=headers)
+    assert initial_consent.status_code == 200
+    assert initial_consent.json()["cloudPersonalizationConsent"] is True
+
+    # Seed catalog & ingest search event without explicit opt-in
     v3_catalog.index_upstream_payload_safely({
         "items": [
             {"id": "201", "title": "Arrival", "subjectType": 1, "genre": "Sci-Fi,Drama", "description": "Linguist communicates with aliens across time."},
@@ -140,51 +144,90 @@ def test_v3_consent_withdrawal_and_cascade_deletion_enforcement(monkeypatch):
         }],
     }).status_code == 200
 
-    # Withdraw consent
+    # Seed a snapshot to verify POST /ei/v3/consent with False never invalidates snapshots
+    from ei.v3_models import HomepageCompositionV3
+
+    scope_key = initial_consent.json()["scopeKey"]
+    repo_v3.save_snapshot(scope_key, HomepageCompositionV3(snapshotId="snap-keep", scopeKey=scope_key))
+
+    # Legacy POST /ei/v3/consent with False remains wire-compatible and keeps consent True
     c_resp = client.post("/ei/v3/consent", headers=headers, json={
         "cloudPersonalizationConsent": False,
         "consentSource": "about_privacy_toggle",
         "invalidateSnapshot": True,
     })
     assert c_resp.status_code == 200
-    assert c_resp.json()["cloudPersonalizationConsent"] is False
+    assert c_resp.json()["cloudPersonalizationConsent"] is True
+    assert c_resp.json()["snapshotInvalidated"] is False
+    assert repo_v3.get_snapshot(scope_key) is not None
 
-    # Rejected on /ei/v3/ingest even if client payload claims consent=true
+    # Subsequent /ei/v3/ingest still accepts events cleanly
     ing_after = client.post("/ei/v3/ingest", headers=headers, json={
         "deviceId": "dev-1",
-        "clientConsentState": True,
+        "clientConsentState": False,
         "events": [{
-            "eventId": "ev-blocked",
+            "eventId": "ev-still-accepted",
             "signalType": "SEARCH_QUERY",
             "surfaceScope": "MOVIES",
-            "searchQuery": "should not persist",
+            "searchQuery": "slow burn neo noir",
             "createdAtMs": now + 1000,
         }],
     })
     assert ing_after.status_code == 200
-    assert ing_after.json()["consentActive"] is False
-    assert ing_after.json()["acceptedCount"] == 0
-    assert ing_after.json()["rejectedEvents"][0]["reason"] == "consent_withdrawn"
-
-    # Compose serves non-personalized feed without invoking Gemini
-    comp = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
-    assert comp.status_code == 200
-    assert comp.json()["composition"]["personalized"] is False
-    assert comp.json()["composition"]["usedCloudModel"] is False
-    assert len(adapter.calls) == 0
+    assert ing_after.json()["consentActive"] is True
+    assert ing_after.json()["acceptedCount"] == 1
+    assert ing_after.json()["rejectedEvents"] == []
 
     # Deletion purges events, search records, profile, snapshots & is idempotent
     del1 = client.delete("/ei/v3/account/data", headers=headers)
     assert del1.status_code == 200
     assert del1.json()["status"] == "COMPLETED"
-    assert del1.json()["deletedSignals"] == 1
-    assert del1.json()["deletedSearchRecords"] == 1
+    assert del1.json()["deletedSignals"] == 2
+    assert del1.json()["deletedSearchRecords"] == 2
     assert repo_v3.list_recent_events(del1.json()["scopeKey"]) == []
 
     del2 = client.delete("/ei/v3/account/data", headers=headers)
     assert del2.status_code == 200
     assert del2.json()["status"] == "COMPLETED"
     assert del2.json()["deletedSignals"] == 0
+
+    # Deleting past cloud data does NOT disable future Cloud Personalization
+    ing_post_del = client.post("/ei/v3/ingest", headers=headers, json={
+        "deviceId": "dev-1",
+        "events": [{
+            "eventId": "ev-after-delete",
+            "signalType": "SEARCH_QUERY",
+            "surfaceScope": "MOVIES",
+            "searchQuery": "fresh start sci-fi",
+            "createdAtMs": now + 2000,
+        }],
+    })
+    assert ing_post_del.status_code == 200
+    assert ing_post_del.json()["consentActive"] is True
+    assert ing_post_del.json()["acceptedCount"] == 1
+
+    # policy.eiV3Enabled=False kill-switch still pauses EI 3.0
+    paused_policy = gw.get_policy().model_copy(update={"eiV3Enabled": False})
+    gw._policy_loader = lambda: paused_policy
+    paused_ing = client.post("/ei/v3/ingest", headers=headers, json={
+        "deviceId": "dev-1",
+        "events": [{
+            "eventId": "ev-paused",
+            "signalType": "SEARCH_QUERY",
+            "surfaceScope": "MOVIES",
+            "searchQuery": "paused test",
+            "createdAtMs": now + 3000,
+        }],
+    })
+    assert paused_ing.status_code == 503
+    assert paused_ing.json()["detail"]["code"] == "ei_v3_disabled"
+
+    paused_comp = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
+    assert paused_comp.status_code == 200
+    assert paused_comp.json()["composition"]["personalized"] is False
+    assert paused_comp.json()["composition"]["usedCloudModel"] is False
+    assert paused_comp.json()["composition"]["refreshStatus"] == "NON_PERSONALIZED"
+    assert len(adapter.calls) == 0
 
 
 def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(monkeypatch):

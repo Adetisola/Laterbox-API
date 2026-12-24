@@ -881,7 +881,7 @@ async def compose_homepage_v3(
     excluded_keys: Set[str] = set(req.hiddenKeys) | set(req.mutedKeys)
     completed_keys: Set[str] = set(req.completedKeys or ())
 
-    # Hard consent gate: opted-out users NEVER trigger Gemini personalization or receive personalized snapshots
+    # Policy kill-switch gate (cloudPersonalizationConsent is unconditionally True)
     if not consent.cloudPersonalizationConsent or not policy.eiV3Enabled:
         non_pers = _get_or_build_non_personalized_cached(
             repo=repo,
