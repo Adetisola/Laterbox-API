@@ -250,13 +250,26 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
                     consentActive=True,
                 )
                 cat_map = repo.resolve_catalog_records_batch([ev.mediaKey for ev in mutating_events if ev.mediaKey])
-                updated_prof, titles_to_prune, _ = v3_understanding.apply_feedback_events_to_profile_v3(
+                prev_neg_titles = {
+                    k.removeprefix("title:")
+                    for k in prof.negativePreferences.keys()
+                    if k.startswith("title:")
+                }
+                updated_prof, titles_to_prune, titles_unhidden = v3_understanding.apply_feedback_events_to_profile_v3(
                     prof,
                     mutating_events,
                     catalog_by_key=cat_map,
                 )
+                has_reversal = (
+                    any(ev.action in ("unhide", "reaction_cleared") for ev in mutating_events)
+                    or bool(titles_unhidden & prev_neg_titles)
+                )
+                if has_reversal:
+                    updated_prof.dirty = True
                 repo.save_profile(identity.scope_key, updated_prof)
-                if titles_to_prune and hasattr(repo, "prune_titles_from_snapshot"):
+                if has_reversal and hasattr(repo, "invalidate_snapshot"):
+                    repo.invalidate_snapshot(identity.scope_key)
+                elif titles_to_prune and hasattr(repo, "prune_titles_from_snapshot"):
                     repo.prune_titles_from_snapshot(identity.scope_key, titles_to_prune)
                 if hasattr(repo, "record_daily_reaction_rollup"):
                     for ev in mutating_events:

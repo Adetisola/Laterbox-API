@@ -476,8 +476,8 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
         }
     )
 
-    # Non-personalized compose (consent False) still returns NBW + Tonight's 3 + Backups with zero personal claims
-    np_res = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
+    # Non-personalized compose (consent False) with explicit opt-in still returns NBW + Tonight's 3 + Backups with zero personal claims
+    np_res = client.post("/ei/v3/compose", headers=headers, json={"refresh": True, "includeTonightsThree": True})
     assert np_res.status_code == 200
     np_comp = np_res.json()["composition"]
     assert np_comp["personalized"] is False
@@ -499,7 +499,7 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
             longTermInterests={"sci-fi": 2.4, "thriller": 2.0},
         ),
     )
-    p_res = client.post("/ei/v3/compose", headers=headers, json={"refresh": True})
+    p_res = client.post("/ei/v3/compose", headers=headers, json={"refresh": True, "includeTonightsThree": True})
     assert p_res.status_code == 200
     p_comp = p_res.json()["composition"]
     assert p_comp["personalized"] is True

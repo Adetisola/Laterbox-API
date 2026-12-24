@@ -1180,7 +1180,28 @@ async def retrieve_candidates_for_user(
                 except Exception as exc:
                     logger.debug("Query semantic embedding fallback to lexical: %s", type(exc).__name__)
 
-    scored: List[Tuple[float, CatalogRecordV3]] = []
+    positive_country_count = (
+        sum(1 for e in profile.productionCountryPreferences.values() if e.weight > 0.2)
+        if profile is not None
+        else 0
+    )
+    has_regional_signals = bool(
+        profile is not None
+        and (
+            any(e.weight > 0.1 for e in profile.originalLanguagePreferences.values())
+            or any(e.weight > 0.1 for e in profile.productionCountryPreferences.values())
+            or any(e.weight > 0.1 for e in profile.cinemaIndustryPreferences.values())
+        )
+    )
+    is_personalized = bool(
+        any(v > 0.1 for v in pos_weights.values())
+        or has_regional_signals
+        or bool(q_vec)
+        or bool(merged_searches)
+    )
+    has_multi_country_or_general = (not is_personalized) or positive_country_count != 1
+
+    scored: List[Tuple[float, float, CatalogRecordV3]] = []
     for rec in source_records:
         if rec.canonicalId in excl or rec.mediaKey in excl:
             continue
@@ -1250,49 +1271,116 @@ async def retrieve_candidates_for_user(
             if (q_vec and rec.embedding256)
             else 0.0
         )
-        pop_norm = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
+        raw_pop = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
+        pop_norm = min(0.40, raw_pop * 0.40) if is_personalized else min(0.75, raw_pop * 0.75)
         rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
-        avail_bonus = 0.65 if avail_tier == 2 else 0.0
+        avail_bonus = 0.25 if avail_tier == 2 else 0.0
         hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
 
-        total = (
-            lexical_score * 1.4
-            + regional_bonus * 1.35
+        personal_relevance = (
+            lexical_score * 1.65
+            + regional_bonus * 1.50
             + semantic_sim * 3.0
+            - negative_penalty * 2.0
+        )
+        total = (
+            personal_relevance
             + pop_norm
             + rating_norm
             + avail_bonus
             + hyd_bonus
             + rec.metadataConfidence * 0.3
-            - negative_penalty * 1.8
         )
-        scored.append((total, rec))
+        scored.append((total, personal_relevance, rec))
 
-    scored.sort(
-        key=lambda pair: (
-            pair[0],
-            pair[1].popularityScore,
-            pair[1].imdbRating or 0.0,
-        ),
-        reverse=True,
+    if is_personalized:
+        scored.sort(
+            key=lambda triple: (
+                triple[0],
+                triple[1],
+                triple[2].imdbRating or 0.0,
+                triple[2].popularityScore,
+            ),
+            reverse=True,
+        )
+    else:
+        scored.sort(
+            key=lambda triple: (
+                triple[0],
+                triple[2].popularityScore,
+                triple[2].imdbRating or 0.0,
+            ),
+            reverse=True,
+        )
+
+    def _primary_genre_of(rec: CatalogRecordV3) -> str:
+        return rec.genres[0].strip().lower() if rec.genres and rec.genres[0].strip() else ""
+
+    def _primary_country_of(rec: CatalogRecordV3) -> str:
+        if rec.productionCountries and rec.productionCountries[0].strip():
+            return rec.productionCountries[0].strip().upper()
+        if rec.country and rec.country.strip():
+            return rec.country.strip().upper()
+        return ""
+
+    def _version_key(rec: CatalogRecordV3) -> Tuple[str, str, str]:
+        nt = rec.normalizedTitle or " ".join(
+            "".join(ch.lower() if ch.isalnum() else " " for ch in (rec.title or "")).split()
+        )
+        return (nt, (rec.contentType or rec.format or "movie").strip().lower(), str(rec.releaseYear or ""))
+
+    distinct_genres = {_primary_genre_of(r) for _, _, r in scored if _primary_genre_of(r)}
+    distinct_countries = {_primary_country_of(r) for _, _, r in scored if _primary_country_of(r)}
+    genre_cap = max(2, int(limit * 0.35)) if len(distinct_genres) > 1 else limit
+    country_cap = (
+        max(2, int(limit * 0.50))
+        if has_multi_country_or_general and len(distinct_countries) > 1
+        else limit
     )
 
     selected: List[CatalogRecordV3] = []
+    seen_versions: Set[Tuple[str, str, str]] = set()
     franchise_counts: Dict[str, int] = {}
+    genre_counts: Dict[str, int] = {}
+    country_counts: Dict[str, int] = {}
     deferred: List[CatalogRecordV3] = []
-    for _, rec in scored:
+
+    for _, _, rec in scored:
+        vkey = _version_key(rec)
+        if vkey[0] and vkey in seen_versions:
+            continue
         fstem = rec.franchiseStem.strip().lower()
+        pg = _primary_genre_of(rec)
+        pc = _primary_country_of(rec)
+        capped = False
+        if fstem and franchise_counts.get(fstem, 0) >= 2:
+            capped = True
+        elif pg and genre_counts.get(pg, 0) >= genre_cap:
+            capped = True
+        elif pc and country_counts.get(pc, 0) >= country_cap:
+            capped = True
+        if capped:
+            deferred.append(rec)
+            continue
+        if vkey[0]:
+            seen_versions.add(vkey)
         if fstem:
-            cnt = franchise_counts.get(fstem, 0)
-            if cnt >= 2:
-                deferred.append(rec)
-                continue
-            franchise_counts[fstem] = cnt + 1
+            franchise_counts[fstem] = franchise_counts.get(fstem, 0) + 1
+        if pg:
+            genre_counts[pg] = genre_counts.get(pg, 0) + 1
+        if pc:
+            country_counts[pc] = country_counts.get(pc, 0) + 1
         selected.append(rec)
         if len(selected) >= limit:
             break
+
     if len(selected) < limit and deferred:
         for rec in deferred:
+            vkey = _version_key(rec)
+            if vkey[0] and vkey in seen_versions:
+                continue
+            if vkey[0]:
+                seen_versions.add(vkey)
             selected.append(rec)
             if len(selected) >= limit:
                 break

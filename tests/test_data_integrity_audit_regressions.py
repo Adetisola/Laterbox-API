@@ -20,7 +20,7 @@ from config import service as config_service
 from config.models import AdminPrincipal, default_config_payload
 from config.repository import InMemoryConfigRepository
 from config.validation import validate_config_payload
-from ei.v3_models import CatalogRecordV3, FeedbackEventV3
+from ei.v3_models import CatalogRecordV3, ConsentUpdateRequestV3, FeedbackEventV3
 from ei.v3_repository import EiV3Repository
 from gateway.models import GatewayError, GatewayErrorKind, GatewayRequestOptions
 from gateway.service import ModelGateway
@@ -591,6 +591,7 @@ def test_ei_v3_completed_flag_only_counts_playback_actions_and_exposes_scope():
             createdAtMs=now_ms + 1000,
         ),
     ]
+    repo.set_consent("acct:u1", ConsentUpdateRequestV3(cloudPersonalizationConsent=True, consentSource="test"))
     _, _, metrics = repo.ingest_feedback("acct:u1", events)
     assert metrics.impressions == 1
     assert metrics.completions == 1

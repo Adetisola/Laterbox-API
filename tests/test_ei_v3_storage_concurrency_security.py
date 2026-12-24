@@ -25,6 +25,7 @@ from ei.repository import InMemoryEiRepository, set_ei_repository_for_testing
 from ei.v3_models import (
     CatalogRecordV3,
     CatalogShardV3,
+    ConsentUpdateRequestV3,
     EiV3Event,
     FeedbackEventV3,
     HomepageCompositionV3,
@@ -208,6 +209,7 @@ def test_separate_snapshot_profile_ttl_and_cumulative_metrics_across_cold_restar
     assert scope in repo._snapshot_cache_exp
     assert scope not in repo._user_cache_exp
 
+    repo.set_consent(scope, ConsentUpdateRequestV3(cloudPersonalizationConsent=True, consentSource="test"))
     now = int(time.time() * 1000)
     repo.ingest_feedback(
         scope,
