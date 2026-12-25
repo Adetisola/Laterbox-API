@@ -180,6 +180,7 @@ def test_get_streams_respects_web_budget_and_falls_back_to_native(monkeypatch):
                 return _FakeResponse(status_code=200, json_data={"data": {}})
 
         eng.session = _StreamSession()
+        monkeypatch.setattr(eng, "get_details", lambda *_a, **_k: {"detail_path": "avatar", "title": "Avatar", "duration_sec": 120})
         streams = eng.get_streams("8906247916759695608", season=0, episode=0, detail_path="avatar")
         # Budget stopped probing long before all 7 WEB_DOMAINS
         assert len(probed_domains) <= 2

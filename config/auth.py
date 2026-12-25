@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from datetime import timedelta
 import hashlib
 import json
@@ -22,7 +23,8 @@ _APP_NAME = "laterbox_control_plane"
 _firebase_import_lock = threading.Lock()
 _firebase_lock = threading.Lock()
 _rate_lock = threading.Lock()
-_rate_buckets: Dict[str, List[float]] = {}
+_rate_buckets: OrderedDict[str, List[float]] = OrderedDict()
+_MAX_ADMIN_RATE_BUCKET_KEYS = 10_000
 
 _SESSION_COOKIE_CACHE_LOCK = threading.Lock()
 _SESSION_COOKIE_CACHE: Dict[str, tuple[float, AdminPrincipal]] = {}
@@ -144,8 +146,16 @@ def check_rate_limit(bucket_key: str, *, max_requests: int, window_seconds: floa
     now = time.monotonic()
     cutoff = now - window_seconds
     with _rate_lock:
+        if len(_rate_buckets) >= _MAX_ADMIN_RATE_BUCKET_KEYS:
+            stale = [k for k, vals in _rate_buckets.items() if not vals or vals[-1] <= cutoff]
+            for k in stale:
+                _rate_buckets.pop(k, None)
+            while len(_rate_buckets) >= _MAX_ADMIN_RATE_BUCKET_KEYS:
+                _rate_buckets.popitem(last=False)
         entries = [ts for ts in _rate_buckets.get(bucket_key, []) if ts > cutoff]
         if len(entries) >= max_requests:
+            _rate_buckets[bucket_key] = entries
+            _rate_buckets.move_to_end(bucket_key)
             raise HTTPException(
                 status_code=429,
                 detail="Too many administrative requests. Please wait and try again.",
@@ -153,13 +163,13 @@ def check_rate_limit(bucket_key: str, *, max_requests: int, window_seconds: floa
             )
         entries.append(now)
         _rate_buckets[bucket_key] = entries
+        _rate_buckets.move_to_end(bucket_key)
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+    import security
+
+    return security.resolve_trusted_client_ip(request)
 
 
 def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:

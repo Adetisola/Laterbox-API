@@ -1,8 +1,10 @@
 """Access control, validation, and operational hardening for MovieBox API."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -54,8 +56,8 @@ _jwks_parsed_keys: Dict[str, Any] = {}
 _jwks_http_client: Any = None
 
 _guest_rate_lock = threading.Lock()
-_guest_rate_buckets: Dict[str, List[float]] = {}
-_guest_failure_buckets: Dict[str, List[float]] = {}
+_guest_rate_buckets: OrderedDict[str, List[float]] = OrderedDict()
+_guest_failure_buckets: OrderedDict[str, List[float]] = OrderedDict()
 _MAX_RATE_BUCKET_KEYS = 5000
 
 # Explicit allowlist of (HTTP_METHOD, FastAPI_route_template) accessible via lower-trust
@@ -788,17 +790,51 @@ def reset_guest_rate_limits() -> None:
         _guest_failure_buckets.clear()
 
 
+def _is_trusted_proxy_peer(host: str) -> bool:
+    cleaned = (host or "").strip().lower()
+    if not cleaned:
+        return False
+    if cleaned in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return True
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def resolve_trusted_client_ip(request: Request) -> str:
+    """Resolve client IP without blindly trusting spoofable leftmost proxy headers."""
+    peer_host = request.client.host if request.client else ""
+    if is_truthy_env("VERCEL", default=False):
+        vercel_fwd = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
+        if vercel_fwd:
+            return vercel_fwd
+
+    raw_hops = os.environ.get("LATERBOX_TRUSTED_PROXY_HOPS", "").strip()
+    try:
+        trusted_hops = int(raw_hops) if raw_hops else 0
+    except ValueError:
+        trusted_hops = 0
+
+    peer_trusted = _is_trusted_proxy_peer(peer_host) or trusted_hops >= 1
+    if peer_trusted:
+        forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
+        if forwarded_raw:
+            parts = [p.strip() for p in forwarded_raw.split(",") if p.strip()]
+            if parts:
+                hops = max(1, trusted_hops)
+                idx = max(0, len(parts) - hops)
+                return parts[idx]
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+
+    return peer_host or "unknown"
+
+
 def _guest_client_ip(request: Request) -> str:
-    vercel_fwd = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
-    if vercel_fwd:
-        return vercel_fwd
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+    return resolve_trusted_client_ip(request)
 
 
 def _resolve_request_route_template(request: Request) -> str:
@@ -812,15 +848,14 @@ def _resolve_request_route_template(request: Request) -> str:
     return raw_path
 
 
-def _prune_bucket_map(buckets: Dict[str, List[float]], cutoff: float) -> None:
+def _prune_bucket_map(buckets: OrderedDict[str, List[float]], cutoff: float) -> None:
     if len(buckets) < _MAX_RATE_BUCKET_KEYS:
         return
     stale_keys = [k for k, vals in buckets.items() if not vals or vals[-1] <= cutoff]
     for k in stale_keys:
         buckets.pop(k, None)
     while len(buckets) >= _MAX_RATE_BUCKET_KEYS:
-        oldest_key = next(iter(buckets))
-        buckets.pop(oldest_key, None)
+        buckets.popitem(last=False)
 
 
 def _check_auth_failure_rate_limit(ip: str) -> None:
@@ -830,6 +865,7 @@ def _check_auth_failure_rate_limit(ip: str) -> None:
         _prune_bucket_map(_guest_failure_buckets, cutoff)
         entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
         _guest_failure_buckets[ip] = entries
+        _guest_failure_buckets.move_to_end(ip)
         if len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
             retry_after = max(1, int(round(_GUEST_FAILURE_WINDOW_SECONDS - (now - entries[0]))))
             raise HTTPException(
@@ -851,6 +887,7 @@ def _record_auth_failure(ip: str) -> None:
         entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
         entries.append(now)
         _guest_failure_buckets[ip] = entries
+        _guest_failure_buckets.move_to_end(ip)
 
 
 def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
@@ -863,6 +900,10 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
         _prune_bucket_map(_guest_rate_buckets, cutoff)
         uid_entries = [ts for ts in _guest_rate_buckets.get(uid_key, []) if ts > cutoff]
         ip_entries = [ts for ts in _guest_rate_buckets.get(ip_key, []) if ts > cutoff]
+        if uid_key in _guest_rate_buckets:
+            _guest_rate_buckets.move_to_end(uid_key)
+        if ip_key in _guest_rate_buckets:
+            _guest_rate_buckets.move_to_end(ip_key)
         if len(uid_entries) >= max_uid:
             retry_after = max(1, int(round(window - (now - uid_entries[0]))))
             raise HTTPException(
@@ -1210,9 +1251,10 @@ def _enforce_or_exempt_website(
             try:
                 from config import service as config_service
 
-                policy = config_service.get_version_policy_if_configured()
-                mode = (getattr(policy, "mode", "off") or "off").strip().lower()
-                if mode == "monitor":
+                policy = config_service.get_enforcement_version_policy_if_configured()
+                mode = (getattr(policy, "enforcementMode", "") or "").strip().lower()
+                enabled = bool(getattr(policy, "enforcementEnabled", False))
+                if enabled and mode == "monitor":
                     analytics_enabled = bool(
                         config_service.get_analytics_control_if_configured().collectionEnabled
                     )
