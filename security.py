@@ -151,6 +151,7 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "watch_party_create": (8, 16, 300.0),
     "watch_party_join": (20, 40, 60.0),
     "watch_party_poll": (40, 80, 60.0),
+    "account": (30, 60, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20
 _GUEST_FAILURE_WINDOW_SECONDS = 300.0
@@ -1369,7 +1370,17 @@ def require_api_auth(request: Request, response: Response) -> None:
             raise
         uid = _attach_verified_user_claims(request, response, claims)
         route_path = _resolve_request_route_template(request)
-        category = GUEST_ALLOWED_ROUTES.get((request.method.upper(), route_path), "account")
+        category = GUEST_ALLOWED_ROUTES.get((request.method.upper(), route_path))
+        if category is None:
+            if require_appcheck:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "appcheck_required",
+                        "message": "This endpoint requires a verified Android device.",
+                    },
+                )
+            category = "account"
         _check_guest_rate_limits(uid, client_ip, category)
         request.state.auth_method = "firebase_account"
         request.state.legacy_auth_deprecated = False

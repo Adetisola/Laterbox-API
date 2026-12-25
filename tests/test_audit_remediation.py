@@ -462,3 +462,52 @@ def test_e01_and_f12_analytics_range_and_sqlite_breaker(monkeypatch):
             pass
     finally:
         reset_firestore_quota_breaker()
+
+
+def test_c1_06_user_token_respects_appcheck_and_route_allowlist(monkeypatch):
+    from fastapi import HTTPException
+    from starlette.responses import Response
+
+    assert "account" in security._GUEST_CATEGORY_LIMITS
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "true")
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "1234567890")
+    monkeypatch.setattr(
+        security,
+        "verify_firebase_user_id_token",
+        lambda token: {"uid": "user-123", "firebase": {"sign_in_provider": "google.com"}},
+    )
+    security.reset_guest_rate_limits()
+
+    class _FakeRoute:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+    def _make_req(path: str) -> Request:
+        scope = _make_scope(
+            path=path,
+            headers=[(b"x-laterbox-user-token", b"valid-user-jwt")],
+            client_host="8.8.4.4",
+        )
+        scope["route"] = _FakeRoute(path)
+        return Request(scope)
+
+    # 1. Guest/sideloaded auth allowed + App Check required: allowlisted route succeeds
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "true")
+    resp_ok = Response()
+    req_ok = _make_req("/home")
+    security.require_api_auth(req_ok, resp_ok)
+    assert req_ok.state.auth_method == "firebase_account"
+    assert resp_ok.headers["X-Laterbox-Auth-Path"] == "firebase_account"
+
+    # 2. Non-allowlisted route is rejected with 403 when App Check is required and absent
+    with pytest.raises(HTTPException) as exc_403:
+        security.require_api_auth(_make_req("/non-allowlisted/admin-probe"), Response())
+    assert exc_403.value.status_code == 403
+    assert exc_403.value.detail["code"] == "appcheck_required"
+
+    # 3. When MOVIEBOX_ALLOW_GUEST_AUTH=false and App Check is required, returns 401
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "false")
+    with pytest.raises(HTTPException) as exc_401:
+        security.require_api_auth(_make_req("/home"), Response())
+    assert exc_401.value.status_code == 401
+    assert exc_401.value.detail["code"] == "appcheck_required"
