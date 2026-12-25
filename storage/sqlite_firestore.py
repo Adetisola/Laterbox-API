@@ -846,6 +846,77 @@ class SqliteFirestoreClient:
                 """
             )
 
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_party_rooms (
+                    room_id TEXT PRIMARY KEY,
+                    invite_token TEXT NOT NULL UNIQUE,
+                    party_name TEXT NOT NULL,
+                    host_identity_key TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    subject_id TEXT NOT NULL,
+                    season_number INTEGER,
+                    episode_number INTEGER,
+                    content_title TEXT NOT NULL,
+                    episode_title TEXT,
+                    poster_url TEXT,
+                    backdrop_url TEXT,
+                    release_year TEXT,
+                    duration_ms INTEGER NOT NULL,
+                    duration_source TEXT NOT NULL,
+                    scheduled_start_at_ms INTEGER NOT NULL,
+                    playback_started_at_ms INTEGER,
+                    state TEXT NOT NULL,
+                    passcode_hash TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    completed_at_ms INTEGER,
+                    expires_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_invite_token ON lb_watch_party_rooms(invite_token);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_host_identity ON lb_watch_party_rooms(host_identity_key);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_state ON lb_watch_party_rooms(state);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_expires_at ON lb_watch_party_rooms(expires_at_ms);"
+            )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_party_participants (
+                    participant_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    identity_key TEXT NOT NULL,
+                    display_alias TEXT NOT NULL,
+                    normalized_alias TEXT NOT NULL,
+                    is_anonymous INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL,
+                    presence TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    joined_at_ms INTEGER NOT NULL,
+                    last_heartbeat_at_ms INTEGER NOT NULL,
+                    reported_duration_ms INTEGER,
+                    reported_duration_hits INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(room_id, identity_key),
+                    UNIQUE(room_id, normalized_alias)
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_participants_room_presence ON lb_watch_party_participants(room_id, presence);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_participants_identity_presence ON lb_watch_party_participants(identity_key, presence);"
+            )
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -937,6 +1008,7 @@ class SqliteFirestoreClient:
                 "reason": "throttled",
                 "docs_deleted": 0,
                 "notif_instances_deleted": 0,
+                "watch_party_rooms_deleted": 0,
                 "last_pruned_at_ms": last_pruned,
             }
 
@@ -996,6 +1068,16 @@ class SqliteFirestoreClient:
                 )
                 notif_deleted = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
                 self._conn.execute(
+                    "DELETE FROM lb_watch_party_participants "
+                    "WHERE room_id IN (SELECT room_id FROM lb_watch_party_rooms WHERE expires_at_ms < ?)",
+                    (current_ms,),
+                )
+                wp_cur = self._conn.execute(
+                    "DELETE FROM lb_watch_party_rooms WHERE expires_at_ms < ?",
+                    (current_ms,),
+                )
+                watch_party_rooms_deleted = int(wp_cur.rowcount if wp_cur.rowcount is not None and wp_cur.rowcount >= 0 else 0)
+                self._conn.execute(
                     "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
                     "VALUES (?, ?, ?) "
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at_ms = excluded.updated_at_ms",
@@ -1015,6 +1097,7 @@ class SqliteFirestoreClient:
             "reason": "completed",
             "docs_deleted": docs_deleted,
             "notif_instances_deleted": notif_deleted,
+            "watch_party_rooms_deleted": watch_party_rooms_deleted,
             "last_pruned_at_ms": current_ms,
         }
 

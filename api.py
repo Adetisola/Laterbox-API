@@ -427,6 +427,10 @@ app.include_router(ei_v3_routes.router)
 app.include_router(inbox_resolver.router)
 from segments import routes as segments_routes  # noqa: E402
 app.include_router(segments_routes.router)
+from watch_party import routes as watch_party_routes  # noqa: E402
+watch_party_routes.set_runtime_lookup_fn(lambda sid: _get_engine().get_details(sid))
+app.include_router(watch_party_routes.router)
+app.include_router(watch_party_routes.share_router)
 
 SECRET_KEY_DEFAULT_B64 = "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="

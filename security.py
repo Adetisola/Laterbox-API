@@ -117,6 +117,15 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/ei/v3/feedback"): "ei_signals",
     ("GET", "/ei/v3/metrics"): "ei_understanding",
     ("DELETE", "/ei/v3/account/data"): "ei_sync",
+    ("POST", "/watch-party/v1/rooms"): "watch_party_create",
+    ("GET", "/watch-party/v1/rooms/my-active"): "watch_party_poll",
+    ("GET", "/watch-party/v1/rooms/{invite_token}"): "watch_party_poll",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/join"): "watch_party_join",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/verify-passcode"): "watch_party_join",
+    ("GET", "/watch-party/v1/rooms/{invite_token}/state"): "watch_party_poll",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
 }
 
 # (max_requests_per_uid, max_requests_per_ip, window_seconds)
@@ -137,6 +146,9 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "ei_recommendations": (30, 60, 60.0),
     "ei_assistant": (30, 60, 60.0),
     "ei_sync": (30, 60, 60.0),
+    "watch_party_create": (8, 16, 300.0),
+    "watch_party_join": (20, 40, 60.0),
+    "watch_party_poll": (40, 80, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20
 _GUEST_FAILURE_WINDOW_SECONDS = 300.0
