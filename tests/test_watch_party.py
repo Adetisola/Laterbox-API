@@ -290,16 +290,45 @@ def test_scheduling_and_cancel_rules(wp_env):
     assert late_join.status_code == 409
     assert late_join.json()["detail"]["code"] == "room_cancelled"
 
-    # Advance clock past now_room's lead-in -> LIVE; cannot cancel live
+    # Advance clock past now_room's lead-in -> LIVE; host can cancel a live party
     clock.advance(60_000)
     state_res = client.get(f"/watch-party/v1/rooms/{now_room['invite_token']}/state", headers=_headers("inst_sched_host"))
     assert state_res.status_code == 200
     assert state_res.json()["state"] == "LIVE"
     assert state_res.json()["playback_started_at_ms"] == now_room["scheduled_start_at_ms"]
 
+    # Non-host cannot cancel a live room
+    guest_join = client.post(
+        f"/watch-party/v1/rooms/{now_room['invite_token']}/join",
+        json={"alias": "ViewerLive"},
+        headers=_headers("inst_sched_live_guest"),
+    )
+    assert guest_join.status_code == 200
+    non_host_cancel = client.post(
+        f"/watch-party/v1/rooms/{now_room['invite_token']}/cancel",
+        headers=_headers("inst_sched_live_guest"),
+    )
+    assert non_host_cancel.status_code == 403
+    assert non_host_cancel.json()["detail"]["code"] == "not_host"
+
+    # Host cancels the live room -> CANCELLED, and connected guest sees CANCELLED on next heartbeat
     live_cancel = client.post(f"/watch-party/v1/rooms/{now_room['invite_token']}/cancel", headers=_headers("inst_sched_host"))
-    assert live_cancel.status_code == 409
-    assert live_cancel.json()["detail"]["code"] == "cannot_cancel_live"
+    assert live_cancel.status_code == 200
+    assert live_cancel.json()["state"] == "CANCELLED"
+    assert live_cancel.json()["completed_at_ms"] is not None
+
+    guest_hb = client.post(
+        f"/watch-party/v1/rooms/{now_room['invite_token']}/heartbeat",
+        json={"session_id": guest_join.json()["my_participant"]["session_id"]},
+        headers=_headers("inst_sched_live_guest"),
+    )
+    assert guest_hb.status_code == 200
+    assert guest_hb.json()["state"] == "CANCELLED"
+
+    # Cancelling an already-cancelled room returns 409 room_cancelled
+    second_cancel = client.post(f"/watch-party/v1/rooms/{now_room['invite_token']}/cancel", headers=_headers("inst_sched_host"))
+    assert second_cancel.status_code == 409
+    assert second_cancel.json()["detail"]["code"] == "room_cancelled"
 
 
 def test_runtime_lookup_before_transaction_and_fallbacks(wp_env, monkeypatch: pytest.MonkeyPatch):

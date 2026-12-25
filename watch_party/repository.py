@@ -1552,8 +1552,6 @@ class WatchPartyRepository:
                 raise WatchPartyError("room_cancelled", "This watch party was already cancelled.", 409)
             if state == "COMPLETED":
                 raise WatchPartyError("room_completed", "This watch party has already ended.", 409)
-            if state == "LIVE":
-                raise WatchPartyError("cannot_cancel_live", "Cannot cancel a watch party after it has started.", 409)
 
             expires_at_ms = current_ms + RETENTION_AFTER_END_MS
             conn.execute(
