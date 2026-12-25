@@ -872,10 +872,17 @@ class SqliteFirestoreClient:
                     created_at_ms INTEGER NOT NULL,
                     updated_at_ms INTEGER NOT NULL,
                     completed_at_ms INTEGER,
-                    expires_at_ms INTEGER NOT NULL
+                    expires_at_ms INTEGER NOT NULL,
+                    start_mode TEXT
                 );
                 """
             )
+            wp_cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(lb_watch_party_rooms);").fetchall()
+            }
+            if "start_mode" not in wp_cols:
+                self._conn.execute("ALTER TABLE lb_watch_party_rooms ADD COLUMN start_mode TEXT;")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_invite_token ON lb_watch_party_rooms(invite_token);"
             )

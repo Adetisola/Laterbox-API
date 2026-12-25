@@ -253,12 +253,12 @@ def test_scheduling_and_cancel_rules(wp_env):
     assert far_res.status_code == 400
     assert far_res.json()["detail"]["code"] == "invalid_schedule"
 
-    # Valid future schedule
+    # Valid future schedule (distinct host identity under 1-active-hosted-party rule)
     future_start = BASE_NOW_MS + 2 * 60 * 60 * 1000
     fut_res = client.post(
         "/watch-party/v1/rooms",
         json=_create_payload(start_mode="scheduled", scheduled_start_at_ms=future_start),
-        headers=_headers("inst_sched_host"),
+        headers=_headers("inst_sched_host_2"),
     )
     assert fut_res.status_code == 201
     fut_token = fut_res.json()["invite_token"]
@@ -277,7 +277,7 @@ def test_scheduling_and_cancel_rules(wp_env):
     assert non_host_cancel.json()["detail"]["code"] == "not_host"
 
     # Host cancels before start
-    cancel_res = client.post(f"/watch-party/v1/rooms/{fut_token}/cancel", headers=_headers("inst_sched_host"))
+    cancel_res = client.post(f"/watch-party/v1/rooms/{fut_token}/cancel", headers=_headers("inst_sched_host_2"))
     assert cancel_res.status_code == 200
     assert cancel_res.json()["state"] == "CANCELLED"
 
@@ -318,7 +318,7 @@ def test_runtime_lookup_before_transaction_and_fallbacks(wp_env, monkeypatch: py
     r1 = client.post(
         "/watch-party/v1/rooms",
         json=_create_payload(provider_id="moviebox", subject_id="mv_100", canonical_duration_ms=None),
-        headers=_headers("inst_rt_host"),
+        headers=_headers("inst_rt_host_1"),
     )
     assert r1.status_code == 201
     assert r1.json()["duration_ms"] == 7_200_000
@@ -329,7 +329,7 @@ def test_runtime_lookup_before_transaction_and_fallbacks(wp_env, monkeypatch: py
     r2 = client.post(
         "/watch-party/v1/rooms",
         json=_create_payload(provider_id="canonical", subject_id="boom_id", canonical_duration_ms=5_400_000),
-        headers=_headers("inst_rt_host"),
+        headers=_headers("inst_rt_host_2"),
     )
     assert r2.status_code == 201
     assert r2.json()["duration_ms"] == 5_400_000
@@ -340,7 +340,7 @@ def test_runtime_lookup_before_transaction_and_fallbacks(wp_env, monkeypatch: py
     r3 = client.post(
         "/watch-party/v1/rooms",
         json=_create_payload(provider_id="ia", subject_id="ia_999", canonical_duration_ms=None),
-        headers=_headers("inst_rt_host"),
+        headers=_headers("inst_rt_host_3"),
     )
     assert r3.status_code == 201
     assert r3.json()["duration_ms"] == FALLBACK_MOVIE_DURATION_MS
@@ -359,7 +359,7 @@ def test_runtime_lookup_before_transaction_and_fallbacks(wp_env, monkeypatch: py
             episode_title="Pilot",
             canonical_duration_ms=None,
         ),
-        headers=_headers("inst_rt_host"),
+        headers=_headers("inst_rt_host_4"),
     )
     assert r4.status_code == 201
     assert r4.json()["duration_ms"] == FALLBACK_EPISODE_DURATION_MS
@@ -459,10 +459,15 @@ def test_passcode_protection_and_rate_limiting(wp_env):
     assert open_prev.status_code == 200
     assert len(open_prev.json()["participants"]) == 1
 
-    # Room creation rate limit: max 10 / 5 min per identity_key
+    # Room creation rate limit: max 10 / 5 min per identity_key (cancel each before next so 1-active-host rule passes)
     for i in range(10):
         cr = client.post("/watch-party/v1/rooms", json=_create_payload(party_name=f"Spam Room {i}"), headers=_headers("inst_creator_spam"))
         assert cr.status_code == 201
+        cancel_res = client.post(
+            f"/watch-party/v1/rooms/{cr.json()['invite_token']}/cancel",
+            headers=_headers("inst_creator_spam"),
+        )
+        assert cancel_res.status_code == 200
     cr_blocked = client.post("/watch-party/v1/rooms", json=_create_payload(party_name="Spam Room 10"), headers=_headers("inst_creator_spam"))
     assert cr_blocked.status_code == 429
     assert cr_blocked.json()["detail"]["code"] == "rate_limited"
@@ -844,3 +849,220 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
     # Share endpoint returns 404 on unknown/invalid token
     assert client.get("/share/v1/watch-party/bad", headers={"X-Laterbox-Share-Key": "share-key-wp-test"}).status_code == 404
     assert client.get("/share/v1/watch-party/AAAAAAAAAAAAAAAAAAAA", headers={"X-Laterbox-Share-Key": "share-key-wp-test"}).status_code == 404
+
+
+def test_persistent_active_rooms_history_rehost_and_one_hosted_party(wp_env, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LATERBOX_SHARE_METADATA_KEY", "share-key-wp-test")
+
+    client = wp_env["client"]
+    clock = wp_env["clock"]
+    repo = wp_env["repo"]
+
+    # 1. Host creates scheduled passcode-protected party
+    sched_at = clock.now_ms + 15 * 60 * 1000
+    c1 = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(
+            party_name="Sci-Fi Night",
+            start_mode="scheduled",
+            scheduled_start_at_ms=sched_at,
+            passcode="dune2026",
+            host_alias="HostOne",
+            canonical_duration_ms=60 * 60 * 1000,
+        ),
+        headers=_headers("inst_host_persist"),
+    )
+    assert c1.status_code == 201
+    token1 = c1.json()["invite_token"]
+    assert c1.json()["start_mode"] == "scheduled"
+
+    # Guest joins
+    g1 = client.post(
+        f"/watch-party/v1/rooms/{token1}/join",
+        json={"alias": "GuestOne", "passcode": "dune2026"},
+        headers=_headers("inst_guest_persist"),
+    )
+    assert g1.status_code == 200
+
+    # 2. One-active-hosted-party blocks 2nd creation while SCHEDULED (and does not burn rate limit)
+    dup = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(party_name="Second Party", start_mode="now"),
+        headers=_headers("inst_host_persist"),
+    )
+    assert dup.status_code == 409
+    dup_detail = dup.json()["detail"]
+    assert dup_detail["code"] == "active_hosted_party_exists"
+    assert dup_detail["active_room"]["invite_token"] == token1
+    assert dup_detail["active_room"]["party_name"] == "Sci-Fi Night"
+    assert dup_detail["active_room"]["state"] == "SCHEDULED"
+
+    # 3. Host can STILL join another person's room while hosting
+    other = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(party_name="Other Host Party", host_alias="HostTwo"),
+        headers=_headers("inst_other_host"),
+    )
+    assert other.status_code == 201
+    other_token = other.json()["invite_token"]
+    join_other = client.post(
+        f"/watch-party/v1/rooms/{other_token}/join",
+        json={"alias": "VisitingHost"},
+        headers=_headers("inst_host_persist"),
+    )
+    assert join_other.status_code == 200
+
+    # 4. Advance to LIVE, then BOTH host and guest leave -> 0 active participants
+    clock.now_ms = sched_at + 10_000
+    assert client.post(f"/watch-party/v1/rooms/{token1}/leave", headers=_headers("inst_host_persist")).status_code == 200
+    assert client.post(f"/watch-party/v1/rooms/{token1}/leave", headers=_headers("inst_guest_persist")).status_code == 200
+
+    # Room remains in my-active for BOTH host and guest even with presence='left' and 0 active participants
+    host_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
+    assert host_active.status_code == 200
+    host_active_map = {r["invite_token"]: r for r in host_active.json()["rooms"]}
+    assert token1 in host_active_map
+    assert host_active_map[token1]["state"] == "LIVE"
+    assert host_active_map[token1]["active_participant_count"] == 0
+    assert host_active_map[token1]["can_rejoin"] is True
+    assert host_active_map[token1]["my_participant"]["presence"] == "left"
+
+    guest_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_guest_persist"))
+    assert guest_active.status_code == 200
+    assert [r["invite_token"] for r in guest_active.json()["rooms"]] == [token1]
+    assert guest_active.json()["rooms"][0]["can_rejoin"] is True
+
+    # Host STILL cannot create a second room after leaving the LIVE room
+    dup_live = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(party_name="Duplicate Live"),
+        headers=_headers("inst_host_persist"),
+    )
+    assert dup_live.status_code == 409
+    assert dup_live.json()["detail"]["code"] == "active_hosted_party_exists"
+
+    # Also remains visible when presence='inactive'
+    rejoin_h = client.post(f"/watch-party/v1/rooms/{token1}/join", json={}, headers=_headers("inst_host_persist"))
+    assert rejoin_h.status_code == 200
+    clock.advance(60_000)  # exceeds STALE_PRESENCE_MS -> inactive
+    host_active_inactive = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
+    h_room = next(r for r in host_active_inactive.json()["rooms"] if r["invite_token"] == token1)
+    assert h_room["my_participant"]["presence"] == "inactive"
+    assert h_room["is_member"] is True
+
+    # Share metadata returns 200 for LIVE
+    monkeypatch_share = {"X-Laterbox-Share-Key": "share-key-wp-test"}
+    sm_live = client.get(f"/share/v1/watch-party/{token1}", headers=monkeypatch_share)
+    assert sm_live.status_code == 200
+    assert sm_live.json()["state"] == "LIVE"
+
+    # 5. Advance past completion -> room leaves my-active and enters history
+    clock.now_ms = sched_at + 60 * 60 * 1000 + 5_000
+    host_active_after = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
+    assert token1 not in [r["invite_token"] for r in host_active_after.json()["rooms"]]
+
+    # History for host & guest classifies roles properly and leaks no secrets
+    host_hist = client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_host_persist"))
+    assert host_hist.status_code == 200
+    hist_items = host_hist.json()["rooms"]
+    t1_host_hist = next(i for i in hist_items if i["invite_token"] == token1)
+    assert t1_host_hist["state"] == "COMPLETED"
+    assert t1_host_hist["my_role"] == "host"
+    assert t1_host_hist["my_alias"] == "HostOne"
+    assert t1_host_hist["start_mode"] == "scheduled"
+    assert t1_host_hist["requires_passcode"] is True
+    assert "passcode_hash" not in str(t1_host_hist)
+    assert "session_id" not in str(t1_host_hist)
+    assert "room_id" not in str(t1_host_hist)
+
+    guest_hist = client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_guest_persist"))
+    assert guest_hist.status_code == 200
+    assert len(guest_hist.json()["rooms"]) == 1
+    assert guest_hist.json()["rooms"][0]["my_role"] == "guest"
+    assert guest_hist.json()["rooms"][0]["my_alias"] == "GuestOne"
+
+    # 6. Now host CAN create a new room (and concurrent creates allow exactly 1x201 and 3x409)
+    def _try_create(idx: int):
+        return client.post(
+            "/watch-party/v1/rooms",
+            json=_create_payload(party_name=f"Concurrent {idx}"),
+            headers=_headers("inst_host_persist"),
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        statuses = list(pool.map(_try_create, range(4)))
+    assert sorted(statuses) == [201, 409, 409, 409]
+
+    # Cancel that newly created room -> appears in history, pagination works (limit=1)
+    new_active = [r for r in client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist")).json()["rooms"] if r["my_participant"]["role"] == "host"]
+    assert len(new_active) == 1
+    tok_cancel = new_active[0]["invite_token"]
+    assert client.post(f"/watch-party/v1/rooms/{tok_cancel}/cancel", headers=_headers("inst_host_persist")).status_code == 200
+
+    p1 = client.get("/watch-party/v1/rooms/history?limit=1", headers=_headers("inst_host_persist")).json()
+    assert len(p1["rooms"]) == 1
+    assert p1["has_more"] is True
+    assert p1["next_cursor"]
+    p2 = client.get(f"/watch-party/v1/rooms/history?limit=1&cursor={p1['next_cursor']}", headers=_headers("inst_host_persist")).json()
+    assert len(p2["rooms"]) >= 1
+    assert p2["rooms"][0]["invite_token"] != p1["rooms"][0]["invite_token"]
+
+    # Share metadata returns 200 for COMPLETED/CANCELLED and 410 for EXPIRED
+    sm_cancelled = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=monkeypatch_share)
+    assert sm_cancelled.status_code == 200
+    assert sm_cancelled.json()["state"] == "CANCELLED"
+
+    clock.advance(8 * 24 * 60 * 60 * 1000)
+    sm_expired = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=monkeypatch_share)
+    assert sm_expired.status_code == 410
+    assert sm_expired.json()["detail"]["code"] == "room_expired"
+
+    # Malformed cursor returns 400
+    assert client.get("/watch-party/v1/rooms/history?cursor=badcursor", headers=_headers("inst_host_persist")).status_code == 400
+    _ = repo
+
+
+def test_start_mode_migration_on_legacy_sqlite_table(tmp_path: Path):
+    import sqlite3
+
+    legacy_db = str(tmp_path / "legacy.db")
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE lb_watch_party_rooms (
+            room_id TEXT PRIMARY KEY,
+            invite_token TEXT NOT NULL UNIQUE,
+            party_name TEXT NOT NULL,
+            host_identity_key TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            subject_id TEXT NOT NULL,
+            season_number INTEGER,
+            episode_number INTEGER,
+            content_title TEXT NOT NULL,
+            episode_title TEXT,
+            poster_url TEXT,
+            backdrop_url TEXT,
+            release_year TEXT,
+            duration_ms INTEGER NOT NULL,
+            duration_source TEXT NOT NULL,
+            scheduled_start_at_ms INTEGER NOT NULL,
+            playback_started_at_ms INTEGER,
+            state TEXT NOT NULL,
+            passcode_hash TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            completed_at_ms INTEGER,
+            expires_at_ms INTEGER NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    client_db = SqliteFirestoreClient(legacy_db)
+    try:
+        cols = {row[1] for row in client_db._conn.execute("PRAGMA table_info(lb_watch_party_rooms);").fetchall()}
+        assert "start_mode" in cols
+    finally:
+        client_db.close()

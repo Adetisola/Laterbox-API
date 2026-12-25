@@ -121,6 +121,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("DELETE", "/ei/v3/account/data"): "ei_sync",
     ("POST", "/watch-party/v1/rooms"): "watch_party_create",
     ("GET", "/watch-party/v1/rooms/my-active"): "watch_party_poll",
+    ("GET", "/watch-party/v1/rooms/history"): "watch_party_poll",
     ("GET", "/watch-party/v1/rooms/{invite_token}"): "watch_party_poll",
     ("POST", "/watch-party/v1/rooms/{invite_token}/join"): "watch_party_join",
     ("POST", "/watch-party/v1/rooms/{invite_token}/verify-passcode"): "watch_party_join",

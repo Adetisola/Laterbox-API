@@ -16,6 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import security
 from storage.sqlite_firestore import SqliteFirestoreClient, get_sqlite_firestore_client
 from watch_party.models import (
+    MyWatchPartyHistoryResponse,
+    WatchPartyHistoryItem,
     WatchPartyMyParticipant,
     WatchPartyParticipantPublic,
     WatchPartyRoomResponse,
@@ -76,6 +78,7 @@ _ROOM_COLUMNS = (
     "updated_at_ms",
     "completed_at_ms",
     "expires_at_ms",
+    "start_mode",
 )
 _ROOM_SELECT_SQL = f"SELECT {', '.join(_ROOM_COLUMNS)} FROM lb_watch_party_rooms"
 
@@ -398,8 +401,18 @@ class WatchPartyRepository:
             "backdrop_url": validate_optional_url(backdrop_url),
             "release_year": validate_optional_text(release_year, max_len=16),
             "client_duration_ms": valid_client_duration,
+            "start_mode": clean_start_mode,
             "scheduled_start_at_ms": resolved_start_ms,
         }
+
+    def _infer_start_mode(self, room: Dict[str, Any]) -> str:
+        raw_mode = str(room.get("start_mode") or "").strip().lower()
+        if raw_mode in ("now", "scheduled"):
+            return raw_mode
+        delta_ms = int(room["scheduled_start_at_ms"]) - int(room["created_at_ms"])
+        if delta_ms > (self._immediate_lead_seconds + 60) * 1000:
+            return "scheduled"
+        return "now"
 
     def _resolve_initial_duration(
         self,
@@ -599,6 +612,7 @@ class WatchPartyRepository:
             active_participant_count=self._active_count(participants, now_ms),
             is_member=is_member,
             can_rejoin=can_rejoin,
+            start_mode=self._infer_start_mode(room),
             my_participant=my_participant,
             participants=public_participants,
         )
@@ -717,66 +731,103 @@ class WatchPartyRepository:
         passcode_hash = hash_passcode(validated["passcode"]) if validated["passcode"] is not None else None
         room_id = f"wp_r_{uuid.uuid4().hex}"
         scheduled_start_at_ms = int(validated["scheduled_start_at_ms"])
+        start_mode = str(validated.get("start_mode") or "now")
         expires_at_ms = scheduled_start_at_ms + duration_ms + RETENTION_AFTER_END_MS
         state = "SCHEDULED"
 
         client = self._get_client()
-        with client.sql_transaction() as conn:
-            invite_token = generate_invite_token()
-            for _ in range(5):
-                try:
-                    conn.execute(
-                        """
-                        INSERT INTO lb_watch_party_rooms (
-                            room_id, invite_token, party_name, host_identity_key,
-                            content_type, provider_id, subject_id, season_number, episode_number,
-                            content_title, episode_title, poster_url, backdrop_url, release_year,
-                            duration_ms, duration_source, scheduled_start_at_ms, playback_started_at_ms,
-                            state, passcode_hash, created_at_ms, updated_at_ms, completed_at_ms, expires_at_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?)
-                        """,
-                        (
-                            room_id,
-                            invite_token,
-                            validated["party_name"],
-                            host_identity_key,
-                            validated["content_type"],
-                            validated["provider_id"],
-                            validated["subject_id"],
-                            validated["season_number"],
-                            validated["episode_number"],
-                            validated["content_title"],
-                            validated["episode_title"],
-                            validated["poster_url"],
-                            validated["backdrop_url"],
-                            validated["release_year"],
-                            duration_ms,
-                            duration_source,
-                            scheduled_start_at_ms,
-                            state,
-                            passcode_hash,
-                            current_ms,
-                            current_ms,
-                            expires_at_ms,
-                        ),
+        try:
+            with client.sql_transaction() as conn:
+                existing_rows = conn.execute(
+                    f"""
+                    {_ROOM_SELECT_SQL}
+                    WHERE host_identity_key = ?
+                    AND state IN ('SCHEDULED', 'LIVE')
+                    ORDER BY created_at_ms DESC
+                    """,
+                    (host_identity_key,),
+                ).fetchall()
+                for existing_row in existing_rows:
+                    existing_room = _row_to_dict(_ROOM_COLUMNS, existing_row)
+                    existing_participants = self._fetch_participants_locked(conn, existing_room["room_id"])
+                    existing_room, _ = self._evaluate_room_state_locked(
+                        conn, existing_room, existing_participants, current_ms
                     )
-                    break
-                except sqlite3.IntegrityError:
-                    invite_token = generate_invite_token()
-            else:
-                raise RuntimeError("Failed to allocate unique watch party invite token")
+                    if existing_room["state"] in ("SCHEDULED", "LIVE"):
+                        raise WatchPartyError(
+                            "active_hosted_party_exists",
+                            "You already have an active Watch Party. Finish or cancel it before creating another.",
+                            409,
+                            extra={
+                                "active_room": {
+                                    "invite_token": existing_room["invite_token"],
+                                    "party_name": existing_room["party_name"],
+                                    "state": existing_room["state"],
+                                }
+                            },
+                        )
 
-            host_participant = self._insert_participant_atomic_locked(
-                conn,
-                room_id=room_id,
-                identity_key=host_identity_key,
-                requested_alias=validated["host_alias"],
-                role="host",
-                now_ms=current_ms,
-            )
-            room = self._fetch_room_by_token_locked(conn, invite_token)
-            assert room is not None
-            room, participants = self._evaluate_room_state_locked(conn, room, [host_participant], current_ms)
+                invite_token = generate_invite_token()
+                for _ in range(5):
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO lb_watch_party_rooms (
+                                room_id, invite_token, party_name, host_identity_key,
+                                content_type, provider_id, subject_id, season_number, episode_number,
+                                content_title, episode_title, poster_url, backdrop_url, release_year,
+                                duration_ms, duration_source, scheduled_start_at_ms, playback_started_at_ms,
+                                state, passcode_hash, created_at_ms, updated_at_ms, completed_at_ms, expires_at_ms,
+                                start_mode
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+                            """,
+                            (
+                                room_id,
+                                invite_token,
+                                validated["party_name"],
+                                host_identity_key,
+                                validated["content_type"],
+                                validated["provider_id"],
+                                validated["subject_id"],
+                                validated["season_number"],
+                                validated["episode_number"],
+                                validated["content_title"],
+                                validated["episode_title"],
+                                validated["poster_url"],
+                                validated["backdrop_url"],
+                                validated["release_year"],
+                                duration_ms,
+                                duration_source,
+                                scheduled_start_at_ms,
+                                state,
+                                passcode_hash,
+                                current_ms,
+                                current_ms,
+                                expires_at_ms,
+                                start_mode,
+                            ),
+                        )
+                        break
+                    except sqlite3.IntegrityError:
+                        invite_token = generate_invite_token()
+                else:
+                    raise RuntimeError("Failed to allocate unique watch party invite token")
+
+                host_participant = self._insert_participant_atomic_locked(
+                    conn,
+                    room_id=room_id,
+                    identity_key=host_identity_key,
+                    requested_alias=validated["host_alias"],
+                    role="host",
+                    now_ms=current_ms,
+                )
+                room = self._fetch_room_by_token_locked(conn, invite_token)
+                assert room is not None
+                room, participants = self._evaluate_room_state_locked(conn, room, [host_participant], current_ms)
+        except WatchPartyError as exc:
+            if exc.code == "active_hosted_party_exists":
+                self._create_limiter.release_last(host_identity_key, current_ms)
+            raise
 
         return self._build_room_response(
             room,
@@ -811,13 +862,16 @@ class WatchPartyRepository:
             rows = conn.execute(
                 f"""
                 {_ROOM_SELECT_SQL}
-                WHERE room_id IN (
-                    SELECT room_id FROM lb_watch_party_participants
-                    WHERE identity_key = ? AND presence IN ('active', 'inactive')
+                WHERE (
+                    host_identity_key = ?
+                    OR room_id IN (
+                        SELECT room_id FROM lb_watch_party_participants
+                        WHERE identity_key = ?
+                    )
                 )
                 AND state IN ('SCHEDULED', 'LIVE')
                 """,
-                (identity_key,),
+                (identity_key, identity_key),
             ).fetchall()
             read_pairs: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
             for row in rows:
@@ -843,13 +897,16 @@ class WatchPartyRepository:
                 rows = conn.execute(
                     f"""
                     {_ROOM_SELECT_SQL}
-                    WHERE room_id IN (
-                        SELECT room_id FROM lb_watch_party_participants
-                        WHERE identity_key = ? AND presence IN ('active', 'inactive')
+                    WHERE (
+                        host_identity_key = ?
+                        OR room_id IN (
+                            SELECT room_id FROM lb_watch_party_participants
+                            WHERE identity_key = ?
+                        )
                     )
                     AND state IN ('SCHEDULED', 'LIVE')
                     """,
-                    (identity_key,),
+                    (identity_key, identity_key),
                 ).fetchall()
                 for row in rows:
                     room = _row_to_dict(_ROOM_COLUMNS, row)
@@ -873,6 +930,168 @@ class WatchPartyRepository:
             )
         )
         return results
+
+    def _parse_history_cursor(self, cursor: Optional[str]) -> Optional[Tuple[int, str]]:
+        if cursor is None:
+            return None
+        clean = cursor.strip()
+        if not clean:
+            return None
+        parts = clean.split(":", 1)
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
+            raise WatchPartyError("invalid_cursor", "Invalid history pagination cursor.", 400)
+        return int(parts[0]), parts[1]
+
+    def get_my_history_rooms(
+        self,
+        *,
+        identity_key: str,
+        limit: int = 15,
+        cursor: Optional[str] = None,
+    ) -> MyWatchPartyHistoryResponse:
+        bounded_limit = max(1, min(50, int(limit)))
+        parsed_cursor = self._parse_history_cursor(cursor)
+        current_ms = self.now_ms()
+        client = self._get_client()
+
+        # First check whether any still-active rooms for this identity need time-based transition.
+        needs_eval_write = False
+        with client.sql_read() as conn:
+            active_rows = conn.execute(
+                f"""
+                {_ROOM_SELECT_SQL}
+                WHERE (
+                    host_identity_key = ?
+                    OR room_id IN (
+                        SELECT room_id FROM lb_watch_party_participants
+                        WHERE identity_key = ?
+                    )
+                )
+                AND state IN ('SCHEDULED', 'LIVE')
+                """,
+                (identity_key, identity_key),
+            ).fetchall()
+            for row in active_rows:
+                room = _row_to_dict(_ROOM_COLUMNS, row)
+                participants = self._fetch_participants_locked(conn, room["room_id"])
+                if self._needs_room_eval_write(room, participants, current_ms):
+                    needs_eval_write = True
+                    break
+
+        if needs_eval_write:
+            with client.sql_transaction() as conn:
+                active_rows = conn.execute(
+                    f"""
+                    {_ROOM_SELECT_SQL}
+                    WHERE (
+                        host_identity_key = ?
+                        OR room_id IN (
+                            SELECT room_id FROM lb_watch_party_participants
+                            WHERE identity_key = ?
+                        )
+                    )
+                    AND state IN ('SCHEDULED', 'LIVE')
+                    """,
+                    (identity_key, identity_key),
+                ).fetchall()
+                for row in active_rows:
+                    room = _row_to_dict(_ROOM_COLUMNS, row)
+                    participants = self._fetch_participants_locked(conn, room["room_id"])
+                    self._evaluate_room_state_locked(conn, room, participants, current_ms)
+
+        sort_expr = "COALESCE(completed_at_ms, updated_at_ms, scheduled_start_at_ms, created_at_ms)"
+        params: List[Any] = [identity_key, identity_key]
+        cursor_clause = ""
+        if parsed_cursor is not None:
+            cursor_ts, cursor_room_id = parsed_cursor
+            cursor_clause = f"AND ({sort_expr} < ? OR ({sort_expr} = ? AND room_id < ?))"
+            params.extend([cursor_ts, cursor_ts, cursor_room_id])
+        params.append(bounded_limit + 1)
+
+        items: List[WatchPartyHistoryItem] = []
+        last_sort_ts: Optional[int] = None
+        last_room_id: Optional[str] = None
+        has_more = False
+
+        with client.sql_read() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {', '.join(_ROOM_COLUMNS)}, {sort_expr} AS sort_ts
+                FROM lb_watch_party_rooms
+                WHERE (
+                    host_identity_key = ?
+                    OR room_id IN (
+                        SELECT room_id FROM lb_watch_party_participants
+                        WHERE identity_key = ?
+                    )
+                )
+                AND state IN ('COMPLETED', 'CANCELLED', 'EXPIRED')
+                {cursor_clause}
+                ORDER BY sort_ts DESC, room_id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+
+            if len(rows) > bounded_limit:
+                has_more = True
+                rows = rows[:bounded_limit]
+
+            for row in rows:
+                room = _row_to_dict(_ROOM_COLUMNS, row)
+                sort_ts = int(row[len(_ROOM_COLUMNS)])
+                participants = self._fetch_participants_locked(conn, room["room_id"])
+                caller_row = next((p for p in participants if p["identity_key"] == identity_key), None)
+                host_row = next((p for p in participants if p["role"] == "host"), None)
+                is_host = (
+                    room["host_identity_key"] == identity_key
+                    or (caller_row is not None and caller_row["role"] == "host")
+                )
+                my_is_anon = bool(caller_row["is_anonymous"]) if caller_row is not None else False
+                my_alias = (
+                    None
+                    if (caller_row is None or my_is_anon)
+                    else str(caller_row["display_alias"])
+                )
+                items.append(
+                    WatchPartyHistoryItem(
+                        invite_token=room["invite_token"],
+                        party_name=room["party_name"],
+                        state=room["state"],
+                        content_type=room["content_type"],
+                        provider_id=room["provider_id"],
+                        subject_id=room["subject_id"],
+                        season_number=room["season_number"],
+                        episode_number=room["episode_number"],
+                        content_title=room["content_title"],
+                        episode_title=room["episode_title"],
+                        poster_url=room["poster_url"],
+                        backdrop_url=room["backdrop_url"],
+                        release_year=room["release_year"],
+                        duration_ms=int(room["duration_ms"]),
+                        start_mode=self._infer_start_mode(room),
+                        requires_passcode=bool(room["passcode_hash"]),
+                        my_role="host" if is_host else "guest",
+                        my_alias=my_alias,
+                        my_is_anonymous=my_is_anon,
+                        host_alias=str(host_row["display_alias"]) if host_row is not None else "",
+                        created_at_ms=int(room["created_at_ms"]),
+                        scheduled_start_at_ms=int(room["scheduled_start_at_ms"]),
+                        completed_at_ms=(
+                            int(room["completed_at_ms"]) if room["completed_at_ms"] is not None else None
+                        ),
+                    )
+                )
+                last_sort_ts = sort_ts
+                last_room_id = str(room["room_id"])
+
+        next_cursor = f"{last_sort_ts}:{last_room_id}" if has_more and last_sort_ts is not None and last_room_id else None
+        return MyWatchPartyHistoryResponse(
+            rooms=items,
+            next_cursor=next_cursor,
+            has_more=has_more,
+            server_time_ms=current_ms,
+        )
 
     def _read_room_or_escalate(
         self,

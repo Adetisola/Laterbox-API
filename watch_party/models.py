@@ -104,12 +104,46 @@ class WatchPartyRoomResponse(BaseModel):
     active_participant_count: int
     is_member: bool
     can_rejoin: bool
+    start_mode: Optional[str] = None
     my_participant: Optional[WatchPartyMyParticipant] = None
     participants: List[WatchPartyParticipantPublic] = Field(default_factory=list)
 
 
 class MyActiveRoomsResponse(BaseModel):
     rooms: List[WatchPartyRoomResponse] = Field(default_factory=list)
+    server_time_ms: int
+
+
+class WatchPartyHistoryItem(BaseModel):
+    invite_token: str
+    party_name: str
+    state: str
+    content_type: str
+    provider_id: str
+    subject_id: str
+    season_number: Optional[int] = None
+    episode_number: Optional[int] = None
+    content_title: str
+    episode_title: Optional[str] = None
+    poster_url: Optional[str] = None
+    backdrop_url: Optional[str] = None
+    release_year: Optional[str] = None
+    duration_ms: int
+    start_mode: str
+    requires_passcode: bool
+    my_role: str
+    my_alias: Optional[str] = None
+    my_is_anonymous: bool = False
+    host_alias: str
+    created_at_ms: int
+    scheduled_start_at_ms: int
+    completed_at_ms: Optional[int] = None
+
+
+class MyWatchPartyHistoryResponse(BaseModel):
+    rooms: List[WatchPartyHistoryItem] = Field(default_factory=list)
+    next_cursor: Optional[str] = None
+    has_more: bool = False
     server_time_ms: int
 
 

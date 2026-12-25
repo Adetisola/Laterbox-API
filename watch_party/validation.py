@@ -7,7 +7,7 @@ import hmac
 import re
 import secrets
 import unicodedata
-from typing import Optional
+from typing import Any, Dict, Optional
 
 _INVITE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
@@ -29,12 +29,20 @@ PASSCODE_MAX_LEN = 32
 class WatchPartyError(Exception):
     """Typed domain error mapped to HTTPException(detail={'code': ..., 'message': ...})."""
 
-    def __init__(self, code: str, message: str, status_code: int = 400, headers: Optional[dict] = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 400,
+        headers: Optional[dict] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.headers = headers or None
+        self.extra = extra or None
 
 
 def _is_regional_indicator(ch: str) -> bool:

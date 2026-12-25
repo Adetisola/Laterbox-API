@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 import security
 from watch_party.models import (
@@ -15,6 +15,7 @@ from watch_party.models import (
     JoinWatchPartyRequest,
     LeaveWatchPartyRequest,
     MyActiveRoomsResponse,
+    MyWatchPartyHistoryResponse,
     VerifyPasscodeRequest,
     VerifyPasscodeResponse,
     WatchPartyRoomResponse,
@@ -49,9 +50,12 @@ def set_runtime_lookup_fn(fn: Optional[Callable[[str], Optional[Dict[str, Any]]]
 
 
 def _raise_http(exc: WatchPartyError) -> None:
+    detail: Dict[str, Any] = {"code": exc.code, "message": exc.message}
+    if exc.extra:
+        detail.update(exc.extra)
     raise HTTPException(
         status_code=exc.status_code,
-        detail={"code": exc.code, "message": exc.message},
+        detail=detail,
         headers=exc.headers,
     ) from exc
 
@@ -159,6 +163,24 @@ def list_my_active_rooms(request: Request) -> MyActiveRoomsResponse:
     identity_key = _resolve_caller_identity_key(request)
     rooms = repo.get_my_active_rooms(identity_key=identity_key)
     return MyActiveRoomsResponse(rooms=rooms, server_time_ms=repo.now_ms())
+
+
+@router.get("/rooms/history", response_model=MyWatchPartyHistoryResponse)
+def list_my_watch_party_history(
+    request: Request,
+    limit: int = Query(default=15, ge=1, le=50),
+    cursor: Optional[str] = Query(default=None),
+) -> MyWatchPartyHistoryResponse:
+    repo = get_watch_party_repository()
+    identity_key = _resolve_caller_identity_key(request)
+    try:
+        return repo.get_my_history_rooms(
+            identity_key=identity_key,
+            limit=limit,
+            cursor=cursor,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
 
 
 @router.get("/rooms/{invite_token}", response_model=WatchPartyRoomResponse)
@@ -276,7 +298,12 @@ def get_watch_party_share_metadata(invite_token: str) -> WatchPartyShareMetadata
     try:
         return repo.get_share_metadata(invite_token=invite_token)
     except WatchPartyError as exc:
-        if exc.code in ("room_not_found", "room_expired"):
+        if exc.code == "room_expired":
+            raise HTTPException(
+                status_code=410,
+                detail={"code": "room_expired", "message": "This watch party has expired."},
+            ) from exc
+        if exc.code == "room_not_found":
             raise HTTPException(
                 status_code=404,
                 detail={"code": "room_not_found", "message": "Watch party not found."},

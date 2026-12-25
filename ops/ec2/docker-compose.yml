@@ -58,6 +58,7 @@ services:
       - ./env/website.env
     environment:
       - LATERBOX_MOVIEBOX_API_URL=http://api-prod:8000
+      - LATERBOX_STAGING_API_URL=http://api-staging:8000
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
