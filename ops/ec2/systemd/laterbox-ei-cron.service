@@ -1,0 +1,9 @@
+[Unit]
+Description=Laterbox EI v3 internal cron and SQLite expiry prune
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/opt/laterbox/trigger-internal.sh ei-cron

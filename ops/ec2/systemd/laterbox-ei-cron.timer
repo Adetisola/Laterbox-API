@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Laterbox EI v3 internal cron every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target

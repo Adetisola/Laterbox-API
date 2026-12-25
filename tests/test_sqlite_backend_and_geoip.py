@@ -162,6 +162,35 @@ def test_traffic_store_reads_sibling_staging_sqlite_without_firestore(tmp_path: 
         assert ov["summary"]["totalRequests"] == 1
 
 
+def test_traffic_store_reads_isolated_sibling_dir_env(tmp_path: Path):
+    now_ms = int(time.time() * 1000)
+    prod_dir = tmp_path / "prod"
+    staging_dir = tmp_path / "staging"
+    prod_dir.mkdir()
+    staging_dir.mkdir()
+    stg_db = str(staging_dir / "traffic-staging.db")
+    prod_db = str(prod_dir / "traffic-production.db")
+
+    with patch.dict(
+        os.environ,
+        {
+            "LATERBOX_DATA_BACKEND": "sqlite",
+            "LATERBOX_TRAFFIC_SIBLING_DIR": str(staging_dir),
+        },
+    ):
+        stg_store = TrafficStore(environment="staging", db_path=stg_db, enable_background_thread=False)
+        stg_store.record_request(method="GET", path="/movies", status_code=200, latency_ms=28.0, timestamp_ms=now_ms)
+        stg_store.flush_local()
+
+        prod_store = TrafficStore(environment="production", db_path=prod_db, enable_background_thread=False)
+        assert prod_store._use_firestore() is False
+        ov = prod_store.get_overview(range_key="24h", environment="staging", now_ms=now_ms + 1000)
+        assert ov["storageMode"] == "sqlite_local"
+        assert ov["isStale"] is False
+        assert ov["dataAvailable"] is True
+        assert ov["summary"]["totalRequests"] == 1
+
+
 def test_offline_geoip_nigeria_state_normalization_and_mmdb_lookup():
     assert normalize_nigeria_state_code("Lagos") == "NG-LA"
     assert normalize_nigeria_state_code("Lagos State") == "NG-LA"

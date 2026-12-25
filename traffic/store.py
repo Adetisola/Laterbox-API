@@ -1473,8 +1473,10 @@ class TrafficStore:
                 stale = True
         else:
             # Check for a sibling persistent SQLite WAL file (e.g. api-prod reading
-            # staging's /var/lib/laterbox/traffic-staging.db on the shared host volume).
-            sibling_path = Path(self._db_path).parent / f"traffic-{target_env}.db"
+            # staging's /var/lib/laterbox-staging/traffic-staging.db on an isolated mount).
+            sibling_dir_env = os.environ.get("LATERBOX_TRAFFIC_SIBLING_DIR", "").strip()
+            sibling_parent = Path(sibling_dir_env) if sibling_dir_env else Path(self._db_path).parent
+            sibling_path = sibling_parent / f"traffic-{target_env}.db"
             if sibling_path.exists() and sibling_path.is_file():
                 try:
                     storage_mode = "sqlite_local"

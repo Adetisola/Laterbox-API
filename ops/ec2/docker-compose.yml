@@ -1,0 +1,87 @@
+services:
+  api-prod:
+    build:
+      context: ./src/api-prod
+      dockerfile: ../../Dockerfile.api
+    env_file:
+      - ./env/api-prod.env
+    environment:
+      - LATERBOX_TRAFFIC_SIBLING_DIR=/var/lib/laterbox-staging
+    volumes:
+      - /opt/laterbox/data/prod:/var/lib/laterbox
+      - /opt/laterbox/data/staging:/var/lib/laterbox-staging
+      - /opt/laterbox/data/geoip:/var/lib/laterbox/geoip:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  api-staging:
+    build:
+      context: ./src/api-staging
+      dockerfile: ../../Dockerfile.api
+    env_file:
+      - ./env/api-staging.env
+    volumes:
+      - /opt/laterbox/data/staging:/var/lib/laterbox
+      - /opt/laterbox/data/geoip:/var/lib/laterbox/geoip:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  control-centre:
+    build:
+      context: ./src/control-centre
+      dockerfile: ../../Dockerfile.web
+    env_file:
+      - ./env/control-centre.env
+    environment:
+      - LATERBOX_BACKEND_URL=http://api-prod:8000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  website:
+    build:
+      context: ./src/website
+      dockerfile: ../../Dockerfile.web
+    env_file:
+      - ./env/website.env
+    environment:
+      - LATERBOX_MOVIEBOX_API_URL=http://api-prod:8000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api-prod
+      - api-staging
+      - control-centre
+      - website
+
+volumes:
+  caddy_data:
+  caddy_config:
