@@ -173,15 +173,28 @@ class GeminiRestAdapter:
         return key
 
     def _get_async_client(self, timeout_sec: float):
+        import asyncio
+
         hx = _get_httpx()
-        client = getattr(self, "_async_client", None)
-        if client is not None and not getattr(client, "is_closed", False):
-            return client
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        clients = getattr(self, "_async_clients_by_loop", None)
+        if clients is None:
+            clients = {}
+            self._async_clients_by_loop = clients
+        cached = clients.get(loop_id)
+        if cached is not None:
+            cached_loop, cached_client = cached
+            if cached_loop is loop and not loop.is_closed() and not getattr(cached_client, "is_closed", False):
+                return cached_client
+        # Prune closed loops
+        for old_id in [k for k, (lp, _cl) in list(clients.items()) if lp.is_closed() or getattr(_cl, "is_closed", False)]:
+            clients.pop(old_id, None)
         client = hx.AsyncClient(
             timeout=hx.Timeout(connect=10.0, read=max(30.0, timeout_sec), write=15.0, pool=10.0),
             limits=hx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
         )
-        self._async_client = client
+        clients[loop_id] = (loop, client)
         return client
 
     async def generate_content(

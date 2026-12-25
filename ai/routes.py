@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -92,14 +92,16 @@ def post_generate_title(body: TitleGenerateRequest):
 
 
 @router.post("/digest", dependencies=[Depends(security.require_api_auth)])
-async def post_generate_digest(body: digest_transcribe.DigestRequest):
-    return await digest_transcribe.generate_digest_copy(body)
+async def post_generate_digest(request: Request, body: digest_transcribe.DigestRequest):
+    identity = security.resolve_ei_identity(request)
+    return await digest_transcribe.generate_digest_copy(body, install_key=identity.scope_key)
 
 
 @router.post("/transcribe", dependencies=[Depends(security.require_api_auth)])
-async def post_transcribe_audio(body: digest_transcribe.TranscribeRequest):
+async def post_transcribe_audio(request: Request, body: digest_transcribe.TranscribeRequest):
+    identity = security.resolve_ei_identity(request)
     try:
-        return await digest_transcribe.transcribe_speech_audio(body)
+        return await digest_transcribe.transcribe_speech_audio(body, rate_limit_key=identity.scope_key)
     except GatewayError as exc:
         if exc.kind == GatewayErrorKind.NOT_CONFIGURED:
             raise HTTPException(status_code=503, detail={"code": "AI_NOT_CONFIGURED", "message": exc.message}) from exc
@@ -111,9 +113,10 @@ async def post_transcribe_audio(body: digest_transcribe.TranscribeRequest):
 
 
 @router.post("/chat/stream", dependencies=[Depends(security.require_api_auth)])
-async def post_chat_stream(body: orchestrator.ChatStreamRequest):
+async def post_chat_stream(request: Request, body: orchestrator.ChatStreamRequest):
+    identity = security.resolve_ei_identity(request)
     return StreamingResponse(
-        orchestrator.stream_chat_events(body),
+        orchestrator.stream_chat_events(body, scope_key=identity.scope_key),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -124,8 +127,9 @@ async def post_chat_stream(body: orchestrator.ChatStreamRequest):
 
 
 @router.post("/chat/action-result", dependencies=[Depends(security.require_api_auth)])
-def post_chat_action_result(body: orchestrator.ActionResultReport):
-    return orchestrator.record_action_result(body)
+def post_chat_action_result(request: Request, body: orchestrator.ActionResultReport):
+    identity = security.resolve_ei_identity(request)
+    return orchestrator.record_action_result(body, scope_key=identity.scope_key)
 
 
 @router.post("/chat/summarize", dependencies=[Depends(security.require_api_auth)])

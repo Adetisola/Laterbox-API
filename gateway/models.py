@@ -6,7 +6,7 @@ from enum import Enum, IntEnum
 import math
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TaskPriority(IntEnum):
@@ -75,11 +75,22 @@ TaskKind = Literal[
 class TaskRouteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    primaryModel: str = Field(min_length=1, max_length=96)
+    primaryModel: str = Field(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9._-]+$")
     fallbackModels: List[str] = Field(default_factory=list, max_length=6)
     timeoutSec: float = Field(default=25.0, ge=2.0, le=55.0)
     maxConcurrency: int = Field(default=6, ge=1, le=64)
     thinkingLevel: Optional[str] = Field(default=None, max_length=16)
+
+    @field_validator("fallbackModels")
+    @classmethod
+    def _validate_fallback_models(cls, values: List[str]) -> List[str]:
+        import re
+
+        pat = re.compile(r"^[a-zA-Z0-9._-]+$")
+        for item in values:
+            if not pat.fullmatch(item or ""):
+                raise ValueError(f"Invalid model identifier: {item!r}")
+        return values
 
 
 class GatewayRuntimeConfig(BaseModel):

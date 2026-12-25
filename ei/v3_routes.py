@@ -48,17 +48,20 @@ def _translate_v3_persistence_errors() -> Iterator[None]:
         trip_firestore_quota_breaker,
     )
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+    if not is_sqlite_backend_enabled():
+        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
     try:
         yield
     except EiPersistenceError as exc:
@@ -328,11 +331,22 @@ async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
 
     with _translate_v3_persistence_errors():
         sync_res = await v3_ingestion.run_catalog_sync_cycle(AdminCatalogSyncRequestV3())
+    sqlite_prune = None
+    try:
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            from storage.sqlite_firestore import get_sqlite_firestore_client
+
+            sqlite_prune = get_sqlite_firestore_client().prune_expired_docs()
+    except Exception as exc:
+        logger.debug("SQLite prune during EI cron skipped: %s", type(exc).__name__)
     return {
         "ok": True,
         "embeddedRecords": sync_res.embeddedCount,
         "sync": sync_res.model_dump(mode="json"),
         "stats": get_ei_v3_repository().get_operational_stats(),
+        "sqlitePrune": sqlite_prune,
     }
 
 

@@ -186,7 +186,7 @@ def test_chat_action_result_handshake(monkeypatch):
     )
     assert deny_resp.status_code == 200
     assert "not allowed" in deny_resp.json()["followUpMessage"].lower()
-    ctx = orchestrator.get_recent_action_context("conv_1")
+    ctx = orchestrator.get_recent_action_context("conv_1", scope_key="dev:local")
     assert "TOGGLE_MOVIE_WATCHLIST status=executed" in ctx
     assert "DELETE_DOWNLOAD status=denied" in ctx
 

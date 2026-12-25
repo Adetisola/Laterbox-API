@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
@@ -143,7 +144,8 @@ class ActionResultReport(BaseModel):
     detail: str = Field(default="", max_length=500)
 
 
-_RECENT_ACTION_RESULTS: Dict[str, List[Dict[str, str]]] = {}
+_RECENT_ACTION_LOCK = threading.Lock()
+_RECENT_ACTION_RESULTS: Dict[tuple[str, str], List[Dict[str, str]]] = {}
 
 
 def _format_action_receipt_line(
@@ -163,7 +165,7 @@ def _format_action_receipt_line(
     return " ".join(parts)
 
 
-def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
+def record_action_result(report: ActionResultReport, *, scope_key: str = "anonymous") -> Dict[str, Any]:
     action_type = report.actionType.strip().upper()
     if action_type not in ACTION_CATEGORY_MAP:
         raise HTTPException(
@@ -179,16 +181,18 @@ def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
         "status": report.status,
         "detail": detail,
     }
-    bucket = _RECENT_ACTION_RESULTS.setdefault(report.conversationId, [])
-    if action_id:
-        bucket[:] = [item for item in bucket if item.get("actionId") != action_id]
-    bucket.append(entry)
-    if len(bucket) > 10:
-        del bucket[:-10]
-    if len(_RECENT_ACTION_RESULTS) > 200:
-        oldest_key = next(iter(_RECENT_ACTION_RESULTS))
-        if oldest_key != report.conversationId:
-            _RECENT_ACTION_RESULTS.pop(oldest_key, None)
+    bucket_key = ((scope_key or "anonymous").strip() or "anonymous", report.conversationId)
+    with _RECENT_ACTION_LOCK:
+        bucket = _RECENT_ACTION_RESULTS.setdefault(bucket_key, [])
+        if action_id:
+            bucket[:] = [item for item in bucket if item.get("actionId") != action_id]
+        bucket.append(entry)
+        if len(bucket) > 10:
+            del bucket[:-10]
+        if len(_RECENT_ACTION_RESULTS) > 500:
+            oldest_key = next(iter(_RECENT_ACTION_RESULTS))
+            if oldest_key != bucket_key:
+                _RECENT_ACTION_RESULTS.pop(oldest_key, None)
 
     follow_up = detail
     if not follow_up:
@@ -213,6 +217,8 @@ def record_action_result(report: ActionResultReport) -> Dict[str, Any]:
 def get_recent_action_context(
     conversation_id: str,
     client_receipts: Optional[List[RecentActionReceipt]] = None,
+    *,
+    scope_key: str = "anonymous",
 ) -> str:
     merged: List[Dict[str, str]] = []
     seen_keys: set[tuple[str, str, str]] = set()
@@ -236,7 +242,11 @@ def get_recent_action_context(
             }
         )
 
-    for entry in _RECENT_ACTION_RESULTS.get(conversation_id, []):
+    bucket_key = ((scope_key or "anonymous").strip() or "anonymous", conversation_id)
+    with _RECENT_ACTION_LOCK:
+        stored_entries = [dict(item) for item in _RECENT_ACTION_RESULTS.get(bucket_key, [])]
+
+    for entry in stored_entries:
         action_id = entry.get("actionId", "").strip()
         action_type = entry.get("actionType", "").strip().upper()
         status = entry.get("status", "").strip().lower()
@@ -300,7 +310,12 @@ def redact_sensitive_text(text: str, api_key: Optional[str] = None) -> str:
     cleaned = text
     if api_key:
         cleaned = cleaned.replace(api_key, "[REDACTED]")
-    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_KEY]", cleaned)
+    try:
+        from gateway.adapters import redact_secrets
+
+        cleaned = redact_secrets(cleaned, secret=api_key)
+    except Exception:
+        cleaned = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_KEY]", cleaned)
     return cleaned
 
 
@@ -741,20 +756,24 @@ def _fetch_catalog_context_with_sources(
     # Only query Internet Archive if MovieBox is disabled or returned zero results,
     # avoiding a wasted 1.4s parallel IA wait on every MovieBox hit.
     if moviebox_on:
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             fut = pool.submit(_fetch_moviebox)
-            try:
-                _, mb_sources = fut.result(timeout=2.4)
-            except Exception:
-                mb_sources = []
+            _, mb_sources = fut.result(timeout=2.4)
+        except Exception:
+            mb_sources = []
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     if not mb_sources and ia_on:
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             fut = pool.submit(_fetch_ia)
-            try:
-                _, ia_sources = fut.result(timeout=1.6)
-            except Exception:
-                ia_sources = []
+            _, ia_sources = fut.result(timeout=1.6)
+        except Exception:
+            ia_sources = []
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # MovieBox is the primary source of truth for playable/downloadable titles.
     # Secondary metadata providers (TVmaze/TMDB) must never replace MovieBox destinations.
@@ -855,7 +874,7 @@ def _build_gemini_payload(
     return payload
 
 
-async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
+async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "anonymous") -> AsyncIterator[str]:
     remote_cfg = None
     try:
         policy_rec = await asyncio.to_thread(config_service.get_published_policy_cached)
@@ -904,6 +923,7 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
     recent_action_context = get_recent_action_context(
         request.conversationId,
         client_receipts=request.recentActionResults,
+        scope_key=scope_key,
     )
     runtime_ctx_str = request.runtimeContextBlock.strip()
     time_fallback_block = ""
@@ -981,7 +1001,17 @@ async def stream_chat_events(request: ChatStreamRequest) -> AsyncIterator[str]:
             base_candidates.append(clean)
     model_candidates = [m for m in base_candidates if m not in disabled_models and not gw._is_circuit_open(m)]
     if not model_candidates:
-        model_candidates = [m for m in base_candidates if m not in disabled_models] or get_gemini_chat_model_candidates()
+        model_candidates = [m for m in base_candidates if m not in disabled_models]
+    if not model_candidates:
+        yield _format_sse_event(
+            "response_error",
+            {
+                "code": "MODEL_DISABLED",
+                "message": "Laterbox Assistant models are currently disabled by policy.",
+                "retryable": False,
+            },
+        )
+        return
 
     route_thinking_level = (getattr(route_cfg, "thinkingLevel", None) or "low") if route_cfg is not None else "low"
 

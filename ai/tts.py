@@ -15,7 +15,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import wave
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -68,12 +68,37 @@ _tts_cache_lock = threading.Lock()
 _tts_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
 
+_tts_rate_lock = threading.Lock()
+_tts_rate_timestamps: "OrderedDict[str, List[float]]" = OrderedDict()
+_TTS_RATE_LIMIT_PER_HOUR = 60
+
+
 class AssistantTtsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=4000)
-    voice: str = Field(default="Aoede", min_length=1, max_length=64)
+    voice: str = Field(default="Aoede", min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+
+
+def _allow_tts_request(key: str, now_mono: float) -> bool:
+    cutoff = now_mono - 3600.0
+    with _tts_rate_lock:
+        if len(_tts_rate_timestamps) > 5000:
+            stale = [k for k, vals in _tts_rate_timestamps.items() if not vals or vals[-1] <= cutoff]
+            for k in stale:
+                _tts_rate_timestamps.pop(k, None)
+            while len(_tts_rate_timestamps) > 5000:
+                _tts_rate_timestamps.popitem(last=False)
+        entries = [ts for ts in _tts_rate_timestamps.get(key, []) if ts > cutoff]
+        if len(entries) >= _TTS_RATE_LIMIT_PER_HOUR:
+            _tts_rate_timestamps[key] = entries
+            _tts_rate_timestamps.move_to_end(key)
+            return False
+        entries.append(now_mono)
+        _tts_rate_timestamps[key] = entries
+        _tts_rate_timestamps.move_to_end(key)
+        return True
 
 
 def _get_httpx():
@@ -158,7 +183,7 @@ def _normalize_to_wav(raw_bytes: bytes, mime_type: str, text: str, speed: float)
         except Exception:
             return raw_bytes, "audio/wav", _estimate_duration_ms(text, speed)
 
-    if "l16" in lower_mime or "pcm" in lower_mime or not lower_mime:
+    if "l16" in lower_mime or "pcm" in lower_mime:
         rate_match = _PCM_RATE_RE.search(lower_mime)
         channels_match = _PCM_CHANNELS_RE.search(lower_mime)
         sample_rate = int(rate_match.group(1)) if rate_match else 24000
@@ -215,23 +240,27 @@ def _cache_key(text: str, voice: str, speed: float, models: Tuple[str, ...] = ()
 
 
 @router.post("/api/assistant/tts", dependencies=[Depends(security.require_api_auth)])
-async def post_assistant_tts(body: AssistantTtsRequest):
+async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
     normalized_text = (body.text or "").strip()
     if not normalized_text:
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
+    disabled_models: set[str] = set()
     try:
         from gateway import get_model_gateway
         gw = get_model_gateway()
         gw_policy = await asyncio.to_thread(gw.get_policy)
         if gw_policy.globalPaused:
             return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+        disabled_models = set(gw_policy.disabledModels or [])
     except Exception:
         pass
 
     voice_name = (body.voice or "Aoede").strip() or "Aoede"
     speed = float(body.speed or 1.0)
-    candidates = tuple(get_gemini_tts_model_candidates())
+    candidates = tuple(m for m in get_gemini_tts_model_candidates() if m not in disabled_models)
+    if not candidates:
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
     key = _cache_key(normalized_text, voice_name, speed, candidates)
 
     now_mono = time.monotonic()
@@ -243,6 +272,14 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                 _tts_cache.move_to_end(key)
                 return dict(cached_payload)
             _tts_cache.pop(key, None)
+
+    identity = security.resolve_ei_identity(request)
+    if not _allow_tts_request(identity.scope_key, now_mono):
+        return JSONResponse(
+            status_code=429,
+            content={"error": "tts_rate_limited"},
+            headers={"Retry-After": "60"},
+        )
 
     api_key = titles.get_gemini_api_key()
     if not api_key:
@@ -270,7 +307,6 @@ async def post_assistant_tts(body: AssistantTtsRequest):
         },
     }
 
-    candidates = get_gemini_tts_model_candidates()
     per_attempt_timeout = min(float(TTS_REQUEST_TIMEOUT_SEC), 18.0)
 
     def _run_tts_attempts() -> Optional[Tuple[bytes, str]]:
@@ -329,6 +365,8 @@ async def post_assistant_tts(body: AssistantTtsRequest):
                         resp.status_code,
                         tts_model,
                     )
+                    if resp.status_code in (400, 401, 403):
+                        break
                     continue
 
                 try:

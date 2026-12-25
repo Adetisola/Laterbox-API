@@ -174,7 +174,7 @@ def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) 
             _default_firestore_repo = None
 
 
-def reset_config_cache() -> None:
+def reset_config_cache(*, reset_quota_breaker: bool = True) -> None:
     global _published_cache, _published_failure_backoff_until, _policy_refresh_inflight
     with _state_lock:
         _published_cache = None
@@ -182,9 +182,10 @@ def reset_config_cache() -> None:
         _policy_refresh_inflight = False
         _client_payload_cache.clear()
         _hero_asset_cache.clear()
-    from firestore_telemetry import reset_firestore_quota_breaker
+    if reset_quota_breaker:
+        from firestore_telemetry import reset_firestore_quota_breaker
 
-    reset_firestore_quota_breaker()
+        reset_firestore_quota_breaker()
 
 
 def get_config_repository() -> ConfigRepositoryProtocol:
@@ -553,7 +554,7 @@ def publish_draft(
         actor=actor,
         config=validated,
     )
-    reset_config_cache()
+    reset_config_cache(reset_quota_breaker=False)
     _write_cross_worker_stamp(published.revision)
     return published
 
@@ -571,7 +572,7 @@ def rollback_revision(
         summary=summary,
         actor=actor,
     )
-    reset_config_cache()
+    reset_config_cache(reset_quota_breaker=False)
     _write_cross_worker_stamp(published.revision)
     return published
 

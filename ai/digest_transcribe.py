@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from gateway import (
     GatewayError,
+    GatewayErrorKind,
     GatewayRequestOptions,
     TaskPriority,
     get_model_gateway,
@@ -84,10 +85,30 @@ class TranscribeResponse(BaseModel):
     source: str
 
 
-def _build_digest_cache_key(req: DigestRequest) -> str:
+_ALLOWED_AUDIO_MIME_TYPES = frozenset({
+    "audio/mp4",
+    "audio/m4a",
+    "audio/x-m4a",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/ogg",
+    "audio/webm",
+    "audio/aac",
+    "audio/flac",
+    "audio/3gpp",
+    "audio/amr",
+})
+_TRANSCRIBE_RATE_LIMIT_PER_HOUR = 30
+_transcribe_gen_timestamps: "OrderedDict[str, deque[float]]" = OrderedDict()
+
+
+def _build_digest_cache_key(req: DigestRequest, *, scope_key: str = "anonymous") -> str:
     digest_type = (req.digestType or "MORNING").strip().upper()
     entity_key = (req.entityKey or "").strip()
     locale = (req.locale or "en").strip().lower()
+    scope_hash = hashlib.sha256(((scope_key or "anonymous").strip() or "anonymous").encode("utf-8")).hexdigest()[:16]
     raw_state = (req.stateHash or "").strip()
     if raw_state:
         state_hash = raw_state
@@ -101,7 +122,7 @@ def _build_digest_cache_key(req: DigestRequest) -> str:
             ]
         )
         state_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    return f"{digest_type}|{entity_key}|{state_hash}|{locale}"
+    return f"{scope_hash}|{digest_type}|{entity_key}|{state_hash}|{locale}"
 
 
 def _get_cached_digest(cache_key: str, now_mono: float) -> Optional[DigestResponse]:
@@ -162,20 +183,39 @@ def deterministic_digest_fallback(req: DigestRequest) -> DigestResponse:
     )
 
 
+def _allow_transcribe_generation(key: str, now_mono: float) -> bool:
+    cutoff = now_mono - DIGEST_RATE_LIMIT_WINDOW_SEC
+    with _state_lock:
+        dq = _transcribe_gen_timestamps.get(key)
+        if dq is None:
+            dq = deque()
+            _transcribe_gen_timestamps[key] = dq
+        else:
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            _transcribe_gen_timestamps.move_to_end(key)
+        while len(_transcribe_gen_timestamps) > DIGEST_RATE_LIMIT_MAX_INSTALLS:
+            _transcribe_gen_timestamps.popitem(last=False)
+        if len(dq) >= _TRANSCRIBE_RATE_LIMIT_PER_HOUR:
+            return False
+        dq.append(now_mono)
+        return True
+
+
 async def generate_digest_copy(
     req: DigestRequest,
     *,
     install_key: Optional[str] = None,
 ) -> DigestResponse:
     now_mono = time.monotonic()
-    cache_key = _build_digest_cache_key(req)
+    effective_scope = (install_key or req.installId or "anonymous").strip() or "anonymous"
+    cache_key = _build_digest_cache_key(req, scope_key=effective_scope)
     cached = _get_cached_digest(cache_key, now_mono)
     if cached is not None:
         return cached
 
-    effective_install = (install_key or req.installId or "anonymous").strip() or "anonymous"
-    if not _allow_digest_generation(effective_install, now_mono):
-        logger.debug("Digest per-install rate limit reached for %s; returning fallback", effective_install[:16])
+    if not _allow_digest_generation(effective_scope, now_mono):
+        logger.debug("Digest per-install rate limit reached for %s; returning fallback", effective_scope[:16])
         return deterministic_digest_fallback(req)
 
     gw = get_model_gateway()
@@ -223,11 +263,45 @@ async def generate_digest_copy(
     return deterministic_digest_fallback(req)
 
 
-async def transcribe_speech_audio(req: TranscribeRequest) -> TranscribeResponse:
-    gw = get_model_gateway()
+async def transcribe_speech_audio(
+    req: TranscribeRequest,
+    *,
+    rate_limit_key: Optional[str] = None,
+) -> TranscribeResponse:
+    import base64
+    import binascii
+
     safe_mime = (req.mimeType or "audio/mp4").split(";")[0].strip().lower()
-    if not safe_mime.startswith("audio/"):
-        safe_mime = "audio/mp4"
+    if safe_mime not in _ALLOWED_AUDIO_MIME_TYPES:
+        raise GatewayError(
+            GatewayErrorKind.INVALID_REQUEST,
+            f"Unsupported audio MIME type: {safe_mime}",
+            retryable=False,
+        )
+    raw_b64 = req.audioBase64.strip()
+    try:
+        decoded = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise GatewayError(
+            GatewayErrorKind.INVALID_REQUEST,
+            "Invalid base64 audio payload.",
+            retryable=False,
+        ) from exc
+    if not decoded:
+        raise GatewayError(
+            GatewayErrorKind.INVALID_REQUEST,
+            "Audio payload is empty.",
+            retryable=False,
+        )
+    effective_key = (rate_limit_key or "anonymous").strip() or "anonymous"
+    if not _allow_transcribe_generation(effective_key, time.monotonic()):
+        raise GatewayError(
+            GatewayErrorKind.RATE_LIMITED,
+            "Too many transcription requests. Please try again later.",
+            status_code=429,
+            retryable=True,
+        )
+    gw = get_model_gateway()
     instruction = (
         "Transcribe the spoken audio accurately into clean plain text with punctuation. "
         "Return only the spoken words without timestamps or speaker labels."

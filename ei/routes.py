@@ -47,17 +47,20 @@ def _translate_persistence_errors() -> Iterator[None]:
         trip_firestore_quota_breaker,
     )
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Experience Intelligence persistence is temporarily throttled due to Firestore quota.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+    if not is_sqlite_backend_enabled():
+        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Experience Intelligence persistence is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
     try:
         yield
     except EiPersistenceError as exc:
@@ -424,6 +427,12 @@ def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
         deleted = get_ei_repository().delete_scope_data(identity.scope_key)
+        try:
+            from ei.v3_repository import get_ei_v3_repository
+
+            get_ei_v3_repository().delete_account_data(identity.scope_key)
+        except Exception:
+            pass
     return {"deleted": deleted, "scopeKey": identity.scope_key}
 
 

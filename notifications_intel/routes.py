@@ -39,17 +39,20 @@ def post_notification_events(body: NotificationEventsIngestRequest, request: Req
         trip_firestore_quota_breaker,
     )
 
-    retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-    if retry_after > 0:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "code": "firestore_quota_exceeded",
-                "message": "Firebase Firestore quota is currently exhausted.",
-                "retry_after_seconds": retry_after,
-            },
-            headers={"Retry-After": str(retry_after)},
-        )
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+    if not is_sqlite_backend_enabled():
+        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "Firebase Firestore quota is currently exhausted.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
 
     analytics_ctl = config_service.get_authoritative_analytics_control_for_ingest()
     notif_ctl = config_service.get_notifications_control_if_configured()

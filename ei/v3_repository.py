@@ -907,9 +907,10 @@ class EiV3Repository:
                     sb["dismissals"] = sb.get("dismissals", 0) + 1
                 elif ev.action == "playback_start":
                     m.playbackStarts += 1
-                elif ev.action == "playback_complete" or (
-                    ev.completed and ev.action in ("playback_start", "playback_complete")
-                ):
+                    if ev.completed:
+                        m.completions += 1
+                        sb["completions"] = sb.get("completions", 0) + 1
+                elif ev.action == "playback_complete":
                     m.completions += 1
                     sb["completions"] = sb.get("completions", 0) + 1
                 elif ev.action == "watchlist_add":
@@ -1095,7 +1096,9 @@ class EiV3Repository:
                 doc["dismissals"] = int(doc.get("dismissals") or 0) + 1
             elif ev.action == "playback_start":
                 doc["playbackStarts"] = int(doc.get("playbackStarts") or 0) + 1
-            elif ev.action == "playback_complete" or (ev.completed and ev.action in ("playback_start", "playback_complete")):
+                if ev.completed:
+                    doc["completions"] = int(doc.get("completions") or 0) + 1
+            elif ev.action == "playback_complete":
                 doc["completions"] = int(doc.get("completions") or 0) + 1
             elif ev.action == "watchlist_add":
                 doc["watchlistAdds"] = int(doc.get("watchlistAdds") or 0) + 1
@@ -1142,7 +1145,17 @@ class EiV3Repository:
         if db is not None and not cache_fresh:
             try:
                 col = self._daily_stats_col(db)
-                snaps = list(col.limit(max(1, min(days, 90))).stream()) if hasattr(col, "limit") else list(col.stream())
+                limit_n = max(1, min(days, 90))
+                if hasattr(col, "order_by") and hasattr(col, "limit"):
+                    try:
+                        q = col.order_by("day", direction="DESCENDING").limit(limit_n)
+                        snaps = list(q.stream())
+                    except Exception:
+                        snaps = list(col.limit(limit_n).stream())
+                elif hasattr(col, "limit"):
+                    snaps = list(col.limit(limit_n).stream())
+                else:
+                    snaps = list(col.stream())
                 with self._lock:
                     self._fs_reads += max(1, len(snaps))
                 for s in snaps:
@@ -2823,10 +2836,8 @@ class EiV3Repository:
                 self.save_profile(account_scope, acc_prof)
                 profile_merged = 1
 
-        # Invalidate any stale snapshot on the account so next compose picks up merged guest signals
-        with self._lock:
-            self._snapshots_by_scope.pop(account_scope, None)
-            self._snapshot_cache_exp.pop(account_scope, None)
+        # Invalidate any stale snapshot on the account (local RAM + persisted store) so next compose picks up merged guest signals
+        self.invalidate_snapshot(account_scope)
 
         self.delete_account_data(guest_scope)
         return {
@@ -2903,6 +2914,8 @@ class EiV3Repository:
             self._user_cache_exp.pop(scope_key, None)
             self._snapshot_cache_exp.pop(scope_key, None)
             self._refresh_timestamps_by_scope.pop(scope_key, None)
+            for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
+                self._recent_events_cache.pop(ck, None)
 
         status = AccountDataDeletionStatusV3(
             deletionId=deletion_id,

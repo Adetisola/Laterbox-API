@@ -48,6 +48,7 @@ AllowedRailId = Literal[
     "recently_added",
     "top_rated",
     "discovery_sections",
+    "new_episodes",
 ]
 
 
@@ -322,7 +323,7 @@ class AnnouncementItem(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     severity: AnnouncementSeverity = "info"
     surface: UiSurface = "inbox"
-    surfaces: List[UiSurface] = Field(default_factory=list, max_length=6)
+    surfaces: List[UiSurface] = Field(default_factory=list, max_length=8)
     dismissible: bool = True
     actionLabel: str = Field(default="", max_length=40)
     actionDestination: str = Field(default="", max_length=256)
@@ -525,9 +526,14 @@ class SeasonalCategoryRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(default="", max_length=80)
     months: List[int] = Field(default_factory=list, max_length=12)
+    startMonth: Optional[int] = Field(default=None, ge=1, le=12)
+    startDay: int = Field(default=1, ge=1, le=31)
+    endMonth: Optional[int] = Field(default=None, ge=1, le=12)
+    endDay: int = Field(default=31, ge=1, le=31)
     keywords: List[str] = Field(default_factory=list, max_length=20)
-    boost: float = Field(default=1.5, ge=0.1, le=10.0)
+    boost: float = Field(default=1.5, ge=0.0, le=100.0)
     enabled: bool = True
 
 

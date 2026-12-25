@@ -820,8 +820,9 @@ def _normalize_release_payload(
         )
 
     debug_manifest: Optional[Dict[str, Any]] = None
+    debug_manifest_error: Optional[str] = None
     if debug_manifest_asset_id is not None:
-        debug_manifest, _ = _fetch_delta_manifest_for_asset(
+        debug_manifest, debug_manifest_error = _fetch_delta_manifest_for_asset(
             repo,
             debug_manifest_asset_id,
             asset_updated_at=debug_manifest_updated_at,
@@ -846,6 +847,8 @@ def _normalize_release_payload(
     }
     if debug_manifest is not None:
         payload["debug_manifest"] = debug_manifest
+    if debug_manifest_error:
+        payload["debug_manifest_error"] = debug_manifest_error
     if delta_manifest_error:
         payload["delta_manifest_error"] = delta_manifest_error
     return payload
@@ -966,6 +969,31 @@ def _get_latest_release_cached(
                     refreshed_payload["delta_manifest_error"] = dm_err
                 else:
                     refreshed_payload.pop("delta_manifest_error", None)
+
+            debug_asset = next(
+                (
+                    a
+                    for a in refreshed_payload.get("assets") or []
+                    if isinstance(a, dict) and str(a.get("name") or "").lower() == "debug-manifest.json"
+                ),
+                None,
+            )
+            if debug_asset is not None and (
+                force_refresh
+                or (refreshed_payload.get("debug_manifest") is None and refreshed_payload.get("debug_manifest_error"))
+            ):
+                dbg_m, dbg_err = _fetch_delta_manifest_for_asset(
+                    repo,
+                    int(debug_asset["id"]),
+                    force_refresh=True,
+                    require_target_version=False,
+                )
+                if dbg_m is not None:
+                    refreshed_payload["debug_manifest"] = dbg_m
+                if dbg_err:
+                    refreshed_payload["debug_manifest_error"] = dbg_err
+                else:
+                    refreshed_payload.pop("debug_manifest_error", None)
 
             with _state_lock:
                 if cache_key in _release_cache:

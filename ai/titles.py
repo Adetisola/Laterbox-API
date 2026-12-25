@@ -85,15 +85,16 @@ def generate_conversation_title(
         return "Laterbox chat", "fallback"
 
     api_key = get_gemini_api_key()
+    model = get_gemini_title_model()
     if api_key:
         try:
             from gateway import get_model_gateway
-            if get_model_gateway().get_policy().globalPaused:
+            policy = get_model_gateway().get_policy()
+            if policy.globalPaused or model in set(policy.disabledModels or []):
                 api_key = None
         except Exception:
             pass
     if api_key:
-        model = get_gemini_title_model()
         url = f"{GEMINI_GENERATE_BASE}/{model}:generateContent"
         reply_excerpt = (first_assistant_reply or "").strip()[:300]
         instruction = (

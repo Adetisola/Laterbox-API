@@ -225,17 +225,31 @@ def get_admin_overview(_: AdminPrincipal = Depends(config_auth.require_admin_aut
     return _run_admin_op("loading overview", config_service.get_admin_overview)
 
 
+def _resolve_analytics_days(days: Optional[int], range_key: Optional[str]) -> int:
+    if days is not None:
+        return days
+    range_map = {"7d": 7, "14d": 14, "30d": 30, "90d": 90}
+    if range_key:
+        cleaned = range_key.strip().lower()
+        if cleaned in range_map:
+            return range_map[cleaned]
+    return 30
+
+
 @router.get("/admin/analytics/watch-retention")
 def get_admin_watch_retention_analytics(
-    days: int = Query(default=30, ge=1, le=90),
+    days: Optional[int] = Query(default=None, ge=1, le=90),
+    range_key: Optional[str] = Query(default=None, alias="range"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     from analytics.repository import get_analytics_repository
 
+    effective_days = _resolve_analytics_days(days, range_key)
+
     def _load():
         repo = get_analytics_repository()
         if hasattr(repo, "get_watch_retention_overview"):
-            return repo.get_watch_retention_overview(days=days)
+            return repo.get_watch_retention_overview(days=effective_days)
         raise HTTPException(status_code=501, detail="Watch retention analytics unavailable on this repository.")
 
     return _run_admin_op("loading watch retention analytics", _load)
@@ -243,15 +257,18 @@ def get_admin_watch_retention_analytics(
 
 @router.get("/admin/analytics/experiments")
 def get_admin_experiments_analytics(
-    days: int = Query(default=30, ge=1, le=90),
+    days: Optional[int] = Query(default=None, ge=1, le=90),
+    range_key: Optional[str] = Query(default=None, alias="range"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
     from analytics.repository import get_analytics_repository
 
+    effective_days = _resolve_analytics_days(days, range_key)
+
     def _load():
         repo = get_analytics_repository()
         if hasattr(repo, "get_experiments_overview"):
-            return repo.get_experiments_overview(days=days)
+            return repo.get_experiments_overview(days=effective_days)
         raise HTTPException(status_code=501, detail="Experiments analytics unavailable on this repository.")
 
     return _run_admin_op("loading experiments analytics", _load)
