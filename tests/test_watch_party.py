@@ -1179,3 +1179,41 @@ def test_start_mode_migration_on_legacy_sqlite_table(tmp_path: Path):
         assert "start_mode" in cols
     finally:
         client_db.close()
+
+
+def test_create_start_now_samples_fresh_clock_after_slow_runtime_lookup(wp_env, monkeypatch):
+    client = wp_env["client"]
+    clock = wp_env["clock"]
+
+    def slow_lookup(subject_id: str) -> Dict[str, Any]:
+        # Simulate a slow upstream MovieBox details lookup taking 18 seconds.
+        clock.advance(18_000)
+        return {"subject": {"duration": 7200}}
+
+    monkeypatch.setattr(watch_party_routes, "_runtime_lookup_fn", slow_lookup)
+
+    res = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(start_mode="now", subject_id="slow-lookup-movie"),
+        headers=_headers("inst_slow_lookup_host"),
+    )
+    assert res.status_code == 201
+    room = res.json()
+    expected_now = BASE_NOW_MS + 18_000
+    assert room["server_time_ms"] == expected_now
+    assert room["scheduled_start_at_ms"] == expected_now + IMMEDIATE_LEAD_SECONDS * 1000
+    assert room["duration_ms"] == 7_200_000
+    assert room["duration_source"] == "canonical"
+
+    # At exact scheduled_start_at_ms, heartbeat immediately transitions room to LIVE.
+    clock.advance(IMMEDIATE_LEAD_SECONDS * 1000)
+    hb = client.post(
+        f"/watch-party/v1/rooms/{room['invite_token']}/heartbeat",
+        json={"session_id": room["my_participant"]["session_id"]},
+        headers=_headers("inst_slow_lookup_host"),
+    )
+    assert hb.status_code == 200
+    live = hb.json()
+    assert live["state"] == "LIVE"
+    assert live["playback_started_at_ms"] == room["scheduled_start_at_ms"]
+    assert live["target_position_ms"] == 0

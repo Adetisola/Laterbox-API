@@ -157,12 +157,13 @@ def create_watch_party_room(request: Request, payload: CreateWatchPartyRequest) 
             logger.debug("watch_party runtime lookup failed for %s: %s", validated["subject_id"], type(exc).__name__)
             backend_duration_ms = None
 
+    create_now_ms = repo.now_ms()
     try:
         return repo.create_room(
             host_identity_key=identity_key,
             validated=validated,
             backend_duration_ms=backend_duration_ms,
-            now_ms=now_ms,
+            now_ms=create_now_ms,
         )
     except WatchPartyError as exc:
         _raise_http(exc)

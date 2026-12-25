@@ -774,8 +774,11 @@ class WatchPartyRepository:
         )
         passcode_hash = hash_passcode(validated["passcode"]) if validated["passcode"] is not None else None
         room_id = f"wp_r_{uuid.uuid4().hex}"
-        scheduled_start_at_ms = int(validated["scheduled_start_at_ms"])
         start_mode = str(validated.get("start_mode") or "now")
+        if start_mode == "now":
+            scheduled_start_at_ms = current_ms + self._immediate_lead_seconds * 1000
+        else:
+            scheduled_start_at_ms = max(current_ms, int(validated["scheduled_start_at_ms"]))
         expires_at_ms = scheduled_start_at_ms + duration_ms + RETENTION_AFTER_END_MS
         state = "SCHEDULED"
 
