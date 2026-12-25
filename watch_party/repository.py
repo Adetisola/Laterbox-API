@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
+import re
 import secrets
 import sqlite3
 import statistics
@@ -46,6 +48,8 @@ SOLE_ACTIVE_CALIBRATION_LIVE_MS = 10 * 60 * 1000
 
 ALLOWED_PROVIDERS = frozenset({"moviebox", "ia", "tmdb", "tvmaze", "canonical", "fixture"})
 ALLOWED_CONTENT_TYPES = frozenset({"movie", "episode"})
+_SAFE_SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SCRYPT_SEMAPHORE = threading.BoundedSemaphore(4)
 
 _ROOM_COLUMNS = (
     "room_id",
@@ -117,14 +121,14 @@ def _compute_target_position_ms(room: Dict[str, Any], now_ms: int) -> int:
 
 
 class _SlidingWindowLimiter:
-    """Thread-safe sliding-window rate limiter with bounded key storage."""
+    """Thread-safe sliding-window rate limiter with bounded LRU key storage."""
 
     def __init__(self, max_events: int, window_ms: int, max_keys: int = 10_000) -> None:
         self._max_events = int(max_events)
         self._window_ms = int(window_ms)
         self._max_keys = int(max_keys)
         self._lock = threading.Lock()
-        self._buckets: Dict[Any, List[int]] = {}
+        self._buckets: OrderedDict[Any, List[int]] = OrderedDict()
 
     def _prune_locked(self, cutoff: int) -> None:
         if len(self._buckets) < self._max_keys:
@@ -133,7 +137,7 @@ class _SlidingWindowLimiter:
         for k in stale:
             self._buckets.pop(k, None)
         while len(self._buckets) >= self._max_keys:
-            self._buckets.pop(next(iter(self._buckets)), None)
+            self._buckets.popitem(last=False)
 
     def check_allowed(self, key: Any, now_ms: int) -> Tuple[bool, int]:
         cutoff = now_ms - self._window_ms
@@ -142,6 +146,7 @@ class _SlidingWindowLimiter:
             entries = [ts for ts in self._buckets.get(key, ()) if ts > cutoff]
             if entries:
                 self._buckets[key] = entries
+                self._buckets.move_to_end(key)
             else:
                 self._buckets.pop(key, None)
             if len(entries) >= self._max_events:
@@ -156,6 +161,7 @@ class _SlidingWindowLimiter:
             entries = [ts for ts in self._buckets.get(key, ()) if ts > cutoff]
             entries.append(now_ms)
             self._buckets[key] = entries
+            self._buckets.move_to_end(key)
 
     def check_and_record(self, key: Any, now_ms: int) -> Tuple[bool, int]:
         cutoff = now_ms - self._window_ms
@@ -164,11 +170,25 @@ class _SlidingWindowLimiter:
             entries = [ts for ts in self._buckets.get(key, ()) if ts > cutoff]
             if len(entries) >= self._max_events:
                 self._buckets[key] = entries
+                self._buckets.move_to_end(key)
                 retry_after_ms = max(1000, self._window_ms - (now_ms - entries[0]))
                 return False, max(1, (retry_after_ms + 999) // 1000)
             entries.append(now_ms)
             self._buckets[key] = entries
+            self._buckets.move_to_end(key)
             return True, 0
+
+    def release_last(self, key: Any, timestamp_ms: int) -> None:
+        with self._lock:
+            entries = self._buckets.get(key)
+            if not entries:
+                return
+            for idx in range(len(entries) - 1, -1, -1):
+                if entries[idx] == timestamp_ms:
+                    entries.pop(idx)
+                    break
+            if not entries:
+                self._buckets.pop(key, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -234,6 +254,45 @@ class WatchPartyRepository:
                 headers={"Retry-After": str(retry_ip)},
             )
 
+    def _reserve_passcode_attempt(self, identity_key: str, client_ip: str, invite_token: str, now_ms: int) -> None:
+        id_key = (identity_key, invite_token)
+        ip_key = (client_ip, invite_token)
+        ok_id, retry_id = self._passcode_identity_limiter.check_and_record(id_key, now_ms)
+        if not ok_id:
+            raise WatchPartyError(
+                "rate_limited",
+                "Too many incorrect passcode attempts. Please wait a moment and try again.",
+                429,
+                headers={"Retry-After": str(retry_id)},
+            )
+        ok_ip, retry_ip = self._passcode_ip_limiter.check_and_record(ip_key, now_ms)
+        if not ok_ip:
+            self._passcode_identity_limiter.release_last(id_key, now_ms)
+            raise WatchPartyError(
+                "rate_limited",
+                "Too many incorrect passcode attempts from this network. Please try again later.",
+                429,
+                headers={"Retry-After": str(retry_ip)},
+            )
+
+    def _release_passcode_attempt(self, identity_key: str, client_ip: str, invite_token: str, now_ms: int) -> None:
+        self._passcode_identity_limiter.release_last((identity_key, invite_token), now_ms)
+        self._passcode_ip_limiter.release_last((client_ip, invite_token), now_ms)
+
+    def _verify_passcode_guarded(self, passcode: str, passcode_hash: str) -> bool:
+        acquired = _SCRYPT_SEMAPHORE.acquire(timeout=0.25)
+        if not acquired:
+            raise WatchPartyError(
+                "rate_limited",
+                "Passcode verification is busy. Please try again momentarily.",
+                429,
+                headers={"Retry-After": "1"},
+            )
+        try:
+            return verify_passcode(passcode, passcode_hash)
+        finally:
+            _SCRYPT_SEMAPHORE.release()
+
     def _record_passcode_failure(self, identity_key: str, client_ip: str, invite_token: str, now_ms: int) -> None:
         self._passcode_identity_limiter.record((identity_key, invite_token), now_ms)
         self._passcode_ip_limiter.record((client_ip, invite_token), now_ms)
@@ -272,9 +331,7 @@ class WatchPartyRepository:
             raise WatchPartyError("invalid_content", "Unsupported content provider.", 400)
 
         clean_subject_id = (subject_id or "").strip()
-        if not clean_subject_id or len(clean_subject_id) > 128:
-            raise WatchPartyError("invalid_content", "Invalid content identifier.", 400)
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_subject_id):
+        if not clean_subject_id or ".." in clean_subject_id or not _SAFE_SUBJECT_ID_RE.fullmatch(clean_subject_id):
             raise WatchPartyError("invalid_content", "Invalid content identifier.", 400)
 
         clean_title = validate_optional_text(content_title, max_len=200)
@@ -728,11 +785,29 @@ class WatchPartyRepository:
             now_ms=current_ms,
         )
 
+    def _needs_room_eval_write(self, room: Dict[str, Any], participants: List[Dict[str, Any]], now_ms: int) -> bool:
+        state = room["state"]
+        if state in ("CANCELLED", "COMPLETED") and now_ms > int(room["expires_at_ms"]):
+            return True
+        if state == "SCHEDULED" and now_ms >= int(room["scheduled_start_at_ms"]):
+            return True
+        if state == "LIVE":
+            started_at = room["playback_started_at_ms"]
+            if started_at is None:
+                return True
+            if now_ms >= int(started_at) + int(room["duration_ms"]):
+                return True
+        for p in participants:
+            if p["presence"] == "active" and (now_ms - int(p["last_heartbeat_at_ms"])) > self._stale_presence_ms:
+                return True
+        return False
+
     def get_my_active_rooms(self, *, identity_key: str) -> List[WatchPartyRoomResponse]:
         current_ms = self.now_ms()
         client = self._get_client()
         results: List[WatchPartyRoomResponse] = []
-        with client.sql_transaction() as conn:
+        needs_write = False
+        with client.sql_read() as conn:
             rows = conn.execute(
                 f"""
                 {_ROOM_SELECT_SQL}
@@ -744,11 +819,16 @@ class WatchPartyRepository:
                 """,
                 (identity_key,),
             ).fetchall()
+            read_pairs: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
             for row in rows:
                 room = _row_to_dict(_ROOM_COLUMNS, row)
                 participants = self._fetch_participants_locked(conn, room["room_id"])
-                room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
-                if room["state"] in ("SCHEDULED", "LIVE"):
+                if self._needs_room_eval_write(room, participants, current_ms):
+                    needs_write = True
+                    break
+                read_pairs.append((room, participants))
+            if not needs_write:
+                for room, participants in read_pairs:
                     results.append(
                         self._build_room_response(
                             room,
@@ -757,6 +837,33 @@ class WatchPartyRepository:
                             now_ms=current_ms,
                         )
                     )
+        if needs_write:
+            results = []
+            with client.sql_transaction() as conn:
+                rows = conn.execute(
+                    f"""
+                    {_ROOM_SELECT_SQL}
+                    WHERE room_id IN (
+                        SELECT room_id FROM lb_watch_party_participants
+                        WHERE identity_key = ? AND presence IN ('active', 'inactive')
+                    )
+                    AND state IN ('SCHEDULED', 'LIVE')
+                    """,
+                    (identity_key,),
+                ).fetchall()
+                for row in rows:
+                    room = _row_to_dict(_ROOM_COLUMNS, row)
+                    participants = self._fetch_participants_locked(conn, room["room_id"])
+                    room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
+                    if room["state"] in ("SCHEDULED", "LIVE"):
+                        results.append(
+                            self._build_room_response(
+                                room,
+                                participants,
+                                caller_identity_key=identity_key,
+                                now_ms=current_ms,
+                            )
+                        )
 
         results.sort(
             key=lambda r: (
@@ -766,6 +873,30 @@ class WatchPartyRepository:
             )
         )
         return results
+
+    def _read_room_or_escalate(
+        self,
+        token: str,
+        current_ms: int,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        client = self._get_client()
+        needs_write = False
+        with client.sql_read() as conn:
+            room = self._fetch_room_by_token_locked(conn, token)
+            if room is None:
+                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+            participants = self._fetch_participants_locked(conn, room["room_id"])
+            if not self._needs_room_eval_write(room, participants, current_ms):
+                return room, participants
+            needs_write = True
+        if needs_write:
+            with client.sql_transaction() as conn:
+                room = self._fetch_room_by_token_locked(conn, token)
+                if room is None:
+                    raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+                participants = self._fetch_participants_locked(conn, room["room_id"])
+                return self._evaluate_room_state_locked(conn, room, participants, current_ms)
+        raise WatchPartyError("room_not_found", "Watch party not found.", 404)
 
     def get_room_preview(
         self,
@@ -777,15 +908,9 @@ class WatchPartyRepository:
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
         token = invite_token.strip()
         current_ms = self.now_ms()
-        client = self._get_client()
-        with client.sql_transaction() as conn:
-            room = self._fetch_room_by_token_locked(conn, token)
-            if room is None:
-                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
-            participants = self._fetch_participants_locked(conn, room["room_id"])
-            room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
-            if room["state"] == "EXPIRED":
-                raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+        room, participants = self._read_room_or_escalate(token, current_ms)
+        if room["state"] == "EXPIRED":
+            raise WatchPartyError("room_expired", "This watch party has expired.", 410)
 
         return self._build_room_response(
             room,
@@ -800,15 +925,9 @@ class WatchPartyRepository:
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
         token = invite_token.strip()
         current_ms = self.now_ms()
-        client = self._get_client()
-        with client.sql_transaction() as conn:
-            room = self._fetch_room_by_token_locked(conn, token)
-            if room is None:
-                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
-            participants = self._fetch_participants_locked(conn, room["room_id"])
-            room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
-            if room["state"] == "EXPIRED":
-                raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+        room, participants = self._read_room_or_escalate(token, current_ms)
+        if room["state"] == "EXPIRED":
+            raise WatchPartyError("room_expired", "This watch party has expired.", 410)
 
         return WatchPartyShareMetadataResponse(
             invite_token=room["invite_token"],
@@ -860,10 +979,17 @@ class WatchPartyRepository:
             return True
         if not passcode or not str(passcode).strip():
             raise WatchPartyError("passcode_required", "A passcode is required to join this watch party.", 401)
-        if not verify_passcode(str(passcode).strip(), passcode_hash):
-            self._record_passcode_failure(caller_identity_key, client_ip, token, current_ms)
-            raise WatchPartyError("invalid_passcode", "Incorrect passcode. Please try again.", 403)
-        return True
+        # Reserve failure slot atomically BEFORE expensive scrypt verification (prevents TOCTOU burst bypass).
+        self._reserve_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+        try:
+            ok = self._verify_passcode_guarded(str(passcode).strip(), passcode_hash)
+        except WatchPartyError:
+            self._release_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+            raise
+        if ok:
+            self._release_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+            return True
+        raise WatchPartyError("invalid_passcode", "Incorrect passcode. Please try again.", 403)
 
     def join_room(
         self,
@@ -902,11 +1028,17 @@ class WatchPartyRepository:
             raise WatchPartyError("room_completed", "This watch party has already ended.", 409)
 
         if not already_has_row and passcode_hash:
-            self._check_passcode_rate_limit(caller_identity_key, client_ip, token, current_ms)
             if not passcode or not str(passcode).strip():
                 raise WatchPartyError("passcode_required", "A passcode is required to join this watch party.", 401)
-            if not verify_passcode(str(passcode).strip(), passcode_hash):
-                self._record_passcode_failure(caller_identity_key, client_ip, token, current_ms)
+            self._reserve_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+            try:
+                ok = self._verify_passcode_guarded(str(passcode).strip(), passcode_hash)
+            except WatchPartyError:
+                self._release_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+                raise
+            if ok:
+                self._release_passcode_attempt(caller_identity_key, client_ip, token, current_ms)
+            else:
                 raise WatchPartyError("invalid_passcode", "Incorrect passcode. Please try again.", 403)
 
         with client.sql_transaction() as conn:
@@ -962,18 +1094,12 @@ class WatchPartyRepository:
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
         token = invite_token.strip()
         current_ms = self.now_ms()
-        client = self._get_client()
-        with client.sql_transaction() as conn:
-            room = self._fetch_room_by_token_locked(conn, token)
-            if room is None:
-                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
-            participants = self._fetch_participants_locked(conn, room["room_id"])
-            room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
-            if room["state"] == "EXPIRED":
-                raise WatchPartyError("room_expired", "This watch party has expired.", 410)
-            caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
-            if caller_row is None or caller_row["presence"] == "left":
-                raise WatchPartyError("not_member", "You must join this watch party first.", 403)
+        room, participants = self._read_room_or_escalate(token, current_ms)
+        if room["state"] == "EXPIRED":
+            raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+        caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
+        if caller_row is None or caller_row["presence"] == "left":
+            raise WatchPartyError("not_member", "You must join this watch party first.", 403)
 
         return self._build_room_response(
             room,
@@ -1017,24 +1143,32 @@ class WatchPartyRepository:
         valid_reports = [
             int(p["reported_duration_ms"])
             for p in participants
-            if p["reported_duration_ms"] is not None
+            if p["presence"] == "active"
+            and (now_ms - int(p["last_heartbeat_at_ms"])) <= self._stale_presence_ms
+            and p["reported_duration_ms"] is not None
             and MIN_CALIBRATED_DURATION_MS <= int(p["reported_duration_ms"]) <= MAX_DURATION_MS
         ]
+
+        active_count = self._active_count(participants, now_ms)
+        started_at = room["playback_started_at_ms"]
+        live_elapsed = (now_ms - int(started_at)) if started_at is not None else 0
 
         calibrated_ms: Optional[int] = None
         if len(valid_reports) >= 2:
             med = float(statistics.median(valid_reports))
             tolerance = med * 0.05
             agreeing = [v for v in valid_reports if abs(v - med) <= tolerance]
-            if len(agreeing) >= 2:
+            quorum = max(2, (active_count + 1) // 2)
+            if len(agreeing) >= quorum:
                 calibrated_ms = int(statistics.median(agreeing))
 
         if calibrated_ms is None:
-            active_count = self._active_count(participants, now_ms)
-            started_at = room["playback_started_at_ms"]
-            live_elapsed = (now_ms - int(started_at)) if started_at is not None else 0
             if active_count == 1 and new_hits >= 2 and live_elapsed >= SOLE_ACTIVE_CALIBRATION_LIVE_MS:
                 calibrated_ms = rep_ms
+
+        # Never allow client duration calibration to retroactively complete an active room instantaneously.
+        if calibrated_ms is not None and calibrated_ms <= live_elapsed:
+            calibrated_ms = None
 
         if calibrated_ms is not None:
             started_at = room["playback_started_at_ms"] if room["playback_started_at_ms"] is not None else room["scheduled_start_at_ms"]
@@ -1063,6 +1197,7 @@ class WatchPartyRepository:
         invite_token: str,
         caller_identity_key: str,
         reported_duration_ms: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> WatchPartyRoomResponse:
         if not validate_invite_token(invite_token):
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
@@ -1081,6 +1216,15 @@ class WatchPartyRepository:
             caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
             if caller_row is None or caller_row["presence"] == "left":
                 raise WatchPartyError("not_member", "You must join this watch party first.", 403)
+
+            clean_session = (session_id or "").strip()
+            stored_session = str(caller_row.get("session_id") or "").strip()
+            if clean_session and stored_session and clean_session != stored_session:
+                raise WatchPartyError(
+                    "session_superseded",
+                    "This watch party session has been superseded by a newer join.",
+                    409,
+                )
 
             conn.execute(
                 """

@@ -174,11 +174,22 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
         logger.warning("Status transition alert dispatch failed: %s", type(alert_exc).__name__)
 
     overview = repo.get_overview(range_key=range_key)
+    sqlite_prune = None
+    try:
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            from storage.sqlite_firestore import get_sqlite_firestore_client
+
+            sqlite_prune = get_sqlite_firestore_client().prune_expired_docs()
+    except Exception as prune_exc:
+        logger.debug("SQLite prune during status tick skipped: %s", type(prune_exc).__name__)
     return {
         "refreshed": True,
         "skippedReason": None,
         "alertsDispatched": sum(1 for a in alerts_sent if a.get("sent")),
         "overview": overview,
+        "sqlitePrune": sqlite_prune,
     }
 
 

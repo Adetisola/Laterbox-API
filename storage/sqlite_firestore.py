@@ -941,6 +941,12 @@ class SqliteFirestoreClient:
         return self._conn
 
     @contextmanager
+    def sql_read(self) -> Iterator[sqlite3.Connection]:
+        """Yield the SQLite connection under the client lock without BEGIN IMMEDIATE write lock."""
+        with self._lock:
+            yield self._conn
+
+    @contextmanager
     def sql_transaction(self) -> Iterator[sqlite3.Connection]:
         """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE transaction."""
         with self._lock:
@@ -1077,12 +1083,13 @@ class SqliteFirestoreClient:
                     (current_ms,),
                 )
                 watch_party_rooms_deleted = int(wp_cur.rowcount if wp_cur.rowcount is not None and wp_cur.rowcount >= 0 else 0)
-                self._conn.execute(
-                    "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
-                    "VALUES (?, ?, ?) "
-                    "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at_ms = excluded.updated_at_ms",
-                    (_META_LAST_PRUNED_AT_MS, str(current_ms), current_ms),
-                )
+                if docs_deleted < _PRUNE_MAX_DELETES:
+                    self._conn.execute(
+                        "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
+                        "VALUES (?, ?, ?) "
+                        "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at_ms = excluded.updated_at_ms",
+                        (_META_LAST_PRUNED_AT_MS, str(current_ms), current_ms),
+                    )
                 self._conn.execute("COMMIT")
             except Exception:
                 try:
@@ -1197,7 +1204,10 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("create", col, doc_id, data, False, now_ms)
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     def _set_doc(self, col: str, doc_id: str, data: Dict[str, Any], *, merge: bool) -> None:
@@ -1208,7 +1218,10 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("set", col, doc_id, data, merge, now_ms)
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     def _update_doc(self, col: str, doc_id: str, updates: Dict[str, Any]) -> None:
@@ -1219,7 +1232,10 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("update", col, doc_id, updates, True, now_ms)
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     def _delete_doc(self, col: str, doc_id: str) -> None:
@@ -1229,7 +1245,10 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("delete", col, doc_id, None, False, int(time.time() * 1000))
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     def _commit_batch(self, ops: List[Tuple[str, SqliteDocumentRef, Optional[Dict[str, Any]], bool]]) -> None:
@@ -1241,5 +1260,8 @@ class SqliteFirestoreClient:
                     self._apply_op_in_tx(op, ref._collection_path, ref.id, payload, merge, now_ms)
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise

@@ -235,6 +235,7 @@ def watch_party_heartbeat(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             reported_duration_ms=payload.reported_duration_ms,
+            session_id=payload.session_id,
         )
     except WatchPartyError as exc:
         _raise_http(exc)
