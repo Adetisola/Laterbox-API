@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import contextvars
+import math
 import os
 import random
 import re
@@ -13,6 +14,7 @@ import secrets
 import sys
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
@@ -921,6 +923,10 @@ class MovieBoxEngine:
             self._staff_cache.clear()
             self._subtitle_cache.clear()
             self._sizes_cache.clear()
+        with self._stream_cache_lock:
+            self._stream_cache.clear()
+            self._stream_id_cache.clear()
+            self._marker_cache.clear()
         client = getattr(self._thread_local, "session", None)
         self._thread_local.session = None
         if client is not None and hasattr(client, "close"):
@@ -2118,13 +2124,15 @@ class MovieBoxEngine:
             "recap_end_ms": detail_markers["recap_end_ms"],
             "dubs": [
                 {
-                    "subject_id": str(d.get("subjectId")),
+                    "subject_id": dub_sid,
                     "lang_name": d.get("lanName"),
                     "language": d.get("language"),
                     "detail_path": d.get("detailPath") or d.get("detail_path"),
                 }
                 for d in data.get("dubs", [])
                 if isinstance(d, dict)
+                for dub_sid in (_normalize_subject_id_value(d.get("subjectId")),)
+                if dub_sid is not None
             ],
             "stars": stars,
             "seasons": seasons,
@@ -2409,6 +2417,47 @@ class MovieBoxEngine:
                 break
         return quality_val, res_str
 
+    def _get_cached_stream_expectation(
+        self,
+        subject_id: str,
+        season: int = 0,
+        episode: int = 0,
+    ) -> Tuple[Optional[str], Optional[float]]:
+        sid = str(subject_id).strip()
+        now = time.monotonic()
+        expected_title: Optional[str] = None
+        expected_duration_sec: Optional[float] = None
+        with self._meta_cache_lock:
+            cached_detail = self._detail_cache.get(sid)
+            if cached_detail is not None and cached_detail[0] > now and isinstance(cached_detail[1], dict):
+                det = cached_detail[1]
+                raw_title = str(det.get("title") or "").strip()
+                if raw_title:
+                    expected_title = raw_title
+                raw_dur = det.get("duration_sec") if det.get("duration_sec") is not None else det.get("duration")
+                expected_duration_sec = _coerce_duration_sec(raw_dur)
+            if expected_duration_sec is None and (season > 0 or episode > 0):
+                cached_eps = self._episodes_cache.get(sid)
+                if cached_eps is not None and cached_eps[0] > now and isinstance(cached_eps[1], list):
+                    for s_obj in cached_eps[1]:
+                        if not isinstance(s_obj, dict):
+                            continue
+                        s_num = _coerce_int(s_obj.get("season"))
+                        if s_num == season:
+                            ep_durs = s_obj.get("episode_durations")
+                            if isinstance(ep_durs, dict):
+                                ep_val = ep_durs.get(episode) if episode in ep_durs else ep_durs.get(str(episode))
+                                expected_duration_sec = _coerce_duration_sec(ep_val)
+                            if expected_duration_sec is None:
+                                s_dur = (
+                                    s_obj.get("duration_sec")
+                                    if s_obj.get("duration_sec") is not None
+                                    else s_obj.get("duration")
+                                )
+                                expected_duration_sec = _coerce_duration_sec(s_dur)
+                            break
+        return expected_title, expected_duration_sec
+
     def get_streams(
         self,
         subject_id: str,
@@ -2417,7 +2466,8 @@ class MovieBoxEngine:
         detail_path: Optional[str] = None,
         use_cache: bool = True,
     ) -> List[Dict[str, Any]]:
-        cache_key = (str(subject_id), int(season), int(episode))
+        sid = str(subject_id).strip()
+        cache_key = (sid, int(season), int(episode))
         now = time.monotonic()
         if use_cache:
             with self._stream_cache_lock:
@@ -2426,26 +2476,26 @@ class MovieBoxEngine:
                     logger.info(
                         "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
                         _current_request_id(),
-                        subject_id,
+                        sid,
                         season,
                         episode,
                         len(cached[1]),
                     )
-                    return [dict(item) for item in cached[1]]
+                    return [_clone_stream_item(item) for item in cached[1]]
             res, _ = self._stream_sf.run(
                 cache_key,
                 lambda: self._get_streams_uncached(
-                    subject_id=str(subject_id),
+                    subject_id=sid,
                     season=int(season),
                     episode=int(episode),
                     detail_path=detail_path,
                     use_cache=True,
                 ),
             )
-            return [dict(item) for item in res]
+            return [_clone_stream_item(item) for item in res]
 
         return self._get_streams_uncached(
-            subject_id=str(subject_id),
+            subject_id=sid,
             season=int(season),
             episode=int(episode),
             detail_path=detail_path,
@@ -2461,14 +2511,18 @@ class MovieBoxEngine:
         use_cache: bool = True,
     ) -> List[Dict[str, Any]]:
         t_start = time.monotonic()
-        cache_key = (str(subject_id), int(season), int(episode))
+        sid = str(subject_id).strip()
+        cache_key = (sid, int(season), int(episode))
         now = time.monotonic()
         if use_cache:
             with self._stream_cache_lock:
                 cached = self._stream_cache.get(cache_key)
                 if cached is not None and cached[0] > now:
-                    return [dict(item) for item in cached[1]]
+                    return [_clone_stream_item(item) for item in cached[1]]
 
+        expected_title, expected_duration_sec = self._get_cached_stream_expectation(
+            sid, season=season, episode=episode
+        )
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
         first_stream_id: Optional[str] = None
@@ -2537,7 +2591,7 @@ class MovieBoxEngine:
 
             _wait_futures([_fut_res_v2, _fut_play_v2], timeout=0.55)
 
-            def _future_has_candidates(fut) -> bool:
+            def _future_has_candidates(fut, pathway: str) -> bool:
                 if not fut.done():
                     return False
                 try:
@@ -2558,29 +2612,43 @@ class MovieBoxEngine:
                 )
                 if not isinstance(items, list) or not items:
                     return False
-                # Verify at least one non-stub, link-bearing candidate matching the requested episode
+                # Verify at least one non-stub, identity-valid candidate before skipping web probes
                 for st in items:
                     if not isinstance(st, dict):
                         continue
-                    if season > 0 and episode > 0:
-                        st_se = _coerce_int(st.get("se"))
-                        st_ep = _coerce_int(st.get("ep"))
-                        if (st_se is not None and st_se != season) or (st_ep is not None and st_ep != episode):
-                            continue
                     raw_url = str(st.get("resourceLink") or st.get("url") or st.get("downloadUrl") or "").strip()
-                    cookie_raw = str(st.get("signCookie") or "").strip()
-                    policy_url = extract_policy_resource(cookie_raw) if cookie_raw else None
-                    final_url = (raw_url if (".mpd" in raw_url.lower() or ".m3u8" in raw_url.lower()) else (policy_url or raw_url) or "").strip()
-                    if not final_url:
-                        continue
                     size_bytes = _coerce_int(st.get("size") if st.get("size") is not None else st.get("firstSize")) or 0
                     dur_sec = st.get("duration")
-                    if self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                    cookie_raw = str(st.get("signCookie") or "").strip()
+                    raw_is_stub = self._is_known_stub_stream(raw_url, size_bytes, dur_sec)
+                    raw_lower = raw_url.lower()
+                    raw_is_manifest = not raw_is_stub and (".mpd" in raw_lower or ".m3u8" in raw_lower)
+                    policy_url = extract_policy_resource(cookie_raw) if (cookie_raw and not raw_is_manifest) else None
+                    final_url = (raw_url if raw_is_manifest else (policy_url or raw_url) or "").strip()
+                    if not final_url:
+                        continue
+                    if policy_url is None and self._is_known_stub_stream(final_url, size_bytes, dur_sec):
+                        continue
+                    if policy_url is not None and self._is_known_stub_stream(final_url, 0, None):
+                        continue
+                    is_policy = bool(policy_url is not None and not raw_is_manifest)
+                    accepted, v_tier, _, _ = _validate_stream_identity(
+                        st,
+                        data,
+                        expected_subject_id=sid,
+                        expected_season=season,
+                        expected_episode=episode,
+                        expected_title=expected_title,
+                        expected_duration_sec=expected_duration_sec,
+                        origin_pathway=pathway,
+                        policy_extracted=is_policy,
+                    )
+                    if not accepted or v_tier == "policy_extracted":
                         continue
                     return True
                 return False
 
-            if _future_has_candidates(_fut_res_v2) or _future_has_candidates(_fut_play_v2):
+            if _future_has_candidates(_fut_res_v2, "native_resource_v2") or _future_has_candidates(_fut_play_v2, "native_play_info_v2"):
                 skip_web_probe = True
 
         if not skip_web_probe:
@@ -2651,6 +2719,8 @@ class MovieBoxEngine:
                 if resp.status_code != 200:
                     continue
                 data = resp.json().get("data", {})
+                if not isinstance(data, dict):
+                    data = {}
                 extracted_web_markers = self._extract_playback_markers(data)
                 for mk, mv in extracted_web_markers.items():
                     if mv is not None and markers[mk] is None:
@@ -2661,13 +2731,40 @@ class MovieBoxEngine:
 
                 if raw_streams or dash_items or hls_items:
                     working_domain = domain
+                    domain_added = False
                     for st in raw_streams:
-                        if first_stream_id is None and st.get("id"):
-                            first_stream_id = str(st["id"])
+                        if not isinstance(st, dict):
+                            continue
                         url = st.get("url")
                         size_bytes = _coerce_int(st.get("size")) or 0
                         dur_sec = st.get("duration")
-                        if not url or url in seen_urls or self._is_known_stub_stream(url, size_bytes, dur_sec):
+                        if not url or self._is_known_stub_stream(url, size_bytes, dur_sec):
+                            continue
+                        accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                            st,
+                            data,
+                            expected_subject_id=sid,
+                            expected_season=season,
+                            expected_episode=episode,
+                            expected_title=expected_title,
+                            expected_duration_sec=expected_duration_sec,
+                            origin_pathway="web_play_streams",
+                            policy_extracted=False,
+                        )
+                        if not accepted:
+                            logger.info(
+                                "stream rejected req_id=%s subject_id=%s se=%d ep=%d pathway=web_play_streams reason=%s",
+                                _current_request_id(),
+                                sid,
+                                season,
+                                episode,
+                                rej_reason,
+                            )
+                            continue
+                        domain_added = True
+                        if first_stream_id is None and st.get("id"):
+                            first_stream_id = str(st["id"])
+                        if url in seen_urls:
                             continue
                         seen_urls.add(url)
                         quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
@@ -2683,6 +2780,13 @@ class MovieBoxEngine:
                             "size_bytes": size_bytes,
                             "codec": st.get("codecName"),
                             "duration_sec": dur_sec,
+                            "subject_id": sid,
+                            "returned_subject_id": v_meta["returned_subject_id"],
+                            "returned_se": v_meta["returned_se"],
+                            "returned_ep": v_meta["returned_ep"],
+                            "returned_title": v_meta["returned_title"],
+                            "verification_tier": v_tier,
+                            "origin_pathway": "web_play_streams",
                             "headers": self._build_stream_headers(
                                 domain,
                                 url,
@@ -2692,37 +2796,98 @@ class MovieBoxEngine:
                         })
 
                     for d in dash_items:
+                        if not isinstance(d, dict):
+                            continue
                         url = str(d.get("url") or "").strip()
                         cookie = d.get("signCookie")
                         has_valid_url = bool(url) and not self._is_known_stub_stream(url)
                         extracted_mpd = extract_policy_resource(cookie) if (cookie and not has_valid_url) else None
+                        is_policy = bool((not has_valid_url) and extracted_mpd)
                         final_url = url if has_valid_url else extracted_mpd
-                        if final_url and final_url not in seen_urls and not self._is_known_stub_stream(final_url):
-                            seen_urls.add(final_url)
-                            res_tag = str(d.get("resolutions", "adaptive"))
-                            streams.append({
-                                "source": f"Web DASH ({domain})",
-                                "format": "DASH",
-                                "quality": "1080p (Adaptive)" if "1080" in res_tag else "Adaptive",
-                                "quality_value": 1080 if "1080" in res_tag else 999,
-                                "resolution_tag": res_tag,
-                                "url": final_url,
-                                "size_mb": 0,
-                                "size_bytes": 0,
-                                "codec": "hevc/h264",
-                                "duration_sec": None,
-                                "cookie": cookie,
-                                "headers": self._build_stream_headers(
-                                    domain,
-                                    final_url,
-                                    d.get("signHeaderKey"),
-                                    cookie,
-                                ),
-                            })
+                        if not final_url or self._is_known_stub_stream(final_url):
+                            continue
+                        accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                            d,
+                            data,
+                            expected_subject_id=sid,
+                            expected_season=season,
+                            expected_episode=episode,
+                            expected_title=expected_title,
+                            expected_duration_sec=expected_duration_sec,
+                            origin_pathway="web_play_dash",
+                            policy_extracted=is_policy,
+                        )
+                        if not accepted:
+                            logger.info(
+                                "stream rejected req_id=%s subject_id=%s se=%d ep=%d pathway=web_play_dash reason=%s",
+                                _current_request_id(),
+                                sid,
+                                season,
+                                episode,
+                                rej_reason,
+                            )
+                            continue
+                        domain_added = True
+                        if final_url in seen_urls:
+                            continue
+                        seen_urls.add(final_url)
+                        res_tag = str(d.get("resolutions", "adaptive"))
+                        streams.append({
+                            "source": f"Web DASH ({domain})",
+                            "format": "DASH",
+                            "quality": "1080p (Adaptive)" if "1080" in res_tag else "Adaptive",
+                            "quality_value": 1080 if "1080" in res_tag else 999,
+                            "resolution_tag": res_tag,
+                            "url": final_url,
+                            "size_mb": 0,
+                            "size_bytes": 0,
+                            "codec": "hevc/h264",
+                            "duration_sec": None,
+                            "cookie": cookie,
+                            "subject_id": sid,
+                            "returned_subject_id": v_meta["returned_subject_id"],
+                            "returned_se": v_meta["returned_se"],
+                            "returned_ep": v_meta["returned_ep"],
+                            "returned_title": v_meta["returned_title"],
+                            "verification_tier": v_tier,
+                            "origin_pathway": "web_play_dash",
+                            "headers": self._build_stream_headers(
+                                domain,
+                                final_url,
+                                d.get("signHeaderKey"),
+                                cookie,
+                            ),
+                        })
 
                     for h in hls_items:
+                        if not isinstance(h, dict):
+                            continue
                         url = h.get("url")
-                        if not url or url in seen_urls or self._is_known_stub_stream(url):
+                        if not url or self._is_known_stub_stream(url):
+                            continue
+                        accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                            h,
+                            data,
+                            expected_subject_id=sid,
+                            expected_season=season,
+                            expected_episode=episode,
+                            expected_title=expected_title,
+                            expected_duration_sec=expected_duration_sec,
+                            origin_pathway="web_play_hls",
+                            policy_extracted=False,
+                        )
+                        if not accepted:
+                            logger.info(
+                                "stream rejected req_id=%s subject_id=%s se=%d ep=%d pathway=web_play_hls reason=%s",
+                                _current_request_id(),
+                                sid,
+                                season,
+                                episode,
+                                rej_reason,
+                            )
+                            continue
+                        domain_added = True
+                        if url in seen_urls:
                             continue
                         seen_urls.add(url)
                         quality_val, res_str = self._extract_stream_quality(h, default_tag="adaptive")
@@ -2738,6 +2903,13 @@ class MovieBoxEngine:
                             "codec": h.get("codecName"),
                             "duration_sec": h.get("duration"),
                             "cookie": h.get("signCookie"),
+                            "subject_id": sid,
+                            "returned_subject_id": v_meta["returned_subject_id"],
+                            "returned_se": v_meta["returned_se"],
+                            "returned_ep": v_meta["returned_ep"],
+                            "returned_title": v_meta["returned_title"],
+                            "verification_tier": v_tier,
+                            "origin_pathway": "web_play_hls",
                             "headers": self._build_stream_headers(
                                 domain,
                                 url,
@@ -2745,7 +2917,8 @@ class MovieBoxEngine:
                                 h.get("signCookie"),
                             ),
                         })
-                    break
+                    if domain_added:
+                        break
             except Exception as exc:
                 logger.warning(
                     "stream web probe req_id=%s host=%s subject_id=%s se=%d ep=%d err=%s",
@@ -2777,13 +2950,38 @@ class MovieBoxEngine:
                     dl_resp = self._http_get(dl_url, headers=dl_headers, timeout=min(domain_timeout, remaining_dl))
                     if dl_resp.status_code == 200:
                         dl_data = dl_resp.json().get("data", {})
-                        dl_items = dl_data.get("downloads", []) if isinstance(dl_data, dict) else []
+                        if not isinstance(dl_data, dict):
+                            dl_data = {}
+                        dl_items = dl_data.get("downloads", [])
                         for st in dl_items:
                             if not isinstance(st, dict):
                                 continue
                             url = st.get("url")
                             size_bytes = _coerce_int(st.get("size")) or 0
-                            if not url or url in seen_urls or self._is_known_stub_stream(url, size_bytes, None):
+                            if not url or self._is_known_stub_stream(url, size_bytes, None):
+                                continue
+                            accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                                st,
+                                dl_data,
+                                expected_subject_id=sid,
+                                expected_season=season,
+                                expected_episode=episode,
+                                expected_title=expected_title,
+                                expected_duration_sec=expected_duration_sec,
+                                origin_pathway="h5_download",
+                                policy_extracted=False,
+                            )
+                            if not accepted:
+                                logger.info(
+                                    "stream rejected req_id=%s subject_id=%s se=%d ep=%d pathway=h5_download reason=%s",
+                                    _current_request_id(),
+                                    sid,
+                                    season,
+                                    episode,
+                                    rej_reason,
+                                )
+                                continue
+                            if url in seen_urls:
                                 continue
                             seen_urls.add(url)
                             quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
@@ -2799,6 +2997,13 @@ class MovieBoxEngine:
                                 "size_bytes": size_bytes,
                                 "codec": st.get("codecName"),
                                 "duration_sec": None,
+                                "subject_id": sid,
+                                "returned_subject_id": v_meta["returned_subject_id"],
+                                "returned_se": v_meta["returned_se"],
+                                "returned_ep": v_meta["returned_ep"],
+                                "returned_title": v_meta["returned_title"],
+                                "verification_tier": v_tier,
+                                "origin_pathway": "h5_download",
                                 "headers": self._build_stream_headers(
                                     dl_domain,
                                     url,
@@ -2854,11 +3059,10 @@ class MovieBoxEngine:
                     source_label: str = "Mobile Native CDN",
                     default_format: str = "MP4",
                     is_detector: bool = False,
+                    response_data: Optional[Dict[str, Any]] = None,
+                    origin_pathway: str = "native_play_info_v2",
                 ) -> bool:
                     nonlocal first_stream_id
-                    item_id = st.get("id") or st.get("resourceId")
-                    if first_stream_id is None and item_id is not None:
-                        first_stream_id = str(item_id)
                     raw_url = str(
                         st.get("resourceLink")
                         or st.get("url")
@@ -2882,6 +3086,34 @@ class MovieBoxEngine:
                         return False
                     if policy_url is not None and self._is_known_stub_stream(final_url, 0, None):
                         return False
+
+                    is_policy = bool(policy_url is not None and not raw_is_manifest)
+                    accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                        st,
+                        response_data if isinstance(response_data, dict) else {},
+                        expected_subject_id=sid,
+                        expected_season=season,
+                        expected_episode=episode,
+                        expected_title=expected_title,
+                        expected_duration_sec=expected_duration_sec,
+                        origin_pathway=origin_pathway,
+                        policy_extracted=is_policy,
+                    )
+                    if not accepted:
+                        logger.info(
+                            "stream rejected req_id=%s subject_id=%s se=%d ep=%d pathway=%s reason=%s",
+                            _current_request_id(),
+                            sid,
+                            season,
+                            episode,
+                            origin_pathway,
+                            rej_reason,
+                        )
+                        return False
+
+                    item_id = st.get("id") or st.get("resourceId")
+                    if first_stream_id is None and item_id is not None:
+                        first_stream_id = str(item_id)
 
                     lower_url = final_url.lower()
                     raw_format = str(st.get("format") or "").strip().upper()
@@ -2917,9 +3149,9 @@ class MovieBoxEngine:
                             native_headers[sign_key] = clean_cookie
 
                     if final_url in seen_urls:
-                        if clean_cookie:
-                            for existing in streams:
-                                if existing.get("url") == final_url and not existing.get("cookie"):
+                        for existing in streams:
+                            if existing.get("url") == final_url:
+                                if clean_cookie and not existing.get("cookie"):
                                     existing_headers = dict(existing.get("headers") or {})
                                     existing_headers.setdefault("Cookie", clean_cookie)
                                     sign_key = str(st.get("signHeaderKey") or "").strip()
@@ -2927,7 +3159,14 @@ class MovieBoxEngine:
                                         existing_headers.setdefault(sign_key, clean_cookie)
                                     existing["headers"] = existing_headers
                                     existing["cookie"] = clean_cookie
-                                    break
+                                if _STREAM_VERIFICATION_TIER_PRIORITY.get(v_tier, 0) > _STREAM_VERIFICATION_TIER_PRIORITY.get(
+                                    str(existing.get("verification_tier") or ""), 0
+                                ):
+                                    existing["verification_tier"] = v_tier
+                                    for mk, mv in v_meta.items():
+                                        if mv is not None:
+                                            existing[mk] = mv
+                                break
                         return True
                     seen_urls.add(final_url)
                     quality_val, res_str = self._extract_stream_quality(st, default_tag="")
@@ -2953,6 +3192,13 @@ class MovieBoxEngine:
                         "size_bytes": size_bytes,
                         "codec": st.get("codecName"),
                         "duration_sec": dur_sec,
+                        "subject_id": sid,
+                        "returned_subject_id": v_meta["returned_subject_id"],
+                        "returned_se": v_meta["returned_se"],
+                        "returned_ep": v_meta["returned_ep"],
+                        "returned_title": v_meta["returned_title"],
+                        "verification_tier": v_tier,
+                        "origin_pathway": origin_pathway,
                         "headers": native_headers,
                     }
                     if clean_cookie:
@@ -2989,26 +3235,39 @@ class MovieBoxEngine:
                 for item in res_v2_list:
                     if not isinstance(item, dict):
                         continue
+                    raw_link = str(item.get("resourceLink") or item.get("url") or "").strip()
+                    if not raw_link:
+                        res_v2_missing_link = True
+                        continue
                     item_se = _coerce_int(item.get("se"))
                     item_ep = _coerce_int(item.get("ep"))
                     if (season != 0 or episode != 0) and (
                         (item_se is not None and item_se != season) or (item_ep is not None and item_ep != episode)
                     ):
                         continue
-                    raw_link = str(item.get("resourceLink") or item.get("url") or "").strip()
-                    if not raw_link:
-                        res_v2_missing_link = True
-                        continue
                     size_val = _coerce_int(item.get("size")) or 0
                     dur_val = item.get("duration")
                     if raw_link and self._is_known_stub_stream(raw_link, size_val, dur_val):
+                        stub_ok, _, _, _ = _validate_stream_identity(
+                            item,
+                            res_v2_data if isinstance(res_v2_data, dict) else {},
+                            expected_subject_id=sid,
+                            expected_season=season,
+                            expected_episode=episode,
+                            expected_title=expected_title,
+                            expected_duration_sec=None,
+                            origin_pathway="native_resource_v2",
+                            policy_extracted=False,
+                        )
+                        if not stub_ok:
+                            continue
                         native_saw_stub = True
                         rid = str(item.get("resourceId") or "").strip()
                         if rid and rid not in recovered_rids:
                             recovered_rids.add(rid)
                             rp_query = urlencode(
                                 {
-                                    "subjectId": str(subject_id),
+                                    "subjectId": sid,
                                     "resourceId": rid,
                                     "failUrl": raw_link,
                                     "failCode": "404",
@@ -3020,9 +3279,14 @@ class MovieBoxEngine:
                             try:
                                 rp_payload = _call_native_v4("GET", rp_path)
                                 rp_data = rp_payload.get("data", {}) if isinstance(rp_payload, dict) else {}
+                                if not isinstance(rp_data, dict):
+                                    rp_data = {}
                                 for rp_item in (rp_data.get("list") or []):
                                     if isinstance(rp_item, dict) and _append_native_candidate(
-                                        rp_item, source_label="Mobile Resource Recovery"
+                                        rp_item,
+                                        source_label="Mobile Resource Recovery",
+                                        response_data=rp_data,
+                                        origin_pathway="native_resource_position_v2",
                                     ):
                                         native_added = True
                                         q_val = _coerce_int(rp_item.get("resolution"))
@@ -3034,7 +3298,12 @@ class MovieBoxEngine:
                             except Exception:
                                 pass
                         continue
-                    if _append_native_candidate(item, source_label="Mobile Resource CDN"):
+                    if _append_native_candidate(
+                        item,
+                        source_label="Mobile Resource CDN",
+                        response_data=res_v2_data if isinstance(res_v2_data, dict) else {},
+                        origin_pathway="native_resource_v2",
+                    ):
                         native_added = True
                         q_val = _coerce_int(item.get("resolution"))
                         if q_val:
@@ -3077,12 +3346,14 @@ class MovieBoxEngine:
                             for res_q in candidate_res[:4]
                         ]
 
-                    def _fetch_v1_list(v1_path: str) -> List[Dict[str, Any]]:
+                    def _fetch_v1_list(v1_path: str) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
                         try:
                             v1_payload = _call_native_v4("GET", v1_path)
                             v1_data = v1_payload.get("data", {}) if isinstance(v1_payload, dict) else {}
+                            if not isinstance(v1_data, dict):
+                                v1_data = {}
                             raw_list = v1_data.get("list") or []
-                            return [it for it in raw_list if isinstance(it, dict)]
+                            return [(it, v1_data) for it in raw_list if isinstance(it, dict)]
                         except HTTPException as exc:
                             if exc.status_code == 429:
                                 raise
@@ -3090,7 +3361,7 @@ class MovieBoxEngine:
                         except Exception:
                             return []
 
-                    v1_items: List[Dict[str, Any]] = []
+                    v1_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
                     if len(v1_paths) > 1 and not use_monkeypatched_api and _has_real_http_client:
                         v1_exec = _native_pool
                         owns_v1_exec = False
@@ -3117,17 +3388,16 @@ class MovieBoxEngine:
                                 break
                             v1_items.extend(_fetch_v1_list(p))
 
-                    for item in v1_items:
-                        item_se = _coerce_int(item.get("se"))
-                        item_ep = _coerce_int(item.get("ep"))
-                        if is_series_req and (
-                            (item_se is not None and item_se != season) or (item_ep is not None and item_ep != episode)
-                        ):
-                            continue
+                    for item, v1_resp_data in v1_items:
                         raw_link = str(item.get("resourceLink") or item.get("url") or "").strip()
                         if not raw_link:
                             continue
-                        if _append_native_candidate(item, source_label="Mobile Resource CDN"):
+                        if _append_native_candidate(
+                            item,
+                            source_label="Mobile Resource CDN",
+                            response_data=v1_resp_data,
+                            origin_pathway="native_resource_v1",
+                        ):
                             native_added = True
 
                 # 2. /play-info/v2 (omits se/ep for movies; preserves adaptive DASH signCookie + markers).
@@ -3171,14 +3441,21 @@ class MovieBoxEngine:
                     size_val = _coerce_int(st.get("size")) or 0
                     if raw_url and self._is_known_stub_stream(raw_url, size_val, st.get("duration")) and not st.get("signCookie"):
                         native_saw_stub = True
-                    if _append_native_candidate(st, source_label="Mobile Native CDN"):
+                    if _append_native_candidate(
+                        st,
+                        source_label="Mobile Native CDN",
+                        response_data=native_data,
+                        origin_pathway="native_play_info_v2",
+                    ):
                         native_added = True
 
                 # 3. /subject-api/get resourceDetectors fallback when no progressive MP4 has been added yet.
                 if not any(str(s.get("format") or "").upper() not in ("DASH", "HLS") for s in streams):
                     try:
-                        det_payload = _call_native_v4("GET", f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}")
+                        det_payload = _call_native_v4("GET", f"/wefeed-mobile-bff/subject-api/get?subjectId={sid}")
                         det_data = det_payload.get("data", {}) if isinstance(det_payload, dict) else {}
+                        if not isinstance(det_data, dict):
+                            det_data = {}
                         for det in (det_data.get("resourceDetectors") or []):
                             if not isinstance(det, dict):
                                 continue
@@ -3190,10 +3467,22 @@ class MovieBoxEngine:
                                     d_se = _coerce_int(res_item.get("se")) or 0
                                     d_ep = _coerce_int(res_item.get("ep")) or 0
                                     if d_se == season and d_ep == episode:
-                                        if _append_native_candidate(res_item, source_label="Mobile Detector CDN", is_detector=True):
+                                        if _append_native_candidate(
+                                            res_item,
+                                            source_label="Mobile Detector CDN",
+                                            is_detector=True,
+                                            response_data=det_data,
+                                            origin_pathway="native_detector",
+                                        ):
                                             native_added = True
                             elif season == 0 and episode == 0 and det.get("downloadUrl"):
-                                if _append_native_candidate(det, source_label="Mobile Detector CDN", is_detector=True):
+                                if _append_native_candidate(
+                                    det,
+                                    source_label="Mobile Detector CDN",
+                                    is_detector=True,
+                                    response_data=det_data,
+                                    origin_pathway="native_detector",
+                                ):
                                     native_added = True
                     except HTTPException as exc:
                         if exc.status_code == 429:
@@ -3255,6 +3544,7 @@ class MovieBoxEngine:
 
         streams.sort(
             key=lambda s: (
+                _STREAM_VERIFICATION_TIER_PRIORITY.get(str(s.get("verification_tier") or "request_scoped"), 1),
                 s["quality_value"],
                 _stream_source_priority(s),
             ),
@@ -3263,19 +3553,18 @@ class MovieBoxEngine:
         cache_now = time.monotonic()
         cache_ttl = self._extract_stream_expiry_ttl(streams, self._STREAM_CACHE_TTL_SEC)
         with self._stream_cache_lock:
+            if cache_key not in self._marker_cache:
+                _evict_cache_if_full(self._marker_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
             self._marker_cache[cache_key] = (cache_now + cache_ttl, dict(markers))
             if first_stream_id:
+                if cache_key not in self._stream_id_cache:
+                    _evict_cache_if_full(self._stream_id_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
                 self._stream_id_cache[cache_key] = (cache_now + cache_ttl, first_stream_id)
             if streams:
-                if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
-                    expired_keys = [k for k, v in self._stream_cache.items() if v[0] <= cache_now]
-                    for k in expired_keys:
-                        self._stream_cache.pop(k, None)
-                    if len(self._stream_cache) >= self._STREAM_CACHE_MAX_ENTRIES:
-                        oldest_key = min(self._stream_cache.items(), key=lambda kv: kv[1][0])[0]
-                        self._stream_cache.pop(oldest_key, None)
-                self._stream_cache[cache_key] = (cache_now + cache_ttl, [dict(item) for item in streams])
-        return streams
+                if cache_key not in self._stream_cache:
+                    _evict_cache_if_full(self._stream_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
+                self._stream_cache[cache_key] = (cache_now + cache_ttl, [_clone_stream_item(item) for item in streams])
+        return [_clone_stream_item(item) for item in streams]
 
     def get_season_episode_sizes(
         self,
@@ -3510,8 +3799,8 @@ class MovieBoxEngine:
             for dub in dubs:
                 if not isinstance(dub, dict):
                     continue
-                dub_sid = str(dub.get("subject_id") or dub.get("subjectId") or "").strip()
-                if not dub_sid or dub_sid == sid:
+                dub_sid = _normalize_subject_id_value(dub.get("subject_id") or dub.get("subjectId"))
+                if not dub_sid or dub_sid.lower() == sid.lower():
                     continue
                 dub_detail_path = str(dub.get("detail_path") or dub.get("detailPath") or "").strip() or None
                 try:
@@ -3528,6 +3817,59 @@ class MovieBoxEngine:
                 except Exception:
                     dub_streams = []
                 if dub_streams:
+                    dub_expected_title, dub_expected_dur = self._get_cached_stream_expectation(
+                        dub_sid, season=season, episode=episode
+                    )
+                    if dub_expected_title is None:
+                        dub_expected_title = str(details.get("title") or "").strip() or None
+                    if dub_expected_dur is None:
+                        dub_expected_dur = _coerce_duration_sec(
+                            details.get("duration_sec") if details.get("duration_sec") is not None else details.get("duration")
+                        )
+                    tagged_dub_streams: List[Dict[str, Any]] = []
+                    for raw_st in dub_streams:
+                        if not isinstance(raw_st, dict):
+                            continue
+                        st_copy = _clone_stream_item(raw_st)
+                        if not st_copy.get("verification_tier"):
+                            accepted, v_tier, _, v_meta = _validate_stream_identity(
+                                st_copy,
+                                {},
+                                expected_subject_id=dub_sid,
+                                expected_season=season,
+                                expected_episode=episode,
+                                expected_title=dub_expected_title,
+                                expected_duration_sec=dub_expected_dur,
+                                origin_pathway=str(st_copy.get("origin_pathway") or "dub_fallback"),
+                                policy_extracted=False,
+                                is_dub_fallback=True,
+                            )
+                            if not accepted:
+                                continue
+                            st_copy["returned_subject_id"] = v_meta["returned_subject_id"]
+                            st_copy["returned_se"] = v_meta["returned_se"]
+                            st_copy["returned_ep"] = v_meta["returned_ep"]
+                            st_copy["returned_title"] = v_meta["returned_title"]
+                            st_copy["verification_tier"] = v_tier
+                        else:
+                            ret_sid = _normalize_subject_id_value(st_copy.get("returned_subject_id"))
+                            if ret_sid is not None and ret_sid.lower() != dub_sid.lower():
+                                continue
+                            if st_copy.get("verification_tier") != "policy_extracted":
+                                st_copy["verification_tier"] = "verified_dub"
+                        st_copy["subject_id"] = dub_sid
+                        st_copy["verified_dub_subject_id"] = dub_sid
+                        st_copy.setdefault("origin_pathway", "dub_fallback")
+                        tagged_dub_streams.append(st_copy)
+                    if not tagged_dub_streams:
+                        continue
+                    tagged_dub_streams.sort(
+                        key=lambda s: (
+                            _STREAM_VERIFICATION_TIER_PRIORITY.get(str(s.get("verification_tier") or "request_scoped"), 1),
+                            s.get("quality_value", 0),
+                        ),
+                        reverse=True,
+                    )
                     raw_lang = dub.get("lang_name") or dub.get("lanName") or dub.get("language") or dub.get("lanCode")
                     dub_label = self._normalize_dub_label(raw_lang) or "Alternate"
                     markers = self.get_playback_markers(dub_sid, season=season, episode=episode)
@@ -3537,10 +3879,10 @@ class MovieBoxEngine:
                         sid,
                         dub_sid,
                         dub_label,
-                        len(dub_streams),
+                        len(tagged_dub_streams),
                     )
                     return {
-                        "streams": dub_streams,
+                        "streams": tagged_dub_streams,
                         "markers": markers,
                         "fallback_dub": dub_label,
                         "fallback_dub_subject_id": dub_sid,
@@ -3585,8 +3927,11 @@ class MovieBoxEngine:
                     raw_streams = self.api_request("GET", native_url).get("data", {}).get("streams", [])
                     if raw_streams and raw_streams[0].get("id"):
                         resolved_stream_id = str(raw_streams[0]["id"])
+                        sid_cache_key = (str(subject_id).strip(), int(season), int(episode))
                         with self._stream_cache_lock:
-                            self._stream_id_cache[(str(subject_id), int(season), int(episode))] = (
+                            if sid_cache_key not in self._stream_id_cache:
+                                _evict_cache_if_full(self._stream_id_cache, now_inner, self._STREAM_CACHE_MAX_ENTRIES)
+                            self._stream_id_cache[sid_cache_key] = (
                                 now_inner + self._SUBTITLE_CACHE_TTL_SEC,
                                 resolved_stream_id,
                             )
@@ -4735,6 +5080,17 @@ def get_streams(
             )
 
     response.headers["Cache-Control"] = "no-store"
+    expected_duration_sec: Optional[float] = None
+    get_exp = getattr(current_engine, "_get_cached_stream_expectation", None)
+    if callable(get_exp):
+        try:
+            _, expected_duration_sec = get_exp(clean_id, season=se, episode=ep)
+        except Exception:
+            expected_duration_sec = None
+    returned_title = next(
+        (str(s.get("returned_title")).strip() for s in streams if isinstance(s, dict) and s.get("returned_title")),
+        None,
+    )
     payload: Dict[str, Any] = {
         "subject_id": clean_id,
         "season": se,
@@ -4743,6 +5099,10 @@ def get_streams(
         "streams": streams,
         **markers,
     }
+    if returned_title:
+        payload["returned_title"] = returned_title
+    if expected_duration_sec is not None:
+        payload["expected_duration_sec"] = expected_duration_sec
     if resolved.get("fallback_dub"):
         payload["fallback_dub"] = resolved["fallback_dub"]
     if fallback_dub_sid:
@@ -4920,6 +5280,217 @@ def _coerce_int(value: Any) -> Optional[int]:
     if isinstance(value, str) and value.strip().lstrip("-").isdigit():
         return int(value.strip())
     return None
+
+
+_STREAM_VERIFICATION_TIER_PRIORITY: Dict[str, int] = {
+    "verified_explicit": 3,
+    "verified_dub": 3,
+    "request_scoped": 2,
+    "policy_extracted": 0,
+}
+
+_TITLE_NOISE_TOKENS = frozenset({
+    "the", "a", "an", "of", "and", "or", "in", "on", "at", "to", "for", "by",
+    "dub", "dubbed", "sub", "subbed", "hindi", "english", "tamil", "telugu",
+    "malayalam", "kannada", "bengali", "korean", "japanese", "chinese",
+    "spanish", "french", "german", "italian", "portuguese", "russian",
+    "arabic", "turkish", "thai", "indonesian", "tagalog", "vietnamese",
+    "season", "episode", "ep", "se", "hd", "fhd", "uhd", "4k",
+})
+
+
+def _normalize_subject_id_value(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    s = str(value).strip()
+    if not s or s.lower() in ("0", "none", "null"):
+        return None
+    return s
+
+
+def _coerce_duration_sec(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) and fval >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            fval = float(s)
+            return fval if math.isfinite(fval) and fval >= 0 else None
+        except ValueError:
+            pass
+        m_hms = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", s)
+        if m_hms:
+            return float(int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3)))
+        m_ms = re.fullmatch(r"(\d+):(\d{1,2})", s)
+        if m_ms:
+            return float(int(m_ms.group(1)) * 60 + int(m_ms.group(2)))
+        total = 0.0
+        matched = False
+        m_h = re.search(r"(\d+)\s*h(?:ours?|rs?)?\b", s, flags=re.IGNORECASE)
+        if m_h:
+            total += int(m_h.group(1)) * 3600
+            matched = True
+        m_m = re.search(r"(\d+)\s*m(?:ins?|inutes?)?\b", s, flags=re.IGNORECASE)
+        if m_m:
+            total += int(m_m.group(1)) * 60
+            matched = True
+        m_s = re.search(r"(\d+)\s*s(?:ecs?|econds?)?\b", s, flags=re.IGNORECASE)
+        if m_s:
+            total += int(m_s.group(1))
+            matched = True
+        return total if matched else None
+    return None
+
+
+def _normalize_title_tokens(raw_title: Any) -> set[str]:
+    if raw_title is None:
+        return set()
+    text = unicodedata.normalize("NFKC", str(raw_title)).lower()
+    text = re.sub(
+        r"[\(\[\{][^)\]\}]*(?:\bdub(?:bed)?\b|\bsub(?:bed)?\b|\bseason\s*\d+\b|\b(?:19|20)\d{2}\b|\b(?:hindi|english|tamil|telugu|korean|japanese|chinese|spanish|french|german|malayalam|kannada|bengali)\b)[^)\]\}]*[\)\]\}]",
+        " ",
+        text,
+    )
+    text = re.sub(r"\bseason\s*\d+\b", " ", text)
+    text = re.sub(r"\bs\d{1,2}\s*e\d{1,3}\b", " ", text)
+    text = re.sub(r"\b(?:19|20)\d{2}\b", " ", text)
+    text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    text = text.replace("_", " ")
+    raw_tokens = [tok for tok in text.split() if tok]
+    if not raw_tokens:
+        return set()
+    filtered = {tok for tok in raw_tokens if tok not in _TITLE_NOISE_TOKENS and not re.fullmatch(r"\d{1,2}", tok)}
+    if filtered:
+        return filtered
+    non_stop = {tok for tok in raw_tokens if tok not in _TITLE_NOISE_TOKENS}
+    return non_stop if non_stop else set(raw_tokens)
+
+
+def _clone_stream_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    return {**item, "headers": dict(item.get("headers") or {})}
+
+
+def _evict_cache_if_full(cache: Dict[Any, Tuple[float, Any]], now_mono: float, max_entries: int) -> None:
+    if len(cache) >= max_entries:
+        expired_keys = [k for k, v in cache.items() if v[0] <= now_mono]
+        for k in expired_keys:
+            cache.pop(k, None)
+        while len(cache) >= max_entries:
+            oldest_key = min(cache.items(), key=lambda kv: kv[1][0])[0]
+            cache.pop(oldest_key, None)
+
+
+def _validate_stream_identity(
+    item: Dict[str, Any],
+    response_data: Dict[str, Any],
+    expected_subject_id: str,
+    expected_season: int,
+    expected_episode: int,
+    expected_title: Optional[str] = None,
+    expected_duration_sec: Optional[float] = None,
+    origin_pathway: str = "",
+    policy_extracted: bool = False,
+    is_dub_fallback: bool = False,
+) -> Tuple[bool, str, Optional[str], Dict[str, Any]]:
+    item_dict = item if isinstance(item, dict) else {}
+    resp_dict = response_data if isinstance(response_data, dict) else {}
+
+    expected_sid = _normalize_subject_id_value(expected_subject_id)
+    item_sid = _normalize_subject_id_value(
+        item_dict.get("subjectId") if item_dict.get("subjectId") is not None else item_dict.get("subject_id")
+    )
+    resp_sid = _normalize_subject_id_value(
+        resp_dict.get("subjectId") if resp_dict.get("subjectId") is not None else resp_dict.get("subject_id")
+    )
+
+    item_se = _coerce_int(item_dict.get("se"))
+    item_ep = _coerce_int(item_dict.get("ep"))
+    resp_se = _coerce_int(resp_dict.get("se"))
+    resp_ep = _coerce_int(resp_dict.get("ep"))
+
+    item_title = str(item_dict.get("title") or "").strip() or None
+    resp_title = str(resp_dict.get("title") or "").strip() or None
+
+    meta: Dict[str, Any] = {
+        "returned_subject_id": item_sid or resp_sid,
+        "returned_se": item_se if item_se is not None else resp_se,
+        "returned_ep": item_ep if item_ep is not None else resp_ep,
+        "returned_title": item_title or resp_title,
+    }
+
+    # 1. Hard-reject explicit subjectId mismatch on item or response envelope.
+    if expected_sid:
+        if item_sid is not None and item_sid.lower() != expected_sid.lower():
+            return False, "rejected", "subject_id_mismatch", meta
+        if resp_sid is not None and resp_sid.lower() != expected_sid.lower():
+            return False, "rejected", "response_subject_id_mismatch", meta
+
+    # 2. Hard-reject explicit se/ep mismatches (and positive se/ep on movie targets).
+    is_episodic = expected_season > 0 or expected_episode > 0
+    if is_episodic:
+        if (item_se is not None and item_se != expected_season) or (
+            item_ep is not None and item_ep != expected_episode
+        ):
+            return False, "rejected", "episode_mismatch", meta
+        if (resp_se is not None and resp_se != expected_season) or (
+            resp_ep is not None and resp_ep != expected_episode
+        ):
+            return False, "rejected", "response_episode_mismatch", meta
+        if origin_pathway == "native_resource_position_v2":
+            if item_se != expected_season or item_ep != expected_episode:
+                return False, "rejected", "recovery_missing_explicit_episode", meta
+    else:
+        if (item_se is not None and item_se > 0) or (item_ep is not None and item_ep > 0):
+            return False, "rejected", "movie_episode_mismatch", meta
+        if (resp_se is not None and resp_se > 0) or (resp_ep is not None and resp_ep > 0):
+            return False, "rejected", "response_movie_episode_mismatch", meta
+
+    has_explicit_sid_match = bool(
+        expected_sid
+        and (
+            (item_sid is not None and item_sid.lower() == expected_sid.lower())
+            or (resp_sid is not None and resp_sid.lower() == expected_sid.lower())
+        )
+    )
+    has_explicit_se_ep_match = is_episodic and item_se == expected_season and item_ep == expected_episode
+
+    # 3. Duration consistency check (when expected >= 120s and item duration >= 60s).
+    exp_dur = _coerce_duration_sec(expected_duration_sec)
+    raw_dur = item_dict.get("duration") if item_dict.get("duration") is not None else item_dict.get("duration_sec")
+    dur_sec = _coerce_duration_sec(raw_dur)
+    duration_consistent: Optional[bool] = None
+    if exp_dur is not None and exp_dur >= 120.0 and dur_sec is not None and dur_sec >= 60.0:
+        ratio = dur_sec / exp_dur
+        if abs(dur_sec - exp_dur) >= 900.0 and (ratio < 0.55 or ratio > 1.65):
+            return False, "rejected", "duration_mismatch", meta
+        duration_consistent = True
+
+    # 4. Title overlap check when subjectId is absent.
+    expected_tokens = _normalize_title_tokens(expected_title)
+    if expected_tokens and not has_explicit_sid_match:
+        for candidate_title in (item_title, resp_title):
+            if not candidate_title:
+                continue
+            cand_tokens = _normalize_title_tokens(candidate_title)
+            if cand_tokens and expected_tokens.isdisjoint(cand_tokens):
+                if not (has_explicit_se_ep_match and duration_consistent is True):
+                    return False, "rejected", "title_mismatch", meta
+
+    # 5. Assign verification tier.
+    if policy_extracted:
+        tier = "policy_extracted"
+    elif is_dub_fallback:
+        tier = "verified_dub"
+    elif has_explicit_sid_match or has_explicit_se_ep_match:
+        tier = "verified_explicit"
+    else:
+        tier = "request_scoped"
+    return True, tier, None, meta
 
 
 _EXCLUDED_HOME_SUBJECT_TYPES = {0, 9}
