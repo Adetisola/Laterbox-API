@@ -1166,7 +1166,10 @@ class FirestoreNotificationsRepository:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
                 raise
 
     @staticmethod

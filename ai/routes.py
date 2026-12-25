@@ -133,6 +133,7 @@ def post_chat_action_result(request: Request, body: orchestrator.ActionResultRep
 
 
 @router.post("/chat/summarize", dependencies=[Depends(security.require_api_auth)])
-async def post_chat_summarize(body: orchestrator.SummarizeThreadRequest):
-    return await orchestrator.summarize_conversation(body)
+async def post_chat_summarize(request: Request, body: orchestrator.SummarizeThreadRequest):
+    identity = security.resolve_ei_identity(request)
+    return await orchestrator.summarize_conversation(body, scope_key=identity.scope_key)
 

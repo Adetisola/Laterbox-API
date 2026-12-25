@@ -248,13 +248,18 @@ async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
     disabled_models: set[str] = set()
     try:
         from gateway import get_model_gateway
-        gw = get_model_gateway()
-        gw_policy = await asyncio.to_thread(gw.get_policy)
-        if gw_policy.globalPaused:
+    except ImportError:
+        get_model_gateway = None  # type: ignore[assignment]
+    if get_model_gateway is not None:
+        try:
+            gw = get_model_gateway()
+            gw_policy = await asyncio.to_thread(gw.get_policy)
+            if gw_policy.globalPaused:
+                return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+            disabled_models = set(gw_policy.disabledModels or [])
+        except Exception as exc:
+            logger.warning("TTS failed to load gateway policy; failing closed: %s", type(exc).__name__)
             return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
-        disabled_models = set(gw_policy.disabledModels or [])
-    except Exception:
-        pass
 
     voice_name = (body.voice or "Aoede").strip() or "Aoede"
     speed = float(body.speed or 1.0)

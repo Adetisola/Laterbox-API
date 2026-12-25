@@ -511,3 +511,99 @@ def test_c1_06_user_token_respects_appcheck_and_route_allowlist(monkeypatch):
         security.require_api_auth(_make_req("/home"), Response())
     assert exc_401.value.status_code == 401
     assert exc_401.value.detail["code"] == "appcheck_required"
+
+
+def test_pass7_leave_room_session_id_and_streaming_413_and_gateway_budget(tmp_path):
+    from gateway.models import GatewayError
+
+    # 1. P1 #3: leave_room rejects superseded session_id without evicting active session
+    now_holder = {"ms": 1_766_000_000_000}
+    sql_client = SqliteFirestoreClient(db_path=str(tmp_path / "wp_leave.db"))
+    repo = wp_repo_mod.WatchPartyRepository(sql_client, now_ms_fn=lambda: now_holder["ms"])
+    validated = repo.validate_create_inputs(
+        party_name="Leave Guard",
+        content_type="movie",
+        provider_id="moviebox",
+        subject_id="m_1",
+        content_title="Test Movie",
+        start_mode="now",
+        host_alias="Host",
+        now_ms=now_holder["ms"],
+    )
+    room = repo.create_room(host_identity_key="host:1", validated=validated, backend_duration_ms=None, now_ms=now_holder["ms"])
+    token = room.invite_token
+    j1 = repo.join_room(invite_token=token, caller_identity_key="guest:a", client_ip="198.51.100.3", alias="A")
+    j2 = repo.join_room(invite_token=token, caller_identity_key="guest:a", client_ip="198.51.100.3", alias="A")
+    old_sid = j1.my_participant.session_id
+    new_sid = j2.my_participant.session_id
+    assert old_sid != new_sid
+
+    with pytest.raises(WatchPartyError) as sup_exc:
+        repo.leave_room(invite_token=token, caller_identity_key="guest:a", session_id=old_sid)
+    assert sup_exc.value.status_code == 409
+    assert sup_exc.value.code == "session_superseded"
+    state_after = repo.get_room_state(invite_token=token, caller_identity_key="guest:a")
+    assert state_after.my_participant.presence != "left"
+
+    left = repo.leave_room(invite_token=token, caller_identity_key="guest:a", session_id=new_sid)
+    assert left.my_participant.presence == "left"
+
+    # 2. P1 #4: chunked/streaming body > 1MB WITHOUT Content-Length returns 413 (not 500)
+    chunk_size = 256 * 1024
+    chunks = [b"x" * chunk_size for _ in range(5)]  # 1.25 MiB total
+    sent_idx = 0
+    captured_status = None
+    captured_body = bytearray()
+
+    async def _asgi_run():
+        nonlocal sent_idx, captured_status
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/api/inbox/resolve/twitter",
+            "raw_path": b"/api/inbox/resolve/twitter",
+            "query_string": b"",
+            "headers": [
+                (b"x-laterbox-web-service", b"v1=deadbeef"),
+                (b"content-type", b"application/json"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 443),
+        }
+
+        async def _recv():
+            nonlocal sent_idx
+            if sent_idx < len(chunks):
+                body = chunks[sent_idx]
+                sent_idx += 1
+                return {"type": "http.request", "body": body, "more_body": sent_idx < len(chunks)}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg):
+            nonlocal captured_status
+            if msg["type"] == "http.response.start":
+                captured_status = msg["status"]
+            elif msg["type"] == "http.response.body":
+                captured_body.extend(msg.get("body", b""))
+
+        await api.app(scope, _recv, _send)
+
+    asyncio.run(_asgi_run())
+    assert captured_status == 413, f"Expected 413 for chunked oversized body, got {captured_status}: {captured_body!r}"
+
+    # 3. P2 #11: ModelGateway._reserve_budget atomically rejects over-budget reservations
+    gw = ModelGateway()
+    policy = GatewayRuntimeConfig(dailyTokenBudget=100)
+    opts = GatewayRequestOptions(
+        task="assistant_reasoning",
+        priority=TaskPriority.USER_FACING,
+        budgetReservationTokens=60,
+    )
+    r1 = gw._reserve_budget(opts, policy)
+    assert r1 == 60
+    with pytest.raises(GatewayError):
+        gw._reserve_budget(opts, policy)
+    gw._release_budget(r1)

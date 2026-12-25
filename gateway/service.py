@@ -196,10 +196,16 @@ class ModelGateway:
             return sem
 
     def _reserve_budget(self, options: GatewayRequestOptions, policy: GatewayRuntimeConfig) -> int:
-        self._check_gate_and_budget(options, policy)
+        if policy.globalPaused:
+            raise GatewayError(
+                GatewayErrorKind.GATEWAY_PAUSED,
+                policy.pausedReason or "Intelligence Model Gateway is paused by administrator policy.",
+                retryable=False,
+            )
         reserved = max(0, int(options.budgetReservationTokens or 0))
-        if reserved > 0:
-            with self._lock:
+        with self._lock:
+            self._check_gate_and_budget_locked(options, policy)
+            if reserved > 0:
                 self._inflight_reserved_tokens += reserved
         return reserved
 
@@ -215,38 +221,40 @@ class ModelGateway:
                 policy.pausedReason or "Intelligence Model Gateway is paused by administrator policy.",
                 retryable=False,
             )
-
-        now = time.monotonic()
         with self._lock:
-            self._roll_periods_if_needed_locked()
-            if now < self._project_quota_open_until:
-                wait_left = max(1.0, round(self._project_quota_open_until - now, 1))
+            self._check_gate_and_budget_locked(options, policy)
+
+    def _check_gate_and_budget_locked(self, options: GatewayRequestOptions, policy: GatewayRuntimeConfig) -> None:
+        now = time.monotonic()
+        self._roll_periods_if_needed_locked()
+        if now < self._project_quota_open_until:
+            wait_left = max(1.0, round(self._project_quota_open_until - now, 1))
+            raise GatewayError(
+                GatewayErrorKind.QUOTA_EXHAUSTED,
+                f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                status_code=429,
+                retryable=False,
+                retry_after_sec=wait_left,
+            )
+
+        # Background work yields early before consuming the final 10% of daily/monthly budgets
+        headroom_factor = 0.90 if options.priority >= TaskPriority.CATALOGUE_BACKGROUND else 1.0
+        if policy.dailyTokenBudget > 0:
+            if (self._daily_tokens + self._inflight_reserved_tokens + options.budgetReservationTokens) >= (policy.dailyTokenBudget * headroom_factor):
                 raise GatewayError(
                     GatewayErrorKind.QUOTA_EXHAUSTED,
-                    f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                    "Daily token budget reached.",
                     status_code=429,
                     retryable=False,
-                    retry_after_sec=wait_left,
                 )
-
-            # Background work yields early before consuming the final 10% of daily/monthly budgets
-            headroom_factor = 0.90 if options.priority >= TaskPriority.CATALOGUE_BACKGROUND else 1.0
-            if policy.dailyTokenBudget > 0:
-                if (self._daily_tokens + self._inflight_reserved_tokens + options.budgetReservationTokens) >= (policy.dailyTokenBudget * headroom_factor):
-                    raise GatewayError(
-                        GatewayErrorKind.QUOTA_EXHAUSTED,
-                        "Daily token budget reached.",
-                        status_code=429,
-                        retryable=False,
-                    )
-            if policy.monthlyCostBudgetUsd > 0:
-                if self._monthly_cost_usd >= (policy.monthlyCostBudgetUsd * headroom_factor):
-                    raise GatewayError(
-                        GatewayErrorKind.QUOTA_EXHAUSTED,
-                        "Monthly Gateway cost budget reached.",
-                        status_code=429,
-                        retryable=False,
-                    )
+        if policy.monthlyCostBudgetUsd > 0:
+            if self._monthly_cost_usd >= (policy.monthlyCostBudgetUsd * headroom_factor):
+                raise GatewayError(
+                    GatewayErrorKind.QUOTA_EXHAUSTED,
+                    "Monthly Gateway cost budget reached.",
+                    status_code=429,
+                    retryable=False,
+                )
 
     def _is_circuit_open(self, model: str) -> bool:
         now = time.monotonic()

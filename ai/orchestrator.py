@@ -1483,7 +1483,10 @@ def _extractive_fallback_summary(existing_summary: str, messages: List[ChatTurnI
     return "\n".join(snippets)[:1200]
 
 
-async def summarize_conversation(request: SummarizeThreadRequest) -> Dict[str, Any]:
+async def summarize_conversation(
+    request: SummarizeThreadRequest,
+    scope_key: str = "anonymous",
+) -> Dict[str, Any]:
     """Compress older conversation turns into a concise rolling summary via ModelGateway with local fallback."""
     fallback = _extractive_fallback_summary(request.existingSummary, request.messages)
     try:

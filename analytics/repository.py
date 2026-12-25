@@ -3613,7 +3613,10 @@ class FirestoreAnalyticsRepository:
                             )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
                     raise
             # Store compact activeDays & experiment assignment via lb_docs
             if meta_patches:

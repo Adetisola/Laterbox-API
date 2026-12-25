@@ -419,7 +419,7 @@ class _LaterboxRequestMiddleware:
             reset_route_ctx(route_token)
 
 
-class _PayloadTooLargeError(Exception):
+class _PayloadTooLargeError(BaseException):
     pass
 
 

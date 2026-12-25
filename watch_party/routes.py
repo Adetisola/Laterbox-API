@@ -6,13 +6,14 @@ import logging
 import re
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 import security
 from watch_party.models import (
     CreateWatchPartyRequest,
     HeartbeatRequest,
     JoinWatchPartyRequest,
+    LeaveWatchPartyRequest,
     MyActiveRoomsResponse,
     VerifyPasscodeRequest,
     VerifyPasscodeResponse,
@@ -242,11 +243,19 @@ def watch_party_heartbeat(
 
 
 @router.post("/rooms/{invite_token}/leave", response_model=WatchPartyRoomResponse)
-def leave_watch_party_room(invite_token: str, request: Request) -> WatchPartyRoomResponse:
+def leave_watch_party_room(
+    invite_token: str,
+    request: Request,
+    payload: Optional[LeaveWatchPartyRequest] = Body(default=None),
+) -> WatchPartyRoomResponse:
     repo = get_watch_party_repository()
     identity_key = _resolve_caller_identity_key(request)
     try:
-        return repo.leave_room(invite_token=invite_token, caller_identity_key=identity_key)
+        return repo.leave_room(
+            invite_token=invite_token,
+            caller_identity_key=identity_key,
+            session_id=payload.session_id if payload is not None else None,
+        )
     except WatchPartyError as exc:
         _raise_http(exc)
 

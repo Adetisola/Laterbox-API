@@ -1260,6 +1260,7 @@ class WatchPartyRepository:
         *,
         invite_token: str,
         caller_identity_key: str,
+        session_id: Optional[str] = None,
     ) -> WatchPartyRoomResponse:
         if not validate_invite_token(invite_token):
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
@@ -1278,6 +1279,15 @@ class WatchPartyRepository:
             caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
             if caller_row is None:
                 raise WatchPartyError("not_member", "You are not a member of this watch party.", 403)
+
+            clean_session = (session_id or "").strip()
+            stored_session = str(caller_row.get("session_id") or "").strip()
+            if clean_session and stored_session and clean_session != stored_session:
+                raise WatchPartyError(
+                    "session_superseded",
+                    "This watch party session has been superseded by a newer join.",
+                    409,
+                )
 
             conn.execute(
                 "UPDATE lb_watch_party_participants SET presence = 'left' WHERE participant_id = ?",

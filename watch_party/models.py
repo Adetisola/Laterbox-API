@@ -51,6 +51,12 @@ class HeartbeatRequest(BaseModel):
     client_ended: Optional[bool] = None
 
 
+class LeaveWatchPartyRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: Optional[str] = None
+
+
 class WatchPartyMyParticipant(BaseModel):
     participant_id: str
     display_alias: str
