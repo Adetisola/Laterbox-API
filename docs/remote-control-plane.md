@@ -37,9 +37,11 @@ FIREBASE_SERVICE_ACCOUNT_JSON=/path/to/service-account.json \
   python3 scripts/provision_admin.py --email admin@example.com --grant
 ```
 
-## Required Vercel Environment Variables (`Laterbox-MovieBox-API`)
+## Required Environment Variables (AWS EC2 Docker — `api-prod` / `api-staging`)
 
-Set **either**:
+Active production deployments run via GitHub Actions (`.github/workflows/deploy-aws.yml`) into Docker Compose behind Caddy on AWS EC2 (`api.laterbox.xyz` / `staging-api.laterbox.xyz`). Note: the backend uses SQLite WAL (`LATERBOX_DATA_BACKEND=sqlite`) on `/opt/laterbox/data` or Firebase Firestore when configured.
+
+For Firestore deployments, set **either**:
 - `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64 service account JSON), **or**
 - `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`
 

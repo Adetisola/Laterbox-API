@@ -2,8 +2,8 @@ name: System Status Monitor Tick
 
 on:
   schedule:
-    # Reduced from */15 to hourly (24 ticks/day) to cut scheduled Vercel Fluid CPU by 75%
-    # while preserving hourly Control Centre status-timeline freshness.
+    # Hourly tick (24 ticks/day) against AWS EC2 API to maintain Control Centre
+    # status-timeline freshness and trigger SQLite expiry pruning.
     - cron: "0 * * * *"
   workflow_dispatch:
 
@@ -25,8 +25,8 @@ jobs:
           API_BASE_URL: ${{ vars.LATERBOX_API_BASE_URL || 'https://api.laterbox.xyz' }}
         run: |
           if [ -z "$STATUS_TICK_SECRET" ]; then
-            echo "::notice::LATERBOX_STATUS_TICK_SECRET is not set yet; skipping scheduled status tick."
-            exit 0
+            echo "::error::LATERBOX_STATUS_TICK_SECRET is not set; refusing to skip scheduled status tick silently."
+            exit 1
           fi
 
           RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST \

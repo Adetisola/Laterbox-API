@@ -16,9 +16,12 @@ on:
           - api-staging
           - api-prod
 
+permissions:
+  contents: read
+
 concurrency:
-  group: deploy-aws-api-${{ github.ref_name }}
-  cancel-in-progress: true
+  group: deploy-aws-${{ inputs.service || (github.ref_name == 'main' && 'api-prod' || 'api-staging') }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -28,36 +31,83 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Determine target service
+      - name: Determine & validate target service
         id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            SERVICE="${{ github.event.inputs.service }}"
-          elif [ "${{ github.ref_name }}" = "main" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SERVICE="$INPUT_SERVICE"
+          elif [ "$REF_NAME" = "main" ]; then
             SERVICE="api-prod"
-          elif [ "${{ github.ref_name }}" = "staging" ]; then
+          elif [ "$REF_NAME" = "staging" ]; then
             SERVICE="api-staging"
           else
-            echo "::error::Unsupported branch ${{ github.ref_name }}"
+            echo "::error::Unsupported branch $REF_NAME"
             exit 1
           fi
+
+          case "$SERVICE" in
+            api-prod)
+              if [ "$REF_NAME" != "main" ]; then
+                echo "::error::Refusing to deploy api-prod from non-main branch '$REF_NAME'"
+                exit 1
+              fi
+              HEALTH_URL="https://api.laterbox.xyz/health"
+              ;;
+            api-staging)
+              HEALTH_URL="https://staging-api.laterbox.xyz/health"
+              ;;
+            *)
+              echo "::error::Invalid target service '$SERVICE'"
+              exit 1
+              ;;
+          esac
+
           echo "service=$SERVICE" >> "$GITHUB_OUTPUT"
-          echo "Deploying $SERVICE from ${{ github.ref_name }} (${{ github.sha }})"
+          echo "health_url=$HEALTH_URL" >> "$GITHUB_OUTPUT"
+          echo "Deploying $SERVICE from $REF_NAME ($COMMIT_SHA)"
 
       - name: Package release archive
+        env:
+          SERVICE: ${{ steps.target.outputs.service }}
         run: |
-          git archive --format=tar.gz HEAD -o "/tmp/deploy-${{ steps.target.outputs.service }}.tar.gz"
+          git archive --format=tar.gz HEAD -o "/tmp/deploy-${SERVICE}.tar.gz"
 
       - name: Upload & deploy on AWS EC2
         env:
           AWS_EC2_HOST: ${{ secrets.AWS_EC2_HOST }}
           AWS_EC2_SSH_KEY: ${{ secrets.AWS_EC2_SSH_KEY }}
+          AWS_EC2_KNOWN_HOSTS: ${{ secrets.AWS_EC2_KNOWN_HOSTS }}
           SERVICE: ${{ steps.target.outputs.service }}
+          HEALTH_URL: ${{ steps.target.outputs.health_url }}
         run: |
+          ARCHIVE="/tmp/deploy-${SERVICE}.tar.gz"
+          trap 'rm -f ~/.ssh/deploy_key "$ARCHIVE"' EXIT
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$AWS_EC2_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          SSH_OPTS="-i ~/.ssh/deploy_key -o StrictHostKeyChecking=no -o ConnectTimeout=15"
-          scp $SSH_OPTS "/tmp/deploy-${SERVICE}.tar.gz" "ubuntu@${AWS_EC2_HOST}:/tmp/deploy-${SERVICE}.tar.gz"
+          if [ -n "$AWS_EC2_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$AWS_EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            chmod 600 ~/.ssh/known_hosts
+            HOST_KEY_OPT="yes"
+          else
+            echo "::warning::AWS_EC2_KNOWN_HOSTS secret not configured; using accept-new instead of pinned host key."
+            HOST_KEY_OPT="accept-new"
+          fi
+          SSH_OPTS="-i ~/.ssh/deploy_key -o StrictHostKeyChecking=${HOST_KEY_OPT} -o ConnectTimeout=15"
+          scp $SSH_OPTS "$ARCHIVE" "ubuntu@${AWS_EC2_HOST}:/tmp/deploy-${SERVICE}.tar.gz"
           ssh $SSH_OPTS "ubuntu@${AWS_EC2_HOST}" "/opt/laterbox/deploy-service.sh ${SERVICE} /tmp/deploy-${SERVICE}.tar.gz"
-          rm -f ~/.ssh/deploy_key
+
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
+              echo "Health check passed for $SERVICE ($HEALTH_URL) on attempt $attempt"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Post-deploy health check failed for $SERVICE ($HEALTH_URL)"
+          exit 1
