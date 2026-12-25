@@ -924,6 +924,25 @@ class SqliteFirestoreClient:
                 "CREATE INDEX IF NOT EXISTS idx_lb_wp_participants_identity_presence ON lb_watch_party_participants(identity_key, presence);"
             )
 
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lb_watch_party_reactions (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL,
+                    participant_id TEXT NOT NULL,
+                    reaction_id TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_reactions_room_event ON lb_watch_party_reactions(room_id, event_id);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_reactions_expires_at ON lb_watch_party_reactions(expires_at_ms);"
+            )
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -1022,6 +1041,7 @@ class SqliteFirestoreClient:
                 "docs_deleted": 0,
                 "notif_instances_deleted": 0,
                 "watch_party_rooms_deleted": 0,
+                "watch_party_reactions_deleted": 0,
                 "last_pruned_at_ms": last_pruned,
             }
 
@@ -1090,6 +1110,13 @@ class SqliteFirestoreClient:
                     (current_ms,),
                 )
                 watch_party_rooms_deleted = int(wp_cur.rowcount if wp_cur.rowcount is not None and wp_cur.rowcount >= 0 else 0)
+                rx_cur = self._conn.execute(
+                    "DELETE FROM lb_watch_party_reactions "
+                    "WHERE expires_at_ms < ? "
+                    "OR room_id NOT IN (SELECT room_id FROM lb_watch_party_rooms WHERE state IN ('SCHEDULED', 'LIVE'))",
+                    (current_ms,),
+                )
+                watch_party_reactions_deleted = int(rx_cur.rowcount if rx_cur.rowcount is not None and rx_cur.rowcount >= 0 else 0)
                 if docs_deleted < _PRUNE_MAX_DELETES:
                     self._conn.execute(
                         "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
@@ -1112,6 +1139,7 @@ class SqliteFirestoreClient:
             "docs_deleted": docs_deleted,
             "notif_instances_deleted": notif_deleted,
             "watch_party_rooms_deleted": watch_party_rooms_deleted,
+            "watch_party_reactions_deleted": watch_party_reactions_deleted,
             "last_pruned_at_ms": current_ms,
         }
 

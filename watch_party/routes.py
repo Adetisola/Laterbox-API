@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 
 import security
 from watch_party.models import (
@@ -16,8 +19,11 @@ from watch_party.models import (
     LeaveWatchPartyRequest,
     MyActiveRoomsResponse,
     MyWatchPartyHistoryResponse,
+    SendReactionRequest,
     VerifyPasscodeRequest,
     VerifyPasscodeResponse,
+    WatchPartyReactionEvent,
+    WatchPartyReactionsResponse,
     WatchPartyRoomResponse,
     WatchPartyShareMetadataResponse,
 )
@@ -44,7 +50,12 @@ _runtime_lookup_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 
 
 def set_runtime_lookup_fn(fn: Optional[Callable[[str], Optional[Dict[str, Any]]]]) -> None:
-    """Register callback (e.g. `_get_engine().get_details`) without circular imports."""
+    """Register movie-only callback (e.g. `_get_engine().get_details`) without circular imports.
+
+    Episode runtimes are intentionally NOT looked up here because `get_episodes()` only returns
+    season/episode index lists without per-episode durations, and series-level runtime must never
+    be substituted for an individual episode.
+    """
     global _runtime_lookup_fn
     _runtime_lookup_fn = fn
 
@@ -290,6 +301,136 @@ def cancel_watch_party_room(invite_token: str, request: Request) -> WatchPartyRo
         return repo.cancel_room(invite_token=invite_token, caller_identity_key=identity_key)
     except WatchPartyError as exc:
         _raise_http(exc)
+
+
+@router.post("/rooms/{invite_token}/reactions", response_model=WatchPartyReactionEvent, status_code=201)
+def send_watch_party_reaction(
+    invite_token: str,
+    payload: SendReactionRequest,
+    request: Request,
+) -> WatchPartyReactionEvent:
+    repo = get_watch_party_repository()
+    identity_key = _resolve_caller_identity_key(request)
+    try:
+        return repo.send_reaction(
+            invite_token=invite_token,
+            caller_identity_key=identity_key,
+            reaction_id=payload.reaction_id,
+            session_id=payload.session_id,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+
+@router.get("/rooms/{invite_token}/reactions", response_model=WatchPartyReactionsResponse)
+def list_watch_party_reactions(
+    invite_token: str,
+    request: Request,
+    after_id: Optional[int] = Query(default=None, ge=0),
+    since_ms: Optional[int] = Query(default=None, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    session_id: Optional[str] = Query(default=None),
+) -> WatchPartyReactionsResponse:
+    repo = get_watch_party_repository()
+    identity_key = _resolve_caller_identity_key(request)
+    try:
+        return repo.list_reactions(
+            invite_token=invite_token,
+            caller_identity_key=identity_key,
+            after_id=after_id,
+            since_ms=since_ms,
+            limit=limit,
+            session_id=session_id,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+
+@router.get("/rooms/{invite_token}/reactions/stream")
+async def stream_watch_party_reactions(
+    invite_token: str,
+    request: Request,
+    after_id: Optional[int] = Query(default=None, ge=0),
+    session_id: Optional[str] = Query(default=None),
+) -> StreamingResponse:
+    repo = get_watch_party_repository()
+    identity_key = _resolve_caller_identity_key(request)
+    try:
+        room_id, room_state, latest_event_id, server_time_ms = repo.check_reaction_stream_access(
+            invite_token=invite_token,
+            caller_identity_key=identity_key,
+            session_id=session_id,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+    start_cursor = int(after_id) if (after_id is not None and int(after_id) > 0) else latest_event_id
+
+    async def _event_generator():
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        repo.register_reaction_waiter(room_id, loop, event)
+        cursor = start_cursor
+        try:
+            ready_payload = json.dumps(
+                {
+                    "latest_event_id": latest_event_id,
+                    "room_state": room_state,
+                    "server_time_ms": server_time_ms,
+                }
+            )
+            yield f"event: ready\ndata: {ready_payload}\n\n"
+            if room_state != "LIVE":
+                ended_payload = json.dumps({"room_state": room_state, "server_time_ms": server_time_ms})
+                yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                return
+
+            deadline = loop.time() + 300.0
+            while loop.time() < deadline:
+                event.clear()
+                try:
+                    page = repo.list_reactions(
+                        invite_token=invite_token,
+                        caller_identity_key=identity_key,
+                        after_id=cursor,
+                        limit=50,
+                        session_id=session_id,
+                        include_from_zero=True,
+                    )
+                except WatchPartyError as exc:
+                    ended_payload = json.dumps({"room_state": exc.code, "server_time_ms": repo.now_ms()})
+                    yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                    break
+
+                for item in page.events:
+                    yield f"id: {item.event_id}\nevent: reaction\ndata: {item.model_dump_json()}\n\n"
+                    if item.event_id > cursor:
+                        cursor = item.event_id
+
+                if page.room_state != "LIVE":
+                    ended_payload = json.dumps(
+                        {"room_state": page.room_state, "server_time_ms": page.server_time_ms}
+                    )
+                    yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                    break
+
+                remaining = max(0.1, min(15.0, deadline - loop.time()))
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            repo.unregister_reaction_waiter(room_id, loop, event)
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @share_router.get("/{invite_token}", response_model=WatchPartyShareMetadataResponse)

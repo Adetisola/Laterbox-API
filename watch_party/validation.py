@@ -25,6 +25,34 @@ ALIAS_MAX_GRAPHEMES = 24
 PASSCODE_MIN_LEN = 4
 PASSCODE_MAX_LEN = 32
 
+ALLOWED_REACTION_IDS = (
+    "heart",
+    "laugh",
+    "wow",
+    "heart_eyes",
+    "clap",
+    "fire",
+    "sob",
+    "mind_blown",
+    "scream",
+    "thinking",
+    "raised_hands",
+    "thumbs_up",
+    "thumbs_down",
+    "cry",
+    "skull",
+)
+_ALLOWED_REACTION_ID_SET = frozenset(ALLOWED_REACTION_IDS)
+
+
+def validate_reaction_id(raw: Optional[str]) -> str:
+    if not isinstance(raw, str):
+        raise WatchPartyError("invalid_reaction", "Unsupported reaction identifier.", 400)
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 32 or cleaned not in _ALLOWED_REACTION_ID_SET:
+        raise WatchPartyError("invalid_reaction", "Unsupported reaction identifier.", 400)
+    return cleaned
+
 
 class WatchPartyError(Exception):
     """Typed domain error mapped to HTTPException(detail={'code': ..., 'message': ...})."""

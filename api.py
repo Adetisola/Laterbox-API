@@ -138,6 +138,7 @@ class _SelectiveGZipMiddleware:
     """Delegates to GZipMiddleware except for binary/audio endpoints or serverless runtimes where the edge compresses."""
 
     _SKIP_PREFIXES = ("/api/assistant/tts", "/ai/v1/chat/stream", "/config/v1/stream")
+    _SKIP_SUFFIXES = ("/reactions/stream",)
 
     def __init__(self, asgi_app: Any, minimum_size: int = 2048, compresslevel: int = 4) -> None:
         self.app = asgi_app
@@ -146,7 +147,9 @@ class _SelectiveGZipMiddleware:
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             path = scope.get("path", "")
-            if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
+            if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES) or any(
+                path.endswith(suffix) for suffix in self._SKIP_SUFFIXES
+            ):
                 await self.app(scope, receive, send)
                 return
             from runtime_env import is_serverless_runtime

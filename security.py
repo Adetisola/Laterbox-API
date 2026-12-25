@@ -129,6 +129,9 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
     ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
     ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
+    ("GET", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
+    ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
 }
 
 # (max_requests_per_uid, max_requests_per_ip, window_seconds)
@@ -152,6 +155,7 @@ _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "watch_party_create": (8, 16, 300.0),
     "watch_party_join": (20, 40, 60.0),
     "watch_party_poll": (40, 80, 60.0),
+    "watch_party_react": (60, 120, 60.0),
     "account": (30, 60, 60.0),
 }
 _GUEST_FAILURE_MAX_ATTEMPTS = 20

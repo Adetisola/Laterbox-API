@@ -57,6 +57,27 @@ class LeaveWatchPartyRequest(BaseModel):
     session_id: Optional[str] = None
 
 
+class SendReactionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    reaction_id: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+class WatchPartyReactionEvent(BaseModel):
+    event_id: int
+    participant_id: str
+    reaction_id: str
+    created_at_ms: int
+
+
+class WatchPartyReactionsResponse(BaseModel):
+    events: List[WatchPartyReactionEvent] = Field(default_factory=list)
+    latest_event_id: int
+    room_state: str
+    server_time_ms: int
+
+
 class WatchPartyMyParticipant(BaseModel):
     participant_id: str
     display_alias: str
@@ -129,6 +150,7 @@ class WatchPartyHistoryItem(BaseModel):
     backdrop_url: Optional[str] = None
     release_year: Optional[str] = None
     duration_ms: int
+    duration_source: str = "fallback_default"
     start_mode: str
     requires_passcode: bool
     my_role: str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 import os
 import re
@@ -11,7 +12,7 @@ import statistics
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import security
 from storage.sqlite_firestore import SqliteFirestoreClient, get_sqlite_firestore_client
@@ -20,6 +21,8 @@ from watch_party.models import (
     WatchPartyHistoryItem,
     WatchPartyMyParticipant,
     WatchPartyParticipantPublic,
+    WatchPartyReactionEvent,
+    WatchPartyReactionsResponse,
     WatchPartyRoomResponse,
     WatchPartyShareMetadataResponse,
 )
@@ -34,6 +37,7 @@ from watch_party.validation import (
     validate_optional_url,
     validate_party_name,
     validate_passcode,
+    validate_reaction_id,
     verify_passcode,
 )
 
@@ -46,7 +50,11 @@ MAX_DURATION_MS = 300 * 60 * 1000
 RETENTION_AFTER_END_MS = 7 * 24 * 60 * 60 * 1000
 MAX_SCHEDULE_AHEAD_MS = 30 * 24 * 60 * 60 * 1000
 PAST_SKEW_TOLERANCE_MS = 5 * 1000
-SOLE_ACTIVE_CALIBRATION_LIVE_MS = 10 * 60 * 1000
+SOLE_ACTIVE_CALIBRATION_LIVE_MS = int(os.getenv("WATCH_PARTY_SOLE_CALIBRATION_LIVE_MS", "15000"))
+REACTION_TTL_MS = 120_000
+MAX_REACTIONS_PER_ROOM = 200
+_REACTION_WINDOW_MS = 10_000
+_REACTION_MAX_PER_WINDOW = 10
 
 ALLOWED_PROVIDERS = frozenset({"moviebox", "ia", "tmdb", "tvmaze", "canonical", "fixture"})
 ALLOWED_CONTENT_TYPES = frozenset({"movie", "episode"})
@@ -225,6 +233,9 @@ class WatchPartyRepository:
             _PASSCODE_FAIL_IDENTITY_MAX, _PASSCODE_FAIL_WINDOW_MS
         )
         self._passcode_ip_limiter = _SlidingWindowLimiter(_PASSCODE_FAIL_IP_MAX, _PASSCODE_FAIL_WINDOW_MS)
+        self._reaction_limiter = _SlidingWindowLimiter(_REACTION_MAX_PER_WINDOW, _REACTION_WINDOW_MS)
+        self._reaction_waiters_lock = threading.Lock()
+        self._reaction_waiters: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 
     def _get_client(self) -> SqliteFirestoreClient:
         if self._client_override is not None:
@@ -238,6 +249,39 @@ class WatchPartyRepository:
         self._create_limiter.clear()
         self._passcode_identity_limiter.clear()
         self._passcode_ip_limiter.clear()
+        self._reaction_limiter.clear()
+
+    def register_reaction_waiter(
+        self,
+        room_id: str,
+        loop: asyncio.AbstractEventLoop,
+        event: asyncio.Event,
+    ) -> None:
+        with self._reaction_waiters_lock:
+            self._reaction_waiters.setdefault(room_id, set()).add((loop, event))
+
+    def unregister_reaction_waiter(
+        self,
+        room_id: str,
+        loop: asyncio.AbstractEventLoop,
+        event: asyncio.Event,
+    ) -> None:
+        with self._reaction_waiters_lock:
+            waiters = self._reaction_waiters.get(room_id)
+            if not waiters:
+                return
+            waiters.discard((loop, event))
+            if not waiters:
+                self._reaction_waiters.pop(room_id, None)
+
+    def _notify_reaction_waiters(self, room_id: str) -> None:
+        with self._reaction_waiters_lock:
+            waiters = list(self._reaction_waiters.get(room_id, ()))
+        for loop, event in waiters:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
 
     def _check_passcode_rate_limit(self, identity_key: str, client_ip: str, invite_token: str, now_ms: int) -> None:
         ok_id, retry_id = self._passcode_identity_limiter.check_allowed((identity_key, invite_token), now_ms)
@@ -1069,6 +1113,7 @@ class WatchPartyRepository:
                         backdrop_url=room["backdrop_url"],
                         release_year=room["release_year"],
                         duration_ms=int(room["duration_ms"]),
+                        duration_source=str(room.get("duration_source") or "fallback_default"),
                         start_mode=self._infer_start_mode(room),
                         requires_passcode=bool(room["passcode_hash"]),
                         my_role="host" if is_host else "guest",
@@ -1337,7 +1382,11 @@ class WatchPartyRepository:
         reported_duration_ms: Optional[int],
         now_ms: int,
     ) -> Dict[str, Any]:
-        if room["duration_source"] != "fallback_default":
+        is_fallback = room["duration_source"] == "fallback_default"
+        is_legacy_episode_client_canonical = (
+            room["duration_source"] == "client_canonical" and room["content_type"] == "episode"
+        )
+        if not (is_fallback or is_legacy_episode_client_canonical):
             return room
         if room["state"] != "LIVE":
             return room
@@ -1347,7 +1396,16 @@ class WatchPartyRepository:
         if rep_ms < MIN_CALIBRATED_DURATION_MS or rep_ms > MAX_DURATION_MS:
             return room
 
-        new_hits = int(caller_row["reported_duration_hits"]) + 1
+        prev_rep = caller_row.get("reported_duration_ms")
+        prev_hits = int(caller_row.get("reported_duration_hits") or 0)
+        if prev_rep is not None and prev_hits > 0:
+            prev_val = int(prev_rep)
+            if prev_val > 0 and abs(rep_ms - prev_val) <= prev_val * 0.02:
+                new_hits = prev_hits + 1
+            else:
+                new_hits = 1
+        else:
+            new_hits = 1
         conn.execute(
             """
             UPDATE lb_watch_party_participants
@@ -1570,11 +1628,223 @@ class WatchPartyRepository:
                 "updated_at_ms": current_ms,
             }
 
+        self._notify_reaction_waiters(room["room_id"])
+
         return self._build_room_response(
             room,
             participants,
             caller_identity_key=caller_identity_key,
             now_ms=current_ms,
+        )
+
+    def _validate_reaction_member(
+        self,
+        participants: List[Dict[str, Any]],
+        caller_identity_key: str,
+        session_id: Optional[str],
+    ) -> Dict[str, Any]:
+        caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
+        if caller_row is None or caller_row["presence"] == "left":
+            raise WatchPartyError("not_member", "You must join this watch party first.", 403)
+        clean_session = (session_id or "").strip()
+        stored_session = str(caller_row.get("session_id") or "").strip()
+        if clean_session and stored_session and clean_session != stored_session:
+            raise WatchPartyError(
+                "session_superseded",
+                "This watch party session has been superseded by a newer join.",
+                409,
+            )
+        return caller_row
+
+    def send_reaction(
+        self,
+        *,
+        invite_token: str,
+        caller_identity_key: str,
+        reaction_id: Optional[str],
+        session_id: Optional[str] = None,
+    ) -> WatchPartyReactionEvent:
+        clean_reaction_id = validate_reaction_id(reaction_id)
+        if not validate_invite_token(invite_token):
+            raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+        token = invite_token.strip()
+        current_ms = self.now_ms()
+        client = self._get_client()
+        with client.sql_transaction() as conn:
+            room = self._fetch_room_by_token_locked(conn, token)
+            if room is None:
+                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+            participants = self._fetch_participants_locked(conn, room["room_id"])
+            room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
+            if room["state"] == "EXPIRED":
+                raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+
+            caller_row = self._validate_reaction_member(participants, caller_identity_key, session_id)
+
+            if room["state"] == "CANCELLED":
+                raise WatchPartyError("room_cancelled", "This watch party was cancelled.", 409)
+            if room["state"] == "COMPLETED":
+                raise WatchPartyError("room_completed", "This watch party has already ended.", 409)
+            if room["state"] != "LIVE":
+                raise WatchPartyError("room_not_live", "Reactions are only available while the party is live.", 409)
+
+            allowed, retry_after = self._reaction_limiter.check_and_record(
+                (caller_identity_key, room["room_id"]),
+                current_ms,
+            )
+            if not allowed:
+                raise WatchPartyError(
+                    "rate_limited",
+                    "Too many reactions sent. Please pause briefly and try again.",
+                    429,
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            expires_at_ms = current_ms + REACTION_TTL_MS
+            cur = conn.execute(
+                """
+                INSERT INTO lb_watch_party_reactions (
+                    room_id, participant_id, reaction_id, created_at_ms, expires_at_ms
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    room["room_id"],
+                    caller_row["participant_id"],
+                    clean_reaction_id,
+                    current_ms,
+                    expires_at_ms,
+                ),
+            )
+            event_id = int(cur.lastrowid)
+
+            # Bounded ephemeral retention per room.
+            conn.execute(
+                "DELETE FROM lb_watch_party_reactions WHERE room_id = ? AND expires_at_ms <= ?",
+                (room["room_id"], current_ms),
+            )
+            conn.execute(
+                """
+                DELETE FROM lb_watch_party_reactions
+                WHERE room_id = ?
+                  AND event_id NOT IN (
+                      SELECT event_id FROM lb_watch_party_reactions
+                      WHERE room_id = ?
+                      ORDER BY event_id DESC
+                      LIMIT ?
+                  )
+                """,
+                (room["room_id"], room["room_id"], MAX_REACTIONS_PER_ROOM),
+            )
+
+        self._notify_reaction_waiters(room["room_id"])
+        return WatchPartyReactionEvent(
+            event_id=event_id,
+            participant_id=caller_row["participant_id"],
+            reaction_id=clean_reaction_id,
+            created_at_ms=current_ms,
+        )
+
+    def check_reaction_stream_access(
+        self,
+        *,
+        invite_token: str,
+        caller_identity_key: str,
+        session_id: Optional[str] = None,
+    ) -> Tuple[str, str, int, int]:
+        if not validate_invite_token(invite_token):
+            raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+        token = invite_token.strip()
+        current_ms = self.now_ms()
+        room, participants = self._read_room_or_escalate(token, current_ms)
+        if room["state"] == "EXPIRED":
+            raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+        self._validate_reaction_member(participants, caller_identity_key, session_id)
+        client = self._get_client()
+        with client.sql_read() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(event_id), 0) FROM lb_watch_party_reactions WHERE room_id = ? AND expires_at_ms > ?",
+                (room["room_id"], current_ms),
+            ).fetchone()
+            latest_event_id = int(row[0] or 0) if row else 0
+        return str(room["room_id"]), str(room["state"]), latest_event_id, current_ms
+
+    def list_reactions(
+        self,
+        *,
+        invite_token: str,
+        caller_identity_key: str,
+        after_id: Optional[int] = None,
+        since_ms: Optional[int] = None,
+        limit: int = 50,
+        session_id: Optional[str] = None,
+        include_from_zero: bool = False,
+    ) -> WatchPartyReactionsResponse:
+        if not validate_invite_token(invite_token):
+            raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+        token = invite_token.strip()
+        bounded_limit = max(1, min(100, int(limit)))
+        current_ms = self.now_ms()
+        room, participants = self._read_room_or_escalate(token, current_ms)
+        if room["state"] == "EXPIRED":
+            raise WatchPartyError("room_expired", "This watch party has expired.", 410)
+        self._validate_reaction_member(participants, caller_identity_key, session_id)
+
+        client = self._get_client()
+        events: List[WatchPartyReactionEvent] = []
+        with client.sql_read() as conn:
+            latest_row = conn.execute(
+                "SELECT COALESCE(MAX(event_id), 0) FROM lb_watch_party_reactions WHERE room_id = ? AND expires_at_ms > ?",
+                (room["room_id"], current_ms),
+            ).fetchone()
+            latest_event_id = int(latest_row[0] or 0) if latest_row else 0
+            if (after_id is not None and int(after_id) > 0) or (include_from_zero and after_id is not None and int(after_id) == 0):
+                rows = conn.execute(
+                    """
+                    SELECT event_id, participant_id, reaction_id, created_at_ms
+                    FROM lb_watch_party_reactions
+                    WHERE room_id = ? AND event_id > ? AND expires_at_ms > ?
+                    ORDER BY event_id ASC
+                    LIMIT ?
+                    """,
+                    (room["room_id"], max(0, int(after_id)), current_ms, bounded_limit),
+                ).fetchall()
+                for row in rows:
+                    events.append(
+                        WatchPartyReactionEvent(
+                            event_id=int(row[0]),
+                            participant_id=str(row[1]),
+                            reaction_id=str(row[2]),
+                            created_at_ms=int(row[3]),
+                        )
+                    )
+            elif since_ms is not None and int(since_ms) > 0:
+                rows = conn.execute(
+                    """
+                    SELECT event_id, participant_id, reaction_id, created_at_ms
+                    FROM lb_watch_party_reactions
+                    WHERE room_id = ? AND created_at_ms >= ? AND expires_at_ms > ?
+                    ORDER BY event_id ASC
+                    LIMIT ?
+                    """,
+                    (room["room_id"], int(since_ms), current_ms, bounded_limit),
+                ).fetchall()
+                for row in rows:
+                    events.append(
+                        WatchPartyReactionEvent(
+                            event_id=int(row[0]),
+                            participant_id=str(row[1]),
+                            reaction_id=str(row[2]),
+                            created_at_ms=int(row[3]),
+                        )
+                    )
+        max_cursor = latest_event_id
+        if events:
+            max_cursor = max(max_cursor, events[-1].event_id)
+        return WatchPartyReactionsResponse(
+            events=events,
+            latest_event_id=max_cursor,
+            room_state=str(room["state"]),
+            server_time_ms=current_ms,
         )
 
 

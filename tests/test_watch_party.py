@@ -718,7 +718,7 @@ def test_lifecycle_host_disconnect_and_duration_calibration(wp_env):
     assert st_done.json()["state"] == "COMPLETED"
     assert st_done.json()["target_position_ms"] == 5_450_000
 
-    # Sole active participant calibration after 2 hits + 10m live
+    # Sole active participant calibration after 2 agreeing hits (±2%) + >=15s live
     solo_created = client.post(
         "/watch-party/v1/rooms",
         json=_create_payload(provider_id="ia", subject_id="ia_solo", canonical_duration_ms=None, host_alias="Solo"),
@@ -733,31 +733,109 @@ def test_lifecycle_host_disconnect_and_duration_calibration(wp_env):
     )
     assert solo_hb1.json()["duration_source"] == "fallback_default"
 
-    # Even 2nd hit at <10m live does NOT lock
-    clock.advance(5 * 60 * 1000)
-    solo_hb2 = client.post(
+    # Disagreeing 2nd hit (>2% diff) resets hit count and does NOT lock
+    clock.advance(20_000)  # T+20s (>=15s)
+    solo_hb_mismatch = client.post(
         f"/watch-party/v1/rooms/{solo_token}/heartbeat",
-        json={"reported_duration_ms": 3_600_000},
+        json={"reported_duration_ms": 1_298_000},
         headers=_headers("inst_solo_host"),
     )
-    assert solo_hb2.json()["duration_source"] == "fallback_default"
+    assert solo_hb_mismatch.json()["duration_source"] == "fallback_default"
 
-    # At >=10m live, sole active hit locks calibrated duration
-    clock.advance(5 * 60 * 1000)
+    # Even agreeing hit at <15s live does NOT lock
+    short_created = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(provider_id="ia", subject_id="ia_solo_short", canonical_duration_ms=None, host_alias="SoloS"),
+        headers=_headers("inst_solo_short_host"),
+    )
+    short_token = short_created.json()["invite_token"]
+    clock.advance(60_000)  # LIVE at T+0 (solo_token now T+80s)
+    short_hb1 = client.post(
+        f"/watch-party/v1/rooms/{short_token}/heartbeat",
+        json={"reported_duration_ms": 1_300_000},
+        headers=_headers("inst_solo_short_host"),
+    )
+    assert short_hb1.json()["duration_source"] == "fallback_default"
+    clock.advance(10_000)  # T+10s (<15s)
+    short_hb2 = client.post(
+        f"/watch-party/v1/rooms/{short_token}/heartbeat",
+        json={"reported_duration_ms": 1_300_000},
+        headers=_headers("inst_solo_short_host"),
+    )
+    assert short_hb2.json()["duration_source"] == "fallback_default"
+
+    # Agreeing 2nd hit within ±2% at >=15s live locks calibrated duration & updates expiry
     solo_hb3 = client.post(
         f"/watch-party/v1/rooms/{solo_token}/heartbeat",
-        json={"reported_duration_ms": 3_600_000},
+        json={"reported_duration_ms": 1_310_000},
         headers=_headers("inst_solo_host"),
     )
     assert solo_hb3.json()["duration_source"] == "calibrated"
-    assert solo_hb3.json()["duration_ms"] == 3_600_000
+    assert solo_hb3.json()["duration_ms"] == 1_310_000
+    expected_exp = solo_hb3.json()["playback_started_at_ms"] + 1_310_000 + 7 * 24 * 60 * 60 * 1000
+    stored_exp = db.execute_sql(
+        "SELECT expires_at_ms FROM lb_watch_party_rooms WHERE invite_token = ?",
+        (solo_token,),
+    )[0][0]
+    assert stored_exp == expected_exp
+
+    # Invalid/out-of-range duration reports and retroactive completion are ignored
+    inv_created = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(
+            content_type="episode",
+            provider_id="moviebox",
+            subject_id="ep_client_canon",
+            season_number=23,
+            episode_number=1,
+            canonical_duration_ms=4_500_000,
+            host_alias="FamilyHost",
+        ),
+        headers=_headers("inst_ep_recal_host"),
+    )
+    assert inv_created.status_code == 201
+    ep_token = inv_created.json()["invite_token"]
+    assert inv_created.json()["duration_source"] == "client_canonical"
+    assert inv_created.json()["duration_ms"] == 4_500_000
+    clock.advance(60_000)  # LIVE T+0
+    clock.advance(10 * 60 * 1000)  # LIVE T+10m
+    # Too short (<3m) ignored
+    ep_bad = client.post(
+        f"/watch-party/v1/rooms/{ep_token}/heartbeat",
+        json={"reported_duration_ms": 60_000},
+        headers=_headers("inst_ep_recal_host"),
+    )
+    assert ep_bad.json()["duration_source"] == "client_canonical"
+    # <= live_elapsed (5m <= 10m) must NOT retroactively complete
+    for _ in range(2):
+        ep_retro = client.post(
+            f"/watch-party/v1/rooms/{ep_token}/heartbeat",
+            json={"reported_duration_ms": 5 * 60 * 1000},
+            headers=_headers("inst_ep_recal_host"),
+        )
+        assert ep_retro.json()["state"] == "LIVE"
+        assert ep_retro.json()["duration_source"] == "client_canonical"
+    # Valid Family Guy ~21.6m recalibrates legacy client_canonical episode after 2 agreeing reports
+    ep_ok1 = client.post(
+        f"/watch-party/v1/rooms/{ep_token}/heartbeat",
+        json={"reported_duration_ms": 1_298_135},
+        headers=_headers("inst_ep_recal_host"),
+    )
+    assert ep_ok1.json()["duration_source"] == "client_canonical"
+    ep_ok2 = client.post(
+        f"/watch-party/v1/rooms/{ep_token}/heartbeat",
+        json={"reported_duration_ms": 1_300_000},
+        headers=_headers("inst_ep_recal_host"),
+    )
+    assert ep_ok2.json()["duration_source"] == "calibrated"
+    assert ep_ok2.json()["duration_ms"] == 1_300_000
 
     # Pruning deletes expired rooms + participants
     future_prune_ms = clock() + 10 * 24 * 60 * 60 * 1000
-    assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_rooms")[0][0] == 2
-    assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_participants")[0][0] == 4
+    assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_rooms")[0][0] == 4
+    assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_participants")[0][0] == 6
     prune_res = db.prune_expired_docs(now_ms=future_prune_ms, force=True)
-    assert prune_res["watch_party_rooms_deleted"] == 2
+    assert prune_res["watch_party_rooms_deleted"] == 4
     assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_rooms")[0][0] == 0
     assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_participants")[0][0] == 0
 
@@ -769,10 +847,11 @@ def test_lifecycle_host_disconnect_and_duration_calibration(wp_env):
 def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.MonkeyPatch):
     client = wp_env["client"]
 
-    # Confirm all 9 mobile routes are in GUEST_ALLOWED_ROUTES
+    # Confirm all 12 mobile routes are in GUEST_ALLOWED_ROUTES
     expected_guest_routes = {
         ("POST", "/watch-party/v1/rooms"): "watch_party_create",
         ("GET", "/watch-party/v1/rooms/my-active"): "watch_party_poll",
+        ("GET", "/watch-party/v1/rooms/history"): "watch_party_poll",
         ("GET", "/watch-party/v1/rooms/{invite_token}"): "watch_party_poll",
         ("POST", "/watch-party/v1/rooms/{invite_token}/join"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/verify-passcode"): "watch_party_join",
@@ -780,12 +859,16 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
         ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
         ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
+        ("POST", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
+        ("GET", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
+        ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
     }
     for key, cat in expected_guest_routes.items():
         assert security.GUEST_ALLOWED_ROUTES[key] == cat
     assert security._GUEST_CATEGORY_LIMITS["watch_party_create"] == (8, 16, 300.0)
     assert security._GUEST_CATEGORY_LIMITS["watch_party_join"] == (20, 40, 60.0)
     assert security._GUEST_CATEGORY_LIMITS["watch_party_poll"] == (40, 80, 60.0)
+    assert security._GUEST_CATEGORY_LIMITS["watch_party_react"] == (60, 120, 60.0)
 
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "123456789")
@@ -998,6 +1081,7 @@ def test_persistent_active_rooms_history_rehost_and_one_hosted_party(wp_env, mon
     assert t1_host_hist["state"] == "COMPLETED"
     assert t1_host_hist["my_role"] == "host"
     assert t1_host_hist["my_alias"] == "HostOne"
+    assert t1_host_hist["duration_source"] == "client_canonical"
     assert t1_host_hist["start_mode"] == "scheduled"
     assert t1_host_hist["requires_passcode"] is True
     assert "passcode_hash" not in str(t1_host_hist)
