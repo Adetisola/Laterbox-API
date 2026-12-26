@@ -567,15 +567,15 @@ class AdminCatalogSyncRequestV3(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     categories: List[str] = Field(default_factory=list, max_length=16)
-    maxPages: Optional[int] = Field(default=None, ge=1, le=20)
+    maxPages: Optional[int] = Field(default=None, ge=1, le=60)
     hydrateDetails: bool = True
-    maxHydrateItems: Optional[int] = Field(default=None, ge=0, le=30)
+    maxHydrateItems: Optional[int] = Field(default=None, ge=0, le=60)
     runEnrichment: bool = True
     maxEnrichItems: Optional[int] = Field(default=None, ge=0, le=20)
     runEmbeddings: bool = True
-    maxEmbedItems: Optional[int] = Field(default=None, ge=0, le=30)
+    maxEmbedItems: Optional[int] = Field(default=None, ge=0, le=100)
     verifyStreams: bool = True
-    maxVerifyStreams: Optional[int] = Field(default=None, ge=0, le=25)
+    maxVerifyStreams: Optional[int] = Field(default=None, ge=0, le=30)
     resetCursor: bool = False
 
 

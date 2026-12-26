@@ -10,8 +10,10 @@ Preserves strict Firestore read/write quota discipline:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -55,6 +57,301 @@ POINT_RECORD_CACHE_TTL_SEC = 900.0
 MAX_POINT_RECORD_CACHE_ENTRIES = 512
 MAX_EVENTS_PER_USER = 400
 MAX_FEEDBACK_PER_USER = 400
+_INDEX_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+class CatalogIndexEntry:
+    """Memory-compact scoring projection (~1 KB/title) for full-catalog SQLite retrieval.
+
+    Avoids holding thousands of full Pydantic CatalogRecordV3 models in RAM while allowing
+    retrieval, regional/language scoring, and anchor similarity across the entire local catalog.
+    """
+
+    __slots__ = (
+        "canonicalId",
+        "mediaKey",
+        "providerMediaKeys",
+        "title",
+        "normalizedTitle",
+        "contentType",
+        "format",
+        "releaseYear",
+        "available",
+        "hasPlayable",
+        "hasUnknown",
+        "hydrationStatus",
+        "popularityScore",
+        "imdbRating",
+        "metadataConfidence",
+        "franchiseStem",
+        "genres",
+        "themes",
+        "primaryGenre",
+        "primaryCountry",
+        "originalLanguageCode",
+        "productionCountries",
+        "cinemaIndustryClusters",
+        "audioLanguages",
+        "searchTokens",
+        "embedding256",
+    )
+
+    def __init__(
+        self,
+        *,
+        canonical_id: str,
+        media_key: str,
+        provider_media_keys: Tuple[str, ...],
+        title: str,
+        normalized_title: str,
+        content_type: str,
+        fmt: str,
+        release_year: Optional[int],
+        available: bool,
+        has_playable: bool,
+        has_unknown: bool,
+        hydration_status: str,
+        popularity_score: float,
+        imdb_rating: Optional[float],
+        metadata_confidence: float,
+        franchise_stem: str,
+        genres: Tuple[str, ...],
+        themes: Tuple[str, ...],
+        primary_genre: str,
+        primary_country: str,
+        original_language_code: str,
+        production_countries: Tuple[str, ...],
+        cinema_industry_clusters: Tuple[str, ...],
+        audio_languages: Tuple[str, ...],
+        search_tokens: frozenset[str],
+        embedding256: Optional[Tuple[float, ...]],
+    ) -> None:
+        self.canonicalId = canonical_id
+        self.mediaKey = media_key
+        self.providerMediaKeys = provider_media_keys
+        self.title = title
+        self.normalizedTitle = normalized_title
+        self.contentType = content_type
+        self.format = fmt
+        self.releaseYear = release_year
+        self.available = available
+        self.hasPlayable = has_playable
+        self.hasUnknown = has_unknown
+        self.hydrationStatus = hydration_status
+        self.popularityScore = popularity_score
+        self.imdbRating = imdb_rating
+        self.metadataConfidence = metadata_confidence
+        self.franchiseStem = franchise_stem
+        self.genres = genres
+        self.themes = themes
+        self.primaryGenre = primary_genre
+        self.primaryCountry = primary_country
+        self.originalLanguageCode = original_language_code
+        self.productionCountries = production_countries
+        self.cinemaIndustryClusters = cinema_industry_clusters
+        self.audioLanguages = audio_languages
+        self.searchTokens = search_tokens
+        self.embedding256 = embedding256
+
+    def is_eligible(self, *, allow_unknown_stream_status: bool = True) -> Tuple[bool, int]:
+        if not self.available:
+            return False, 0
+        if self.hasPlayable:
+            return True, 2
+        if self.hasUnknown and allow_unknown_stream_status:
+            return True, 1
+        return False, 0
+
+    @classmethod
+    def from_record(cls, rec: CatalogRecordV3) -> "CatalogIndexEntry":
+        has_playable = False
+        has_unknown = False
+        pmks: List[str] = []
+        if not rec.providers:
+            has_unknown = True
+        else:
+            for p in rec.providers.values():
+                if p.mediaKey:
+                    pmks.append(p.mediaKey)
+                if not (p.catalogAvailable and p.providerAvailable):
+                    continue
+                if p.streamStatus == "PLAYABLE":
+                    has_playable = True
+                elif p.streamStatus == "UNKNOWN":
+                    has_unknown = True
+        tokens: Set[str] = set()
+        for field_text in (
+            rec.title,
+            rec.synopsis,
+            " ".join(rec.genres),
+            " ".join(rec.themes),
+            " ".join(rec.narrativeCharacteristics),
+            " ".join(rec.keywords),
+            " ".join(rec.directors),
+            " ".join(rec.creators),
+            " ".join(rec.cast),
+            rec.franchiseStem,
+            rec.originalLanguageName,
+            rec.originalLanguageCode,
+            " ".join(rec.productionCountries),
+        ):
+            if field_text:
+                tokens.update(_INDEX_TOKEN_RE.findall(field_text.lower()))
+        pg = rec.genres[0].strip().lower() if rec.genres and rec.genres[0].strip() else ""
+        if rec.productionCountries and rec.productionCountries[0].strip():
+            pc = rec.productionCountries[0].strip().upper()
+        elif rec.country and rec.country.strip():
+            pc = rec.country.strip().upper()
+        else:
+            pc = ""
+        emb = tuple(rec.embedding256) if rec.embedding256 else None
+        return cls(
+            canonical_id=rec.canonicalId or rec.mediaKey,
+            media_key=rec.mediaKey,
+            provider_media_keys=tuple(pmks),
+            title=rec.title,
+            normalized_title=rec.normalizedTitle or "",
+            content_type=(rec.contentType or rec.format or "movie").strip().lower(),
+            fmt=(rec.format or rec.contentType or "movie").strip().lower(),
+            release_year=rec.releaseYear,
+            available=bool(rec.available),
+            has_playable=has_playable,
+            has_unknown=has_unknown,
+            hydration_status=rec.hydrationStatus or "BASIC",
+            popularity_score=float(rec.popularityScore or 0.0),
+            imdb_rating=float(rec.imdbRating) if rec.imdbRating is not None else None,
+            metadata_confidence=float(rec.metadataConfidence or 0.0),
+            franchise_stem=rec.franchiseStem or "",
+            genres=tuple(g for g in rec.genres if g),
+            themes=tuple(t for t in rec.themes if t),
+            primary_genre=pg,
+            primary_country=pc,
+            original_language_code=(rec.originalLanguageCode or "").strip().lower(),
+            production_countries=tuple(c.strip().upper() for c in rec.productionCountries if c and c.strip()),
+            cinema_industry_clusters=tuple(c.strip().upper() for c in rec.cinemaIndustryClusters if c and c.strip()),
+            audio_languages=tuple(a.strip().lower() for a in rec.audioLanguages if a and a.strip()),
+            search_tokens=frozenset(tokens),
+            embedding256=emb,
+        )
+
+    @classmethod
+    def from_raw_dict(cls, raw: Dict[str, Any]) -> Optional["CatalogIndexEntry"]:
+        cid = str(raw.get("canonicalId") or raw.get("mediaKey") or "").strip()
+        mk = str(raw.get("mediaKey") or cid).strip()
+        if not cid or not mk:
+            return None
+        providers = raw.get("providers")
+        has_playable = False
+        has_unknown = False
+        pmks: List[str] = []
+        if not isinstance(providers, dict) or not providers:
+            has_unknown = True
+        else:
+            for p in providers.values():
+                if not isinstance(p, dict):
+                    continue
+                pmk = str(p.get("mediaKey") or "").strip()
+                if pmk:
+                    pmks.append(pmk)
+                if not (p.get("catalogAvailable", True) and p.get("providerAvailable", True)):
+                    continue
+                st = str(p.get("streamStatus") or "UNKNOWN")
+                if st == "PLAYABLE":
+                    has_playable = True
+                elif st == "UNKNOWN":
+                    has_unknown = True
+
+        title = str(raw.get("title") or "")
+        synopsis = str(raw.get("synopsis") or "")
+        genres = tuple(str(x) for x in (raw.get("genres") or ()) if isinstance(x, str) and x.strip())
+        themes = tuple(str(x) for x in (raw.get("themes") or ()) if isinstance(x, str) and x.strip())
+        narr = [str(x) for x in (raw.get("narrativeCharacteristics") or ()) if isinstance(x, str)]
+        kws = [str(x) for x in (raw.get("keywords") or ()) if isinstance(x, str)]
+        dirs = [str(x) for x in (raw.get("directors") or ()) if isinstance(x, str)]
+        creators = [str(x) for x in (raw.get("creators") or ()) if isinstance(x, str)]
+        cast = [str(x) for x in (raw.get("cast") or ()) if isinstance(x, str)]
+        fstem = str(raw.get("franchiseStem") or "")
+        orig_lang_name = str(raw.get("originalLanguageName") or "")
+        orig_lang_code = str(raw.get("originalLanguageCode") or "").strip().lower()
+        prod_countries = tuple(
+            str(c).strip().upper()
+            for c in (raw.get("productionCountries") or ())
+            if isinstance(c, str) and c.strip()
+        )
+        clusters = tuple(
+            str(c).strip().upper()
+            for c in (raw.get("cinemaIndustryClusters") or ())
+            if isinstance(c, str) and c.strip()
+        )
+        audio_langs = tuple(
+            str(a).strip().lower()
+            for a in (raw.get("audioLanguages") or ())
+            if isinstance(a, str) and a.strip()
+        )
+
+        tokens: Set[str] = set()
+        for field_text in (
+            title,
+            synopsis,
+            " ".join(genres),
+            " ".join(themes),
+            " ".join(narr),
+            " ".join(kws),
+            " ".join(dirs),
+            " ".join(creators),
+            " ".join(cast),
+            fstem,
+            orig_lang_name,
+            orig_lang_code,
+            " ".join(prod_countries),
+        ):
+            if field_text:
+                tokens.update(_INDEX_TOKEN_RE.findall(field_text.lower()))
+
+        pg = genres[0].strip().lower() if genres else ""
+        if prod_countries:
+            pc = prod_countries[0]
+        else:
+            raw_c = str(raw.get("country") or "").strip().upper()
+            pc = raw_c
+
+        raw_year = raw.get("releaseYear")
+        rel_year = int(raw_year) if isinstance(raw_year, int) and not isinstance(raw_year, bool) else None
+        raw_imdb = raw.get("imdbRating")
+        imdb_rating = float(raw_imdb) if isinstance(raw_imdb, (int, float)) and not isinstance(raw_imdb, bool) else None
+        raw_emb = raw.get("embedding256")
+        emb = tuple(float(x) for x in raw_emb) if isinstance(raw_emb, list) and raw_emb else None
+        ctype = str(raw.get("contentType") or raw.get("format") or "movie").strip().lower()
+        fmt = str(raw.get("format") or ctype).strip().lower()
+
+        return cls(
+            canonical_id=cid,
+            media_key=mk,
+            provider_media_keys=tuple(pmks),
+            title=title,
+            normalized_title=str(raw.get("normalizedTitle") or ""),
+            content_type=ctype,
+            fmt=fmt,
+            release_year=rel_year,
+            available=bool(raw.get("available", True)),
+            has_playable=has_playable,
+            has_unknown=has_unknown,
+            hydration_status=str(raw.get("hydrationStatus") or "BASIC"),
+            popularity_score=float(raw.get("popularityScore") or 0.0),
+            imdb_rating=imdb_rating,
+            metadata_confidence=float(raw.get("metadataConfidence") or 0.0),
+            franchise_stem=fstem,
+            genres=genres,
+            themes=themes,
+            primary_genre=pg,
+            primary_country=pc,
+            original_language_code=orig_lang_code,
+            production_countries=prod_countries,
+            cinema_industry_clusters=clusters,
+            audio_languages=audio_langs,
+            search_tokens=frozenset(tokens),
+            embedding256=emb,
+        )
 
 
 def _is_quota_or_rate_error(exc: Exception) -> bool:
@@ -118,6 +415,8 @@ class EiV3Repository:
         self._index_cache_exp: float = 0.0
         self._serving_pool_records: Optional[List[CatalogRecordV3]] = None
         self._serving_pool_cache_exp: float = 0.0
+        self._scoring_index: Optional[List[CatalogIndexEntry]] = None
+        self._scoring_index_exp: float = 0.0
 
         # Observable counters for quota governance
         from config.service import _SingleFlight
@@ -1369,6 +1668,10 @@ class EiV3Repository:
             self._title_year_to_canonical.clear()
             self._catalog_cache_exp = 0.0
             self._index_cache_exp = 0.0
+            self._serving_pool_records = None
+            self._serving_pool_cache_exp = 0.0
+            self._scoring_index = None
+            self._scoring_index_exp = 0.0
 
     def _cache_point_record_locked(self, cid: str, rec: CatalogRecordV3) -> None:
         if len(self._point_record_cache) >= MAX_POINT_RECORD_CACHE_ENTRIES:
@@ -1912,8 +2215,10 @@ class EiV3Repository:
 
         merged.audioLanguages = list(dict.fromkeys([*existing.audioLanguages, *incoming.audioLanguages]))[:16]
         merged.subtitleLanguages = list(dict.fromkeys([*existing.subtitleLanguages, *incoming.subtitleLanguages]))[:16]
-        merged.productionCountries = list(
-            dict.fromkeys([*existing.productionCountries, *incoming.productionCountries])
+        from ei.v3_regional import normalize_countries
+
+        merged.productionCountries = normalize_countries(
+            [*existing.productionCountries, *incoming.productionCountries]
         )[:12]
         merged.cinemaIndustryClusters = list(
             dict.fromkeys([*existing.cinemaIndustryClusters, *incoming.cinemaIndustryClusters])
@@ -2019,7 +2324,7 @@ class EiV3Repository:
             "updatedAtMs": shard.updatedAtMs,
             "migratedToPerRecordDocs": True,
             "recordCount": len(shard.records),
-            "canonicalIds": list(shard.records.keys())[:2000],
+            "canonicalIds": list(shard.records.keys())[:5000],
             "lookupIndex": lookup,
             "records": {},
         }
@@ -2123,6 +2428,9 @@ class EiV3Repository:
                 if (
                     existing is not None
                     and existing.metadataVersion == merged.metadataVersion
+                    and existing.originalLanguageCode == merged.originalLanguageCode
+                    and existing.productionCountries == merged.productionCountries
+                    and existing.cinemaIndustryClusters == merged.cinemaIndustryClusters
                     and existing.embedding256 == merged.embedding256
                     and self._providers_semantically_equal(existing.providers, merged.providers)
                     and existing.hydrationStatus == merged.hydrationStatus
@@ -2203,6 +2511,8 @@ class EiV3Repository:
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
             self._serving_pool_records = list(pool_records)
             self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+            self._scoring_index = None
+            self._scoring_index_exp = 0.0
         if upserted > 0 or removed_records:
             try:
                 from ei.routes import invalidate_admin_ei_overview_cache
@@ -2360,6 +2670,8 @@ class EiV3Repository:
             if sid in self._catalog_shards:
                 self._catalog_shards[sid].records[cid] = rec_copy
                 self._catalog_shards[sid].updatedAtMs = now_ms
+            self._scoring_index = None
+            self._scoring_index_exp = 0.0
             return rec_copy
 
     @staticmethod
@@ -2514,6 +2826,132 @@ class EiV3Repository:
             "records": serialized,
         }
         return kept_records, payload
+
+    def is_local_sqlite_backed(self) -> bool:
+        db = self._get_db()
+        return db is not None and callable(getattr(db, "sql_read", None))
+
+    def get_catalog_scoring_index(
+        self, *, include_unavailable: bool = False
+    ) -> Optional[List[CatalogIndexEntry]]:
+        """Returns a lightweight in-memory scoring index across the full catalog when local SQLite
+        (or warm in-memory shards) is available. Returns None on cold remote Firestore so callers
+        fall back to the 1-read `serving_pool` document."""
+        now = time.monotonic()
+        with self._lock:
+            if self._scoring_index is not None and now < self._scoring_index_exp:
+                self._cache_hits += 1
+                if include_unavailable:
+                    return list(self._scoring_index)
+                return [e for e in self._scoring_index if e.available]
+            if self._catalog_shards and now < self._catalog_cache_exp:
+                self._cache_hits += 1
+                entries = [
+                    CatalogIndexEntry.from_record(rec)
+                    for shard in self._catalog_shards.values()
+                    for rec in shard.records.values()
+                ]
+                self._scoring_index = entries
+                self._scoring_index_exp = self._catalog_cache_exp
+                if include_unavailable:
+                    return list(entries)
+                return [e for e in entries if e.available]
+
+        db = self._get_db()
+        if db is None or not callable(getattr(db, "sql_read", None)):
+            return None
+
+        col_pattern = f"{self._prefix}_ei_v3_catalog/shard_%/records"
+        entries: List[CatalogIndexEntry] = []
+        try:
+            with db.sql_read() as conn:
+                rows = conn.execute(
+                    "SELECT data_json FROM lb_docs WHERE collection LIKE ?",
+                    (col_pattern,),
+                ).fetchall()
+            for (dj,) in rows:
+                try:
+                    raw = json.loads(dj)
+                except Exception:
+                    continue
+                if isinstance(raw, dict):
+                    entry = CatalogIndexEntry.from_raw_dict(raw)
+                    if entry is not None:
+                        entries.append(entry)
+        except Exception as exc:
+            logger.warning("Failed building SQLite catalog scoring index: %s", type(exc).__name__)
+            return None
+
+        with self._lock:
+            self._scoring_index = entries
+            self._scoring_index_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+            self._cache_misses += 1
+        if include_unavailable:
+            return list(entries)
+        return [e for e in entries if e.available]
+
+    def get_catalog_records_by_ids(self, canonical_ids: Sequence[str]) -> Dict[str, CatalogRecordV3]:
+        """Hydrates only the requested canonical IDs into full CatalogRecordV3 objects."""
+        unique_ids = list(dict.fromkeys(cid.strip() for cid in canonical_ids if cid and cid.strip()))
+        if not unique_ids:
+            return {}
+
+        now = time.monotonic()
+        found: Dict[str, CatalogRecordV3] = {}
+        missing: List[str] = []
+        with self._lock:
+            for cid in unique_ids:
+                cached = self._point_record_cache.get(cid)
+                if cached is not None and now < cached[1]:
+                    found[cid] = cached[0]
+                    continue
+                if self._catalog_shards and now < self._catalog_cache_exp:
+                    sid = _shard_id_for_media_key(cid)
+                    shard = self._catalog_shards.get(sid)
+                    rec = shard.records.get(cid) if shard is not None else None
+                    if rec is not None:
+                        found[cid] = rec
+                        continue
+                missing.append(cid)
+
+        if not missing:
+            return found
+
+        db = self._get_db()
+        if db is not None and callable(getattr(db, "sql_read", None)):
+            col_pattern = f"{self._prefix}_ei_v3_catalog/shard_%/records"
+            doc_id_to_cid = {_safe_doc_id(cid): cid for cid in missing}
+            doc_ids = list(doc_id_to_cid.keys())
+            try:
+                with db.sql_read() as conn:
+                    # Query in bounded SQLite parameter chunks
+                    for start in range(0, len(doc_ids), 200):
+                        chunk = doc_ids[start : start + 200]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT doc_id, data_json FROM lb_docs WHERE collection LIKE ? AND doc_id IN ({placeholders})",
+                            [col_pattern, *chunk],
+                        ).fetchall()
+                        for doc_id, dj in rows:
+                            try:
+                                rec = CatalogRecordV3.model_validate(json.loads(dj))
+                            except Exception:
+                                continue
+                            orig_cid = doc_id_to_cid.get(doc_id, rec.canonicalId or rec.mediaKey)
+                            found[orig_cid] = rec
+                            if rec.canonicalId:
+                                found[rec.canonicalId] = rec
+                            with self._lock:
+                                self._cache_point_record_locked(orig_cid, rec)
+                return found
+            except Exception as exc:
+                logger.warning("Batched SQLite catalog record fetch failed: %s", type(exc).__name__)
+
+        for cid in missing:
+            rec = self.resolve_catalog_record(cid)
+            if rec is not None:
+                found[cid] = rec
+        return found
 
     def get_catalog_serving_pool(self, *, include_unavailable: bool = False) -> List[CatalogRecordV3]:
         """Returns compact serving catalog candidates via 1-read persisted pool doc (no 8-shard full scan)."""

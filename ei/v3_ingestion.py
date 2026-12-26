@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import random
@@ -25,6 +26,7 @@ from ei.v3_models import (
 )
 from ei.v3_repository import get_ei_v3_repository
 from gateway import GatewayRequestOptions, get_model_gateway
+from runtime_env import is_serverless_runtime
 
 logger = logging.getLogger("moviebox.ei.v3_ingestion")
 
@@ -44,20 +46,53 @@ class _CatalogEnrichmentOutput(BaseModel):
 
 
 CATALOG_SWEEP_SLICES: Tuple[Dict[str, Any], ...] = (
-    {"label": "home", "channelId": 0, "sort": "ForYou", "genre": None, "maxPages": 1},
-    {"label": "movies_popular", "channelId": 1, "sort": "ForYou", "genre": None, "maxPages": 4},
-    {"label": "movies_top_rated", "channelId": 1, "sort": "TopRated", "genre": None, "maxPages": 3},
-    {"label": "movies_newest", "channelId": 1, "sort": "Newest", "genre": None, "maxPages": 3},
-    {"label": "series_popular", "channelId": 2, "sort": "ForYou", "genre": None, "maxPages": 4},
-    {"label": "series_top_rated", "channelId": 2, "sort": "TopRated", "genre": None, "maxPages": 3},
-    {"label": "series_newest", "channelId": 2, "sort": "Newest", "genre": None, "maxPages": 3},
-    {"label": "movies_action", "channelId": 1, "sort": "ForYou", "genre": "Action", "maxPages": 2},
-    {"label": "movies_thriller", "channelId": 1, "sort": "ForYou", "genre": "Thriller", "maxPages": 2},
-    {"label": "movies_scifi", "channelId": 1, "sort": "ForYou", "genre": "Sci-Fi", "maxPages": 2},
-    {"label": "movies_drama", "channelId": 1, "sort": "ForYou", "genre": "Drama", "maxPages": 2},
-    {"label": "series_drama", "channelId": 2, "sort": "ForYou", "genre": "Drama", "maxPages": 2},
-    {"label": "series_crime", "channelId": 2, "sort": "ForYou", "genre": "Crime", "maxPages": 2},
-    {"label": "movies_animation", "channelId": 1, "sort": "ForYou", "genre": "Animation", "maxPages": 2},
+    {"label": "home", "channelId": 0, "sort": "ForYou", "genre": None, "country": None, "maxPages": 1},
+    # Core broad discovery across movies & series
+    {"label": "movies_popular", "channelId": 1, "sort": "ForYou", "genre": None, "country": None, "maxPages": 25},
+    {"label": "movies_top_rated", "channelId": 1, "sort": "TopRated", "genre": None, "country": None, "maxPages": 20},
+    {"label": "movies_newest", "channelId": 1, "sort": "Newest", "genre": None, "country": None, "maxPages": 15},
+    {"label": "series_popular", "channelId": 2, "sort": "ForYou", "genre": None, "country": None, "maxPages": 25},
+    {"label": "series_top_rated", "channelId": 2, "sort": "TopRated", "genre": None, "country": None, "maxPages": 20},
+    {"label": "series_newest", "channelId": 2, "sort": "Newest", "genre": None, "country": None, "maxPages": 15},
+    # Genre breadth across movies & series
+    {"label": "movies_action", "channelId": 1, "sort": "ForYou", "genre": "Action", "country": None, "maxPages": 8},
+    {"label": "movies_thriller", "channelId": 1, "sort": "ForYou", "genre": "Thriller", "country": None, "maxPages": 8},
+    {"label": "movies_scifi", "channelId": 1, "sort": "ForYou", "genre": "Sci-Fi", "country": None, "maxPages": 8},
+    {"label": "movies_drama", "channelId": 1, "sort": "ForYou", "genre": "Drama", "country": None, "maxPages": 8},
+    {"label": "movies_comedy", "channelId": 1, "sort": "ForYou", "genre": "Comedy", "country": None, "maxPages": 8},
+    {"label": "movies_horror", "channelId": 1, "sort": "ForYou", "genre": "Horror", "country": None, "maxPages": 6},
+    {"label": "movies_romance", "channelId": 1, "sort": "ForYou", "genre": "Romance", "country": None, "maxPages": 6},
+    {"label": "movies_animation", "channelId": 1, "sort": "ForYou", "genre": "Animation", "country": None, "maxPages": 8},
+    {"label": "movies_crime", "channelId": 1, "sort": "ForYou", "genre": "Crime", "country": None, "maxPages": 6},
+    {"label": "movies_fantasy", "channelId": 1, "sort": "ForYou", "genre": "Fantasy", "country": None, "maxPages": 6},
+    {"label": "movies_documentary", "channelId": 1, "sort": "ForYou", "genre": "Documentary", "country": None, "maxPages": 4},
+    {"label": "series_drama", "channelId": 2, "sort": "ForYou", "genre": "Drama", "country": None, "maxPages": 8},
+    {"label": "series_crime", "channelId": 2, "sort": "ForYou", "genre": "Crime", "country": None, "maxPages": 8},
+    {"label": "series_comedy", "channelId": 2, "sort": "ForYou", "genre": "Comedy", "country": None, "maxPages": 8},
+    {"label": "series_scifi", "channelId": 2, "sort": "ForYou", "genre": "Sci-Fi", "country": None, "maxPages": 6},
+    {"label": "series_animation", "channelId": 2, "sort": "ForYou", "genre": "Animation", "country": None, "maxPages": 8},
+    {"label": "series_romance", "channelId": 2, "sort": "ForYou", "genre": "Romance", "country": None, "maxPages": 6},
+    {"label": "series_mystery", "channelId": 2, "sort": "ForYou", "genre": "Mystery", "country": None, "maxPages": 6},
+    # Regional / language slices (sort="ForYou" avoids MovieBox's empty country+Hottest quirk)
+    {"label": "series_south_korea", "channelId": 2, "sort": "ForYou", "genre": None, "country": "South Korea", "maxPages": 10},
+    {"label": "movies_south_korea", "channelId": 1, "sort": "ForYou", "genre": None, "country": "South Korea", "maxPages": 8},
+    {"label": "series_japan", "channelId": 2, "sort": "ForYou", "genre": None, "country": "Japan", "maxPages": 10},
+    {"label": "movies_japan", "channelId": 1, "sort": "ForYou", "genre": None, "country": "Japan", "maxPages": 8},
+    {"label": "movies_nigeria", "channelId": 1, "sort": "ForYou", "genre": None, "country": "Nigeria", "maxPages": 10},
+    {"label": "series_nigeria", "channelId": 2, "sort": "ForYou", "genre": None, "country": "Nigeria", "maxPages": 6},
+    {"label": "movies_india", "channelId": 1, "sort": "ForYou", "genre": None, "country": "India", "maxPages": 10},
+    {"label": "series_india", "channelId": 2, "sort": "ForYou", "genre": None, "country": "India", "maxPages": 6},
+    {"label": "series_china", "channelId": 2, "sort": "ForYou", "genre": None, "country": "China", "maxPages": 8},
+    {"label": "movies_china", "channelId": 1, "sort": "ForYou", "genre": None, "country": "China", "maxPages": 6},
+    {"label": "series_thailand", "channelId": 2, "sort": "ForYou", "genre": None, "country": "Thailand", "maxPages": 6},
+    {"label": "movies_thailand", "channelId": 1, "sort": "ForYou", "genre": None, "country": "Thailand", "maxPages": 5},
+    {"label": "movies_uk", "channelId": 1, "sort": "ForYou", "genre": None, "country": "United Kingdom", "maxPages": 6},
+    {"label": "series_uk", "channelId": 2, "sort": "ForYou", "genre": None, "country": "United Kingdom", "maxPages": 6},
+    {"label": "movies_spain", "channelId": 1, "sort": "ForYou", "genre": None, "country": "Spain", "maxPages": 5},
+    {"label": "series_spain", "channelId": 2, "sort": "ForYou", "genre": None, "country": "Spain", "maxPages": 5},
+    {"label": "movies_france", "channelId": 1, "sort": "ForYou", "genre": None, "country": "France", "maxPages": 5},
+    {"label": "series_turkey", "channelId": 2, "sort": "ForYou", "genre": None, "country": "Turkey", "maxPages": 6},
+    {"label": "movies_philippines", "channelId": 1, "sort": "ForYou", "genre": None, "country": "Philippines", "maxPages": 5},
 )
 
 
@@ -265,7 +300,14 @@ async def _default_fetch_home() -> Any:
     return await asyncio.to_thread(api._get_home_payload_cached)
 
 
-async def _default_fetch_filter(channel_id: int, page: int, per_page: int, sort: str, genre: Optional[str]) -> Any:
+async def _default_fetch_filter(
+    channel_id: int,
+    page: int,
+    per_page: int,
+    sort: str,
+    genre: Optional[str],
+    country: Optional[str] = None,
+) -> Any:
     import api
 
     return await asyncio.to_thread(
@@ -275,6 +317,7 @@ async def _default_fetch_filter(channel_id: int, page: int, per_page: int, sort:
         per_page=per_page,
         sort=sort,
         genre=genre,
+        country=country,
     )
 
 
@@ -614,11 +657,99 @@ async def enrich_catalog_records_selective(
     return stats
 
 
+def backfill_deterministic_regional_metadata(*, max_records: int = 5000) -> int:
+    """Zero-API-call deterministic backfill upgrading existing catalog records missing
+    originalLanguageCode, normalized ISO country codes, or cinemaIndustryClusters."""
+    repo = get_ei_v3_repository()
+    all_records = repo.list_all_catalog_records(include_unavailable=True)
+    if not all_records:
+        return 0
+
+    changed: List[CatalogRecordV3] = []
+    for rec in all_records:
+        needs_lang = not (rec.originalLanguageCode or "").strip()
+        needs_cluster = not rec.cinemaIndustryClusters
+        needs_iso_country = any(len(c.strip()) > 2 for c in (rec.productionCountries or ()))
+        if not (needs_lang or needs_cluster or needs_iso_country):
+            continue
+
+        raw_stub: Dict[str, Any] = {
+            "productionCountries": list(rec.productionCountries) if rec.productionCountries else None,
+            "country": rec.country,
+            "originalLanguageCode": rec.originalLanguageCode or None,
+            "originalLanguage": rec.originalLanguageName or None,
+            "language": rec.language or None,
+            "originalTitle": rec.originalTitle or None,
+            "audioLanguages": list(rec.audioLanguages),
+            "subtitleLanguages": list(rec.subtitleLanguages),
+        }
+        reg = v3_regional.extract_regional_and_track_metadata(
+            raw_stub,
+            content_type=rec.contentType or rec.format or "movie",
+            title=rec.title,
+            synopsis=rec.synopsis,
+            genres=list(rec.genres),
+            keywords=list(rec.keywords),
+        )
+        new_lang = reg["originalLanguageCode"] or rec.originalLanguageCode
+        new_lang_name = reg["originalLanguageName"] or rec.originalLanguageName
+        new_countries = reg["productionCountries"] or list(rec.productionCountries)
+        new_clusters = reg["cinemaIndustryClusters"] or list(rec.cinemaIndustryClusters)
+        if (
+            new_lang == rec.originalLanguageCode
+            and new_countries == list(rec.productionCountries)
+            and new_clusters == list(rec.cinemaIndustryClusters)
+        ):
+            continue
+
+        updated = rec.model_copy(deep=True)
+        updated.originalLanguageCode = new_lang
+        updated.originalLanguageName = new_lang_name
+        updated.language = reg["legacyLanguage"] or updated.language
+        updated.productionCountries = new_countries
+        if reg["legacyCountry"]:
+            updated.country = reg["legacyCountry"]
+        updated.cinemaIndustryClusters = new_clusters
+        updated.regionalOriginConfidence = max(updated.regionalOriginConfidence, reg["regionalOriginConfidence"])
+        updated.regionalOriginSources = list(
+            dict.fromkeys([*updated.regionalOriginSources, *reg["regionalOriginSources"]])
+        )[:8]
+        updated.metadataVersion = v3_catalog._compute_metadata_version(
+            title=updated.title,
+            synopsis=updated.synopsis,
+            genres=updated.genres,
+            themes=updated.themes,
+            narrative_characteristics=updated.narrativeCharacteristics,
+            keywords=updated.keywords,
+            cast=updated.cast,
+            directors=updated.directors,
+            creators=updated.creators,
+            content_type=updated.contentType or updated.format or "movie",
+            release_year=updated.releaseYear,
+            country=updated.country,
+            language=updated.language,
+            imdb_rating=updated.imdbRating,
+            episode_count=updated.episodeCount,
+            original_language_code=updated.originalLanguageCode,
+            production_countries=updated.productionCountries,
+            cinema_industry_clusters=updated.cinemaIndustryClusters,
+            audio_languages=updated.audioLanguages,
+            subtitle_languages=updated.subtitleLanguages,
+        )
+        changed.append(updated)
+        if len(changed) >= max_records:
+            break
+
+    if not changed:
+        return 0
+    return repo.upsert_catalog_records(changed)
+
+
 async def run_catalog_sync_cycle(
     request: Optional[AdminCatalogSyncRequestV3] = None,
     *,
     fetch_home: Optional[Callable[[], Any]] = None,
-    fetch_filter: Optional[Callable[[int, int, int, str, Optional[str]], Any]] = None,
+    fetch_filter: Optional[Callable[..., Any]] = None,
     fetch_detail: Optional[Callable[[str], Any]] = None,
     check_stream: Optional[Callable[..., Any]] = None,
     time_budget_sec: Optional[float] = None,
@@ -636,7 +767,8 @@ async def run_catalog_sync_cycle(
         )
 
     owner_id = f"sync_{uuid.uuid4().hex[:10]}"
-    acquired, current_state = repo.try_acquire_catalog_sync_lock(owner_id, ttl_sec=55.0)
+    lock_ttl = 55.0 if is_serverless_runtime() else 120.0
+    acquired, current_state = repo.try_acquire_catalog_sync_lock(owner_id, ttl_sec=lock_ttl)
     if not acquired:
         return AdminCatalogSyncResponseV3(
             ok=True,
@@ -647,13 +779,29 @@ async def run_catalog_sync_cycle(
         )
 
     t_start = time.monotonic()
-    budget = min(24.0, float(time_budget_sec if time_budget_sec is not None else 20.0))
+    max_budget = 24.0 if is_serverless_runtime() else 90.0
+    default_budget = 20.0 if is_serverless_runtime() else 50.0
+    budget = min(max_budget, float(time_budget_sec if time_budget_sec is not None else default_budget))
     deadline = t_start + max(3.0, budget)
     circuit = get_provider_circuit("moviebox")
 
     home_fn = fetch_home or _default_fetch_home
     filter_fn = fetch_filter or _default_fetch_filter
     detail_fn = fetch_detail or _default_fetch_detail
+
+    # Inspect whether a custom test filter_fn accepts a 6th `country` argument
+    _filter_accepts_country = True
+    if fetch_filter is not None:
+        try:
+            sig = inspect.signature(fetch_filter)
+            params = list(sig.parameters.values())
+            _filter_accepts_country = (
+                "country" in sig.parameters
+                or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+                or len(params) >= 6
+            )
+        except Exception:
+            _filter_accepts_country = False
 
     state = current_state.model_copy(deep=True)
     if req.resetCursor:
@@ -684,6 +832,16 @@ async def run_catalog_sync_cycle(
             state.cursor.page = 1
 
     try:
+        # 0. Zero-API-call deterministic regional/language backfill on local SQLite (idempotent, fast)
+        if repo.is_local_sqlite_backed():
+            try:
+                backfilled = backfill_deterministic_regional_metadata(max_records=5000)
+                if backfilled > 0:
+                    titles_updated += backfilled
+                    logger.info("EI deterministic regional backfill updated %d records", backfilled)
+            except Exception as bf_exc:
+                logger.debug("Deterministic regional backfill skipped: %s", type(bf_exc).__name__)
+
         # 1. Bounded Resumable Catalog Discovery Sweep
         while pages_processed < max_pages:
             if time.monotonic() > deadline - 3.5:
@@ -700,6 +858,7 @@ async def run_catalog_sync_cycle(
             channel_id = int(sl["channelId"])
             sort = str(sl["sort"])
             genre = sl["genre"]
+            country = sl.get("country")
             slice_max_pages = int(sl["maxPages"])
 
             state.cursor.categoryLabel = label
@@ -712,6 +871,9 @@ async def run_catalog_sync_cycle(
                 if channel_id == 0:
                     payload = await home_fn()
                     has_more = False
+                elif _filter_accepts_country and country is not None:
+                    payload = await filter_fn(channel_id, state.cursor.page, 24, sort, genre, country)
+                    has_more = bool(isinstance(payload, dict) and payload.get("has_more", True))
                 else:
                     payload = await filter_fn(channel_id, state.cursor.page, 24, sort, genre)
                     has_more = bool(isinstance(payload, dict) and payload.get("has_more", True))
@@ -733,7 +895,7 @@ async def run_catalog_sync_cycle(
                 state.lastError = stopped_reason
                 break
 
-            records = v3_catalog.extract_catalog_records_from_payload(payload)
+            records = v3_catalog.extract_catalog_records_from_payload(payload, default_country=country)
             sig = hashlib.sha256(
                 "|".join(sorted(r.mediaKey for r in records)).encode("utf-8")
             ).hexdigest()[:16] if records else ""

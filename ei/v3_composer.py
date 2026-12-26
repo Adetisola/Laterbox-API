@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ei.v3_catalog import retrieve_candidates_for_user
+from ei.v3_catalog import retrieve_candidates_for_user, retrieve_similar_candidates_for_anchor
 from ei.v3_models import (
     CatalogRecordV3,
     ComposeRequestV3,
@@ -961,15 +961,49 @@ async def compose_homepage_v3(
         else:
             profile = existing_profile
 
-        # Step 3-4: Retrieve relevant + exploration catalog candidates from sharded index
+        # Step 3-4: Retrieve relevant + exploration catalog candidates from full SQLite scoring index
+        # (or Firestore serving_pool fallback), plus dedicated per-anchor matches for completed titles.
         candidates, used_embeddings = await retrieve_candidates_for_user(
             profile,
             excluded_keys=excluded_keys,
             completed_keys=completed_keys,
             query_hints=req.recentSearchHints,
-            limit=72,
+            limit=60,
             use_semantic_embeddings=policy.semanticRetrievalEnabled,
         )
+        anchor_candidates_by_key: Dict[str, List[CatalogRecordV3]] = {}
+        anchor_titles_by_key: Dict[str, str] = {}
+        if completed_keys:
+            seen_cand_ids: Set[str] = {c.canonicalId or c.mediaKey for c in candidates}
+            anchors_checked = 0
+            for raw_ck in (req.completedKeys or ()):
+                if anchors_checked >= 2:
+                    break
+                ck = (raw_ck or "").strip()
+                if not ck or ck in excluded_keys:
+                    continue
+                anchor_rec = repo.resolve_catalog_record(ck)
+                if anchor_rec is None:
+                    continue
+                anchors_checked += 1
+                anchor_matches = retrieve_similar_candidates_for_anchor(
+                    anchor_rec,
+                    profile=profile,
+                    excluded_keys=excluded_keys,
+                    completed_keys=completed_keys,
+                    limit=12,
+                    allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                )
+                if anchor_matches:
+                    anchor_key = anchor_rec.mediaKey or ck
+                    anchor_candidates_by_key[anchor_key] = anchor_matches
+                    anchor_candidates_by_key[ck] = anchor_matches
+                    anchor_titles_by_key[anchor_key] = anchor_rec.title
+                    for am in anchor_matches:
+                        am_cid = am.canonicalId or am.mediaKey
+                        if am_cid not in seen_cand_ids:
+                            seen_cand_ids.add(am_cid)
+                            candidates.append(am)
         if (
             candidates
             and policy.streamVerificationEnabled
@@ -1086,11 +1120,24 @@ async def compose_homepage_v3(
                 }
                 for c in candidates
             ]
+            anchor_hints_payload = [
+                {
+                    "anchorMediaKey": ak,
+                    "anchorTitle": anchor_titles_by_key.get(ak, "")[:80],
+                    "similarMediaKeys": [m.mediaKey for m in anchor_candidates_by_key[ak][:10]],
+                }
+                for ak in anchor_titles_by_key
+            ]
             prompt_payload = json.dumps(
                 {
                     "SURFACE": req.surfaceKey,
                     "USER_UNDERSTANDING": compact_profile,
                     "RECENT_WATCH_HISTORY_KEYS": req.watchHistoryKeys[:20],
+                    **(
+                        {"ANCHOR_SIMILAR_CANDIDATES": anchor_hints_payload}
+                        if anchor_hints_payload
+                        else {}
+                    ),
                     "RECENT_EVENTS": [
                         {
                             "type": e.signalType,
@@ -1509,6 +1556,10 @@ async def compose_homepage_v3(
                         if nt:
                             used_titles.add(nt)
 
+                if rail.strategy == "because_you_enjoyed" and rail.anchorMediaKey:
+                    dedicated_pool = anchor_candidates_by_key.get(rail.anchorMediaKey)
+                    if dedicated_pool:
+                        _try_append_pool(dedicated_pool, allow_watched=False)
                 _try_append_pool(candidates, allow_watched=False)
                 if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
                     _try_append_pool(candidates, allow_watched=True)

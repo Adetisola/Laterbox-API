@@ -253,7 +253,111 @@ _COUNTRY_ALIASES: Dict[str, str] = {
     "south africa": "ZA",
     "gh": "GH",
     "ghana": "GH",
+    "sg": "SG",
+    "singapore": "SG",
+    "vn": "VN",
+    "vietnam": "VN",
+    "my": "MY",
+    "malaysia": "MY",
+    "co": "CO",
+    "colombia": "CO",
+    "cl": "CL",
+    "chile": "CL",
+    "pe": "PE",
+    "peru": "PE",
+    "ke": "KE",
+    "kenya": "KE",
+    "sa": "SA",
+    "saudi arabia": "SA",
+    "ae": "AE",
+    "uae": "AE",
+    "united arab emirates": "AE",
+    "lb": "LB",
+    "lebanon": "LB",
+    "ma": "MA",
+    "morocco": "MA",
+    "jo": "JO",
+    "jordan": "JO",
+    "ua": "UA",
+    "ukraine": "UA",
+    "il": "IL",
+    "israel": "IL",
+    "pk": "PK",
+    "pakistan": "PK",
+    "bd": "BD",
+    "bangladesh": "BD",
 }
+
+# Unambiguous single-dominant-language countries used ONLY when upstream omits explicit language.
+# Deliberately excludes multilingual countries (IN, NG, CH, BE, SG, ZA, CA, HK) to avoid misclassifying
+# regional languages (e.g. Tamil/Telugu/Yoruba/French-Canadian/Cantonese).
+_UNAMBIGUOUS_COUNTRY_PRIMARY_LANGUAGE: Dict[str, Tuple[str, str]] = {
+    "US": ("en", "English"),
+    "GB": ("en", "English"),
+    "AU": ("en", "English"),
+    "NZ": ("en", "English"),
+    "IE": ("en", "English"),
+    "JP": ("ja", "Japanese"),
+    "KR": ("ko", "Korean"),
+    "CN": ("zh", "Chinese"),
+    "TW": ("zh", "Chinese"),
+    "TH": ("th", "Thai"),
+    "DE": ("de", "German"),
+    "AT": ("de", "German"),
+    "FR": ("fr", "French"),
+    "ES": ("es", "Spanish"),
+    "MX": ("es", "Spanish"),
+    "AR": ("es", "Spanish"),
+    "CO": ("es", "Spanish"),
+    "CL": ("es", "Spanish"),
+    "PE": ("es", "Spanish"),
+    "IT": ("it", "Italian"),
+    "BR": ("pt", "Portuguese"),
+    "PT": ("pt", "Portuguese"),
+    "RU": ("ru", "Russian"),
+    "TR": ("tr", "Turkish"),
+    "ID": ("id", "Indonesian"),
+    "PH": ("tl", "Tagalog"),
+    "SE": ("sv", "Swedish"),
+    "NO": ("no", "Norwegian"),
+    "DK": ("da", "Danish"),
+    "PL": ("pl", "Polish"),
+    "NL": ("nl", "Dutch"),
+    "VN": ("vi", "Vietnamese"),
+    "IR": ("fa", "Persian"),
+    "EG": ("ar", "Arabic"),
+    "SA": ("ar", "Arabic"),
+    "AE": ("ar", "Arabic"),
+    "LB": ("ar", "Arabic"),
+    "MA": ("ar", "Arabic"),
+    "JO": ("ar", "Arabic"),
+}
+
+_SCRIPT_HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF]")
+_SCRIPT_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
+_SCRIPT_THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
+_SCRIPT_ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+_SCRIPT_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_SCRIPT_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+
+
+def _infer_language_from_script(text: str) -> Tuple[str, str]:
+    s = (text or "").strip()
+    if not s:
+        return ("", "")
+    if _SCRIPT_HANGUL_RE.search(s):
+        return ("ko", "Korean")
+    if _SCRIPT_KANA_RE.search(s):
+        return ("ja", "Japanese")
+    if _SCRIPT_THAI_RE.search(s):
+        return ("th", "Thai")
+    if _SCRIPT_ARABIC_RE.search(s):
+        return ("ar", "Arabic")
+    if _SCRIPT_DEVANAGARI_RE.search(s):
+        return ("hi", "Hindi")
+    if _SCRIPT_CYRILLIC_RE.search(s):
+        return ("ru", "Russian")
+    return ("", "")
 
 EUROPEAN_COUNTRY_CODES = {
     "GB", "FR", "DE", "ES", "IT", "SE", "DK", "NO", "FI", "NL",
@@ -497,6 +601,7 @@ def extract_regional_and_track_metadata(
     keywords: Optional[List[str]] = None,
     dubs: Optional[List[Dict[str, str]]] = None,
     subtitles: Optional[List[str]] = None,
+    default_country: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracts strictly separated original language, audio/dub languages, subtitle languages,
     multi-country production origins, and industry clusters from provider raw payloads."""
@@ -512,6 +617,10 @@ def extract_regional_and_track_metadata(
     sources: List[str] = []
     if countries:
         sources.append("provider_country")
+    elif default_country:
+        countries = normalize_countries(default_country)
+        if countries:
+            sources.append("sweep_slice_country")
 
     # Track languages: audio/dubs vs subtitles (NEVER promote these directly to original language)
     audio_langs: List[str] = []
@@ -582,6 +691,34 @@ def extract_regional_and_track_metadata(
                 orig_code, orig_name = c, n
                 orig_conf = 0.72
                 sources.append("provider_language")
+
+    if not orig_code:
+        script_text = str(raw.get("originalTitle") or raw.get("original_title") or title or "")
+        sc, sn = _infer_language_from_script(script_text)
+        if sc:
+            orig_code, orig_name = sc, sn
+            orig_conf = 0.78
+            sources.append("title_script")
+
+    if not orig_code and countries:
+        mapped_langs = [
+            _UNAMBIGUOUS_COUNTRY_PRIMARY_LANGUAGE.get(ctry)
+            for ctry in countries
+        ]
+        if all(m is not None for m in mapped_langs):
+            unique_codes = {m[0] for m in mapped_langs if m is not None}
+            if len(unique_codes) == 1 and mapped_langs[0] is not None:
+                orig_code, orig_name = mapped_langs[0]
+                orig_conf = 0.58
+                sources.append("country_primary_language")
+
+    if not orig_code and "JP" in countries:
+        genre_low = {g.lower() for g in (genres or [])}
+        kw_low = {k.lower() for k in (keywords or [])}
+        if "anime" in genre_low or "anime" in kw_low:
+            orig_code, orig_name = ("ja", "Japanese")
+            orig_conf = 0.72
+            sources.append("anime_jp_cue")
 
     clusters, ind_conf, ind_sources = classify_cinema_industries(
         original_language_code=orig_code,

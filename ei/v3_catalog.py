@@ -385,6 +385,7 @@ def normalize_subject_to_catalog_record(
     popularity_hint: float = 0.0,
     provider_id: str = "moviebox",
     is_detail_payload: bool = False,
+    default_country: Optional[str] = None,
 ) -> Optional[CatalogRecordV3]:
     """Normalizes MovieBox (upstream or projected) dict into a canonical CatalogRecordV3."""
     if not isinstance(raw, dict):
@@ -505,6 +506,7 @@ def normalize_subject_to_catalog_record(
         keywords=keywords,
         dubs=dubs_clean,
         subtitles=raw_subs,
+        default_country=default_country,
     )
     country = str(regional_meta.get("legacyCountry") or "")[:64]
     language = str(regional_meta.get("legacyLanguage") or "")[:48]
@@ -731,6 +733,7 @@ def extract_catalog_records_from_payload(
     payload: Any,
     *,
     provider_id: str = "moviebox",
+    default_country: Optional[str] = None,
 ) -> List[CatalogRecordV3]:
     """Recursively extracts normalized canonical records from MovieBox home/filter/search/detail payloads."""
     if not isinstance(payload, (dict, list)):
@@ -776,6 +779,7 @@ def extract_catalog_records_from_payload(
                     popularity_hint=rank_hint,
                     provider_id=provider_id,
                     is_detail_payload=is_detail,
+                    default_country=default_country,
                 )
             )
 
@@ -1075,11 +1079,36 @@ async def retrieve_candidates_for_user(
     allow_unknown_stream_status: Optional[bool] = None,
     format_filter: Optional[str] = None,
 ) -> Tuple[List[CatalogRecordV3], bool]:
-    """Retrieves diverse, availability-verified canonical catalog candidates for cloud composition."""
+    """Retrieves diverse, availability-verified canonical catalog candidates for cloud composition.
+
+    When backed by local SQLite (or warm in-memory shards) and `records` is not explicitly supplied,
+    scores the entire catalog via the lightweight `CatalogIndexEntry` scoring index and hydrates full
+    `CatalogRecordV3` objects only for the winning finalists. Falls back to the 1-read Firestore
+    `serving_pool` doc when running on cold remote Firestore.
+    """
+    from ei.v3_repository import CatalogIndexEntry
+
     repo = get_ei_v3_repository()
-    source_records = list(records) if records is not None else repo.get_catalog_serving_pool(include_unavailable=False)
-    if not source_records:
-        return [], False
+    index_entries: Optional[List[CatalogIndexEntry]] = None
+    source_records: Optional[List[CatalogRecordV3]] = None
+    records_by_cid: Dict[str, CatalogRecordV3] = {}
+    if records is not None:
+        source_records = list(records)
+        if not source_records:
+            return [], False
+        index_entries = [CatalogIndexEntry.from_record(r) for r in source_records]
+        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in source_records}
+    else:
+        if hasattr(repo, "get_catalog_scoring_index"):
+            index_entries = repo.get_catalog_scoring_index(include_unavailable=False)
+        if index_entries is None:
+            source_records = repo.get_catalog_serving_pool(include_unavailable=False)
+            if not source_records:
+                return [], False
+            index_entries = [CatalogIndexEntry.from_record(r) for r in source_records]
+            records_by_cid = {(r.canonicalId or r.mediaKey): r for r in source_records}
+        elif not index_entries:
+            return [], False
 
     gateway = get_model_gateway()
     policy = gateway.get_policy()
@@ -1115,7 +1144,7 @@ async def retrieve_candidates_for_user(
 
     q_vec: Optional[List[float]] = list(query_embedding) if query_embedding else None
     used_embeddings = bool(q_vec)
-    has_catalog_embeddings = any(r.embedding256 is not None for r in source_records)
+    has_catalog_embeddings = any(e.embedding256 is not None for e in index_entries)
     if (
         q_vec is None
         and use_semantic_embeddings
@@ -1201,43 +1230,22 @@ async def retrieve_candidates_for_user(
     )
     has_multi_country_or_general = (not is_personalized) or positive_country_count != 1
 
-    scored: List[Tuple[float, float, CatalogRecordV3]] = []
-    for rec in source_records:
+    scored: List[Tuple[float, float, CatalogIndexEntry]] = []
+    for rec in index_entries:
         if rec.canonicalId in excl or rec.mediaKey in excl:
             continue
-        if any(p.mediaKey in excl for p in rec.providers.values()):
+        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
             continue
         if format_filter and rec.contentType != format_filter:
             continue
 
-        eligible, avail_tier = is_record_eligible_for_recommendation(
-            rec,
-            allow_unknown_stream_status=allow_unknown,
-        )
+        eligible, avail_tier = rec.is_eligible(allow_unknown_stream_status=allow_unknown)
         if not eligible:
             continue
 
-        rec_tokens: Set[str] = set()
-        for field_text in (
-            rec.title,
-            rec.synopsis,
-            " ".join(rec.genres),
-            " ".join(rec.themes),
-            " ".join(rec.narrativeCharacteristics),
-            " ".join(rec.keywords),
-            " ".join(rec.directors),
-            " ".join(rec.creators),
-            " ".join(rec.cast),
-            rec.franchiseStem,
-            rec.originalLanguageName,
-            rec.originalLanguageCode,
-            " ".join(rec.productionCountries),
-        ):
-            if field_text:
-                rec_tokens.update(_TOKEN_RE.findall(field_text.lower()))
-
-        lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights)
-        negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens)
+        rec_tokens = rec.searchTokens
+        lexical_score = sum(pos_weights[t] for t in rec_tokens if t in pos_weights) if pos_weights else 0.0
+        negative_penalty = sum(neg_tokens[t] for t in rec_tokens if t in neg_tokens) if neg_tokens else 0.0
         if rec.canonicalId in neg_title_penalties:
             negative_penalty += neg_title_penalties[rec.canonicalId]
         elif rec.mediaKey in neg_title_penalties:
@@ -1246,24 +1254,24 @@ async def retrieve_candidates_for_user(
         regional_bonus = 0.0
         if profile is not None:
             if rec.originalLanguageCode:
-                orig_entry = profile.originalLanguagePreferences.get(rec.originalLanguageCode.lower())
+                orig_entry = profile.originalLanguagePreferences.get(rec.originalLanguageCode)
                 if orig_entry and orig_entry.weight > 0:
                     regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
                 elif orig_entry and orig_entry.weight < 0:
                     negative_penalty += abs(orig_entry.weight) * 0.35
             for pc in rec.productionCountries:
-                pc_entry = profile.productionCountryPreferences.get(pc.upper())
+                pc_entry = profile.productionCountryPreferences.get(pc)
                 if pc_entry and pc_entry.weight > 0:
                     regional_bonus += min(1.8, pc_entry.weight * 0.4)
             for cl in rec.cinemaIndustryClusters:
-                cl_entry = profile.cinemaIndustryPreferences.get(cl.upper())
+                cl_entry = profile.cinemaIndustryPreferences.get(cl)
                 if cl_entry and cl_entry.weight > 0:
                     regional_bonus += min(2.4, cl_entry.weight * 0.65)
             # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
             if rec.audioLanguages and profile.audioTrackPreferences:
                 for al in rec.audioLanguages:
-                    if al.lower() in profile.audioTrackPreferences:
-                        regional_bonus += min(0.35, profile.audioTrackPreferences[al.lower()] * 0.1)
+                    if al in profile.audioTrackPreferences:
+                        regional_bonus += min(0.35, profile.audioTrackPreferences[al] * 0.1)
                         break
 
         semantic_sim = (
@@ -1313,24 +1321,12 @@ async def retrieve_candidates_for_user(
             reverse=True,
         )
 
-    def _primary_genre_of(rec: CatalogRecordV3) -> str:
-        return rec.genres[0].strip().lower() if rec.genres and rec.genres[0].strip() else ""
+    def _version_key(rec: CatalogIndexEntry) -> Tuple[str, str, str]:
+        nt = rec.normalizedTitle or _norm_title(rec.title)
+        return (nt, rec.contentType or rec.format or "movie", str(rec.releaseYear or ""))
 
-    def _primary_country_of(rec: CatalogRecordV3) -> str:
-        if rec.productionCountries and rec.productionCountries[0].strip():
-            return rec.productionCountries[0].strip().upper()
-        if rec.country and rec.country.strip():
-            return rec.country.strip().upper()
-        return ""
-
-    def _version_key(rec: CatalogRecordV3) -> Tuple[str, str, str]:
-        nt = rec.normalizedTitle or " ".join(
-            "".join(ch.lower() if ch.isalnum() else " " for ch in (rec.title or "")).split()
-        )
-        return (nt, (rec.contentType or rec.format or "movie").strip().lower(), str(rec.releaseYear or ""))
-
-    distinct_genres = {_primary_genre_of(r) for _, _, r in scored if _primary_genre_of(r)}
-    distinct_countries = {_primary_country_of(r) for _, _, r in scored if _primary_country_of(r)}
+    distinct_genres = {r.primaryGenre for _, _, r in scored if r.primaryGenre}
+    distinct_countries = {r.primaryCountry for _, _, r in scored if r.primaryCountry}
     genre_cap = max(2, int(limit * 0.35)) if len(distinct_genres) > 1 else limit
     country_cap = (
         max(2, int(limit * 0.50))
@@ -1338,20 +1334,20 @@ async def retrieve_candidates_for_user(
         else limit
     )
 
-    selected: List[CatalogRecordV3] = []
+    selected_entries: List[CatalogIndexEntry] = []
     seen_versions: Set[Tuple[str, str, str]] = set()
     franchise_counts: Dict[str, int] = {}
     genre_counts: Dict[str, int] = {}
     country_counts: Dict[str, int] = {}
-    deferred: List[CatalogRecordV3] = []
+    deferred: List[CatalogIndexEntry] = []
 
     for _, _, rec in scored:
         vkey = _version_key(rec)
         if vkey[0] and vkey in seen_versions:
             continue
         fstem = rec.franchiseStem.strip().lower()
-        pg = _primary_genre_of(rec)
-        pc = _primary_country_of(rec)
+        pg = rec.primaryGenre
+        pc = rec.primaryCountry
         capped = False
         if fstem and franchise_counts.get(fstem, 0) >= 2:
             capped = True
@@ -1370,18 +1366,189 @@ async def retrieve_candidates_for_user(
             genre_counts[pg] = genre_counts.get(pg, 0) + 1
         if pc:
             country_counts[pc] = country_counts.get(pc, 0) + 1
-        selected.append(rec)
-        if len(selected) >= limit:
+        selected_entries.append(rec)
+        if len(selected_entries) >= limit:
             break
 
-    if len(selected) < limit and deferred:
+    if len(selected_entries) < limit and deferred:
         for rec in deferred:
             vkey = _version_key(rec)
             if vkey[0] and vkey in seen_versions:
                 continue
             if vkey[0]:
                 seen_versions.add(vkey)
-            selected.append(rec)
-            if len(selected) >= limit:
+            selected_entries.append(rec)
+            if len(selected_entries) >= limit:
                 break
-    return selected, used_embeddings
+
+    if not selected_entries:
+        return [], used_embeddings
+
+    if records_by_cid:
+        hydrated = [records_by_cid[e.canonicalId] for e in selected_entries if e.canonicalId in records_by_cid]
+        return hydrated, used_embeddings
+
+    wanted_ids = [e.canonicalId for e in selected_entries]
+    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
+    hydrated_ordered: List[CatalogRecordV3] = []
+    for cid in wanted_ids:
+        rec_obj = hydrated_map.get(cid)
+        if rec_obj is not None:
+            hydrated_ordered.append(rec_obj)
+    return hydrated_ordered, used_embeddings
+
+
+def retrieve_similar_candidates_for_anchor(
+    anchor: CatalogRecordV3,
+    *,
+    profile: Optional[UserUnderstandingProfileV3] = None,
+    excluded_keys: Optional[Iterable[str]] = None,
+    completed_keys: Optional[Iterable[str]] = None,
+    limit: int = 16,
+    allow_unknown_stream_status: Optional[bool] = None,
+) -> List[CatalogRecordV3]:
+    """Dedicated per-anchor retrieval against the full lightweight scoring index for
+    'Because You Enjoyed <Anchor>' rails, ensuring tight thematic/regional/genre matches."""
+    from ei.v3_repository import CatalogIndexEntry
+
+    repo = get_ei_v3_repository()
+    policy = get_model_gateway().get_policy()
+    allow_unknown = (
+        policy.allowUnknownStreamStatusInRecommendations
+        if allow_unknown_stream_status is None
+        else allow_unknown_stream_status
+    )
+
+    records_by_cid: Dict[str, CatalogRecordV3] = {}
+    index_entries = (
+        repo.get_catalog_scoring_index(include_unavailable=False)
+        if hasattr(repo, "get_catalog_scoring_index")
+        else None
+    )
+    if index_entries is None:
+        pool = repo.get_catalog_serving_pool(include_unavailable=False)
+        if not pool:
+            return []
+        index_entries = [CatalogIndexEntry.from_record(r) for r in pool]
+        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in pool}
+    elif not index_entries:
+        return []
+
+    excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
+    excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
+    if anchor.canonicalId:
+        excl.add(anchor.canonicalId)
+    if anchor.mediaKey:
+        excl.add(anchor.mediaKey)
+    for pval in anchor.providers.values():
+        if pval.mediaKey:
+            excl.add(pval.mediaKey)
+
+    anchor_genres = {g.strip().lower() for g in anchor.genres if g and g.strip()}
+    anchor_themes = {t.strip().lower() for t in anchor.themes if t and t.strip()}
+    anchor_clusters = {c.strip().upper() for c in anchor.cinemaIndustryClusters if c and c.strip()}
+    anchor_countries = {c.strip().upper() for c in anchor.productionCountries if c and c.strip()}
+    anchor_lang = (anchor.originalLanguageCode or "").strip().lower()
+    anchor_fstem = (anchor.franchiseStem or "").strip().lower()
+    anchor_title_norm = anchor.normalizedTitle or _norm_title(anchor.title)
+    anchor_fmt = (anchor.contentType or anchor.format or "movie").strip().lower()
+
+    anchor_tokens: Set[str] = set()
+    for field_text in (
+        " ".join(anchor.genres),
+        " ".join(anchor.themes),
+        " ".join(anchor.narrativeCharacteristics),
+        " ".join(anchor.keywords),
+        " ".join(anchor.directors),
+        " ".join(anchor.creators),
+        " ".join(anchor.cast[:6]),
+        anchor.franchiseStem,
+    ):
+        if field_text:
+            anchor_tokens.update(_TOKEN_RE.findall(field_text.lower()))
+
+    neg_tokens: Dict[str, float] = {}
+    if profile is not None:
+        for k, v in profile.negativePreferences.items():
+            ck = k.strip()
+            if ck.startswith("title:"):
+                if float(v) >= 0.8:
+                    excl.add(ck.removeprefix("title:").strip())
+                continue
+            for tok in _TOKEN_RE.findall(ck.lower()):
+                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
+
+    scored: List[Tuple[float, CatalogIndexEntry]] = []
+    for rec in index_entries:
+        if rec.canonicalId in excl or rec.mediaKey in excl:
+            continue
+        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
+            continue
+        rec_norm = rec.normalizedTitle or _norm_title(rec.title)
+        if anchor_title_norm and rec_norm == anchor_title_norm:
+            continue
+        eligible, avail_tier = rec.is_eligible(allow_unknown_stream_status=allow_unknown)
+        if not eligible:
+            continue
+
+        sim = 0.0
+        rec_genres = {g.lower() for g in rec.genres}
+        rec_themes = {t.lower() for t in rec.themes}
+        genre_overlap = len(anchor_genres & rec_genres)
+        theme_overlap = len(anchor_themes & rec_themes)
+        if genre_overlap:
+            sim += min(4.0, genre_overlap * 1.6)
+        if theme_overlap:
+            sim += min(3.0, theme_overlap * 1.4)
+        if anchor_lang and rec.originalLanguageCode == anchor_lang:
+            sim += 2.2
+        cluster_overlap = len(anchor_clusters & set(rec.cinemaIndustryClusters))
+        if cluster_overlap:
+            sim += min(2.4, cluster_overlap * 1.5)
+        country_overlap = len(anchor_countries & set(rec.productionCountries))
+        if country_overlap:
+            sim += min(1.4, country_overlap * 0.9)
+        if anchor_fstem and rec.franchiseStem.strip().lower() == anchor_fstem:
+            sim += 2.5
+        if anchor_tokens:
+            tok_overlap = len(anchor_tokens & rec.searchTokens)
+            if tok_overlap:
+                sim += min(3.5, tok_overlap * 0.45)
+        if anchor.embedding256 and rec.embedding256:
+            sim += cosine_similarity(anchor.embedding256, rec.embedding256) * 4.0
+        if rec.contentType == anchor_fmt:
+            sim += 0.4
+
+        if neg_tokens:
+            neg_pen = sum(neg_tokens[t] for t in rec.searchTokens if t in neg_tokens)
+            sim -= neg_pen * 1.8
+
+        if sim < 1.5:
+            continue
+
+        rating_bonus = ((rec.imdbRating or 6.0) / 10.0) * 0.5
+        pop_bonus = min(0.35, math.log1p(max(0.0, rec.popularityScore)) / 10.0)
+        avail_bonus = 0.25 if avail_tier == 2 else 0.0
+        scored.append((sim + rating_bonus + pop_bonus + avail_bonus, rec))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda pair: (pair[0], pair[1].imdbRating or 0.0, pair[1].popularityScore), reverse=True)
+    selected: List[CatalogIndexEntry] = []
+    seen_titles: Set[str] = set()
+    for _, rec in scored:
+        nt = rec.normalizedTitle or _norm_title(rec.title)
+        if nt and nt in seen_titles:
+            continue
+        if nt:
+            seen_titles.add(nt)
+        selected.append(rec)
+        if len(selected) >= limit:
+            break
+
+    if records_by_cid:
+        return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]
+    wanted_ids = [e.canonicalId for e in selected]
+    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
+    return [hydrated_map[cid] for cid in wanted_ids if cid in hydrated_map]
