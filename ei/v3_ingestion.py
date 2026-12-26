@@ -49,11 +49,11 @@ CATALOG_SWEEP_SLICES: Tuple[Dict[str, Any], ...] = (
     {"label": "home", "channelId": 0, "sort": "ForYou", "genre": None, "country": None, "maxPages": 1},
     # Core broad discovery across movies & series
     {"label": "movies_popular", "channelId": 1, "sort": "ForYou", "genre": None, "country": None, "maxPages": 25},
-    {"label": "movies_top_rated", "channelId": 1, "sort": "TopRated", "genre": None, "country": None, "maxPages": 20},
-    {"label": "movies_newest", "channelId": 1, "sort": "Newest", "genre": None, "country": None, "maxPages": 15},
+    {"label": "movies_top_rated", "channelId": 1, "sort": "Rating", "genre": None, "country": None, "maxPages": 20},
+    {"label": "movies_newest", "channelId": 1, "sort": "Latest", "genre": None, "country": None, "maxPages": 15},
     {"label": "series_popular", "channelId": 2, "sort": "ForYou", "genre": None, "country": None, "maxPages": 25},
-    {"label": "series_top_rated", "channelId": 2, "sort": "TopRated", "genre": None, "country": None, "maxPages": 20},
-    {"label": "series_newest", "channelId": 2, "sort": "Newest", "genre": None, "country": None, "maxPages": 15},
+    {"label": "series_top_rated", "channelId": 2, "sort": "Rating", "genre": None, "country": None, "maxPages": 20},
+    {"label": "series_newest", "channelId": 2, "sort": "Latest", "genre": None, "country": None, "maxPages": 15},
     # Genre breadth across movies & series
     {"label": "movies_action", "channelId": 1, "sort": "ForYou", "genre": "Action", "country": None, "maxPages": 8},
     {"label": "movies_thriller", "channelId": 1, "sort": "ForYou", "genre": "Thriller", "country": None, "maxPages": 8},
@@ -843,6 +843,7 @@ async def run_catalog_sync_cycle(
                 logger.debug("Deterministic regional backfill skipped: %s", type(bf_exc).__name__)
 
         # 1. Bounded Resumable Catalog Discovery Sweep
+        skipped_invalid_slices = 0
         while pages_processed < max_pages:
             if time.monotonic() > deadline - 3.5:
                 stopped_reason = "time_budget"
@@ -880,6 +881,23 @@ async def run_catalog_sync_cycle(
                 circuit.record_success()
             except Exception as exc:
                 code, _, _, ra = _classify_exception(exc)
+                # Never let a deterministic 400/404/410 slice validation error wedge the sweep cursor forever.
+                if code in (400, 404, 410):
+                    state.failedJobsCount += 1
+                    state.lastError = f"sweep_skip_{code}:{label}"
+                    logger.warning("Skipping invalid EI sweep slice %s (HTTP %s): %s", label, code, exc)
+                    next_idx = idx + 1
+                    if next_idx >= len(slices):
+                        next_idx = 0
+                        state.cursor.completedFullCycleCount += 1
+                    state.cursor.sliceIndex = next_idx
+                    state.cursor.page = 1
+                    state.cursor.lastPageSignature = ""
+                    skipped_invalid_slices += 1
+                    if skipped_invalid_slices >= len(slices):
+                        stopped_reason = f"all_slices_invalid:{code}"
+                        break
+                    continue
                 circuit.record_failure(status_code=code, retry_after_sec=ra)
                 state.retryCount += 1
                 if code == 429:

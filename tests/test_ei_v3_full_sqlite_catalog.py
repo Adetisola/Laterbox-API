@@ -315,3 +315,48 @@ def test_expanded_sweep_slices_pass_country_and_attach_default_country(monkeypat
     assert "KR" in rec.productionCountries
     assert rec.originalLanguageCode == "ko"
     assert "K_DRAMA" in rec.cinemaIndustryClusters
+
+
+def test_every_catalog_sweep_slice_passes_api_filter_validation_and_400_skips_cleanly(monkeypatch, tmp_path):
+    import api
+    from fastapi import HTTPException
+
+    for sl in v3_ingestion.CATALOG_SWEEP_SLICES:
+        assert api._validate_sort(sl["sort"]) in {"ForYou", "Hottest", "Latest", "Rating"}
+        if sl.get("genre") is not None:
+            assert api._validate_genre(sl["genre"]) is not None
+        if sl.get("country") is not None:
+            assert api._validate_country(sl["country"]) is not None
+
+    # Backward-compatible sort alias
+    assert api._validate_sort("TopRated") == "Rating"
+
+    # A deterministic HTTP 400 on one slice advances the cursor rather than wedging forever
+    _, repo, _ = _setup_sqlite_env(monkeypatch, tmp_path)
+    calls: List[str] = []
+
+    async def flaky_filter(channel_id, page, per_page, sort, genre, country=None):
+        calls.append(f"{channel_id}:{sort}:{genre}:{country}")
+        if len(calls) == 1:
+            raise HTTPException(status_code=400, detail="bad slice")
+        return {
+            "has_more": False,
+            "items": [{"subjectId": "recovered_1", "title": "Recovered Title", "subjectType": 1, "countryName": "Japan"}],
+        }
+
+    res = asyncio.run(
+        v3_ingestion.run_catalog_sync_cycle(
+            AdminCatalogSyncRequestV3(
+                categories=["movies_top_rated", "movies_newest"],
+                maxPages=1,
+                hydrateDetails=False,
+                runEnrichment=False,
+                runEmbeddings=False,
+                verifyStreams=False,
+            ),
+            fetch_filter=flaky_filter,
+        )
+    )
+    assert res.ok is True
+    assert res.pagesProcessed == 1
+    assert repo.resolve_catalog_record("moviebox:recovered_1") is not None

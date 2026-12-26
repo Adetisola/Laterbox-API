@@ -5700,6 +5700,8 @@ _CATALOGUE_SORT_MAP = {
     "NEWEST": "Latest",
     "Rating": "Rating",
     "RATING": "Rating",
+    "TopRated": "Rating",
+    "TOPRATED": "Rating",
     "TOP_RATED": "Rating",
     "RANKING": "Rating",
     "ForYou": "ForYou",
@@ -5753,6 +5755,10 @@ VERIFIED_CATALOGUE_COUNTRIES = (
     "Nigeria",
     "China",
     "Thailand",
+    "Spain",
+    "France",
+    "Turkey",
+    "Philippines",
 )
 _COUNTRY_ALLOWLIST_MAP = {
     **{c.lower(): c for c in VERIFIED_CATALOGUE_COUNTRIES},
