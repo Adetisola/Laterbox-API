@@ -431,21 +431,21 @@ class IntelligenceGatewayControlConfig(BaseModel):
     refreshMaxConcurrency: int = Field(default=4, ge=1, le=32)
 
     # EI 3.0 Unified Catalog Understanding, Ingestion & Availability Controls
-    catalogSweepPagesPerInvocation: int = Field(default=3, ge=1, le=20)
+    catalogSweepPagesPerInvocation: int = Field(default=15, ge=1, le=60)
     catalogRefreshIntervalSec: int = Field(default=3600, ge=300, le=604800)
     metadataFreshnessTtlSec: int = Field(default=86400, ge=600, le=2592000)
-    hydrationMaxItemsPerInvocation: int = Field(default=4, ge=0, le=30)
+    hydrationMaxItemsPerInvocation: int = Field(default=15, ge=0, le=60)
     hydrationCooldownSec: int = Field(default=900, ge=60, le=86400)
     geminiCatalogEnrichmentEnabled: bool = True
     catalogEnrichmentMaxPerInvocation: int = Field(default=3, ge=0, le=20)
     catalogEnrichmentMinPopularity: float = Field(default=5.5, ge=0.0, le=10.0)
     catalogEnrichmentRefreshSec: int = Field(default=604800, ge=3600, le=5184000)
     catalogWebSearchGroundingEnabled: bool = False
-    embeddingMaxPerInvocation: int = Field(default=8, ge=0, le=50)
+    embeddingMaxPerInvocation: int = Field(default=30, ge=0, le=100)
     streamVerificationEnabled: bool = True
     streamVerificationTtlSec: int = Field(default=21600, ge=300, le=604800)
     streamVerificationMaxChecksPerCompose: int = Field(default=2, ge=0, le=8)
-    streamVerificationCronBudget: int = Field(default=4, ge=0, le=25)
+    streamVerificationCronBudget: int = Field(default=8, ge=0, le=30)
     allowUnknownStreamStatusInRecommendations: bool = True
     catalogProviders: Dict[str, Dict[str, Any]] = Field(
         default_factory=lambda: {
