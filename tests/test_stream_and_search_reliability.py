@@ -1236,6 +1236,55 @@ def test_v4_api_request_403_retries_with_withheld_viewer_address_and_sticks():
         api.MovieBoxEngine.reset_instance()
 
 
+def test_trailer_normalization_reads_pascalcase_video_address_and_rejects_deprecation_stubs():
+    # Native v4 returns PascalCase VideoAddress with a real trailer URL
+    real_v4_trailer = {
+        "VideoAddress": {
+            "url": "https://macdn.aoneroom.com/media/vone/2025/06/14/42f75677eedeff09df3519ecd0d62502-sd.mp4",
+            "duration": 67,
+            "width": 848,
+            "height": 456,
+        },
+        "cover": {"url": "https://pbcdn.aoneroom.com/media/vone/2025/06/14/42f75677eedeff09df3519ecd0d62502.jpg"},
+    }
+    norm = api.MovieBoxEngine._normalize_trailer_meta(real_v4_trailer, expected_subject_id="668906732189536040")
+    assert norm is not None
+    assert norm["url"] == "https://macdn.aoneroom.com/media/vone/2025/06/14/42f75677eedeff09df3519ecd0d62502-sd.mp4"
+    assert norm["duration_sec"] == 67
+    assert norm["width"] == 848
+    assert norm["height"] == 456
+
+    # Short 29s teaser trailers on /media/video/ or /media/vone/ must NOT be rejected as stubs
+    short_real_trailer = {
+        "videoAddress": {
+            "url": "https://macdn.aoneroom.com/media/video/2022/11/04/5db865753dc05d893dc041dc1393c741-sd.mp4",
+            "duration": 29,
+            "width": 848,
+            "height": 478,
+        }
+    }
+    assert api.MovieBoxEngine._normalize_trailer_meta(short_real_trailer, expected_subject_id="123") is not None
+
+    # H5 App Upgrade Notice stub clips must be rejected in both detail normalization and /home projection
+    stub_trailer = {
+        "videoAddress": {
+            "url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
+            "duration": 23,
+            "width": 0,
+            "height": 0,
+        }
+    }
+    assert api.MovieBoxEngine._normalize_trailer_meta(stub_trailer, expected_subject_id="668906732189536040") is None
+    assert api._project_home_trailer(stub_trailer) is None
+
+    # /home projection preserves PascalCase VideoAddress too
+    projected = api._project_home_trailer(real_v4_trailer)
+    assert projected is not None
+    assert projected["url"] == real_v4_trailer["VideoAddress"]["url"]
+    assert projected["videoAddress"]["url"] == real_v4_trailer["VideoAddress"]["url"]
+
+
+
 
 
 

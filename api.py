@@ -1229,17 +1229,25 @@ class MovieBoxEngine:
         return urls
 
     @staticmethod
-    def _is_known_stub_stream(raw_url: str, size_bytes: int = 0, duration_sec: Any = None) -> bool:
+    def _is_deprecation_notice_url(raw_url: str) -> bool:
         lower = (raw_url or "").strip().lower()
         if not lower:
-            return True
-        if (
+            return False
+        return (
             "notice.mp4" in lower
             or "b164fbfb4347792950bdfbfb563d39d9" in lower
             or "80da52722ee7de7a4303290af6783424" in lower
             or "1c7de0bd3393702d9191801f15f88f8d" in lower
             or "9a0461bc39da389663bf3dbb17091d3f" in lower
-        ):
+            or ("macdn.aoneroom.com" in lower and "/other/" in lower)
+        )
+
+    @staticmethod
+    def _is_known_stub_stream(raw_url: str, size_bytes: int = 0, duration_sec: Any = None) -> bool:
+        lower = (raw_url or "").strip().lower()
+        if not lower:
+            return True
+        if MovieBoxEngine._is_deprecation_notice_url(lower):
             return True
         dur_val = _coerce_int(duration_sec)
         if 800_000 <= size_bytes <= 860_000:
@@ -2061,7 +2069,7 @@ class MovieBoxEngine:
             if trailer_sid and trailer_sid != "0" and trailer_sid != str(expected_subject_id).strip():
                 return None
 
-            video_addr = raw_trailer.get("videoAddress")
+            video_addr = raw_trailer.get("videoAddress") or raw_trailer.get("VideoAddress")
             if isinstance(video_addr, dict):
                 video_url = str(video_addr.get("url") or "").strip() or None
                 duration_sec = _coerce_int(video_addr.get("duration") or raw_trailer.get("duration"))
@@ -2078,7 +2086,11 @@ class MovieBoxEngine:
         if not video_url and isinstance(fallback_url, str):
             video_url = fallback_url.strip() or None
 
-        if not video_url or not video_url.lower().startswith(("http://", "https://")):
+        if (
+            not video_url
+            or not video_url.lower().startswith(("http://", "https://"))
+            or MovieBoxEngine._is_deprecation_notice_url(video_url)
+        ):
             return None
 
         return {
@@ -2191,8 +2203,19 @@ class MovieBoxEngine:
         def _fetch_native_detail() -> tuple[Dict[str, Any], Optional[HTTPException]]:
             if self._is_native_region_blocked():
                 return {}, None
+            url = f"/wefeed-mobile-bff/subject-api/get?subjectId={quote(str(subject_id), safe='')}"
+            use_monkeypatched_api = "api_request" in self.__dict__
             try:
-                url = f"/wefeed-mobile-bff/subject-api/get?subjectId={quote(str(subject_id), safe='')}"
+                if not use_monkeypatched_api:
+                    try:
+                        raw_v4 = self._v4_api_request("GET", url).get("data", {})
+                        if isinstance(raw_v4, dict) and raw_v4:
+                            return raw_v4, None
+                    except HTTPException as exc:
+                        if exc.status_code == 429:
+                            return {}, exc
+                    except Exception:
+                        pass
                 raw_native = self.api_request("GET", url).get("data", {})
                 if isinstance(raw_native, dict):
                     return raw_native, None
@@ -6159,14 +6182,20 @@ def _project_home_trailer(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     projected: Dict[str, Any] = {}
-    if raw.get("url"):
-        projected["url"] = raw["url"]
+    raw_url = str(raw.get("url") or "").strip()
+    if raw_url and not MovieBoxEngine._is_deprecation_notice_url(raw_url):
+        projected["url"] = raw_url
+    va = raw.get("videoAddress") or raw.get("VideoAddress")
+    if isinstance(va, dict):
+        va_url = str(va.get("url") or "").strip()
+        if va_url and not MovieBoxEngine._is_deprecation_notice_url(va_url):
+            projected["videoAddress"] = {"url": va_url}
+            projected.setdefault("url", va_url)
+    if not projected:
+        return None
     if isinstance(raw.get("headers"), dict) and raw["headers"]:
         projected["headers"] = raw["headers"]
-    va = raw.get("videoAddress")
-    if isinstance(va, dict) and va.get("url"):
-        projected["videoAddress"] = {"url": va["url"]}
-    return projected or None
+    return projected
 
 
 def _project_home_subject(sub: Dict[str, Any], include_image_dimensions: bool = False) -> Dict[str, Any]:
