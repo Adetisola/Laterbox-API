@@ -984,6 +984,259 @@ def test_resource_v1_fallback_recovers_bcdn_mp4_when_resource_v2_returns_empty_l
         api.MovieBoxEngine.reset_instance()
 
 
+def test_native_v4_stub_only_rotates_identity_recovers_and_never_sets_global_cooldown():
+    eng = _fresh_engine()
+    try:
+        login_tokens = ["tok_burned", "tok_fresh"]
+        seen_login_devices = []
+        seen_login_gaids = []
+        seen_hosts = []
+
+        class _ShadowStubSess:
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                if "/wefeed-mobile-bff/user-api/visitor-login" in url:
+                    import json as _json
+                    info = _json.loads((headers or {}).get("x-client-info", "{}"))
+                    seen_login_devices.append(info.get("device_id"))
+                    seen_login_gaids.append(info.get("gaid"))
+                    return _MockResp(200, {"code": 0, "data": {"token": login_tokens.pop(0)}})
+                return _MockResp(404)
+
+            def get(self, url, headers=None, timeout=None):
+                if "/wefeed-h5api-bff/" in url or "/subject/play" in url or "/subject/download" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "streams": [
+                                    {
+                                        "id": "stub-web",
+                                        "url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
+                                        "size": 824720,
+                                        "duration": 23,
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                auth = (headers or {}).get("authorization")
+                seen_hosts.append((auth, url.split("/wefeed-mobile-bff/")[0]))
+                if auth == "Bearer tok_burned":
+                    if "/resource/v2" in url:
+                        return _MockResp(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "list": [
+                                        {
+                                            "resourceId": "rid-1",
+                                            "resolution": 480,
+                                            "size": "824720",
+                                            "duration": 23,
+                                            "resourceLink": "https://macdn.aoneroom.com/other/notice.mp4",
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    if "/play-info/v2" in url:
+                        return _MockResp(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "streams": [
+                                        {
+                                            "id": "st-stub",
+                                            "size": "824720",
+                                            "duration": 23,
+                                            "url": "https://macdn.aoneroom.com/other/notice.mp4",
+                                        }
+                                    ]
+                                },
+                            },
+                        )
+                    return _MockResp(200, {"code": 0, "data": {"list": []}})
+
+                # Rotated fresh visitor identity returns real streams
+                if "/resource/v2" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "subjectId": "8124018725868688152",
+                                "list": [
+                                    {
+                                        "resourceId": "rid-real",
+                                        "se": 3,
+                                        "ep": 2,
+                                        "resolution": 480,
+                                        "size": "145954353",
+                                        "duration": 2776,
+                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_ep.mp4?sign=ok",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                if "/play-info/v2" in url:
+                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                return _MockResp(200, {"code": 0, "data": {}})
+
+        eng.session = _ShadowStubSess()
+        streams = eng.get_streams("8124018725868688152", season=3, episode=2, detail_path="heartbreak-high", use_cache=False)
+
+        assert len(streams) == 1
+        assert "real_ep.mp4" in streams[0]["url"]
+        # Must rotate device_id + gaid and NEVER set global 15-minute blackout
+        assert len(seen_login_devices) == 2
+        assert seen_login_devices[0] != seen_login_devices[1]
+        assert seen_login_gaids[0] != seen_login_gaids[1]
+        assert eng._native_stub_cooldown_until == 0.0
+        # Fresh token advanced to next host in NATIVE_HOST_POOL
+        fresh_hosts = [h for a, h in seen_hosts if a == "Bearer tok_fresh"]
+        assert fresh_hosts and fresh_hosts[0] == api.NATIVE_HOST_POOL[1]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_native_v4_genuinely_stubbed_title_does_not_blackhole_subsequent_titles():
+    eng = _fresh_engine()
+    try:
+        tok_counter = 0
+
+        class _SingleBadTitleSess:
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                nonlocal tok_counter
+                if "/visitor-login" in url:
+                    tok_counter += 1
+                    return _MockResp(200, {"code": 0, "data": {"token": f"tok_{tok_counter}"}})
+                return _MockResp(404)
+
+            def get(self, url, headers=None, timeout=None):
+                if "/wefeed-h5api-bff/" in url or "/subject/play" in url or "/subject/download" in url:
+                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                if "subjectId=bad_title" in url:
+                    if "/play-info/v2" in url:
+                        return _MockResp(
+                            200,
+                            {
+                                "code": 0,
+                                "data": {
+                                    "streams": [
+                                        {"url": "https://macdn.aoneroom.com/other/notice.mp4", "size": 824720, "duration": 23}
+                                    ]
+                                },
+                            },
+                        )
+                    return _MockResp(200, {"code": 0, "data": {"list": []}})
+                if "subjectId=good_title" in url and "/resource/v2" in url:
+                    return _MockResp(
+                        200,
+                        {
+                            "code": 0,
+                            "data": {
+                                "subjectId": "good_title",
+                                "list": [
+                                    {
+                                        "resourceId": "rid-good",
+                                        "resolution": 720,
+                                        "size": "400000000",
+                                        "duration": 5400,
+                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/good.mp4?sign=ok",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                return _MockResp(200, {"code": 0, "data": {"streams": []}})
+
+        eng.session = _SingleBadTitleSess()
+        bad_streams = eng.get_streams("bad_title", season=0, episode=0, detail_path="bad", use_cache=False)
+        assert bad_streams == []
+        assert eng._native_stub_cooldown_until == 0.0
+
+        # Immediately following title must still use Native v4 and succeed
+        good_streams = eng.get_streams("good_title", season=0, episode=0, detail_path="good", use_cache=False)
+        assert len(good_streams) == 1
+        assert "good.mp4" in good_streams[0]["url"]
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_v4_visitor_login_proactively_rotates_on_max_requests_and_age():
+    eng = _fresh_engine()
+    try:
+        tok_counter = 0
+
+        class _CountSess:
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                nonlocal tok_counter
+                tok_counter += 1
+                return _MockResp(200, {"code": 0, "data": {"token": f"proactive_tok_{tok_counter}"}})
+
+            def get(self, url, headers=None, timeout=None):
+                return _MockResp(200, {"code": 0, "data": {"list": []}})
+
+        eng.session = _CountSess()
+        eng._NATIVE_V4_SESSION_MAX_REQUESTS = 3
+
+        dev1 = eng._native_v4_device_id
+        for _ in range(3):
+            eng._v4_api_request("GET", "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=1")
+        assert tok_counter == 1
+        assert eng._native_v4_token == "proactive_tok_1"
+
+        # 4th request exceeds max requests (3) -> proactively rotates identity & logs in again
+        eng._v4_api_request("GET", "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=2")
+        assert tok_counter == 2
+        assert eng._native_v4_token == "proactive_tok_2"
+        assert eng._native_v4_device_id != dev1
+
+        # Age expiry also triggers proactive rotation
+        eng._native_v4_token_created_at = time.monotonic() - (eng._NATIVE_V4_SESSION_MAX_AGE_SEC + 10.0)
+        dev2 = eng._native_v4_device_id
+        eng._v4_api_request("GET", "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=3")
+        assert tok_counter == 3
+        assert eng._native_v4_token == "proactive_tok_3"
+        assert eng._native_v4_device_id != dev2
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+def test_v4_api_request_403_retries_with_withheld_viewer_address_and_sticks():
+    eng = _fresh_engine()
+    try:
+        tok_counter = 0
+        seen_viewer_headers = []
+
+        class _ViewerFallbackSess:
+            def post(self, url, headers=None, data=None, json=None, timeout=None):
+                nonlocal tok_counter
+                tok_counter += 1
+                return _MockResp(200, {"code": 0, "data": {"token": f"vt_{tok_counter}"}})
+
+            def get(self, url, headers=None, timeout=None):
+                viewer = (headers or {}).get("cloudfront-viewer-address")
+                seen_viewer_headers.append(viewer)
+                if viewer != api._NATIVE_V4_WITHHELD_VIEWER_ADDRESS:
+                    return _MockResp(403, {"code": 403})
+                return _MockResp(200, {"code": 0, "data": {"ok": True}})
+
+        eng.session = _ViewerFallbackSess()
+        res = eng._v4_api_request("GET", "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=1")
+        assert res == {"code": 0, "data": {"ok": True}}
+        assert None in seen_viewer_headers
+        assert api._NATIVE_V4_WITHHELD_VIEWER_ADDRESS in seen_viewer_headers
+        assert eng._native_v4_prefer_withheld_viewer is True
+    finally:
+        api.MovieBoxEngine.reset_instance()
+
+
+
 
 
 

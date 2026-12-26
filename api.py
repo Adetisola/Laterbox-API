@@ -16,7 +16,8 @@ import sys
 import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 
@@ -491,6 +492,7 @@ NATIVE_HOST_POOL = [
     "https://api4.aoneroom.com",
     "https://api4sg.aoneroom.com",
     "https://api3.aoneroom.com",
+    "https://api6sg.aoneroom.com",
     "https://api.inmoviebox.com",
 ]
 BOOTSTRAP_HOST = "https://apig.inmoviebox.com"
@@ -503,10 +505,28 @@ WEB_DOMAINS = [
     "https://123moviesfree.club",
     "https://movie-box.co",
     "https://movieboxonline.net",
-    "https://sflix.film",
     "https://netnaija.film",
     "https://movieboxhd.net",
 ]
+
+_NATIVE_V4_SPOOFED_IP_PREFIXES = (
+    "103.241",
+    "49.36",
+    "117.195",
+    "106.198",
+    "122.162",
+    "157.32",
+    "182.70",
+    "103.58",
+    "27.60",
+    "59.90",
+)
+_NATIVE_V4_WITHHELD_VIEWER_ADDRESS = "0.0.0.0:443"
+
+
+def _generate_spoofed_ip() -> str:
+    prefix = random.choice(_NATIVE_V4_SPOOFED_IP_PREFIXES)
+    return f"{prefix}.{random.randint(1, 253)}.{random.randint(1, 253)}"
 
 def _b64decode(s: str) -> bytes:
     s = s.replace("-", "+").replace("_", "/")
@@ -539,7 +559,9 @@ def generate_client_info(
     device_id: str,
     client_build: Optional[str] = None,
     v4_profile: bool = False,
+    gaid: Optional[str] = None,
 ) -> str:
+    effective_gaid = gaid or "1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d"
     if v4_profile:
         payload: Dict[str, Any] = {
             "package_name": "com.community.oneroom",
@@ -550,7 +572,7 @@ def generate_client_info(
             "install_ch": "ps",
             "device_id": device_id,
             "install_store": "ps",
-            "gaid": "1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d",
+            "gaid": effective_gaid,
             "brand": "Redmi",
             "model": "23078RKD5C",
             "system_language": "en",
@@ -569,7 +591,7 @@ def generate_client_info(
             "os_version": "14",
             "device_id": device_id,
             "install_store": "official",
-            "gaid": "1b2212c1-dadf-43c3-a0c8-bd6ce48ae22d",
+            "gaid": effective_gaid,
             "brand": "Google",
             "model": "Pixel 8",
             "system_language": "en",
@@ -631,6 +653,9 @@ def build_auth_headers(
     content_type: str = "application/json",
     accept: str = "application/json",
     v4_profile: bool = False,
+    gaid: str | None = None,
+    spoofed_ip: str | None = None,
+    viewer_address: str | None = None,
 ) -> Dict[str, str]:
     ts = int(time.time() * 1000)
     dev_id = device_id or generate_device_id()
@@ -643,9 +668,18 @@ def build_auth_headers(
         "x-client-token": generate_x_client_token(ts),
         "x-tr-signature": generate_x_tr_signature(method, accept, content_type, url, body, ts, use_alt_key),
         "x-client-build": client_build,
-        "x-client-info": generate_client_info(dev_id, client_build=client_build, v4_profile=v4_profile),
+        "x-client-info": generate_client_info(
+            dev_id,
+            client_build=client_build,
+            v4_profile=v4_profile,
+            gaid=gaid,
+        ),
         "x-client-status": "0",
     }
+    if spoofed_ip:
+        headers["x-forwarded-for"] = spoofed_ip
+    if viewer_address:
+        headers["cloudfront-viewer-address"] = viewer_address
     if token:
         headers["authorization"] = f"Bearer {token}"
     logger.debug(
@@ -856,6 +890,8 @@ class MovieBoxEngine:
     _NATIVE_REGION_BLOCK_TTL_SEC = 900.0
     _NATIVE_STUB_COOLDOWN_SEC = 900.0
     _NATIVE_429_COOLDOWN_SEC = 300.0
+    _NATIVE_V4_SESSION_MAX_AGE_SEC = 1800.0
+    _NATIVE_V4_SESSION_MAX_REQUESTS = 100
 
     def __init__(self):
         self.device_id = generate_device_id()
@@ -866,6 +902,11 @@ class MovieBoxEngine:
         self._native_v4_lock = threading.RLock()
         self._native_v4_token: Optional[str] = None
         self._native_v4_device_id: str = generate_device_id()
+        self._native_v4_gaid: str = str(uuid.uuid4())
+        self._native_v4_spoofed_ip: str = _generate_spoofed_ip()
+        self._native_v4_token_created_at: float = 0.0
+        self._native_v4_request_count: int = 0
+        self._native_v4_prefer_withheld_viewer: bool = False
         self._native_v4_host_idx: int = 0
         self._native_stub_cooldown_until: float = 0.0
         self._active_bootstrap_strategy: str = "primary"
@@ -1616,11 +1657,41 @@ class MovieBoxEngine:
                 with self._native_v4_lock:
                     self._native_v4_token = tok
 
-    def _v4_visitor_login(self, force: bool = False, rotate_identity: bool = False) -> str:
+    def _v4_visitor_login(
+        self,
+        force: bool = False,
+        rotate_identity: bool = False,
+        stale_token: Optional[str] = None,
+    ) -> str:
         with self._native_v4_lock:
-            if rotate_identity:
+            now = time.monotonic()
+            # Guard against concurrent callers double-rotating an identity that another thread just rotated.
+            if (
+                force
+                and stale_token is not None
+                and self._native_v4_token
+                and self._native_v4_token != stale_token
+            ):
+                return self._native_v4_token
+
+            # Proactively rotate the shared anonymous visitor identity before upstream shadow-stubs it.
+            session_expired = bool(
+                self._native_v4_token
+                and (
+                    (
+                        self._native_v4_token_created_at > 0.0
+                        and (now - self._native_v4_token_created_at) >= self._NATIVE_V4_SESSION_MAX_AGE_SEC
+                    )
+                    or self._native_v4_request_count >= self._NATIVE_V4_SESSION_MAX_REQUESTS
+                )
+            )
+            if rotate_identity or session_expired:
                 self._native_v4_device_id = generate_device_id()
+                self._native_v4_gaid = str(uuid.uuid4())
+                self._native_v4_spoofed_ip = _generate_spoofed_ip()
                 self._native_v4_token = None
+                self._native_v4_token_created_at = 0.0
+                self._native_v4_request_count = 0
             if self._native_v4_token and not force:
                 return self._native_v4_token
 
@@ -1632,6 +1703,11 @@ class MovieBoxEngine:
             saw_429 = False
             max_retry_after: Optional[float] = None
             start_idx = self._native_v4_host_idx
+            viewer_addr = (
+                _NATIVE_V4_WITHHELD_VIEWER_ADDRESS
+                if self._native_v4_prefer_withheld_viewer
+                else None
+            )
 
             for offset in range(len(NATIVE_HOST_POOL)):
                 remaining = login_deadline - time.monotonic()
@@ -1651,6 +1727,9 @@ class MovieBoxEngine:
                     token=None,
                     device_id=self._native_v4_device_id,
                     v4_profile=True,
+                    gaid=self._native_v4_gaid,
+                    spoofed_ip=self._native_v4_spoofed_ip,
+                    viewer_address=viewer_addr,
                 )
                 try:
                     resp = self._http_post(login_url, headers=headers, data=data_bytes, timeout=host_timeout)
@@ -1675,6 +1754,8 @@ class MovieBoxEngine:
                 token = str(((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("token") or "").strip()
                 if token:
                     self._native_v4_token = token
+                    self._native_v4_token_created_at = time.monotonic()
+                    self._native_v4_request_count = 0
                     self._native_v4_host_idx = idx
                     return token
 
@@ -1696,18 +1777,30 @@ class MovieBoxEngine:
         path_and_query: str,
         body_dict: Optional[Dict[str, Any]] = None,
         retry_auth: bool = True,
+        viewer_address_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         token = self._v4_visitor_login(force=False, rotate_identity=False)
+        with self._native_v4_lock:
+            self._native_v4_request_count += 1
+            dev_id = self._native_v4_device_id
+            gaid = self._native_v4_gaid
+            spoofed_ip = self._native_v4_spoofed_ip
+            start_idx = self._native_v4_host_idx
+            viewer_addr = (
+                viewer_address_override
+                if viewer_address_override is not None
+                else (_NATIVE_V4_WITHHELD_VIEWER_ADDRESS if self._native_v4_prefer_withheld_viewer else None)
+            )
         body_str = json.dumps(body_dict, separators=(",", ":")) if body_dict is not None else None
         data_bytes = body_str.encode("utf-8") if body_str is not None else None
         timeout = min(6.0, float(_upstream_timeout()))
         api_deadline = time.monotonic() + 12.0
         method_upper = method.upper()
         suffix = path_and_query if path_and_query.startswith("/") else f"/{path_and_query}"
-        start_idx = self._native_v4_host_idx
         saw_429 = False
         max_retry_after: Optional[float] = None
         saw_auth_error = False
+        saw_403 = False
         last_status: Optional[int] = None
 
         for offset in range(len(NATIVE_HOST_POOL)):
@@ -1726,8 +1819,11 @@ class MovieBoxEngine:
                 url=full_url,
                 body=body_str,
                 token=token,
-                device_id=self._native_v4_device_id,
+                device_id=dev_id,
                 v4_profile=True,
+                gaid=gaid,
+                spoofed_ip=spoofed_ip,
+                viewer_address=viewer_addr,
             )
             try:
                 if method_upper == "POST":
@@ -1748,6 +1844,8 @@ class MovieBoxEngine:
                 continue
             if resp.status_code in (401, 403, 441):
                 saw_auth_error = True
+                if resp.status_code == 403:
+                    saw_403 = True
                 continue
             if resp.status_code != 200:
                 continue
@@ -1755,12 +1853,26 @@ class MovieBoxEngine:
                 parsed = resp.json()
             except Exception:
                 continue
-            self._native_v4_host_idx = idx
+            with self._native_v4_lock:
+                self._native_v4_host_idx = idx
+                if viewer_addr == _NATIVE_V4_WITHHELD_VIEWER_ADDRESS:
+                    self._native_v4_prefer_withheld_viewer = True
             return parsed
 
         if saw_auth_error and retry_auth:
-            self._v4_visitor_login(force=True, rotate_identity=True)
-            return self._v4_api_request(method, path_and_query, body_dict=body_dict, retry_auth=False)
+            next_viewer = (
+                _NATIVE_V4_WITHHELD_VIEWER_ADDRESS
+                if (saw_403 and viewer_addr != _NATIVE_V4_WITHHELD_VIEWER_ADDRESS)
+                else viewer_addr
+            )
+            self._v4_visitor_login(force=True, rotate_identity=True, stale_token=token)
+            return self._v4_api_request(
+                method,
+                path_and_query,
+                body_dict=body_dict,
+                retry_auth=False,
+                viewer_address_override=next_viewer,
+            )
 
         if saw_429:
             retry_sec = int(max(1, round(max_retry_after or self._NATIVE_429_COOLDOWN_SEC)))
@@ -2727,15 +2839,11 @@ class MovieBoxEngine:
             _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
             _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
 
-        # Native-first fast path: wait briefly (<= 0.55s) for Native v4 futures. If Native v4
-        # already returns playable downloads/streams, skip get_details(), bootstrap_token(),
-        # and slow Web CDN / /subject/download probes completely.
+        # Native-first fast path: wait incrementally up to 2.5s for Native v4 futures (returning
+        # immediately as soon as either future delivers valid non-stub candidates). This avoids
+        # spilling 600ms-2s cold Native v4 responses into dead/stub-only Web CDN mirrors.
         skip_web_probe = False
         if _fut_res_v2 is not None and _fut_play_v2 is not None:
-            from concurrent.futures import wait as _wait_futures
-
-            _wait_futures([_fut_res_v2, _fut_play_v2], timeout=0.55)
-
             def _future_has_candidates(fut, pathway: str) -> bool:
                 if not fut.done():
                     return False
@@ -2793,8 +2901,25 @@ class MovieBoxEngine:
                     return True
                 return False
 
-            if _future_has_candidates(_fut_res_v2, "native_resource_v2") or _future_has_candidates(_fut_play_v2, "native_play_info_v2"):
-                skip_web_probe = True
+            fast_deadline = min(deadline - 1.0, time.monotonic() + 2.5)
+            pending_futs = {_fut_res_v2, _fut_play_v2}
+            while pending_futs:
+                wait_rem = fast_deadline - time.monotonic()
+                if wait_rem <= 0.0:
+                    break
+                done_futs, pending_futs = _wait_futures(
+                    pending_futs,
+                    timeout=wait_rem,
+                    return_when=FIRST_COMPLETED,
+                )
+                if not done_futs:
+                    break
+                if (
+                    (_fut_res_v2 in done_futs and _future_has_candidates(_fut_res_v2, "native_resource_v2"))
+                    or (_fut_play_v2 in done_futs and _future_has_candidates(_fut_play_v2, "native_play_info_v2"))
+                ):
+                    skip_web_probe = True
+                    break
 
         if not skip_web_probe:
             if not detail_path:
@@ -3211,6 +3336,28 @@ class MovieBoxEngine:
                             raise
                         return self.api_request(method, path, body_dict=body_dict)
 
+                native_v4_token_before = self._native_v4_token
+                verified_episode_title: Optional[str] = None
+                effective_expected_duration_sec: Optional[float] = expected_duration_sec
+
+                def _extract_verified_res_v2_episode_meta(r_data: Dict[str, Any]) -> Tuple[Optional[str], Optional[float]]:
+                    if not (season > 0 or episode > 0) or not isinstance(r_data, dict):
+                        return None, None
+                    r_sid = _normalize_subject_id_value(
+                        r_data.get("subjectId") if r_data.get("subjectId") is not None else r_data.get("subject_id")
+                    )
+                    if r_sid is None or r_sid.lower() != sid.lower():
+                        return None, None
+                    for r_it in (r_data.get("list") or []):
+                        if not isinstance(r_it, dict):
+                            continue
+                        if _coerce_int(r_it.get("se")) == season and _coerce_int(r_it.get("ep")) == episode:
+                            ep_t = str(r_it.get("title") or "").strip() or None
+                            ep_d = _coerce_duration_sec(r_it.get("duration"))
+                            if ep_t or ep_d is not None:
+                                return ep_t, ep_d
+                    return None, None
+
                 def _append_native_candidate(
                     st: Dict[str, Any],
                     *,
@@ -3219,6 +3366,7 @@ class MovieBoxEngine:
                     is_detector: bool = False,
                     response_data: Optional[Dict[str, Any]] = None,
                     origin_pathway: str = "native_play_info_v2",
+                    episode_title_hint: Optional[str] = None,
                 ) -> bool:
                     nonlocal first_stream_id
                     raw_url = str(
@@ -3253,9 +3401,10 @@ class MovieBoxEngine:
                         expected_season=season,
                         expected_episode=episode,
                         expected_title=expected_title,
-                        expected_duration_sec=expected_duration_sec,
+                        expected_duration_sec=effective_expected_duration_sec,
                         origin_pathway=origin_pathway,
                         policy_extracted=is_policy,
+                        expected_episode_title=episode_title_hint,
                     )
                     if not accepted:
                         logger.info(
@@ -3378,8 +3527,15 @@ class MovieBoxEngine:
                             res_v2_payload = {}
                     else:
                         res_v2_payload = _call_native_v4("GET", res_v2_path)
+                    if native_v4_token_before is None:
+                        native_v4_token_before = self._native_v4_token
                     res_v2_data = res_v2_payload.get("data", {}) if isinstance(res_v2_payload, dict) else {}
                     res_v2_list = res_v2_data.get("list") or []
+                    ep_t_hint, ep_d_hint = _extract_verified_res_v2_episode_meta(res_v2_data)
+                    if ep_t_hint:
+                        verified_episode_title = ep_t_hint
+                    if ep_d_hint is not None and effective_expected_duration_sec is None:
+                        effective_expected_duration_sec = ep_d_hint
                 except HTTPException as exc:
                     if exc.status_code == 429:
                         raise
@@ -3604,6 +3760,7 @@ class MovieBoxEngine:
                         source_label="Mobile Native CDN",
                         response_data=native_data,
                         origin_pathway="native_play_info_v2",
+                        episode_title_hint=verified_episode_title,
                     ):
                         native_added = True
 
@@ -3649,8 +3806,89 @@ class MovieBoxEngine:
                         pass
 
                 if native_saw_stub and not native_added and not use_monkeypatched_api:
-                    self._native_stub_cooldown_until = time.monotonic() + self._NATIVE_STUB_COOLDOWN_SEC
-                    logger.warning("native v4 stub_only subject_id=%s cooldown_sec=%.0f", subject_id, self._NATIVE_STUB_COOLDOWN_SEC)
+                    # Upstream shadow-stubs aged/over-used anonymous visitor identities with HTTP 200
+                    # + stub MP4 instead of 401/403. Rotate visitor identity + advance host pool and
+                    # retry once instead of globally blackholing Native v4 for 15 minutes.
+                    retry_recovered = False
+                    if (deadline - time.monotonic()) > 1.0:
+                        try:
+                            with self._native_v4_lock:
+                                self._native_v4_host_idx = (self._native_v4_host_idx + 1) % len(NATIVE_HOST_POOL)
+                            self._v4_visitor_login(
+                                force=True,
+                                rotate_identity=True,
+                                stale_token=native_v4_token_before,
+                            )
+                            retry_r2 = _call_native_v4("GET", res_v2_path)
+                            retry_r2_data = retry_r2.get("data", {}) if isinstance(retry_r2, dict) else {}
+                            if not isinstance(retry_r2_data, dict):
+                                retry_r2_data = {}
+                            retry_ep_t, retry_ep_d = _extract_verified_res_v2_episode_meta(retry_r2_data)
+                            if retry_ep_t and not verified_episode_title:
+                                verified_episode_title = retry_ep_t
+                            if retry_ep_d is not None and effective_expected_duration_sec is None:
+                                effective_expected_duration_sec = retry_ep_d
+                            for r_item in (retry_r2_data.get("list") or []):
+                                if not isinstance(r_item, dict):
+                                    continue
+                                r_link = str(r_item.get("resourceLink") or r_item.get("url") or "").strip()
+                                if not r_link:
+                                    continue
+                                r_se = _coerce_int(r_item.get("se"))
+                                r_ep = _coerce_int(r_item.get("ep"))
+                                if (season != 0 or episode != 0) and (
+                                    (r_se is not None and r_se != season) or (r_ep is not None and r_ep != episode)
+                                ):
+                                    continue
+                                if _append_native_candidate(
+                                    r_item,
+                                    source_label="Mobile Resource CDN",
+                                    response_data=retry_r2_data,
+                                    origin_pathway="native_resource_v2",
+                                ):
+                                    native_added = True
+                                    retry_recovered = True
+                            if (deadline - time.monotonic()) > 0.6:
+                                retry_p2 = _call_native_v4("GET", play_v2_path)
+                                retry_p2_data = retry_p2.get("data", {}) if isinstance(retry_p2, dict) else {}
+                                if isinstance(retry_p2_data, dict):
+                                    for r_mk, r_mv in self._extract_playback_markers(retry_p2_data).items():
+                                        if r_mv is not None and markers[r_mk] is None:
+                                            markers[r_mk] = r_mv
+                                    for r_st in (retry_p2_data.get("streams") or retry_p2_data.get("streamList") or []):
+                                        if not isinstance(r_st, dict):
+                                            continue
+                                        if _append_native_candidate(
+                                            r_st,
+                                            source_label="Mobile Native CDN",
+                                            response_data=retry_p2_data,
+                                            origin_pathway="native_play_info_v2",
+                                            episode_title_hint=verified_episode_title,
+                                        ):
+                                            native_added = True
+                                            retry_recovered = True
+                        except HTTPException as exc:
+                            if exc.status_code == 429:
+                                raise
+                            logger.warning(
+                                "native v4 stub_only retry failed subject_id=%s status=%d",
+                                subject_id,
+                                exc.status_code,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "native v4 stub_only retry error subject_id=%s err=%s",
+                                subject_id,
+                                type(exc).__name__,
+                            )
+                    logger.warning(
+                        "native v4 stub_only subject_id=%s se=%d ep=%d rotated_identity=True recovered=%s count=%d",
+                        subject_id,
+                        season,
+                        episode,
+                        retry_recovered,
+                        len(streams),
+                    )
             except HTTPException as exc:
                 if exc.status_code == 429:
                     saw_429 = True
@@ -4027,12 +4265,17 @@ class MovieBoxEngine:
             details = {}
         dubs = details.get("dubs") if isinstance(details, dict) else None
         if isinstance(dubs, list):
+            dub_fallback_deadline = time.monotonic() + 8.0
+            dub_probes = 0
             for dub in dubs:
+                if dub_probes >= 4 or time.monotonic() >= dub_fallback_deadline:
+                    break
                 if not isinstance(dub, dict):
                     continue
                 dub_sid = _normalize_subject_id_value(dub.get("subject_id") or dub.get("subjectId"))
                 if not dub_sid or dub_sid.lower() == sid.lower():
                     continue
+                dub_probes += 1
                 dub_detail_path = str(dub.get("detail_path") or dub.get("detailPath") or "").strip() or None
                 try:
                     dub_streams = self.get_streams(
@@ -5684,6 +5927,7 @@ def _validate_stream_identity(
     origin_pathway: str = "",
     policy_extracted: bool = False,
     is_dub_fallback: bool = False,
+    expected_episode_title: Optional[str] = None,
 ) -> Tuple[bool, str, Optional[str], Dict[str, Any]]:
     item_dict = item if isinstance(item, dict) else {}
     resp_dict = response_data if isinstance(response_data, dict) else {}
@@ -5764,14 +6008,25 @@ def _validate_stream_identity(
 
     # 4. Title overlap check when subjectId is absent.
     expected_tokens = _normalize_title_tokens(expected_title)
+    expected_ep_tokens = _normalize_title_tokens(expected_episode_title) if is_episodic else set()
+    matched_episode_title_only = False
     if expected_tokens and not has_explicit_sid_match:
         for candidate_title in (item_title, resp_title):
             if not candidate_title:
                 continue
             cand_tokens = _normalize_title_tokens(candidate_title)
             if cand_tokens and expected_tokens.isdisjoint(cand_tokens):
+                if expected_ep_tokens and not expected_ep_tokens.isdisjoint(cand_tokens):
+                    matched_episode_title_only = True
+                    continue
                 if not (has_explicit_se_ep_match and duration_consistent is True):
                     return False, "rejected", "title_mismatch", meta
+
+    if matched_episode_title_only and not has_explicit_sid_match:
+        # Candidate title was verified as the episode title for this exact target (via authoritative
+        # /resource/v2 metadata); omit it from returned_title when returned_subject_id is absent so
+        # clients checking series-title overlap do not falsely reject the verified DASH stream.
+        meta["returned_title"] = None
 
     # 5. Assign verification tier.
     if policy_extracted:

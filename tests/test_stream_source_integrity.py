@@ -245,6 +245,35 @@ def test_validate_stream_identity_title_overlap_and_duration_rules():
     )
     assert ok and tier == "policy_extracted" and reason is None
 
+    # Corroborated episode title on episodic /play-info/v2 is accepted and omits mismatched series title
+    ok, tier, reason, meta = api._validate_stream_identity(
+        {"duration": 3127},
+        {"title": "Map B**tch"},
+        expected_subject_id="8124018725868688152",
+        expected_season=1,
+        expected_episode=1,
+        expected_title="Heartbreak High",
+        expected_duration_sec=3128,
+        origin_pathway="native_play_info_v2",
+        expected_episode_title="Map B**tch",
+    )
+    assert ok and tier == "request_scoped" and reason is None
+    assert meta["returned_title"] is None
+
+    # Unrelated series title is STILL rejected even when an episode title hint is present
+    ok, _, reason, _ = api._validate_stream_identity(
+        {"duration": 3127},
+        {"title": "환혼 Alchemy of Souls"},
+        expected_subject_id="8124018725868688152",
+        expected_season=1,
+        expected_episode=1,
+        expected_title="Heartbreak High",
+        expected_duration_sec=3128,
+        origin_pathway="native_play_info_v2",
+        expected_episode_title="Map B**tch",
+    )
+    assert not ok and reason == "title_mismatch"
+
 
 # ---------------------------------------------------------------------------
 # 2. Big Mouth S1E1 /play-info/v2 regression tests (all 4 mismatch vectors)
