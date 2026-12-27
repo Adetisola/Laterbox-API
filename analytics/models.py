@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -335,12 +335,9 @@ class AnalyticsEventInput(BaseModel):
         if not _LOCAL_DAY_RE.match(clean):
             raise ValueError("localDay must use YYYY-MM-DD format.")
         try:
-            parsed_date = datetime.strptime(clean, "%Y-%m-%d").date()
+            datetime.strptime(clean, "%Y-%m-%d").date()
         except ValueError as exc:
             raise ValueError("localDay must be a valid calendar date.") from exc
-        utc_today = datetime.now(timezone.utc).date()
-        if abs((parsed_date - utc_today).days) > 1:
-            raise ValueError("localDay must be within +/- 1 day of server UTC date.")
         return clean
 
     @field_validator(
@@ -384,6 +381,16 @@ class AnalyticsEventInput(BaseModel):
             )
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
+        if self.localDay is not None:
+            parsed_date = datetime.strptime(self.localDay, "%Y-%m-%d").date()
+            utc_today = datetime.now(timezone.utc).date()
+            event_utc_date = datetime.fromtimestamp(self.timestampMs / 1000.0, tz=timezone.utc).date()
+            if parsed_date > utc_today + timedelta(days=1) or parsed_date < utc_today - timedelta(days=RETENTION_DAYS):
+                raise ValueError(
+                    f"localDay must be within the last {RETENTION_DAYS} days and at most +1 day ahead of UTC."
+                )
+            if abs((parsed_date - event_utc_date).days) > 1:
+                raise ValueError("localDay must be within +/- 1 day of event timestampMs UTC date.")
         return self
 
 

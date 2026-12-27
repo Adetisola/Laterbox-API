@@ -178,35 +178,59 @@ MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float, float]] = {
 DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     "routine_extraction": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-3.8-flash", "gemini-flash-lite-latest"],
+        fallbackModels=[
+            "gemini-3.8-flash",
+            "gemini-flash-lite-latest",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=8.0,
         maxConcurrency=8,
         thinkingLevel="minimal",
     ),
     "user_understanding": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        fallbackModels=[
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=14.0,
         maxConcurrency=4,
         thinkingLevel="low",
     ),
     "catalogue_enrichment": TaskRouteConfig(
         primaryModel="gemini-4-hydrogen",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        fallbackModels=[
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=14.0,
         maxConcurrency=3,
         thinkingLevel="low",
     ),
     "recommendation_reasoning": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-3.8-flash", "gemini-4-hydrogen"],
+        fallbackModels=[
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=9.0,
         maxConcurrency=4,
         thinkingLevel="minimal",
     ),
     "homepage_composition": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-3.8-flash"],
+        fallbackModels=[
+            "gemini-3.8-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=12.0,
         maxConcurrency=6,
         thinkingLevel="minimal",
@@ -240,7 +264,12 @@ DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     ),
     "title_generation": TaskRouteConfig(
         primaryModel="gemini-3.5-flash-lite",
-        fallbackModels=["gemini-flash-lite-latest", "gemini-3.8-flash"],
+        fallbackModels=[
+            "gemini-flash-lite-latest",
+            "gemini-3.8-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=8.0,
         maxConcurrency=6,
         thinkingLevel="minimal",
@@ -254,7 +283,12 @@ DEFAULT_TASK_ROUTES: Dict[str, TaskRouteConfig] = {
     ),
     "speech_transcribe": TaskRouteConfig(
         primaryModel="gemini-3.5-transcribe",
-        fallbackModels=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        fallbackModels=[
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+        ],
         timeoutSec=25.0,
         maxConcurrency=4,
         thinkingLevel=None,
