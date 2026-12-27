@@ -359,6 +359,8 @@ class ProviderPresenceV3(BaseModel):
     lastPlaybackSuccessAtMs: int = Field(default=0, ge=0)
     lastPlaybackFailureAtMs: int = Field(default=0, ge=0)
     lastFailureCategory: str = Field(default="", max_length=64)
+    consecutiveEmptyFailures: int = Field(default=0, ge=0)
+    hasResourceFlag: Optional[bool] = Field(default=None)
     availabilityVersion: int = Field(default=1, ge=1)
     metadataVersion: str = Field(default="", max_length=64)
     lastVerifiedAtMs: int = Field(default=0, ge=0)
@@ -656,6 +658,7 @@ class HomepageRailV3(BaseModel):
     reasoning: str = Field(default="", max_length=280)
     anchorMediaKey: Optional[str] = Field(default=None, max_length=160)
     items: List[HomepageRailItemV3] = Field(default_factory=list, max_length=50)
+    reserveItems: List[HomepageRailItemV3] = Field(default_factory=list, max_length=12)
 
 
 class NextBestWatchDecisionV3(BaseModel):
@@ -721,7 +724,9 @@ class ComposeRequestV3(BaseModel):
     refresh: bool = False
     watchHistoryKeys: List[str] = Field(default_factory=list, max_length=200)
     completedKeys: Optional[List[str]] = Field(default=None, max_length=200)
+    activeSeriesAnchorKeys: List[str] = Field(default_factory=list, max_length=32)
     watchlistKeys: List[str] = Field(default_factory=list, max_length=200)
+    recentExposedKeys: List[str] = Field(default_factory=list, max_length=120)
     hiddenKeys: List[str] = Field(default_factory=list, max_length=200)
     mutedKeys: List[str] = Field(default_factory=list, max_length=200)
     recentSearchHints: List[str] = Field(default_factory=list, max_length=12)

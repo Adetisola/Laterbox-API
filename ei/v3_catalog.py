@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import os
+from datetime import datetime, timezone
 
 from runtime_env import env_flag
 import re
@@ -30,6 +31,60 @@ _FRANCHISE_SUFFIX_RE = re.compile(
     r"(?:\s*[:\-–]\s*.+$|\s+(?:part|chapter|vol|volume|episode)\s+[ivxlcdm0-9]+$|\s+(?:ii|iii|iv|v|vi|vii|viii|\d+)$)",
     re.IGNORECASE,
 )
+_CAM_QUALITY_TITLE_RE = re.compile(
+    r"(?:\[\s*(?:cam|hdcam|camrip|ts|hdts|telesync|telecine|tc|workprint)\s*\]"
+    r"|\(\s*(?:cam|hdcam|camrip|ts|hdts|telesync|telecine|tc|workprint)\s*\)"
+    r"|\b(?:hdcam|camrip|hdts|telesync|telecine|workprint)\b)",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS = 86_400_000  # 24h auto-retry for empty_streams / empty_probe
+_RETRYABLE_EMPTY_FAILURE_CATEGORIES = frozenset({"empty_streams", "empty_probe", "no_streams"})
+
+
+def is_cam_or_low_quality_title(title: str) -> bool:
+    return bool(title and _CAM_QUALITY_TITLE_RE.search(title))
+
+
+def is_unreleased_release_date(
+    release_date: str = "",
+    release_year: Optional[int] = None,
+    *,
+    today_iso: Optional[str] = None,
+) -> bool:
+    """Returns True when a title has a strictly future release date/year."""
+    today = today_iso or datetime.now(timezone.utc).date().isoformat()
+    clean_date = (release_date or "").strip()
+    m = _ISO_DATE_RE.match(clean_date)
+    if m:
+        parsed_iso = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        return parsed_iso > today
+    if release_year is not None:
+        try:
+            current_year = int(today[:4])
+            if int(release_year) > current_year:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def is_provider_unavailable_retry_expired(
+    *,
+    stream_status: str,
+    last_failure_category: str,
+    stream_verified_at_ms: int,
+    now_ms: Optional[int] = None,
+) -> bool:
+    """True when an empty-stream UNAVAILABLE entry has aged past the 24h recovery TTL."""
+    if stream_status != "UNAVAILABLE":
+        return False
+    if (last_failure_category or "").strip().lower() not in _RETRYABLE_EMPTY_FAILURE_CATEGORIES:
+        return False
+    if stream_verified_at_ms <= 0:
+        return False
+    ref_now = now_ms if now_ms is not None else int(time.time() * 1000)
+    return (ref_now - stream_verified_at_ms) >= UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS
 
 # Deterministic theme & narrative characteristic keyword extractors (work without Gemini)
 _THEME_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -657,6 +712,16 @@ def normalize_subject_to_catalog_record(
     )
 
     now_ms = int(time.time() * 1000)
+    raw_has_res: Optional[bool] = None
+    if "hasResource" in raw and raw.get("hasResource") is not None:
+        raw_has_res = bool(raw.get("hasResource"))
+    elif "has_resource" in raw and raw.get("has_resource") is not None:
+        raw_has_res = bool(raw.get("has_resource"))
+
+    init_stream_status = "UNAVAILABLE" if raw_has_res is False else "UNKNOWN"
+    init_failure_cat = "no_resource" if raw_has_res is False else ""
+    init_available = raw_has_res is not False
+
     presence = ProviderPresenceV3(
         providerId=pid,
         providerItemId=item_id,
@@ -664,7 +729,10 @@ def normalize_subject_to_catalog_record(
         detailPath=detail_path,
         catalogAvailable=True,
         providerAvailable=True,
-        streamStatus="UNKNOWN",
+        streamStatus=init_stream_status,
+        streamVerifiedAtMs=now_ms if raw_has_res is False else 0,
+        lastFailureCategory=init_failure_cat,
+        hasResourceFlag=raw_has_res,
         metadataVersion=meta_ver,
         lastVerifiedAtMs=now_ms,
         dubs=dubs_clean,
@@ -719,7 +787,7 @@ def normalize_subject_to_catalog_record(
         imdbRating=imdb_rating,
         popularityScore=popularity,
         providers={pid: presence},
-        available=True,
+        available=init_available,
         metadataConfidence=conf,
         metadataVersion=meta_ver,
         hydrationStatus=hydration_status,  # type: ignore[arg-type]
@@ -1003,21 +1071,38 @@ def is_record_eligible_for_recommendation(
     rec: CatalogRecordV3,
     *,
     allow_unknown_stream_status: bool = True,
+    exclude_unreleased: bool = True,
+    exclude_cam: bool = False,
+    now_ms: Optional[int] = None,
 ) -> Tuple[bool, int]:
-    """Validates provider-aware playability eligibility. Returns (eligible, priority_tier)."""
-    if not rec.available:
+    """Validates provider-aware playability & release hygiene. Returns (eligible, priority_tier)."""
+    if exclude_unreleased and is_unreleased_release_date(rec.releaseDate, rec.releaseYear):
+        return False, 0
+    if exclude_cam and is_cam_or_low_quality_title(rec.title):
         return False, 0
     if not rec.providers:
+        if not rec.available:
+            return False, 0
         return (True, 1) if allow_unknown_stream_status else (False, 0)
 
     has_playable = False
     has_unknown = False
+    ref_now = now_ms if now_ms is not None else int(time.time() * 1000)
     for p in rec.providers.values():
         if not (p.catalogAvailable and p.providerAvailable):
+            continue
+        if p.hasResourceFlag is False:
             continue
         if p.streamStatus == "PLAYABLE":
             has_playable = True
         elif p.streamStatus == "UNKNOWN":
+            has_unknown = True
+        elif p.streamStatus == "UNAVAILABLE" and is_provider_unavailable_retry_expired(
+            stream_status=p.streamStatus,
+            last_failure_category=p.lastFailureCategory,
+            stream_verified_at_ms=p.streamVerifiedAtMs,
+            now_ms=ref_now,
+        ):
             has_unknown = True
 
     if has_playable:
@@ -1071,6 +1156,9 @@ async def retrieve_candidates_for_user(
     records: Optional[Sequence[CatalogRecordV3]] = None,
     excluded_keys: Optional[Iterable[str]] = None,
     completed_keys: Optional[Iterable[str]] = None,
+    watchlist_keys: Optional[Iterable[str]] = None,
+    active_series_keys: Optional[Iterable[str]] = None,
+    recent_exposed_keys: Optional[Iterable[str]] = None,
     query_hints: Sequence[str] = (),
     recent_searches: Sequence[str] = (),
     query_embedding: Optional[Sequence[float]] = None,
@@ -1078,6 +1166,7 @@ async def retrieve_candidates_for_user(
     use_semantic_embeddings: bool = True,
     allow_unknown_stream_status: Optional[bool] = None,
     format_filter: Optional[str] = None,
+    exclude_cam: bool = False,
 ) -> Tuple[List[CatalogRecordV3], bool]:
     """Retrieves diverse, availability-verified canonical catalog candidates for cloud composition.
 
@@ -1119,9 +1208,58 @@ async def retrieve_candidates_for_user(
 
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
     excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
+    exposed_set: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
+    for ek in list(exposed_set):
+        resolved_ek = repo.resolve_canonical_id(ek)
+        if resolved_ek:
+            exposed_set.add(resolved_ek)
 
     merged_searches = list(dict.fromkeys([*query_hints, *recent_searches]))
     pos_weights = _tokenize_profile_keywords(profile, merged_searches)
+
+    # Derive gentle soft taste cues from Watchlist & active multi-episode series (without dominating explicit profile)
+    soft_seed_keys: List[str] = []
+    for raw_sk in (*(active_series_keys or ()), *(watchlist_keys or ())):
+        ck = (raw_sk or "").strip()
+        if ck and ck not in excl and ck not in soft_seed_keys:
+            soft_seed_keys.append(ck)
+            if len(soft_seed_keys) >= 12:
+                break
+    soft_lang_boosts: Dict[str, float] = {}
+    soft_cluster_boosts: Dict[str, float] = {}
+    if soft_seed_keys and index_entries:
+        seed_set = set(soft_seed_keys)
+        for sk in list(seed_set):
+            rcid = repo.resolve_canonical_id(sk)
+            if rcid:
+                seed_set.add(rcid)
+        active_set = {k.strip() for k in (active_series_keys or ()) if k and k.strip()}
+        for e in index_entries:
+            if (
+                e.canonicalId in seed_set
+                or e.mediaKey in seed_set
+                or (e.providerMediaKeys and any(pmk in seed_set for pmk in e.providerMediaKeys))
+            ):
+                is_active_seed = (
+                    e.canonicalId in active_set
+                    or e.mediaKey in active_set
+                    or (e.providerMediaKeys and any(pmk in active_set for pmk in e.providerMediaKeys))
+                )
+                seed_w = 0.55 if is_active_seed else 0.30
+                for g in e.genres[:3]:
+                    for tok in _TOKEN_RE.findall(g.lower()):
+                        pos_weights[tok] = max(pos_weights.get(tok, 0.0), seed_w)
+                for th in e.themes[:3]:
+                    for tok in _TOKEN_RE.findall(th.lower()):
+                        pos_weights[tok] = max(pos_weights.get(tok, 0.0), seed_w * 0.9)
+                if e.originalLanguageCode and e.originalLanguageCode != "unknown":
+                    soft_lang_boosts[e.originalLanguageCode] = min(
+                        1.0, soft_lang_boosts.get(e.originalLanguageCode, 0.0) + (0.40 if is_active_seed else 0.22)
+                    )
+                for cl in e.cinemaIndustryClusters[:2]:
+                    soft_cluster_boosts[cl] = min(
+                        1.0, soft_cluster_boosts.get(cl, 0.0) + (0.45 if is_active_seed else 0.25)
+                    )
     neg_tokens: Dict[str, float] = {}
     neg_title_penalties: Dict[str, float] = {}
     if profile is not None:
@@ -1239,7 +1377,11 @@ async def retrieve_candidates_for_user(
         if format_filter and rec.contentType != format_filter:
             continue
 
-        eligible, avail_tier = rec.is_eligible(allow_unknown_stream_status=allow_unknown)
+        eligible, avail_tier = rec.is_eligible(
+            allow_unknown_stream_status=allow_unknown,
+            exclude_unreleased=True,
+            exclude_cam=exclude_cam,
+        )
         if not eligible:
             continue
 
@@ -1274,6 +1416,13 @@ async def retrieve_candidates_for_user(
                         regional_bonus += min(0.35, profile.audioTrackPreferences[al] * 0.1)
                         break
 
+        if soft_lang_boosts and rec.originalLanguageCode in soft_lang_boosts:
+            regional_bonus += soft_lang_boosts[rec.originalLanguageCode] * 0.65
+        if soft_cluster_boosts:
+            for cl in rec.cinemaIndustryClusters:
+                if cl in soft_cluster_boosts:
+                    regional_bonus += soft_cluster_boosts[cl] * 0.55
+
         semantic_sim = (
             cosine_similarity(q_vec, rec.embedding256)
             if (q_vec and rec.embedding256)
@@ -1284,12 +1433,27 @@ async def retrieve_candidates_for_user(
         rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
         avail_bonus = 0.25 if avail_tier == 2 else 0.0
         hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
+        cam_penalty = 1.85 if rec.isCam else 0.0
+        exposure_penalty = (
+            0.55
+            if (
+                exposed_set
+                and (
+                    rec.canonicalId in exposed_set
+                    or rec.mediaKey in exposed_set
+                    or (rec.providerMediaKeys and any(pmk in exposed_set for pmk in rec.providerMediaKeys))
+                )
+            )
+            else 0.0
+        )
 
         personal_relevance = (
             lexical_score * 1.65
             + regional_bonus * 1.50
             + semantic_sim * 3.0
             - negative_penalty * 2.0
+            - cam_penalty
+            - exposure_penalty
         )
         total = (
             personal_relevance
@@ -1406,6 +1570,7 @@ def retrieve_similar_candidates_for_anchor(
     completed_keys: Optional[Iterable[str]] = None,
     limit: int = 16,
     allow_unknown_stream_status: Optional[bool] = None,
+    exclude_cam: bool = False,
 ) -> List[CatalogRecordV3]:
     """Dedicated per-anchor retrieval against the full lightweight scoring index for
     'Because You Enjoyed <Anchor>' rails, ensuring tight thematic/regional/genre matches."""
@@ -1487,7 +1652,11 @@ def retrieve_similar_candidates_for_anchor(
         rec_norm = rec.normalizedTitle or _norm_title(rec.title)
         if anchor_title_norm and rec_norm == anchor_title_norm:
             continue
-        eligible, avail_tier = rec.is_eligible(allow_unknown_stream_status=allow_unknown)
+        eligible, avail_tier = rec.is_eligible(
+            allow_unknown_stream_status=allow_unknown,
+            exclude_unreleased=True,
+            exclude_cam=exclude_cam,
+        )
         if not eligible:
             continue
 
@@ -1529,7 +1698,8 @@ def retrieve_similar_candidates_for_anchor(
         rating_bonus = ((rec.imdbRating or 6.0) / 10.0) * 0.5
         pop_bonus = min(0.35, math.log1p(max(0.0, rec.popularityScore)) / 10.0)
         avail_bonus = 0.25 if avail_tier == 2 else 0.0
-        scored.append((sim + rating_bonus + pop_bonus + avail_bonus, rec))
+        cam_penalty = 1.85 if rec.isCam else 0.0
+        scored.append((sim + rating_bonus + pop_bonus + avail_bonus - cam_penalty, rec))
 
     if not scored:
         return []
@@ -1546,6 +1716,182 @@ def retrieve_similar_candidates_for_anchor(
         selected.append(rec)
         if len(selected) >= limit:
             break
+
+    if records_by_cid:
+        return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]
+    wanted_ids = [e.canonicalId for e in selected]
+    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
+    return [hydrated_map[cid] for cid in wanted_ids if cid in hydrated_map]
+
+
+def retrieve_exploration_candidates_for_user(
+    profile: Optional[UserUnderstandingProfileV3],
+    *,
+    excluded_keys: Optional[Iterable[str]] = None,
+    already_used_keys: Optional[Iterable[str]] = None,
+    recent_exposed_keys: Optional[Iterable[str]] = None,
+    limit: int = 24,
+    allow_unknown_stream_status: Optional[bool] = None,
+) -> List[CatalogRecordV3]:
+    """Full-catalog exploration retrieval for 'Discover Something New'.
+
+    Bypasses the legacy 180-doc serving_pool on local SQLite, avoids [CAM] and unreleased
+    titles, penalizes recently exposed items, and selects high-quality adjacent discoveries
+    with strong genre/country diversity.
+    """
+    from ei.v3_repository import CatalogIndexEntry
+
+    repo = get_ei_v3_repository()
+    index_entries: Optional[List[CatalogIndexEntry]] = None
+    records_by_cid: Dict[str, CatalogRecordV3] = {}
+    if hasattr(repo, "get_catalog_scoring_index"):
+        index_entries = repo.get_catalog_scoring_index(include_unavailable=False)
+    if index_entries is None:
+        pool = repo.get_catalog_serving_pool(include_unavailable=False)
+        if not pool:
+            return []
+        index_entries = [CatalogIndexEntry.from_record(r) for r in pool]
+        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in pool}
+    elif not index_entries:
+        return []
+
+    policy = get_model_gateway().get_policy()
+    allow_unknown = (
+        policy.allowUnknownStreamStatusInRecommendations
+        if allow_unknown_stream_status is None
+        else allow_unknown_stream_status
+    )
+
+    excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
+    excl.update(k.strip() for k in (already_used_keys or ()) if k and k.strip())
+    for k in list(excl):
+        rcid = repo.resolve_canonical_id(k)
+        if rcid:
+            excl.add(rcid)
+
+    exposed: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
+    for k in list(exposed):
+        rcid = repo.resolve_canonical_id(k)
+        if rcid:
+            exposed.add(rcid)
+
+    neg_tokens: Dict[str, float] = {}
+    top_genres: Set[str] = set()
+    preferred_langs: Set[str] = set()
+    preferred_clusters: Set[str] = set()
+    if profile is not None:
+        for k, v in (profile.negativePreferences or {}).items():
+            ck = k.strip()
+            if ck.startswith("title:"):
+                if float(v) >= 0.8:
+                    excl.add(ck.removeprefix("title:").strip())
+                continue
+            for tok in _TOKEN_RE.findall(ck.lower()):
+                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
+        for k, v in sorted((profile.longTermInterests or {}).items(), key=lambda kv: -kv[1])[:3]:
+            if v > 0.35:
+                top_genres.add(k.strip().lower())
+        for code, entry in (profile.originalLanguagePreferences or {}).items():
+            if entry.weight > 0.25:
+                preferred_langs.add(code.strip().lower())
+        for cl, entry in (profile.cinemaIndustryPreferences or {}).items():
+            if entry.weight > 0.25:
+                preferred_clusters.add(cl.strip().upper())
+
+    scored: List[Tuple[float, CatalogIndexEntry]] = []
+    for rec in index_entries:
+        if rec.canonicalId in excl or rec.mediaKey in excl:
+            continue
+        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
+            continue
+        eligible, avail_tier = rec.is_eligible(
+            allow_unknown_stream_status=allow_unknown,
+            exclude_unreleased=True,
+            exclude_cam=True,
+        )
+        if not eligible:
+            continue
+
+        neg_pen = sum(neg_tokens[t] for t in rec.searchTokens if t in neg_tokens) if neg_tokens else 0.0
+        if neg_pen >= 1.2:
+            continue
+
+        rating = float(rec.imdbRating or 6.4)
+        quality_score = (rating / 10.0) * 2.2
+        # Reward well-regarded hidden/mid-popularity gems rather than only top-10 blockbusters
+        pop_log = math.log1p(max(0.0, rec.popularityScore))
+        pop_sweet_spot = 0.55 if 1.0 <= pop_log <= 5.5 else 0.25
+        avail_bonus = 0.45 if avail_tier == 2 else 0.0
+        hyd_bonus = 0.35 if rec.hydrationStatus == "COMPLETE" else (0.12 if rec.hydrationStatus == "PARTIAL" else 0.0)
+
+        # Adjacent exploration: reward fresh primary genre OR familiar-language new genre
+        novelty_bonus = 0.0
+        if top_genres and rec.primaryGenre and rec.primaryGenre not in top_genres:
+            novelty_bonus += 0.55
+        if preferred_langs and rec.originalLanguageCode in preferred_langs:
+            novelty_bonus += 0.35
+        elif preferred_clusters and any(cl in preferred_clusters for cl in rec.cinemaIndustryClusters):
+            novelty_bonus += 0.30
+
+        exp_pen = (
+            0.70
+            if (
+                exposed
+                and (
+                    rec.canonicalId in exposed
+                    or rec.mediaKey in exposed
+                    or (rec.providerMediaKeys and any(pmk in exposed for pmk in rec.providerMediaKeys))
+                )
+            )
+            else 0.0
+        )
+
+        total = quality_score + pop_sweet_spot + avail_bonus + hyd_bonus + novelty_bonus - neg_pen * 1.6 - exp_pen
+        scored.append((total, rec))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda pair: (pair[0], pair[1].imdbRating or 0.0, pair[1].popularityScore), reverse=True)
+    selected: List[CatalogIndexEntry] = []
+    seen_titles: Set[str] = set()
+    genre_counts: Dict[str, int] = {}
+    country_counts: Dict[str, int] = {}
+    max_per_genre = max(2, int(limit * 0.25))
+    max_per_country = max(3, int(limit * 0.35))
+
+    for _, rec in scored:
+        if len(selected) >= limit:
+            break
+        nt = rec.normalizedTitle or _norm_title(rec.title)
+        if nt and nt in seen_titles:
+            continue
+        if rec.primaryGenre and genre_counts.get(rec.primaryGenre, 0) >= max_per_genre:
+            continue
+        if rec.primaryCountry and country_counts.get(rec.primaryCountry, 0) >= max_per_country:
+            continue
+        if nt:
+            seen_titles.add(nt)
+        if rec.primaryGenre:
+            genre_counts[rec.primaryGenre] = genre_counts.get(rec.primaryGenre, 0) + 1
+        if rec.primaryCountry:
+            country_counts[rec.primaryCountry] = country_counts.get(rec.primaryCountry, 0) + 1
+        selected.append(rec)
+
+    if len(selected) < limit:
+        selected_ids = {e.canonicalId for e in selected}
+        for _, rec in scored:
+            if len(selected) >= limit:
+                break
+            if rec.canonicalId in selected_ids:
+                continue
+            nt = rec.normalizedTitle or _norm_title(rec.title)
+            if nt and nt in seen_titles:
+                continue
+            if nt:
+                seen_titles.add(nt)
+            selected_ids.add(rec.canonicalId)
+            selected.append(rec)
 
     if records_by_cid:
         return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]

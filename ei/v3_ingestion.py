@@ -415,16 +415,17 @@ async def spot_verify_catalog_streams(
                 repo.record_provider_stream_outcome(provider_id, item_id, playable=True)
                 stats["playable"] += 1
             else:
-                # Only mark UNAVAILABLE if explicit confirmed_empty or zero streams returned cleanly
+                # Confirmed empty -> immediate UNAVAILABLE; clean empty probe -> counts toward 2-failure threshold (24h TTL)
                 confirmed_unavail = bool(isinstance(res, dict) and res.get("confirmed_unavailable", False))
-                repo.record_provider_stream_outcome(
+                updated_rec = repo.record_provider_stream_outcome(
                     provider_id,
                     item_id,
-                    playable=False if confirmed_unavail else None,
+                    playable=False,
                     failure_category="no_streams" if confirmed_unavail else "empty_probe",
-                    transient=not confirmed_unavail,
+                    transient=False,
                 )
-                if confirmed_unavail:
+                updated_pres = updated_rec.providers.get(provider_id) if updated_rec is not None else None
+                if confirmed_unavail or (updated_pres is not None and updated_pres.streamStatus == "UNAVAILABLE"):
                     stats["unavailable"] += 1
         except Exception as exc:
             code, transient, category, ra = _classify_exception(exc)
@@ -1089,15 +1090,47 @@ async def run_catalog_sync_cycle(
                 include_outdated=True,
             )
 
-        # 5. Bounded Stream Availability Spot-Verification
+        # 5. Bounded Stream Availability Spot-Verification (prioritize unverified popular/fresh non-CAM titles)
         if req.verifyStreams and max_streams > 0 and time.monotonic() < deadline - 1.5 and not circuit.is_circuit_open():
-            pool = sorted(
-                repo.list_all_catalog_records(include_unavailable=False),
-                key=lambda r: (r.popularityScore, r.imdbRating or 0.0),
-                reverse=True,
-            )
+            verify_pool: List[CatalogRecordV3] = []
+            if repo.is_local_sqlite_backed():
+                idx_entries = repo.get_catalog_scoring_index(include_unavailable=True) or []
+                now_verify_ms = int(time.time() * 1000)
+                eligible_idx = [
+                    e
+                    for e in idx_entries
+                    if not e.hasPlayable
+                    and not e.isCam
+                    and not v3_catalog.is_unreleased_release_date(e.releaseDate, e.releaseYear)
+                    and (
+                        e.hasUnknown
+                        or (e.unavailableRetryAfterMs > 0 and now_verify_ms >= e.unavailableRetryAfterMs)
+                    )
+                ]
+                eligible_idx.sort(
+                    key=lambda e: (
+                        1 if e.hasUnknown else 0,
+                        1 if e.hydrationStatus == "COMPLETE" else 0,
+                        e.popularityScore,
+                        e.imdbRating or 0.0,
+                    ),
+                    reverse=True,
+                )
+                target_cids = [e.canonicalId for e in eligible_idx[: max_streams * 3]]
+                hydrated_map = repo.get_catalog_records_by_ids(target_cids)
+                verify_pool = [hydrated_map[cid] for cid in target_cids if cid in hydrated_map]
+            else:
+                verify_pool = sorted(
+                    repo.list_all_catalog_records(include_unavailable=False),
+                    key=lambda r: (
+                        0 if any(p.streamStatus == "PLAYABLE" for p in r.providers.values()) else 1,
+                        r.popularityScore,
+                        r.imdbRating or 0.0,
+                    ),
+                    reverse=True,
+                )[: max_streams * 3]
             sv = await spot_verify_catalog_streams(
-                pool[: max_streams * 3],
+                verify_pool,
                 max_checks=max_streams,
                 stream_checker=check_stream,
             )

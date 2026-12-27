@@ -5623,9 +5623,9 @@ def get_streams(
             background_tasks.add_task(
                 ei_v3_ingestion.observe_stream_outcome_safely,
                 clean_id,
-                playable=None,
+                playable=False,
                 failure_category="empty_streams",
-                transient=True,
+                transient=False,
             )
 
     response.headers["Cache-Control"] = "no-store"
@@ -6525,6 +6525,8 @@ def _fetch_filter_catalogue(
             raw_imdb = s.get("imdbId") or s.get("imdb_id")
             if raw_imdb:
                 item_dict["imdb_id"] = raw_imdb
+            if "hasResource" in s and s.get("hasResource") is not None:
+                item_dict["has_resource"] = bool(s.get("hasResource"))
             deduped_items.append(item_dict)
         response_body = {
             "page": page,

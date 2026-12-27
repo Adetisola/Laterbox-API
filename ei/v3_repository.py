@@ -75,10 +75,13 @@ class CatalogIndexEntry:
         "normalizedTitle",
         "contentType",
         "format",
+        "releaseDate",
         "releaseYear",
         "available",
         "hasPlayable",
         "hasUnknown",
+        "unavailableRetryAfterMs",
+        "isCam",
         "hydrationStatus",
         "popularityScore",
         "imdbRating",
@@ -106,10 +109,13 @@ class CatalogIndexEntry:
         normalized_title: str,
         content_type: str,
         fmt: str,
+        release_date: str = "",
         release_year: Optional[int],
         available: bool,
         has_playable: bool,
         has_unknown: bool,
+        unavailable_retry_after_ms: int = 0,
+        is_cam: bool = False,
         hydration_status: str,
         popularity_score: float,
         imdb_rating: Optional[float],
@@ -133,10 +139,13 @@ class CatalogIndexEntry:
         self.normalizedTitle = normalized_title
         self.contentType = content_type
         self.format = fmt
+        self.releaseDate = release_date
         self.releaseYear = release_year
         self.available = available
         self.hasPlayable = has_playable
         self.hasUnknown = has_unknown
+        self.unavailableRetryAfterMs = unavailable_retry_after_ms
+        self.isCam = is_cam
         self.hydrationStatus = hydration_status
         self.popularityScore = popularity_score
         self.imdbRating = imdb_rating
@@ -153,32 +162,66 @@ class CatalogIndexEntry:
         self.searchTokens = search_tokens
         self.embedding256 = embedding256
 
-    def is_eligible(self, *, allow_unknown_stream_status: bool = True) -> Tuple[bool, int]:
-        if not self.available:
+    def is_eligible(
+        self,
+        *,
+        allow_unknown_stream_status: bool = True,
+        exclude_unreleased: bool = True,
+        exclude_cam: bool = False,
+        now_ms: Optional[int] = None,
+    ) -> Tuple[bool, int]:
+        from ei.v3_catalog import is_unreleased_release_date
+
+        if exclude_unreleased and is_unreleased_release_date(self.releaseDate, self.releaseYear):
+            return False, 0
+        if exclude_cam and self.isCam:
             return False, 0
         if self.hasPlayable:
             return True, 2
         if self.hasUnknown and allow_unknown_stream_status:
             return True, 1
+        if (
+            allow_unknown_stream_status
+            and self.unavailableRetryAfterMs > 0
+            and (now_ms if now_ms is not None else _utc_now_ms()) >= self.unavailableRetryAfterMs
+        ):
+            return True, 1
         return False, 0
 
     @classmethod
     def from_record(cls, rec: CatalogRecordV3) -> "CatalogIndexEntry":
+        from ei.v3_catalog import (
+            UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS,
+            _RETRYABLE_EMPTY_FAILURE_CATEGORIES,
+            is_cam_or_low_quality_title,
+        )
+
         has_playable = False
         has_unknown = False
+        retry_after_ms = 0
         pmks: List[str] = []
         if not rec.providers:
-            has_unknown = True
+            has_unknown = bool(rec.available)
         else:
             for p in rec.providers.values():
                 if p.mediaKey:
                     pmks.append(p.mediaKey)
                 if not (p.catalogAvailable and p.providerAvailable):
                     continue
+                if p.hasResourceFlag is False:
+                    continue
                 if p.streamStatus == "PLAYABLE":
                     has_playable = True
                 elif p.streamStatus == "UNKNOWN":
                     has_unknown = True
+                elif (
+                    p.streamStatus == "UNAVAILABLE"
+                    and (p.lastFailureCategory or "").strip().lower() in _RETRYABLE_EMPTY_FAILURE_CATEGORIES
+                    and p.streamVerifiedAtMs > 0
+                ):
+                    cand_retry = p.streamVerifiedAtMs + UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS
+                    if retry_after_ms == 0 or cand_retry < retry_after_ms:
+                        retry_after_ms = cand_retry
         tokens: Set[str] = set()
         for field_text in (
             rec.title,
@@ -213,10 +256,13 @@ class CatalogIndexEntry:
             normalized_title=rec.normalizedTitle or "",
             content_type=(rec.contentType or rec.format or "movie").strip().lower(),
             fmt=(rec.format or rec.contentType or "movie").strip().lower(),
+            release_date=(rec.releaseDate or "").strip(),
             release_year=rec.releaseYear,
             available=bool(rec.available),
             has_playable=has_playable,
             has_unknown=has_unknown,
+            unavailable_retry_after_ms=retry_after_ms,
+            is_cam=is_cam_or_low_quality_title(rec.title),
             hydration_status=rec.hydrationStatus or "BASIC",
             popularity_score=float(rec.popularityScore or 0.0),
             imdb_rating=float(rec.imdbRating) if rec.imdbRating is not None else None,
@@ -236,6 +282,12 @@ class CatalogIndexEntry:
 
     @classmethod
     def from_raw_dict(cls, raw: Dict[str, Any]) -> Optional["CatalogIndexEntry"]:
+        from ei.v3_catalog import (
+            UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS,
+            _RETRYABLE_EMPTY_FAILURE_CATEGORIES,
+            is_cam_or_low_quality_title,
+        )
+
         cid = str(raw.get("canonicalId") or raw.get("mediaKey") or "").strip()
         mk = str(raw.get("mediaKey") or cid).strip()
         if not cid or not mk:
@@ -243,9 +295,10 @@ class CatalogIndexEntry:
         providers = raw.get("providers")
         has_playable = False
         has_unknown = False
+        retry_after_ms = 0
         pmks: List[str] = []
         if not isinstance(providers, dict) or not providers:
-            has_unknown = True
+            has_unknown = bool(raw.get("available", True))
         else:
             for p in providers.values():
                 if not isinstance(p, dict):
@@ -255,11 +308,20 @@ class CatalogIndexEntry:
                     pmks.append(pmk)
                 if not (p.get("catalogAvailable", True) and p.get("providerAvailable", True)):
                     continue
+                if p.get("hasResourceFlag") is False:
+                    continue
                 st = str(p.get("streamStatus") or "UNKNOWN")
                 if st == "PLAYABLE":
                     has_playable = True
                 elif st == "UNKNOWN":
                     has_unknown = True
+                elif st == "UNAVAILABLE":
+                    fcat = str(p.get("lastFailureCategory") or "").strip().lower()
+                    sv_ms = int(p.get("streamVerifiedAtMs") or 0)
+                    if fcat in _RETRYABLE_EMPTY_FAILURE_CATEGORIES and sv_ms > 0:
+                        cand_retry = sv_ms + UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS
+                        if retry_after_ms == 0 or cand_retry < retry_after_ms:
+                            retry_after_ms = cand_retry
 
         title = str(raw.get("title") or "")
         synopsis = str(raw.get("synopsis") or "")
@@ -332,10 +394,13 @@ class CatalogIndexEntry:
             normalized_title=str(raw.get("normalizedTitle") or ""),
             content_type=ctype,
             fmt=fmt,
+            release_date=str(raw.get("releaseDate") or "").strip(),
             release_year=rel_year,
             available=bool(raw.get("available", True)),
             has_playable=has_playable,
             has_unknown=has_unknown,
+            unavailable_retry_after_ms=retry_after_ms,
+            is_cam=is_cam_or_low_quality_title(title),
             hydration_status=str(raw.get("hydrationStatus") or "BASIC"),
             popularity_score=float(raw.get("popularityScore") or 0.0),
             imdb_rating=imdb_rating,
@@ -2107,6 +2172,20 @@ class EiV3Repository:
         merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
         if incoming.dubs:
             merged.dubs = list(incoming.dubs)
+        # Propagate MovieBox hasResource transitions cleanly (including auto-recovery)
+        if incoming.hasResourceFlag is False:
+            merged.hasResourceFlag = False
+            merged.streamStatus = "UNAVAILABLE"
+            merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, incoming.streamVerifiedAtMs or incoming.lastVerifiedAtMs)
+            merged.lastFailureCategory = "no_resource"
+            merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
+        elif incoming.hasResourceFlag is True:
+            merged.hasResourceFlag = True
+            if existing.streamStatus == "UNAVAILABLE" and existing.lastFailureCategory == "no_resource":
+                merged.streamStatus = "UNKNOWN"
+                merged.lastFailureCategory = ""
+                merged.consecutiveEmptyFailures = 0
+                merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion) + 1
         if incoming.streamStatus != "UNKNOWN":
             if incoming.streamVerifiedAtMs >= existing.streamVerifiedAtMs or existing.streamStatus == "UNKNOWN":
                 merged.streamStatus = incoming.streamStatus
@@ -2141,6 +2220,7 @@ class EiV3Repository:
                 or pa.streamStatus != pb.streamStatus
                 or pa.availabilityVersion != pb.availabilityVersion
                 or pa.lastFailureCategory != pb.lastFailureCategory
+                or pa.hasResourceFlag != pb.hasResourceFlag
             ):
                 return False
         return True
@@ -2603,20 +2683,36 @@ class EiV3Repository:
         prev_avail = pres.providerAvailable
         prev_failure = pres.lastFailureCategory
         prev_verified_at = pres.streamVerifiedAtMs or pres.lastVerifiedAtMs
+        prev_empty_failures = int(getattr(pres, "consecutiveEmptyFailures", 0) or 0)
 
         pres.lastVerifiedAtMs = now_ms
         pres.availabilityVersion += 1
+        clean_fcat = (failure_category or "").strip().lower()
         if playable is True:
             pres.streamStatus = "PLAYABLE"
             pres.providerAvailable = True
+            pres.hasResourceFlag = True
             pres.streamVerifiedAtMs = now_ms
             pres.lastPlaybackSuccessAtMs = now_ms
             pres.lastFailureCategory = ""
+            pres.consecutiveEmptyFailures = 0
         elif playable is False and not transient:
-            pres.streamStatus = "UNAVAILABLE"
-            pres.streamVerifiedAtMs = now_ms
-            pres.lastPlaybackFailureAtMs = now_ms
-            pres.lastFailureCategory = (failure_category or "unavailable")[:64]
+            if clean_fcat in ("empty_streams", "empty_probe"):
+                pres.consecutiveEmptyFailures = prev_empty_failures + 1
+                pres.lastPlaybackFailureAtMs = now_ms
+                pres.lastFailureCategory = clean_fcat[:64]
+                if pres.consecutiveEmptyFailures >= 2:
+                    pres.streamStatus = "UNAVAILABLE"
+                    pres.streamVerifiedAtMs = now_ms
+                else:
+                    # 1st clean empty_streams failure: keep UNKNOWN so one upstream blip doesn't ban the title
+                    pres.streamVerifiedAtMs = now_ms
+            else:
+                pres.consecutiveEmptyFailures = prev_empty_failures + 1
+                pres.streamStatus = "UNAVAILABLE"
+                pres.streamVerifiedAtMs = now_ms
+                pres.lastPlaybackFailureAtMs = now_ms
+                pres.lastFailureCategory = (failure_category or "unavailable")[:64]
         else:
             # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
             pres.lastPlaybackFailureAtMs = now_ms
@@ -2628,6 +2724,7 @@ class EiV3Repository:
             and pres.streamStatus == prev_status
             and pres.providerAvailable == prev_avail
             and pres.lastFailureCategory == prev_failure
+            and pres.consecutiveEmptyFailures == prev_empty_failures
             and prev_verified_at > 0
             and (now_ms - prev_verified_at) < 21_600_000
         ):
@@ -2838,12 +2935,17 @@ class EiV3Repository:
         (or warm in-memory shards) is available. Returns None on cold remote Firestore so callers
         fall back to the 1-read `serving_pool` document."""
         now = time.monotonic()
+        now_ms = _utc_now_ms()
+
+        def _is_entry_available_or_retryable(e: CatalogIndexEntry) -> bool:
+            return e.available or (e.unavailableRetryAfterMs > 0 and now_ms >= e.unavailableRetryAfterMs)
+
         with self._lock:
             if self._scoring_index is not None and now < self._scoring_index_exp:
                 self._cache_hits += 1
                 if include_unavailable:
                     return list(self._scoring_index)
-                return [e for e in self._scoring_index if e.available]
+                return [e for e in self._scoring_index if _is_entry_available_or_retryable(e)]
             if self._catalog_shards and now < self._catalog_cache_exp:
                 self._cache_hits += 1
                 entries = [
@@ -2855,7 +2957,7 @@ class EiV3Repository:
                 self._scoring_index_exp = self._catalog_cache_exp
                 if include_unavailable:
                     return list(entries)
-                return [e for e in entries if e.available]
+                return [e for e in entries if _is_entry_available_or_retryable(e)]
 
         db = self._get_db()
         if db is None or not callable(getattr(db, "sql_read", None)):
@@ -2888,7 +2990,7 @@ class EiV3Repository:
             self._cache_misses += 1
         if include_unavailable:
             return list(entries)
-        return [e for e in entries if e.available]
+        return [e for e in entries if _is_entry_available_or_retryable(e)]
 
     def get_catalog_records_by_ids(self, canonical_ids: Sequence[str]) -> Dict[str, CatalogRecordV3]:
         """Hydrates only the requested canonical IDs into full CatalogRecordV3 objects."""
