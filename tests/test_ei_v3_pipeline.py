@@ -369,6 +369,23 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
     assert m["openRate"] == 1.0
     assert m["totalWatchDurationMs"] == 5400000
 
+    # Passive impression-only feedback must NOT mark a clean profile dirty
+    scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
+    prof = repo_v3.get_profile(scope_key)
+    assert prof is not None
+    prof.dirty = False
+    repo_v3.save_profile(scope_key, prof)
+    fb_imp = client.post("/ei/v3/feedback", headers=headers, json={
+        "events": [
+            {"feedbackId": "fb-imp-only-1", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "impression", "positionIndex": 2, "createdAtMs": now + 400},
+        ]
+    })
+    assert fb_imp.status_code == 200
+    assert fb_imp.json()["acceptedCount"] == 1
+    assert fb_imp.json()["profileDirty"] is False
+    prof_after = repo_v3.get_profile(scope_key)
+    assert prof_after is not None and prof_after.dirty is False
+
 
 def test_v3_gemini_failure_retains_last_valid_snapshot_and_v2_stays_operational(monkeypatch):
     adapter = _MockAdapter()

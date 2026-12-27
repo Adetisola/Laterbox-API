@@ -391,7 +391,11 @@ class _LaterboxRequestMiddleware:
             if not traffic_recorded:
                 traffic_recorded = True
                 try:
-                    is_sse = path.startswith("/config/v1/stream") or path.startswith("/ai/v1/chat/stream")
+                    is_sse = (
+                        path.startswith("/config/v1/stream")
+                        or path.startswith("/ai/v1/chat/stream")
+                        or (path.startswith("/watch-party/v1/rooms/") and path.endswith("/reactions/stream"))
+                    )
                     total_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
                     latency_ms = ttfb_ms if (is_sse and ttfb_ms is not None) else total_ms
                     final_status = (

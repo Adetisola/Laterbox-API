@@ -422,3 +422,55 @@ def test_admin_traffic_endpoint_auth_and_schema(tmp_path):
             api.app.dependency_overrides.pop(traffic_routes.config_auth.require_admin_auth, None)
     finally:
         set_traffic_store_for_testing(None)
+
+
+def test_watch_party_share_route_classified_under_watch_party():
+    res = classify_request("GET", "/share/v1/watch-party/abc123TOKEN456789")
+    assert res.kind == "product"
+    assert res.category_id == "watch_party"
+    res_root = classify_request("GET", "/share/v1/watch-party")
+    assert res_root.kind == "product"
+    assert res_root.category_id == "watch_party"
+
+
+def test_watch_party_sse_records_ttfb_not_full_stream_duration(tmp_path):
+    import time as _time
+    import api
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    test_store = TrafficStore(
+        db_path=str(tmp_path / "sse.db"),
+        environment="production",
+        enable_background_thread=False,
+    )
+    set_traffic_store_for_testing(test_store)
+    try:
+        mini_app = FastAPI()
+        mini_app.add_middleware(api._LaterboxRequestMiddleware)
+
+        @mini_app.get("/watch-party/v1/rooms/{invite_token}/reactions/stream")
+        async def _sse(invite_token: str):
+            async def _gen():
+                yield "event: ready\ndata: {}\n\n"
+                await __import__("asyncio").sleep(0.18)
+                yield "event: room_ended\ndata: {}\n\n"
+
+            return StreamingResponse(_gen(), media_type="text/event-stream")
+
+        client = TestClient(mini_app)
+        t0 = _time.monotonic()
+        resp = client.get("/watch-party/v1/rooms/token123456789012/reactions/stream")
+        elapsed_ms = (_time.monotonic() - t0) * 1000.0
+        assert resp.status_code == 200
+        assert elapsed_ms >= 150.0
+
+        test_store.flush_local()
+        ov = test_store.get_overview(range_key="1h")
+        wp = next(s for s in ov["services"] if s.get("serviceId") == "watch_party" or s.get("id") == "watch_party")
+        assert wp["requests"] == 1
+        assert wp["avgLatencyMs"] is not None
+        # TTFB must be far below the 180ms stream lifetime.
+        assert wp["avgLatencyMs"] < 120.0
+    finally:
+        set_traffic_store_for_testing(None)

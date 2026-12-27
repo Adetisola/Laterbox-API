@@ -61,17 +61,28 @@ def classify_http_error(
     snippet = redact_secrets(raw_body, secret_to_redact)[:240]
     lower = snippet.lower()
     if status_code == 429:
-        is_daily_or_project = (
-            "per_day" in lower
-            or "quota exceeded for metric" in lower
-            or "daily limit" in lower
+        is_transient_rate_limit = any(
+            tok in lower for tok in ("per_minute", "per minute", "per_second", "per second")
+        )
+        is_daily_or_project = (not is_transient_rate_limit) and any(
+            tok in lower
+            for tok in (
+                "per_day",
+                "perday",
+                "per day",
+                "quota exceeded for metric",
+                "daily limit",
+                "exceeded your current quota",
+                "plan and billing",
+                "free_tier",
+            )
         )
         kind = GatewayErrorKind.QUOTA_EXHAUSTED if is_daily_or_project else GatewayErrorKind.RATE_LIMITED
         return GatewayError(
             kind,
             f"Upstream rate limit/quota hit ({status_code}).",
             status_code=429,
-            retryable=True,
+            retryable=(kind == GatewayErrorKind.RATE_LIMITED),
             retry_after_sec=retry_after_sec,
             model=model,
             provider=provider,

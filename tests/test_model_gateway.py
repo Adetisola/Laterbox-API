@@ -276,3 +276,63 @@ def test_decision1_validation_accepts_valid_and_rejects_corrupt_responses():
     with pytest.raises(GatewayError) as bad_exc:
         validate_decisions_response(bad_payload, questions)
     assert bad_exc.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
+
+
+def test_classify_http_429_distinguishes_gemini_quota_exhausted_from_transient_rpm():
+    from gateway.adapters import classify_http_error
+
+    quota_err = classify_http_error(
+        429,
+        '{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}',
+        model="gemini-3.5-flash-lite",
+    )
+    assert quota_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED
+    assert quota_err.retryable is False
+
+    free_tier_err = classify_http_error(
+        429,
+        '{"error":{"message":"Quota exceeded for free_tier requests."}}',
+        model="gemini-3.8-flash",
+    )
+    assert free_tier_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED
+    assert free_tier_err.retryable is False
+
+    rpm_err = classify_http_error(
+        429,
+        '{"error":{"message":"Quota exceeded for quota metric Requests per minute."}}',
+        model="gemini-3.8-flash",
+    )
+    assert rpm_err.kind == GatewayErrorKind.RATE_LIMITED
+    assert rpm_err.retryable is True
+
+
+def test_gateway_metrics_tracks_task_error_counts_and_rolls_on_new_day():
+    adapter = _MockAdapter()
+    cfg = GatewayRuntimeConfig(maxRetriesPerModel=0)
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+
+    async def fail_429(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        raise GatewayError(
+            GatewayErrorKind.RATE_LIMITED,
+            "429",
+            status_code=429,
+            retryable=True,
+            model=model,
+        )
+
+    adapter.gen_handler = fail_429
+    with pytest.raises(GatewayError):
+        asyncio.run(
+            gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition"),
+                contents=[{"role": "user", "parts": [{"text": "compose"}]}],
+            )
+        )
+    snap = gw.get_metrics_snapshot()
+    assert snap["taskCounts"].get("homepage_composition", 0) == 0
+    assert snap["taskErrorCounts"]["homepage_composition"] >= 1
+
+    # Simulate UTC day rollover
+    gw._day_key = "1999-01-01"
+    snap_next_day = gw.get_metrics_snapshot()
+    assert snap_next_day["taskErrorCounts"] == {}
