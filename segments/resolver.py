@@ -50,7 +50,8 @@ CONFLICT_TOLERANCE_MS = 3_000
 
 _POSITIVE_CACHE_TTL_SEC = 3600.0
 _NEGATIVE_CACHE_TTL_SEC = 300.0
-_CACHE_MAX_ENTRIES = 512
+_CACHE_MAX_ENTRIES = 4096
+_SEGMENTS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="segments-io")
 
 _cache_lock = threading.Lock()
 _segment_cache: Dict[Tuple[Any, ...], Tuple[float, SegmentsResponse]] = {}
@@ -488,9 +489,15 @@ def resolve_segments_for_title(
             if isinstance(detail_dur, (int, float)) and detail_dur > 0:
                 effective_duration_ms = int(detail_dur * 1000)
 
-        meta_fn = season_metadata_resolver or (
-            lambda sid, se, imdb: metadata_enrichment.resolve_season_episode_metadata(sid, se, imdb_id=imdb)
-        )
+        def _default_meta_fn(sid: str, se: int, imdb: Optional[str]) -> Dict[str, Any]:
+            try:
+                return metadata_enrichment.resolve_season_episode_metadata(
+                    sid, se, imdb_id=imdb, include_stills_fallback=False
+                )
+            except TypeError:
+                return metadata_enrichment.resolve_season_episode_metadata(sid, se, imdb_id=imdb)
+
+        meta_fn = season_metadata_resolver or _default_meta_fn
         mapping_verified, mapping_reason = _verify_mapping(
             subject_id=clean_id,
             imdb_id=norm_imdb,
@@ -549,33 +556,36 @@ def resolve_segments_for_title(
                     _circuit_breaker.record_failure(prov_name)
                     logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
             elif len(provider_tasks) > 1:
-                with ThreadPoolExecutor(max_workers=len(provider_tasks)) as pool:
-                    futures = [
-                        (prov_enum, prov_name, pool.submit(_run_provider_fetch, fn))
-                        for prov_enum, prov_name, fn in provider_tasks
-                    ]
-                    for prov_enum, prov_name, fut in futures:
-                        try:
-                            res = fut.result()
-                            _circuit_breaker.record_success(prov_name)
-                            provider_results[prov_enum] = res
-                            raw_markers.extend(res.markers)
-                            for ca in res.confirmed_absent:
-                                if ca not in confirmed_absent:
-                                    confirmed_absent.append(ca)
-                        except ProviderRateLimitedError as exc:
-                            _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
-                            logger.warning("%s rate limited: %s", prov_enum.value, exc)
-                        except ProviderTransientError as exc:
-                            _circuit_breaker.record_failure(prov_name)
-                            logger.warning("%s transient failure: %s", prov_enum.value, exc)
-                        except Exception as exc:
-                            _circuit_breaker.record_failure(prov_name)
-                            logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
+                futures = [
+                    (prov_enum, prov_name, _SEGMENTS_EXECUTOR.submit(_run_provider_fetch, fn))
+                    for prov_enum, prov_name, fn in provider_tasks
+                ]
+                for prov_enum, prov_name, fut in futures:
+                    try:
+                        res = fut.result(timeout=12.0)
+                        _circuit_breaker.record_success(prov_name)
+                        provider_results[prov_enum] = res
+                        raw_markers.extend(res.markers)
+                        for ca in res.confirmed_absent:
+                            if ca not in confirmed_absent:
+                                confirmed_absent.append(ca)
+                    except ProviderRateLimitedError as exc:
+                        _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
+                        logger.warning("%s rate limited: %s", prov_enum.value, exc)
+                    except ProviderTransientError as exc:
+                        _circuit_breaker.record_failure(prov_name)
+                        logger.warning("%s transient failure: %s", prov_enum.value, exc)
+                    except Exception as exc:
+                        _circuit_breaker.record_failure(prov_name)
+                        logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
 
-        # Add cached MovieBox markers as low-priority fallback only when no external marker exists for that type.
+        # Add cached MovieBox markers as low-priority fallback only when external markers do not already cover INTRO+RECAP.
+        covered_types = {m.segmentType for m in raw_markers}
+        needs_mb_fallback = (
+            SegmentType.INTRO not in covered_types or SegmentType.RECAP not in covered_types
+        )
         cached_stream_markers: Optional[Dict[str, Optional[int]]] = None
-        if stream_marker_fetcher is not None:
+        if stream_marker_fetcher is not None and needs_mb_fallback:
             try:
                 cached_stream_markers = stream_marker_fetcher(clean_id, norm_season, norm_episode)
             except Exception:

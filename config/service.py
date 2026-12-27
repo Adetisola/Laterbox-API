@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
@@ -88,11 +90,15 @@ _default_firestore_repo: Optional[FirestoreConfigRepository] = None
 _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
 _published_failure_backoff_until: float = 0.0
 _policy_refresh_inflight: bool = False
-_client_payload_cache: Dict[Tuple[Any, ...], Tuple[Dict[str, Any], str]] = {}
-_hero_asset_cache: Dict[str, Dict[str, Any]] = {}
+_policy_swr_executor: Optional[ThreadPoolExecutor] = None
+_client_payload_cache: "OrderedDict[Tuple[Any, ...], Tuple[Dict[str, Any], str]]" = OrderedDict()
+_hero_asset_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _capabilities_catalog_cache: Optional[Dict[str, Any]] = None
 _last_seen_stamp_mtime_ns: int = 0
 _last_seen_stamp_revision: Optional[int] = None
+_last_stamp_stat_check_mono: float = 0.0
+_last_stamp_path_checked: str = ""
+_STAMP_STAT_MIN_INTERVAL_SEC: float = 0.25
 
 
 def _get_config_stamp_path() -> str:
@@ -121,12 +127,22 @@ def _write_cross_worker_stamp(revision: int) -> None:
             pass
 
 
-def _sync_cross_worker_stamp_locked(*, allow_with_override: bool = False) -> bool:
-    """Check shared stamp file (one fast os.stat). Returns True if a sibling worker published a newer revision."""
-    global _published_cache, _last_seen_stamp_mtime_ns, _last_seen_stamp_revision
+def _sync_cross_worker_stamp_locked(*, allow_with_override: bool = False, force_check: bool = False) -> bool:
+    """Check shared stamp file (throttled to <=4 os.stat/sec per worker on hot path). Returns True if a sibling worker published a newer revision."""
+    global _published_cache, _last_seen_stamp_mtime_ns, _last_seen_stamp_revision, _last_stamp_stat_check_mono, _last_stamp_path_checked
     if _repo_override is not None and not allow_with_override:
         return False
     path = _get_config_stamp_path()
+    now_mono = time.monotonic()
+    if (
+        not force_check
+        and not allow_with_override
+        and path == _last_stamp_path_checked
+        and (now_mono - _last_stamp_stat_check_mono) < _STAMP_STAT_MIN_INTERVAL_SEC
+    ):
+        return False
+    _last_stamp_stat_check_mono = now_mono
+    _last_stamp_path_checked = path
     try:
         st = os.stat(path)
     except OSError:
@@ -144,6 +160,8 @@ def _sync_cross_worker_stamp_locked(*, allow_with_override: bool = False) -> boo
     _last_seen_stamp_mtime_ns = st.st_mtime_ns
     if new_rev is not None:
         _last_seen_stamp_revision = new_rev
+        if _published_cache is not None and int(_published_cache["record"].revision) == new_rev:
+            return False
     _published_cache = None
     _client_payload_cache.clear()
     return True
@@ -363,11 +381,14 @@ def _is_repo_configured_fast() -> bool:
 
 
 def _trigger_policy_swr_refresh() -> None:
-    global _policy_refresh_inflight
+    global _policy_refresh_inflight, _policy_swr_executor
     with _state_lock:
         if _policy_refresh_inflight:
             return
         _policy_refresh_inflight = True
+        if _policy_swr_executor is None:
+            _policy_swr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="laterbox-policy-swr")
+        pool = _policy_swr_executor
 
     def _refresh() -> None:
         global _policy_refresh_inflight
@@ -379,12 +400,7 @@ def _trigger_policy_swr_refresh() -> None:
             with _state_lock:
                 _policy_refresh_inflight = False
 
-    worker = threading.Thread(
-        target=_refresh,
-        name="laterbox-policy-swr-refresh",
-        daemon=True,
-    )
-    worker.start()
+    pool.submit(_refresh)
 
 
 def get_published_policy_cached() -> PublishedConfigRecord:
@@ -422,13 +438,31 @@ def build_client_published_payload(
         force_refresh=force_refresh,
         ttl_override_sec=get_public_config_cache_ttl_sec(),
     )
-    # Include a 5-second time bucket so scheduled startsAt/endsAt/expiresAt notice windows stay accurate.
-    time_bucket = int(time.time() // 5)
+    # Only include a 5-second time bucket when at least one notice, announcement, or maintenance banner has a schedule window.
+    cfg_obj = record.config
+    ui_notices = getattr(cfg_obj.ui, "notices", None) or ()
+    ui_banners = getattr(cfg_obj.ui, "banners", None) or ()
+    has_schedule = bool(
+        cfg_obj.maintenance.starts_at
+        or cfg_obj.maintenance.ends_at
+        or cfg_obj.maintenance.expires_at
+        or any(
+            getattr(n, "starts_at", None) or getattr(n, "ends_at", None) or getattr(n, "expires_at", None)
+            for n in (
+                *(cfg_obj.announcements or ()),
+                *ui_notices,
+                *ui_banners,
+            )
+        )
+    )
+    time_bucket = int(time.time() // 5) if has_schedule else 0
     cap_key = frozenset(client_capabilities) if client_capabilities else None
     payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket)
     if not force_refresh:
         with _state_lock:
             cached_payload = _client_payload_cache.get(payload_key)
+            if cached_payload is not None:
+                _client_payload_cache.move_to_end(payload_key)
         if cached_payload is not None:
             return cached_payload[0], cached_payload[1], cache_status
 

@@ -295,13 +295,17 @@ class TrafficStore:
     # SQLite WAL helpers
     # ------------------------------------------------------------------
 
-    def _connect(self) -> sqlite3.Connection:
-        parent = Path(self._db_path).parent
-        parent.mkdir(parents=True, exist_ok=True)
+    def _connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
+        if init_wal:
+            parent = Path(self._db_path).parent
+            parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self._db_path, timeout=3.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if init_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=3000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-16000;")
         return conn
 
     def _ensure_schema(self) -> None:
@@ -310,7 +314,7 @@ class TrafficStore:
         with self._db_init_lock:
             if self._db_ready:
                 return
-            conn = self._connect()
+            conn = self._connect(init_wal=True)
             try:
                 conn.executescript(
                     """

@@ -526,6 +526,27 @@ def _schedule_background_swr_refresh(scope_key: str, req: ComposeRequestV3) -> b
     return True
 
 
+_PROFILE_POS_KEYS_CACHE: Dict[int, Tuple[Any, frozenset[str]]] = {}
+
+
+def _get_profile_pos_keys(profile: Any) -> frozenset[str]:
+    pid = id(profile)
+    cached = _PROFILE_POS_KEYS_CACHE.get(pid)
+    if cached is not None and cached[0] is profile:
+        return cached[1]
+    pos_keys = frozenset(
+        {
+            *(k.lower() for k, v in (getattr(profile, "longTermInterests", None) or {}).items() if v > 0.2),
+            *(k.lower() for k, v in (getattr(profile, "recentInterests", None) or {}).items() if v > 0.2),
+            *(k.lower() for k, v in (getattr(profile, "explicitPreferences", None) or {}).items() if v > 0.2),
+        }
+    )
+    if len(_PROFILE_POS_KEYS_CACHE) >= 256:
+        _PROFILE_POS_KEYS_CACHE.clear()
+    _PROFILE_POS_KEYS_CACHE[pid] = (profile, pos_keys)
+    return pos_keys
+
+
 def _matched_dimensions_for_record(
     rec: CatalogRecordV3,
     profile: Optional[Any],
@@ -533,11 +554,7 @@ def _matched_dimensions_for_record(
     if profile is None:
         return []
     dims: List[str] = []
-    pos_keys = {
-        *(k.lower() for k, v in (getattr(profile, "longTermInterests", None) or {}).items() if v > 0.2),
-        *(k.lower() for k, v in (getattr(profile, "recentInterests", None) or {}).items() if v > 0.2),
-        *(k.lower() for k, v in (getattr(profile, "explicitPreferences", None) or {}).items() if v > 0.2),
-    }
+    pos_keys = _get_profile_pos_keys(profile)
     for g in rec.genres:
         if g.lower() in pos_keys:
             dims.append(f"genre:{g}")
@@ -1401,16 +1418,18 @@ async def compose_homepage_v3(
                     resolved_anchor_key: Optional[str] = None
                     final_rail_title = rplan.title[:120]
                     if is_byw_rail:
-                        eligible_completed: Set[str] = set()
-                        for ck in completed_keys:
-                            if ck in excluded_keys:
-                                continue
-                            eligible_completed.add(ck)
-                            crec = repo.resolve_catalog_record(ck)
-                            if crec is not None:
-                                eligible_completed.add(crec.mediaKey)
-                                if crec.canonicalId:
-                                    eligible_completed.add(crec.canonicalId)
+                        eligible_completed_base = [ck for ck in completed_keys if ck not in excluded_keys]
+                        eligible_completed: Set[str] = set(eligible_completed_base)
+                        if eligible_completed_base:
+                            if hasattr(repo, "resolve_canonical_ids_cached"):
+                                eligible_completed.update(repo.resolve_canonical_ids_cached(eligible_completed_base))
+                            else:
+                                for ck in eligible_completed_base:
+                                    crec = repo.resolve_catalog_record(ck)
+                                    if crec is not None:
+                                        eligible_completed.add(crec.mediaKey)
+                                        if crec.canonicalId:
+                                            eligible_completed.add(crec.canonicalId)
                         eligible_active: Set[str] = set(active_series_anchor_set)
                         raw_anchor = (rplan.anchorMediaKey or "").strip()
                         if raw_anchor:

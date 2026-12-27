@@ -9,6 +9,7 @@ Keeps strict semantic boundaries:
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -402,15 +403,18 @@ _DUB_MARKER_RE = re.compile(r"\b(?:dub|dubbed|english\s+audio|dual\s+audio)\b|[\
 _SPLIT_RE = re.compile(r"[,;/|]+")
 
 
-def normalize_language_value(raw: Any) -> Tuple[str, str]:
-    """Normalizes a language value to `(iso_code_or_slug, display_name)`. Returns `("", "")` when unknown."""
-    if raw is None:
-        return ("", "")
-    text = str(raw).strip()
-    if not text:
-        return ("", "")
-    # Strip trailing parenthetical dub markers like "English (Dub)" -> only clean token
-    cleaned = re.sub(r"\s*[\[(].*?[\])]\s*", " ", text).strip().lower()
+_PAREN_RE = re.compile(r"\s*[\[(].*?[\])]\s*")
+_ISO_CODE_RE = re.compile(r"[a-z]{2,3}(-[a-z]{2,4})?")
+_WS_RE = re.compile(r"\s+")
+_LONG_LANG_ALIASES = sorted((a for a in _LANGUAGE_ALIASES if len(a) >= 4), key=len, reverse=True)
+_LANGUAGE_ALIAS_RE = re.compile(
+    r"\b(" + "|".join(re.escape(a) for a in _LONG_LANG_ALIASES) + r")\b"
+)
+
+
+@functools.lru_cache(maxsize=1024)
+def _normalize_language_str(text: str) -> Tuple[str, str]:
+    cleaned = _PAREN_RE.sub(" ", text).strip().lower()
     if cleaned in ("unknown", "und", "n/a", "none", "null", "multi", "various"):
         return ("", "")
     if cleaned in _LANGUAGE_ALIASES:
@@ -418,14 +422,22 @@ def normalize_language_value(raw: Any) -> Tuple[str, str]:
     raw_lower = text.lower()
     if raw_lower in _LANGUAGE_ALIASES:
         return _LANGUAGE_ALIASES[raw_lower]
-    # Check partial token match for phrases like "Korean language" or "Hindi audio"
-    for alias, pair in _LANGUAGE_ALIASES.items():
-        if len(alias) >= 4 and re.search(rf"\b{re.escape(alias)}\b", cleaned):
-            return pair
-    # Preserve normalized unmapped value up to 32 chars instead of inventing
-    if len(cleaned) <= 32 and re.fullmatch(r"[a-z]{2,3}(-[a-z]{2,4})?", cleaned):
+    m = _LANGUAGE_ALIAS_RE.search(cleaned)
+    if m:
+        return _LANGUAGE_ALIASES[m.group(1)]
+    if len(cleaned) <= 32 and _ISO_CODE_RE.fullmatch(cleaned):
         return (cleaned, text[:48])
     return ("", text[:48] if len(text) <= 48 else "")
+
+
+def normalize_language_value(raw: Any) -> Tuple[str, str]:
+    """Normalizes a language value to `(iso_code_or_slug, display_name)`. Returns `("", "")` when unknown."""
+    if raw is None:
+        return ("", "")
+    text = str(raw).strip()
+    if not text:
+        return ("", "")
+    return _normalize_language_str(text)
 
 
 def split_languages(raw: Any) -> List[str]:

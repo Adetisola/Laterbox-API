@@ -1076,14 +1076,25 @@ class ModelGateway:
             }
 
 
+_POLICY_MEMO_LOCK = threading.Lock()
+_POLICY_MEMO: Optional[Tuple[Any, GatewayRuntimeConfig]] = None
+
+
 def _load_policy_from_remote_config() -> GatewayRuntimeConfig:
+    global _POLICY_MEMO
     try:
         from config import service as config_service
 
         published = config_service.get_published_policy_cached()
         raw_intel = getattr(published.config, "intelligence", None)
         if raw_intel is not None:
-            return GatewayRuntimeConfig.model_validate(raw_intel.model_dump(mode="json"))
+            memo = _POLICY_MEMO
+            if memo is not None and memo[0] is raw_intel:
+                return memo[1]
+            validated = GatewayRuntimeConfig.model_validate(raw_intel.model_dump(mode="json"))
+            with _POLICY_MEMO_LOCK:
+                _POLICY_MEMO = (raw_intel, validated)
+            return validated
     except Exception:
         pass
     return GatewayRuntimeConfig()

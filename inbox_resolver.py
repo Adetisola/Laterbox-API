@@ -305,6 +305,12 @@ def parse_twitter_syndication_payload(payload: Dict[str, Any]) -> Optional[Dict[
     }
 
 
+_JSON_DECODER = json.JSONDecoder()
+_IMG_TAG_RE = re.compile(r"<img\b([^>]+)>", re.IGNORECASE)
+_EMBEDDED_MEDIA_CLASS_RE = re.compile(r'class=["\'][^"\']*EmbeddedMediaImage[^"\']*["\']', re.IGNORECASE)
+_SRC_ATTR_RE = re.compile(r'src=["\']([^"\']+)["\']', re.IGNORECASE)
+
+
 def _extract_balanced_json_object(source: str, key_marker: str) -> Optional[Dict[str, Any]]:
     idx = source.find(key_marker)
     if idx < 0:
@@ -313,7 +319,7 @@ def _extract_balanced_json_object(source: str, key_marker: str) -> Optional[Dict
     if brace_start < 0:
         return None
     try:
-        obj, _ = json.JSONDecoder().raw_decode(source[brace_start:])
+        obj, _ = _JSON_DECODER.raw_decode(source, brace_start)
         if isinstance(obj, dict):
             return obj
     except Exception:
@@ -322,11 +328,19 @@ def _extract_balanced_json_object(source: str, key_marker: str) -> Optional[Dict
 
 
 def _extract_context_json_media(raw_html: str) -> Optional[Dict[str, Any]]:
-    match = re.search(r'"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"', raw_html)
-    if not match:
+    key_idx = raw_html.find('"contextJSON"')
+    if key_idx < 0:
+        return None
+    colon_idx = raw_html.find(":", key_idx + 13)
+    if colon_idx < 0:
+        return None
+    quote_idx = raw_html.find('"', colon_idx + 1)
+    if quote_idx < 0:
         return None
     try:
-        unescaped = json.loads('"' + match.group(1) + '"')
+        unescaped, _ = _JSON_DECODER.raw_decode(raw_html, quote_idx)
+        if not isinstance(unescaped, str):
+            return None
         parsed = json.loads(unescaped)
     except Exception:
         return None
@@ -339,11 +353,11 @@ def _extract_context_json_media(raw_html: str) -> Optional[Dict[str, Any]]:
 
 
 def _extract_embedded_media_image(raw_html: str) -> str:
-    for tag_match in re.finditer(r"<img\b([^>]+)>", raw_html, re.IGNORECASE):
+    for tag_match in _IMG_TAG_RE.finditer(raw_html):
         attrs = tag_match.group(1)
-        if not re.search(r'class=["\'][^"\']*EmbeddedMediaImage[^"\']*["\']', attrs, re.IGNORECASE):
+        if not _EMBEDDED_MEDIA_CLASS_RE.search(attrs):
             continue
-        src_match = re.search(r'src=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        src_match = _SRC_ATTR_RE.search(attrs)
         if src_match:
             return html.unescape(src_match.group(1)).strip()
     return ""

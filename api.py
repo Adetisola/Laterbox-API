@@ -17,6 +17,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import OrderedDict as _OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
@@ -940,6 +941,7 @@ class MovieBoxEngine:
         self._meta_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="moviebox-meta")
         self._sizes_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="moviebox-sizes")
         self._host_rate_limited_until: Dict[str, float] = {}
+        self._host_unhealthy_until: Dict[str, float] = {}
         self._native_region_blocked_until: float = 0.0
         self._stream_sf = _SingleFlightGroup()
         self._detail_sf = _SingleFlightGroup()
@@ -962,18 +964,28 @@ class MovieBoxEngine:
         hx = _get_httpx()
         eff_timeout = float(timeout if timeout is not None else _upstream_timeout())
         from runtime_env import is_serverless_runtime
-        keepalive_conns = 8 if is_serverless_runtime() else 20
-        keepalive_expiry = 15.0 if is_serverless_runtime() else 30.0
+        serverless = is_serverless_runtime()
+        max_conns = 32 if serverless else 128
+        keepalive_conns = 8 if serverless else 64
+        keepalive_expiry = 15.0 if serverless else 90.0
         self.http_backend = "httpx"
+        extra_kwargs: Dict[str, Any] = dict(proxy_config.httpx_kwargs(self.proxy_url))
+        # Enable HTTP/2 multiplexing when h2 is installed and no SOCKS proxy is active.
+        if not self.proxy_url or not self.proxy_url.lower().startswith("socks"):
+            try:
+                import h2  # noqa: F401
+                extra_kwargs["http2"] = True
+            except Exception:
+                pass
         return hx.Client(
-            timeout=hx.Timeout(connect=5.0, read=eff_timeout, write=10.0, pool=5.0),
+            timeout=hx.Timeout(connect=4.0, read=eff_timeout, write=10.0, pool=5.0),
             limits=hx.Limits(
-                max_connections=32,
+                max_connections=max_conns,
                 max_keepalive_connections=keepalive_conns,
                 keepalive_expiry=keepalive_expiry,
             ),
             follow_redirects=True,
-            **proxy_config.httpx_kwargs(self.proxy_url),
+            **extra_kwargs,
         )
 
     def _create_session(self):
@@ -1136,6 +1148,24 @@ class MovieBoxEngine:
             if until > existing:
                 self._host_rate_limited_until[host] = until
         return cooldown
+
+    def _host_unhealthy_remaining(self, host_or_url: str) -> float:
+        host = _sanitized_host(host_or_url) if "://" in host_or_url else host_or_url.lower()
+        now = time.monotonic()
+        with self._cooldown_lock:
+            until = self._host_unhealthy_until.get(host, 0.0)
+            if until <= now:
+                self._host_unhealthy_until.pop(host, None)
+                return 0.0
+            return until - now
+
+    def _record_host_failure(self, host_or_url: str, cooldown_sec: float = 30.0) -> None:
+        host = _sanitized_host(host_or_url) if "://" in host_or_url else host_or_url.lower()
+        until = time.monotonic() + max(5.0, min(120.0, float(cooldown_sec)))
+        with self._cooldown_lock:
+            existing = self._host_unhealthy_until.get(host, 0.0)
+            if until > existing:
+                self._host_unhealthy_until[host] = until
 
     def _is_native_region_blocked(self) -> bool:
         with self._cooldown_lock:
@@ -1805,8 +1835,8 @@ class MovieBoxEngine:
             )
         body_str = json.dumps(body_dict, separators=(",", ":")) if body_dict is not None else None
         data_bytes = body_str.encode("utf-8") if body_str is not None else None
-        timeout = min(6.0, float(_upstream_timeout()))
-        api_deadline = time.monotonic() + 12.0
+        timeout = min(3.5, float(_upstream_timeout()))
+        api_deadline = time.monotonic() + 10.0
         method_upper = method.upper()
         suffix = path_and_query if path_and_query.startswith("/") else f"/{path_and_query}"
         saw_429 = False
@@ -1815,12 +1845,17 @@ class MovieBoxEngine:
         saw_403 = False
         last_status: Optional[int] = None
 
-        for offset in range(len(NATIVE_HOST_POOL)):
+        # Order healthy hosts first, pushing transiently failed hosts to the back so failover is fast.
+        pool_indices = [(start_idx + offset) % len(NATIVE_HOST_POOL) for offset in range(len(NATIVE_HOST_POOL))]
+        healthy_indices = [i for i in pool_indices if self._host_unhealthy_remaining(NATIVE_HOST_POOL[i]) <= 0.0]
+        degraded_indices = [i for i in pool_indices if i not in healthy_indices]
+        ordered_indices = healthy_indices + degraded_indices
+
+        for idx in ordered_indices:
             remaining = api_deadline - time.monotonic()
             if remaining <= 0.2:
                 break
             host_timeout = max(0.5, min(timeout, remaining))
-            idx = (start_idx + offset) % len(NATIVE_HOST_POOL)
             base = NATIVE_HOST_POOL[idx]
             if self._host_cooldown_remaining(base) > 0:
                 saw_429 = True
@@ -1843,6 +1878,7 @@ class MovieBoxEngine:
                 else:
                     resp = self._http_get(full_url, headers=headers, timeout=host_timeout)
             except Exception as exc:
+                self._record_host_failure(base, 30.0)
                 logger.warning("v4 api transport error host=%s err=%s", _sanitized_host(full_url), type(exc).__name__)
                 continue
 
@@ -1860,6 +1896,8 @@ class MovieBoxEngine:
                     saw_403 = True
                 continue
             if resp.status_code != 200:
+                if resp.status_code >= 500:
+                    self._record_host_failure(base, 25.0)
                 continue
             try:
                 parsed = resp.json()
@@ -2457,21 +2495,24 @@ class MovieBoxEngine:
 
         native_seasons: List[Dict[str, Any]] = []
         native_error: Optional[HTTPException] = None
-        if not self._is_native_region_blocked():
+        h5_seasons: List[Dict[str, Any]] = []
+
+        def _fetch_native_seasons() -> Tuple[List[Dict[str, Any]], Optional[HTTPException]]:
+            if self._is_native_region_blocked():
+                return [], None
             try:
                 url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
                 res = self.api_request("GET", url)
                 raw_seasons = res.get("data", {}).get("seasons", [])
                 if isinstance(raw_seasons, list):
-                    native_seasons = [s for s in raw_seasons if isinstance(s, dict)]
+                    return [s for s in raw_seasons if isinstance(s, dict)], None
             except HTTPException as exc:
-                native_error = exc
+                return [], exc
             except Exception as exc:
-                native_error = HTTPException(status_code=502, detail=f"Native episodes failed ({type(exc).__name__})")
+                return [], HTTPException(status_code=502, detail=f"Native episodes failed ({type(exc).__name__})")
+            return [], None
 
-        needs_h5 = not native_seasons or any("allEp" not in s for s in native_seasons)
-        h5_seasons: List[Dict[str, Any]] = []
-        if needs_h5:
+        def _fetch_h5_seasons() -> List[Dict[str, Any]]:
             h5_data = self._fetch_h5_detail(subject_id)
             raw_h5 = (
                 h5_data.get("resource", {}).get("seasons", [])
@@ -2479,7 +2520,29 @@ class MovieBoxEngine:
                 else []
             )
             if isinstance(raw_h5, list):
-                h5_seasons = [s for s in raw_h5 if isinstance(s, dict)]
+                return [s for s in raw_h5 if isinstance(s, dict)]
+            return []
+
+        executor = getattr(self, "_meta_executor", None) or getattr(self, "_shared_executor", None)
+        if not self._is_native_region_blocked() and executor is not None and "api_request" not in self.__dict__:
+            # Launch native season-info and H5 detail concurrently so H5 allEp enrichment adds 0ms waterfall.
+            fut_native = executor.submit(_fetch_native_seasons)
+            fut_h5 = executor.submit(_fetch_h5_seasons)
+            try:
+                native_seasons, native_error = fut_native.result(timeout=12.0)
+            except Exception as exc:
+                native_seasons, native_error = [], HTTPException(status_code=504, detail=f"Native episodes timed out ({type(exc).__name__})")
+            needs_h5 = not native_seasons or any("allEp" not in s for s in native_seasons)
+            if needs_h5:
+                try:
+                    h5_seasons = fut_h5.result(timeout=10.0)
+                except Exception:
+                    h5_seasons = []
+        else:
+            native_seasons, native_error = _fetch_native_seasons()
+            needs_h5 = not native_seasons or any("allEp" not in s for s in native_seasons)
+            if needs_h5:
+                h5_seasons = _fetch_h5_seasons()
 
         if not native_seasons and not h5_seasons:
             if native_error is not None:
@@ -2855,16 +2918,38 @@ class MovieBoxEngine:
         _owns_native_pool = False
         _fut_res_v2 = None
         _fut_play_v2 = None
+        _fut_res_v1 = None
+        _fut_details = None
+        _res_v1_movie_path = (
+            f"/wefeed-mobile-bff/subject-api/resource?"
+            f"subjectId={subject_id}&page=1&perPage=20&all=0&pagerMode=2"
+            f"&resolution=0&se=0&epFrom=0&epTo=0&isVip=true"
+        )
         _has_real_http_client = hasattr(self.session, "headers")
         if native_eligible and not use_monkeypatched_api and _has_real_http_client:
             shared_exec = getattr(self, "_shared_executor", None)
             if shared_exec is not None:
                 _native_pool = shared_exec
             else:
-                _native_pool = ThreadPoolExecutor(max_workers=2)
+                _native_pool = ThreadPoolExecutor(max_workers=4)
                 _owns_native_pool = True
             _fut_res_v2 = _native_pool.submit(_bg_native_call, res_v2_path)
             _fut_play_v2 = _native_pool.submit(_bg_native_call, play_v2_path)
+            if season == 0 and episode == 0:
+                # Race /resource (v1) in parallel for movies because /resource/v2 often omits resourceLink.
+                _fut_res_v1 = _native_pool.submit(_bg_native_call, _res_v1_movie_path)
+            if expected_title is None or expected_duration_sec is None:
+                # Speculatively warm details in parallel so cold-cache revalidation or web fallback adds 0ms waterfall.
+                def _bg_details_call() -> Optional[Dict[str, Any]]:
+                    try:
+                        return self.get_details(sid)
+                    except HTTPException as exc:
+                        if exc.status_code == 429:
+                            raise
+                        return None
+                    except Exception:
+                        return None
+                _fut_details = _native_pool.submit(_bg_details_call)
 
         # Native-first fast path: wait incrementally up to 2.5s for Native v4 futures (returning
         # immediately as soon as either future delivers valid non-stub candidates). This avoids
@@ -2930,6 +3015,8 @@ class MovieBoxEngine:
 
             fast_deadline = min(deadline - 1.0, time.monotonic() + 2.5)
             pending_futs = {_fut_res_v2, _fut_play_v2}
+            if _fut_res_v1 is not None:
+                pending_futs.add(_fut_res_v1)
             while pending_futs:
                 wait_rem = fast_deadline - time.monotonic()
                 if wait_rem <= 0.0:
@@ -2944,23 +3031,51 @@ class MovieBoxEngine:
                 if (
                     (_fut_res_v2 in done_futs and _future_has_candidates(_fut_res_v2, "native_resource_v2"))
                     or (_fut_play_v2 in done_futs and _future_has_candidates(_fut_play_v2, "native_play_info_v2"))
+                    or (_fut_res_v1 is not None and _fut_res_v1 in done_futs and _future_has_candidates(_fut_res_v1, "native_resource_v1"))
                 ):
                     skip_web_probe = True
                     break
 
         if not skip_web_probe:
+            # Run bootstrap_token() and get_details() in parallel when web fallback is needed.
             if not detail_path:
-                try:
-                    details = self.get_details(subject_id)
-                    detail_path = details.get("detail_path", "")
-                except HTTPException as exc:
-                    if exc.status_code == 429:
-                        raise
-                    detail_path = ""
-                except Exception:
-                    detail_path = ""
-
-            token = self.bootstrap_token()
+                tok_exec = _native_pool or getattr(self, "_shared_executor", None)
+                if tok_exec is not None and not use_monkeypatched_api and _has_real_http_client:
+                    fut_tok = tok_exec.submit(self.bootstrap_token)
+                    if _fut_details is not None:
+                        try:
+                            details = _fut_details.result(timeout=max(0.5, min(6.0, deadline - time.monotonic())))
+                            detail_path = (details or {}).get("detail_path", "") if isinstance(details, dict) else ""
+                        except HTTPException as exc:
+                            if exc.status_code == 429:
+                                raise
+                            detail_path = ""
+                        except Exception:
+                            detail_path = ""
+                    else:
+                        try:
+                            details = self.get_details(subject_id)
+                            detail_path = details.get("detail_path", "")
+                        except HTTPException as exc:
+                            if exc.status_code == 429:
+                                raise
+                            detail_path = ""
+                        except Exception:
+                            detail_path = ""
+                    token = fut_tok.result()
+                else:
+                    try:
+                        details = self.get_details(subject_id)
+                        detail_path = details.get("detail_path", "")
+                    except HTTPException as exc:
+                        if exc.status_code == 429:
+                            raise
+                        detail_path = ""
+                    except Exception:
+                        detail_path = ""
+                    token = self.bootstrap_token()
+            else:
+                token = self.bootstrap_token()
 
             # When native v4 futures are already running in parallel, bound the foreground
             # web probe to at most 2 fast domains (<= 2.0s each) so dead/empty web mirrors
@@ -3703,7 +3818,23 @@ class MovieBoxEngine:
                             return []
 
                     v1_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-                    if len(v1_paths) > 1 and not use_monkeypatched_api and _has_real_http_client:
+                    if not is_series_req and _fut_res_v1 is not None:
+                        # Reuse the parallel /resource (v1) movie future launched alongside /resource/v2.
+                        rem = max(0.5, deadline - time.monotonic())
+                        try:
+                            v1_payload, v1_err = _fut_res_v1.result(timeout=min(8.0, rem))
+                            if isinstance(v1_err, HTTPException) and v1_err.status_code == 429:
+                                raise v1_err
+                            v1_data = v1_payload.get("data", {}) if (v1_err is None and isinstance(v1_payload, dict)) else {}
+                            if isinstance(v1_data, dict):
+                                raw_list = v1_data.get("list") or []
+                                v1_items.extend((it, v1_data) for it in raw_list if isinstance(it, dict))
+                        except HTTPException as exc:
+                            if exc.status_code == 429:
+                                raise
+                        except Exception:
+                            pass
+                    elif len(v1_paths) > 1 and not use_monkeypatched_api and _has_real_http_client:
                         v1_exec = _native_pool
                         owns_v1_exec = False
                         if v1_exec is None:
@@ -3976,7 +4107,10 @@ class MovieBoxEngine:
             and not use_monkeypatched_api
         ):
             try:
-                hyd_details = self.get_details(sid)
+                if _fut_details is not None:
+                    hyd_details = _fut_details.result(timeout=max(0.5, min(6.0, deadline - time.monotonic())))
+                else:
+                    hyd_details = self.get_details(sid)
                 if isinstance(hyd_details, dict):
                     if expected_title is None:
                         expected_title = str(hyd_details.get("title") or "").strip() or None
@@ -4293,30 +4427,63 @@ class MovieBoxEngine:
         dubs = details.get("dubs") if isinstance(details, dict) else None
         if isinstance(dubs, list):
             dub_fallback_deadline = time.monotonic() + 8.0
-            dub_probes = 0
+            candidate_dubs: List[Tuple[Dict[str, Any], str, Optional[str]]] = []
             for dub in dubs:
-                if dub_probes >= 4 or time.monotonic() >= dub_fallback_deadline:
+                if len(candidate_dubs) >= 4:
                     break
                 if not isinstance(dub, dict):
                     continue
                 dub_sid = _normalize_subject_id_value(dub.get("subject_id") or dub.get("subjectId"))
                 if not dub_sid or dub_sid.lower() == sid.lower():
                     continue
-                dub_probes += 1
                 dub_detail_path = str(dub.get("detail_path") or dub.get("detailPath") or "").strip() or None
+                candidate_dubs.append((dub, dub_sid, dub_detail_path))
+
+            def _probe_single_dub(d_sid: str, d_path: Optional[str]) -> Tuple[List[Dict[str, Any]], Optional[HTTPException]]:
                 try:
-                    dub_streams = self.get_streams(
-                        dub_sid,
-                        season=season,
-                        episode=episode,
-                        detail_path=dub_detail_path,
+                    return (
+                        self.get_streams(
+                            d_sid,
+                            season=season,
+                            episode=episode,
+                            detail_path=d_path,
+                        ),
+                        None,
                     )
                 except HTTPException as exc:
                     if exc.status_code == 429:
-                        raise
-                    dub_streams = []
+                        return ([], exc)
+                    return ([], None)
                 except Exception:
-                    dub_streams = []
+                    return ([], None)
+
+            # Probe candidate dubs in parallel when >=2 candidates exist (preserving original priority order).
+            dub_results: List[Tuple[Dict[str, Any], str, List[Dict[str, Any]]]] = []
+            dub_exec = getattr(self, "_shared_executor", None)
+            if len(candidate_dubs) >= 2 and dub_exec is not None and "get_streams" not in self.__dict__:
+                futs = [
+                    (dub, d_sid, dub_exec.submit(_probe_single_dub, d_sid, d_path))
+                    for dub, d_sid, d_path in candidate_dubs
+                ]
+                for dub, d_sid, fut in futs:
+                    rem = max(0.5, dub_fallback_deadline - time.monotonic())
+                    try:
+                        d_streams, d_err = fut.result(timeout=rem)
+                    except Exception:
+                        d_streams, d_err = ([], None)
+                    if d_err is not None:
+                        raise d_err
+                    dub_results.append((dub, d_sid, d_streams))
+            else:
+                for dub, d_sid, d_path in candidate_dubs:
+                    if time.monotonic() >= dub_fallback_deadline:
+                        break
+                    d_streams, d_err = _probe_single_dub(d_sid, d_path)
+                    if d_err is not None:
+                        raise d_err
+                    dub_results.append((dub, d_sid, d_streams))
+
+            for dub, dub_sid, dub_streams in dub_results:
                 if dub_streams:
                     dub_expected_title, dub_expected_dur = self._get_cached_stream_expectation(
                         dub_sid, season=season, episode=episode
@@ -6439,7 +6606,7 @@ def _fetch_filter_catalogue(
         cached_cat = current_engine._catalogue_cache.get(cache_key)
         if cached_cat is not None:
             if cached_cat[0] > now_mono:
-                return dict(cached_cat[1])
+                return cached_cat[1]
             stale_fallback = cached_cat[1]
             if (now_mono - cached_cat[0]) <= 600.0:
                 can_serve_cat_swr = True
@@ -6556,7 +6723,7 @@ def _fetch_filter_catalogue(
                     if len(current_engine._catalogue_cache) >= 200:
                         oldest = min(current_engine._catalogue_cache.items(), key=lambda kv: kv[1][0])[0]
                         current_engine._catalogue_cache.pop(oldest, None)
-                current_engine._catalogue_cache[cache_key] = (cache_now + 120.0, dict(response_body))
+                current_engine._catalogue_cache[cache_key] = (cache_now + 120.0, response_body)
         return response_body
 
     if can_serve_cat_swr and stale_fallback is not None:
@@ -6571,14 +6738,44 @@ def _fetch_filter_catalogue(
                 exec_pool.submit(_bg_cat_refresh)
             except Exception:
                 pass
-        return dict(stale_fallback)
+        return stale_fallback
 
     res, _ = current_engine._catalogue_sf.run(cache_key, _compute_catalogue)
-    return dict(res)
+    return res
+
+
+_CATALOGUE_ENCODED_CACHE: "_OrderedDict[int, Tuple[Dict[str, Any], bytes, bytes]]" = _OrderedDict()
+_CATALOGUE_ENCODED_LOCK = threading.Lock()
+
+
+def _catalogue_response(request: Request, payload: Dict[str, Any]) -> Response:
+    pid = id(payload)
+    raw_bytes: Optional[bytes] = None
+    gz_bytes: bytes = b""
+    with _CATALOGUE_ENCODED_LOCK:
+        hit = _CATALOGUE_ENCODED_CACHE.get(pid)
+        if hit is not None and hit[0] is payload:
+            _CATALOGUE_ENCODED_CACHE.move_to_end(pid)
+            _, raw_bytes, gz_bytes = hit
+    if raw_bytes is None:
+        raw_bytes, gz_bytes = _preencode_json_bytes(payload)
+        with _CATALOGUE_ENCODED_LOCK:
+            _CATALOGUE_ENCODED_CACHE[pid] = (payload, raw_bytes, gz_bytes)
+            _CATALOGUE_ENCODED_CACHE.move_to_end(pid)
+            while len(_CATALOGUE_ENCODED_CACHE) > 200:
+                _CATALOGUE_ENCODED_CACHE.popitem(last=False)
+    accept_enc = request.headers.get("accept-encoding", "")
+    headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+    if gz_bytes and "gzip" in accept_enc.lower():
+        headers["Content-Encoding"] = "gzip"
+        headers["Vary"] = "Accept-Encoding"
+        return Response(content=gz_bytes, media_type="application/json", headers=headers)
+    return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
 
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
 def get_movies(
+    request: Request,
     response: Response,
     background_tasks: BackgroundTasks,
     page: int = Query(1, ge=1, le=500),
@@ -6589,7 +6786,6 @@ def get_movies(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     payload = _fetch_filter_catalogue(
         channel_id=1,
         page=page,
@@ -6601,11 +6797,12 @@ def get_movies(
         classify=classify,
     )
     background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
-    return payload
+    return _catalogue_response(request, payload)
 
 
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
 def get_tv_series(
+    request: Request,
     response: Response,
     background_tasks: BackgroundTasks,
     page: int = Query(1, ge=1, le=500),
@@ -6616,7 +6813,6 @@ def get_tv_series(
     year: Optional[str] = Query(None, max_length=16),
     classify: Optional[str] = Query(None, max_length=32),
 ):
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
     payload = _fetch_filter_catalogue(
         channel_id=2,
         page=page,
@@ -6628,7 +6824,7 @@ def get_tv_series(
         classify=classify,
     )
     background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
-    return payload
+    return _catalogue_response(request, payload)
 
 
 def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:

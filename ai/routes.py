@@ -26,13 +26,13 @@ class TitleGenerateRequest(BaseModel):
 
 @router.get("/health")
 def get_ai_health():
-    manifest = capability_manifest.get_default_manifest()
+    manifest = capability_manifest.get_default_manifest_readonly()
     gw = get_model_gateway()
-    metrics = gw.get_metrics_snapshot()
+    policy = gw.get_policy()
     return {
         "status": "ok",
         "geminiConfigured": bool(titles.get_gemini_api_key()),
-        "gatewayPaused": bool(metrics.get("globalPaused", False)),
+        "gatewayPaused": bool(policy.globalPaused),
         "voicePolicyVersion": voice_policy.VOICE_POLICY_VERSION,
         "manifestVersion": manifest.manifestVersion,
         "manifestRevision": manifest.manifestRevision,
@@ -45,7 +45,7 @@ def get_capability_manifest(
     clientHash: Optional[str] = Query(default=None, max_length=128),
     clientVersion: Optional[int] = Query(default=None, ge=1),
 ):
-    manifest = capability_manifest.get_default_manifest()
+    manifest = capability_manifest.get_default_manifest_readonly()
     clean_hash = (clientHash or "").strip()
     in_sync = (
         capability_manifest.is_manifest_hash_synced(
@@ -61,7 +61,7 @@ def get_capability_manifest(
         "manifestRevision": manifest.manifestRevision,
         "manifestHash": manifest.manifestHash,
         "clientInSync": in_sync,
-        "items": [item.model_dump(mode="json") for item in manifest.items],
+        "items": capability_manifest.get_default_manifest_items_json(),
     }
 
 

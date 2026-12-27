@@ -168,8 +168,12 @@ def _ensure_watch_rollup_tables(db: Any) -> bool:
     lock = getattr(db, "_lock", None)
     if conn is None or lock is None:
         return False
+    if getattr(db, "_lb_watch_rollup_tables_ready", False):
+        return True
     # Aligns 1:1 with storage/sqlite_firestore.py schema
     with lock:
+        if getattr(db, "_lb_watch_rollup_tables_ready", False):
+            return True
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS lb_watch_qualified_days (
@@ -268,6 +272,10 @@ def _ensure_watch_rollup_tables(db: Any) -> bool:
             );
             """
         )
+        try:
+            setattr(db, "_lb_watch_rollup_tables_ready", True)
+        except Exception:
+            pass
     return True
 
 

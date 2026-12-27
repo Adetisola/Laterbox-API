@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import operator
 import os
 from datetime import datetime, timezone
 
@@ -1052,19 +1053,25 @@ async def backfill_catalog_embeddings(
     return len(updated)
 
 
+def _unit_vector(vec: Optional[Sequence[float]]) -> Optional[Tuple[float, ...]]:
+    if not vec:
+        return None
+    norm_sq = sum(map(operator.mul, vec, vec))
+    if norm_sq <= 0.0:
+        return None
+    inv_norm = 1.0 / math.sqrt(norm_sq)
+    return tuple(v * inv_norm for v in vec)
+
+
 def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b):
-        dot += x * y
-        na += x * x
-        nb += y * y
+    na = sum(map(operator.mul, a, a))
+    nb = sum(map(operator.mul, b, b))
     if na <= 0.0 or nb <= 0.0:
         return 0.0
-    return max(0.0, min(1.0, dot / (math.sqrt(na) * math.sqrt(nb))))
+    dot = sum(map(operator.mul, a, b))
+    return max(0.0, min(1.0, dot / math.sqrt(na * nb)))
 
 
 def is_record_eligible_for_recommendation(
@@ -1209,10 +1216,13 @@ async def retrieve_candidates_for_user(
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
     excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
     exposed_set: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
-    for ek in list(exposed_set):
-        resolved_ek = repo.resolve_canonical_id(ek)
-        if resolved_ek:
-            exposed_set.add(resolved_ek)
+    if exposed_set and hasattr(repo, "resolve_canonical_ids_cached"):
+        exposed_set.update(repo.resolve_canonical_ids_cached(exposed_set))
+    else:
+        for ek in list(exposed_set):
+            resolved_ek = repo.resolve_canonical_id(ek)
+            if resolved_ek:
+                exposed_set.add(resolved_ek)
 
     merged_searches = list(dict.fromkeys([*query_hints, *recent_searches]))
     pos_weights = _tokenize_profile_keywords(profile, merged_searches)
@@ -1229,10 +1239,13 @@ async def retrieve_candidates_for_user(
     soft_cluster_boosts: Dict[str, float] = {}
     if soft_seed_keys and index_entries:
         seed_set = set(soft_seed_keys)
-        for sk in list(seed_set):
-            rcid = repo.resolve_canonical_id(sk)
-            if rcid:
-                seed_set.add(rcid)
+        if hasattr(repo, "resolve_canonical_ids_cached"):
+            seed_set.update(repo.resolve_canonical_ids_cached(seed_set))
+        else:
+            for sk in list(seed_set):
+                rcid = repo.resolve_canonical_id(sk)
+                if rcid:
+                    seed_set.add(rcid)
         active_set = {k.strip() for k in (active_series_keys or ()) if k and k.strip()}
         for e in index_entries:
             if (
@@ -1275,10 +1288,13 @@ async def retrieve_candidates_for_user(
             for tok in _TOKEN_RE.findall(clean_k.lower()):
                 neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
 
-    for k in list(excl):
-        resolved = repo.resolve_canonical_id(k)
-        if resolved:
-            excl.add(resolved)
+    if excl and hasattr(repo, "resolve_canonical_ids_cached"):
+        excl.update(repo.resolve_canonical_ids_cached(excl))
+    else:
+        for k in list(excl):
+            resolved = repo.resolve_canonical_id(k)
+            if resolved:
+                excl.add(resolved)
 
     q_vec: Optional[List[float]] = list(query_embedding) if query_embedding else None
     used_embeddings = bool(q_vec)
@@ -1368,6 +1384,11 @@ async def retrieve_candidates_for_user(
     )
     has_multi_country_or_general = (not is_personalized) or positive_country_count != 1
 
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    now_ms = int(time.time() * 1000)
+    q_unit = _unit_vector(q_vec)
+    q_unit_len = len(q_unit) if q_unit is not None else 0
+
     scored: List[Tuple[float, float, CatalogIndexEntry]] = []
     for rec in index_entries:
         if rec.canonicalId in excl or rec.mediaKey in excl:
@@ -1381,6 +1402,8 @@ async def retrieve_candidates_for_user(
             allow_unknown_stream_status=allow_unknown,
             exclude_unreleased=True,
             exclude_cam=exclude_cam,
+            now_ms=now_ms,
+            today_iso=today_iso,
         )
         if not eligible:
             continue
@@ -1423,11 +1446,11 @@ async def retrieve_candidates_for_user(
                 if cl in soft_cluster_boosts:
                     regional_bonus += soft_cluster_boosts[cl] * 0.55
 
-        semantic_sim = (
-            cosine_similarity(q_vec, rec.embedding256)
-            if (q_vec and rec.embedding256)
-            else 0.0
-        )
+        rec_unit = rec.embeddingUnit
+        if q_unit is not None and rec_unit is not None and len(rec_unit) == q_unit_len:
+            semantic_sim = max(0.0, min(1.0, sum(map(operator.mul, q_unit, rec_unit))))
+        else:
+            semantic_sim = 0.0
         raw_pop = min(1.0, math.log1p(max(0.0, rec.popularityScore)) / 5.0)
         pop_norm = min(0.40, raw_pop * 0.40) if is_personalized else min(0.75, raw_pop * 0.75)
         rating_norm = ((rec.imdbRating or 6.0) / 10.0) * 0.45
@@ -1643,6 +1666,10 @@ def retrieve_similar_candidates_for_anchor(
             for tok in _TOKEN_RE.findall(ck.lower()):
                 neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
 
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    now_ms = int(time.time() * 1000)
+    anchor_unit = _unit_vector(anchor.embedding256)
+    anchor_unit_len = len(anchor_unit) if anchor_unit is not None else 0
     scored: List[Tuple[float, CatalogIndexEntry]] = []
     for rec in index_entries:
         if rec.canonicalId in excl or rec.mediaKey in excl:
@@ -1656,25 +1683,25 @@ def retrieve_similar_candidates_for_anchor(
             allow_unknown_stream_status=allow_unknown,
             exclude_unreleased=True,
             exclude_cam=exclude_cam,
+            now_ms=now_ms,
+            today_iso=today_iso,
         )
         if not eligible:
             continue
 
         sim = 0.0
-        rec_genres = {g.lower() for g in rec.genres}
-        rec_themes = {t.lower() for t in rec.themes}
-        genre_overlap = len(anchor_genres & rec_genres)
-        theme_overlap = len(anchor_themes & rec_themes)
+        genre_overlap = len(anchor_genres & rec.genresLower)
+        theme_overlap = len(anchor_themes & rec.themesLower)
         if genre_overlap:
             sim += min(4.0, genre_overlap * 1.6)
         if theme_overlap:
             sim += min(3.0, theme_overlap * 1.4)
         if anchor_lang and rec.originalLanguageCode == anchor_lang:
             sim += 2.2
-        cluster_overlap = len(anchor_clusters & set(rec.cinemaIndustryClusters))
+        cluster_overlap = len(anchor_clusters & rec.clustersSet)
         if cluster_overlap:
             sim += min(2.4, cluster_overlap * 1.5)
-        country_overlap = len(anchor_countries & set(rec.productionCountries))
+        country_overlap = len(anchor_countries & rec.countriesSet)
         if country_overlap:
             sim += min(1.4, country_overlap * 0.9)
         if anchor_fstem and rec.franchiseStem.strip().lower() == anchor_fstem:
@@ -1683,8 +1710,9 @@ def retrieve_similar_candidates_for_anchor(
             tok_overlap = len(anchor_tokens & rec.searchTokens)
             if tok_overlap:
                 sim += min(3.5, tok_overlap * 0.45)
-        if anchor.embedding256 and rec.embedding256:
-            sim += cosine_similarity(anchor.embedding256, rec.embedding256) * 4.0
+        rec_unit = rec.embeddingUnit
+        if anchor_unit is not None and rec_unit is not None and len(rec_unit) == anchor_unit_len:
+            sim += max(0.0, min(1.0, sum(map(operator.mul, anchor_unit, rec_unit)))) * 4.0
         if rec.contentType == anchor_fmt:
             sim += 0.4
 
@@ -1764,16 +1792,22 @@ def retrieve_exploration_candidates_for_user(
 
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
     excl.update(k.strip() for k in (already_used_keys or ()) if k and k.strip())
-    for k in list(excl):
-        rcid = repo.resolve_canonical_id(k)
-        if rcid:
-            excl.add(rcid)
+    if excl and hasattr(repo, "resolve_canonical_ids_cached"):
+        excl.update(repo.resolve_canonical_ids_cached(excl))
+    else:
+        for k in list(excl):
+            rcid = repo.resolve_canonical_id(k)
+            if rcid:
+                excl.add(rcid)
 
     exposed: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
-    for k in list(exposed):
-        rcid = repo.resolve_canonical_id(k)
-        if rcid:
-            exposed.add(rcid)
+    if exposed and hasattr(repo, "resolve_canonical_ids_cached"):
+        exposed.update(repo.resolve_canonical_ids_cached(exposed))
+    else:
+        for k in list(exposed):
+            rcid = repo.resolve_canonical_id(k)
+            if rcid:
+                exposed.add(rcid)
 
     neg_tokens: Dict[str, float] = {}
     top_genres: Set[str] = set()
@@ -1798,6 +1832,8 @@ def retrieve_exploration_candidates_for_user(
             if entry.weight > 0.25:
                 preferred_clusters.add(cl.strip().upper())
 
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    now_ms = int(time.time() * 1000)
     scored: List[Tuple[float, CatalogIndexEntry]] = []
     for rec in index_entries:
         if rec.canonicalId in excl or rec.mediaKey in excl:
@@ -1808,6 +1844,8 @@ def retrieve_exploration_candidates_for_user(
             allow_unknown_stream_status=allow_unknown,
             exclude_unreleased=True,
             exclude_cam=True,
+            now_ms=now_ms,
+            today_iso=today_iso,
         )
         if not eligible:
             continue

@@ -973,7 +973,7 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
 
             gate_opts = GatewayRequestOptions(
                 task="assistant_reasoning",
-                priority=TaskPriority.USER_INTERACTIVE,
+                priority=TaskPriority.USER_FACING,
             )
             check_gate(gate_opts, gw_policy)
         except GatewayError as gate_err:
@@ -1515,7 +1515,7 @@ async def summarize_conversation(
         res = await gw.generate_structured(
             options=GatewayRequestOptions(
                 task="routine_extraction",
-                priority=TaskPriority.BACKGROUND,
+                priority=TaskPriority.CATALOGUE_BACKGROUND,
             ),
             contents=[{"role": "user", "parts": [{"text": "\n".join(transcript_lines)}]}],
             system_instruction=system_prompt,

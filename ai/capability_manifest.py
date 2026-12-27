@@ -489,10 +489,21 @@ _DEFAULT_MANIFEST = ProductCapabilityManifest(
     manifestHash=compute_manifest_hash(_DEFAULT_CAPABILITY_ITEMS, MANIFEST_VERSION),
     items=_DEFAULT_CAPABILITY_ITEMS,
 )
+_DEFAULT_MANIFEST_ITEMS_JSON: Tuple[Dict[str, Any], ...] = tuple(
+    item.model_dump(mode="json") for item in _DEFAULT_MANIFEST.items
+)
 
 
 def get_default_manifest() -> ProductCapabilityManifest:
     return _DEFAULT_MANIFEST.model_copy(deep=True)
+
+
+def get_default_manifest_readonly() -> ProductCapabilityManifest:
+    return _DEFAULT_MANIFEST
+
+
+def get_default_manifest_items_json() -> List[Dict[str, Any]]:
+    return list(_DEFAULT_MANIFEST_ITEMS_JSON)
 
 
 def is_manifest_hash_synced(
@@ -519,8 +530,8 @@ def evaluate_capabilities(
     remote_config: Optional[ConfigPayload] = None,
 ) -> Dict[str, Any]:
     """Resolve effective live capability states from static manifest + remote config + Android runtime snapshot."""
-    manifest = get_default_manifest()
-    features = dict(remote_config.features) if remote_config and remote_config.features else {}
+    manifest = _DEFAULT_MANIFEST
+    features = remote_config.features if (remote_config and remote_config.features) else {}
     maint = remote_config.maintenance if remote_config else None
     online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
     services_paused = online_maintenance or (
@@ -536,7 +547,7 @@ def evaluate_capabilities(
     else:
         maint_reason = ""
 
-    online_blocked_ids = set(ONLINE_BLOCKED_CAPABILITY_IDS)
+    online_blocked_ids = ONLINE_BLOCKED_CAPABILITY_IDS
 
     moviebox_on = (features.get("provider_moviebox_enabled") is not False) and (
         runtime.providerMovieboxEnabled is not False if runtime is not None else True

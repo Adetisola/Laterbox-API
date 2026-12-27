@@ -203,7 +203,7 @@ class GeminiRestAdapter:
             clients.pop(old_id, None)
         client = hx.AsyncClient(
             timeout=hx.Timeout(connect=10.0, read=max(30.0, timeout_sec), write=15.0, pool=10.0),
-            limits=hx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
+            limits=hx.Limits(max_connections=50, max_keepalive_connections=20, keepalive_expiry=90.0),
         )
         clients[loop_id] = (loop, client)
         return client
@@ -337,15 +337,16 @@ class GeminiRestAdapter:
         hx = _get_httpx()
         body = {"model": model, **payload}
         try:
-            async with hx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    GEMINI_DECISIONS_URL,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key,
-                    },
-                    json=body,
-                )
+            client = self._get_async_client(timeout_sec)
+            resp = await client.post(
+                GEMINI_DECISIONS_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=body,
+                timeout=timeout_sec,
+            )
         except hx.TimeoutException as exc:
             raise GatewayError(
                 GatewayErrorKind.TIMEOUT,

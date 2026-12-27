@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import Enum, IntEnum
 import math
+import re
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -72,6 +73,9 @@ TaskKind = Literal[
 ]
 
 
+_MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+
 class TaskRouteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -84,11 +88,8 @@ class TaskRouteConfig(BaseModel):
     @field_validator("fallbackModels")
     @classmethod
     def _validate_fallback_models(cls, values: List[str]) -> List[str]:
-        import re
-
-        pat = re.compile(r"^[a-zA-Z0-9._-]+$")
         for item in values:
-            if not pat.fullmatch(item or ""):
+            if not _MODEL_ID_RE.fullmatch(item or ""):
                 raise ValueError(f"Invalid model identifier: {item!r}")
         return values
 

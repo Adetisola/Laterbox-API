@@ -66,6 +66,131 @@ _PCM_CHANNELS_RE = re.compile(r"channels=(\d+)", re.IGNORECASE)
 
 _tts_cache_lock = threading.Lock()
 _tts_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_tts_http_client_lock = threading.Lock()
+_tts_http_client: Any = None
+_TTS_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _get_pooled_tts_client(timeout_sec: float):
+    global _tts_http_client
+    hx = _get_httpx()
+    if getattr(hx, "__name__", "") != "httpx":
+        return None
+    client = _tts_http_client
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    with _tts_http_client_lock:
+        client = _tts_http_client
+        if client is None or getattr(client, "is_closed", False):
+            client = hx.Client(
+                timeout=hx.Timeout(connect=8.0, read=timeout_sec, write=15.0, pool=8.0),
+                limits=hx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=90.0),
+            )
+            _tts_http_client = client
+        return client
+
+
+def _tts_encode_wav_result(raw_bytes: bytes, raw_mime: str, tagged_text: str, speed: float) -> Dict[str, Any]:
+    wav_bytes, out_mime, duration_ms = _normalize_to_wav(raw_bytes, raw_mime, tagged_text, speed)
+    return {
+        "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+        "mime_type": out_mime,
+        "duration_estimate_ms": duration_ms,
+    }
+
+
+def _run_tts_attempts_with_client(
+    client: Any,
+    candidates: List[str],
+    api_key: str,
+    payload: Dict[str, Any],
+    per_attempt_timeout: float,
+) -> Optional[Tuple[bytes, str]]:
+    for idx, tts_model in enumerate(candidates):
+        if idx > 0:
+            time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
+        url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
+        t_attempt = time.monotonic()
+        try:
+            resp = client.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+                timeout=per_attempt_timeout,
+            )
+        except Exception as exc:
+            try:
+                from gateway import GatewayErrorKind, get_model_gateway
+                get_model_gateway().record_external_call(
+                    task="assistant_tts",
+                    model=tts_model,
+                    latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                    error_kind=GatewayErrorKind.CONNECTION_ERROR,
+                )
+            except Exception:
+                pass
+            logger.warning(
+                "Assistant TTS request failed (%s) for model=%s: %s",
+                type(exc).__name__,
+                tts_model,
+                exc,
+            )
+            continue
+
+        if not resp.is_success:
+            try:
+                from gateway import GatewayErrorKind, get_model_gateway
+                err_kind = (
+                    GatewayErrorKind.RATE_LIMITED
+                    if resp.status_code == 429
+                    else GatewayErrorKind.SERVER_ERROR
+                )
+                get_model_gateway().record_external_call(
+                    task="assistant_tts",
+                    model=tts_model,
+                    latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                    error_kind=err_kind,
+                )
+            except Exception:
+                pass
+            logger.warning(
+                "Assistant TTS upstream HTTP %s for model=%s",
+                resp.status_code,
+                tts_model,
+            )
+            if resp.status_code in (400, 401, 403):
+                break
+            continue
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("Assistant TTS invalid JSON response for model=%s: %s", tts_model, exc)
+            continue
+
+        candidate_audio = _extract_audio_from_gemini_payload(data)
+        if candidate_audio is None:
+            logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
+            continue
+        try:
+            from gateway import get_model_gateway
+            u_meta = data.get("usageMetadata") if isinstance(data, dict) else None
+            in_tok = int((u_meta or {}).get("promptTokenCount") or 0)
+            out_tok = int((u_meta or {}).get("candidatesTokenCount") or 0)
+            get_model_gateway().record_external_call(
+                task="assistant_tts",
+                model=tts_model,
+                latency_ms=int((time.monotonic() - t_attempt) * 1000),
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+        except Exception:
+            pass
+        return candidate_audio
+    return None
 
 
 _tts_rate_lock = threading.Lock()
@@ -315,91 +440,11 @@ async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
     per_attempt_timeout = min(float(TTS_REQUEST_TIMEOUT_SEC), 18.0)
 
     def _run_tts_attempts() -> Optional[Tuple[bytes, str]]:
+        pooled = _get_pooled_tts_client(per_attempt_timeout)
+        if pooled is not None:
+            return _run_tts_attempts_with_client(pooled, candidates, api_key, payload, per_attempt_timeout)
         with _get_httpx().Client(timeout=per_attempt_timeout) as client:
-            for idx, tts_model in enumerate(candidates):
-                if idx > 0:
-                    time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
-                url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
-                t_attempt = time.monotonic()
-                try:
-                    resp = client.post(
-                        url,
-                        headers={
-                            "Content-Type": "application/json",
-                            "x-goog-api-key": api_key,
-                        },
-                        json=payload,
-                    )
-                except Exception as exc:
-                    try:
-                        from gateway import GatewayErrorKind, get_model_gateway
-                        get_model_gateway().record_external_call(
-                            task="assistant_tts",
-                            model=tts_model,
-                            latency_ms=int((time.monotonic() - t_attempt) * 1000),
-                            error_kind=GatewayErrorKind.CONNECTION_ERROR,
-                        )
-                    except Exception:
-                        pass
-                    logger.warning(
-                        "Assistant TTS request failed (%s) for model=%s: %s",
-                        type(exc).__name__,
-                        tts_model,
-                        exc,
-                    )
-                    continue
-
-                if not resp.is_success:
-                    try:
-                        from gateway import GatewayErrorKind, get_model_gateway
-                        err_kind = (
-                            GatewayErrorKind.RATE_LIMITED
-                            if resp.status_code == 429
-                            else GatewayErrorKind.SERVER_ERROR
-                        )
-                        get_model_gateway().record_external_call(
-                            task="assistant_tts",
-                            model=tts_model,
-                            latency_ms=int((time.monotonic() - t_attempt) * 1000),
-                            error_kind=err_kind,
-                        )
-                    except Exception:
-                        pass
-                    logger.warning(
-                        "Assistant TTS upstream HTTP %s for model=%s",
-                        resp.status_code,
-                        tts_model,
-                    )
-                    if resp.status_code in (400, 401, 403):
-                        break
-                    continue
-
-                try:
-                    data = resp.json()
-                except Exception as exc:
-                    logger.warning("Assistant TTS invalid JSON response for model=%s: %s", tts_model, exc)
-                    continue
-
-                candidate_audio = _extract_audio_from_gemini_payload(data)
-                if candidate_audio is None:
-                    logger.warning("Assistant TTS response contained no audio inlineData for model=%s", tts_model)
-                    continue
-                try:
-                    from gateway import get_model_gateway
-                    u_meta = data.get("usageMetadata") if isinstance(data, dict) else None
-                    in_tok = int((u_meta or {}).get("promptTokenCount") or 0)
-                    out_tok = int((u_meta or {}).get("candidatesTokenCount") or 0)
-                    get_model_gateway().record_external_call(
-                        task="assistant_tts",
-                        model=tts_model,
-                        latency_ms=int((time.monotonic() - t_attempt) * 1000),
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                    )
-                except Exception:
-                    pass
-                return candidate_audio
-        return None
+            return _run_tts_attempts_with_client(client, candidates, api_key, payload, per_attempt_timeout)
 
     extracted: Optional[Tuple[bytes, str]] = await asyncio.to_thread(_run_tts_attempts)
 
@@ -407,17 +452,17 @@ async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     raw_bytes, raw_mime = extracted
-    wav_bytes, out_mime, duration_ms = _normalize_to_wav(raw_bytes, raw_mime, tagged_text, speed)
-    result = {
-        "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
-        "mime_type": out_mime,
-        "duration_estimate_ms": duration_ms,
-    }
+    if len(raw_bytes) > 65_536:
+        result = await asyncio.to_thread(_tts_encode_wav_result, raw_bytes, raw_mime, tagged_text, speed)
+    else:
+        result = _tts_encode_wav_result(raw_bytes, raw_mime, tagged_text, speed)
 
     with _tts_cache_lock:
         _tts_cache[key] = (time.monotonic() + _tts_cache_ttl_sec(), dict(result))
         _tts_cache.move_to_end(key)
-        while len(_tts_cache) > TTS_CACHE_MAX_ENTRIES:
-            _tts_cache.popitem(last=False)
+        total_bytes = sum(len(str(v[1].get("audio_base64") or "")) for v in _tts_cache.values())
+        while len(_tts_cache) > TTS_CACHE_MAX_ENTRIES or (len(_tts_cache) > 1 and total_bytes > _TTS_CACHE_MAX_BYTES):
+            _, (_, evicted) = _tts_cache.popitem(last=False)
+            total_bytes -= len(str(evicted.get("audio_base64") or ""))
 
     return result

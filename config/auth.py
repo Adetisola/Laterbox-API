@@ -176,6 +176,14 @@ def _client_ip(request: Request) -> str:
 def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
     _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
+    cache_key = "id:" + hashlib.sha256(f"{id(app)}:{id(fb_auth_mod)}:{id_token}".encode("utf-8")).hexdigest()
+    now_mono = time.monotonic()
+    with _SESSION_COOKIE_CACHE_LOCK:
+        cached = _SESSION_COOKIE_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now_mono:
+            return cached[1].model_copy(deep=True)
+        if cached is not None:
+            _SESSION_COOKIE_CACHE.pop(cache_key, None)
     try:
         claims = fb_auth_mod.verify_id_token(id_token, app=app, check_revoked=True)
     except HTTPException:
@@ -183,7 +191,24 @@ def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
     except Exception as exc:
         logger.warning("Firebase ID token verification failed: %s", type(exc).__name__)
         raise HTTPException(status_code=401, detail="Invalid, expired, or revoked authentication token.") from exc
-    return _principal_from_claims(claims)
+    principal = _principal_from_claims(claims)
+    exp_mono = time.monotonic() + _SESSION_COOKIE_CACHE_TTL_SEC
+    token_exp = claims.get("exp") if isinstance(claims, dict) else None
+    if isinstance(token_exp, (int, float)):
+        remaining = float(token_exp) - time.time()
+        if remaining <= 0:
+            raise HTTPException(status_code=401, detail="Invalid, expired, or revoked authentication token.")
+        exp_mono = min(exp_mono, time.monotonic() + remaining)
+    with _SESSION_COOKIE_CACHE_LOCK:
+        if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
+            expired_keys = [k for k, (e, _p) in _SESSION_COOKIE_CACHE.items() if e <= time.monotonic()]
+            for ek in expired_keys:
+                _SESSION_COOKIE_CACHE.pop(ek, None)
+            if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
+                oldest_key = min(_SESSION_COOKIE_CACHE, key=lambda k: _SESSION_COOKIE_CACHE[k][0])
+                _SESSION_COOKIE_CACHE.pop(oldest_key, None)
+        _SESSION_COOKIE_CACHE[cache_key] = (exp_mono, principal.model_copy(deep=True))
+    return principal
 
 
 def verify_firebase_admin_session_cookie(session_cookie: str) -> AdminPrincipal:

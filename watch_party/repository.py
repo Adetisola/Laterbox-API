@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import os
 import re
 import secrets
@@ -236,6 +236,10 @@ class WatchPartyRepository:
         self._reaction_limiter = _SlidingWindowLimiter(_REACTION_MAX_PER_WINDOW, _REACTION_WINDOW_MS)
         self._reaction_waiters_lock = threading.Lock()
         self._reaction_waiters: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        # In-memory bounded ring buffer of pre-serialized SSE frames per room for zero-DB fanout.
+        self._reaction_ring: Dict[str, deque] = {}
+        self._room_ended_state: Dict[str, str] = {}
+        self._room_session_versions: Dict[Tuple[str, str], Optional[str]] = {}
 
     def _get_client(self) -> SqliteFirestoreClient:
         if self._client_override is not None:
@@ -273,6 +277,68 @@ class WatchPartyRepository:
             waiters.discard((loop, event))
             if not waiters:
                 self._reaction_waiters.pop(room_id, None)
+
+    def _publish_reaction_frame(
+        self,
+        room_id: str,
+        ev_obj: WatchPartyReactionEvent,
+        expires_at_ms: int,
+    ) -> None:
+        frame = f"id: {ev_obj.event_id}\nevent: reaction\ndata: {ev_obj.model_dump_json()}\n\n"
+        with self._reaction_waiters_lock:
+            ring = self._reaction_ring.get(room_id)
+            if ring is None:
+                if len(self._reaction_ring) >= 512:
+                    self._reaction_ring.pop(next(iter(self._reaction_ring)), None)
+                ring = deque(maxlen=MAX_REACTIONS_PER_ROOM)
+                self._reaction_ring[room_id] = ring
+            ring.append((ev_obj.event_id, frame, expires_at_ms))
+
+    def _mark_room_ended(self, room_id: str, state: str) -> None:
+        with self._reaction_waiters_lock:
+            if len(self._room_ended_state) >= 512:
+                self._room_ended_state.pop(next(iter(self._room_ended_state)), None)
+            self._room_ended_state[room_id] = state
+
+    def _invalidate_room_member_cache(self, room_id: str, identity_key: str, session_id: Optional[str]) -> None:
+        with self._reaction_waiters_lock:
+            if len(self._room_session_versions) >= 4096:
+                self._room_session_versions.clear()
+            self._room_session_versions[(room_id, identity_key)] = session_id
+
+    def try_read_reaction_frames_fast(
+        self,
+        *,
+        room_id: str,
+        caller_identity_key: str,
+        session_id: Optional[str],
+        after_id: int,
+    ) -> Tuple[Optional[List[Tuple[int, str]]], Optional[str]]:
+        """O(1) in-memory SSE fanout reader. Returns (frames_or_None_for_db_fallback, ended_state_or_None)."""
+        current_ms = self.now_ms()
+        with self._reaction_waiters_lock:
+            ended = self._room_ended_state.get(room_id)
+            if ended is not None:
+                return None, ended
+            tracked_sess = self._room_session_versions.get((room_id, caller_identity_key))
+            if tracked_sess == "__LEFT__":
+                return None, "not_member"
+            clean_sess = (session_id or "").strip()
+            if tracked_sess and clean_sess and tracked_sess != clean_sess:
+                return None, "session_superseded"
+            ring = self._reaction_ring.get(room_id)
+            if not ring:
+                return None, None
+            # If caller cursor predates our in-memory ring buffer, fall back to SQLite replay.
+            oldest_ev_id = ring[0][0]
+            if after_id > 0 and after_id < oldest_ev_id - 1:
+                return None, None
+            frames = [
+                (ev_id, frame)
+                for ev_id, frame, exp_ms in ring
+                if ev_id > after_id and exp_ms > current_ms
+            ]
+            return frames, None
 
     def _notify_reaction_waiters(self, room_id: str) -> None:
         with self._reaction_waiters_lock:
@@ -923,7 +989,7 @@ class WatchPartyRepository:
 
     def _needs_room_eval_write(self, room: Dict[str, Any], participants: List[Dict[str, Any]], now_ms: int) -> bool:
         state = room["state"]
-        if state in ("CANCELLED", "COMPLETED") and now_ms > int(room["expires_at_ms"]):
+        if state != "EXPIRED" and now_ms >= int(room["expires_at_ms"]):
             return True
         if state == "SCHEDULED" and now_ms >= int(room["scheduled_start_at_ms"]):
             return True
@@ -1555,6 +1621,7 @@ class WatchPartyRepository:
             caller_row["presence"] = "active"
             caller_row["last_heartbeat_at_ms"] = current_ms
 
+            prev_duration_source = room["duration_source"]
             room = self._maybe_calibrate_duration_locked(
                 conn,
                 room=room,
@@ -1563,7 +1630,7 @@ class WatchPartyRepository:
                 reported_duration_ms=reported_duration_ms,
                 now_ms=current_ms,
             )
-            if room["duration_source"] == "calibrated":
+            if prev_duration_source != "calibrated" and room["duration_source"] == "calibrated":
                 room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
 
         return self._build_room_response(
@@ -1669,6 +1736,7 @@ class WatchPartyRepository:
                 "updated_at_ms": current_ms,
             }
 
+        self._mark_room_ended(room["room_id"], "CANCELLED")
         self._notify_reaction_waiters(room["room_id"])
 
         return self._build_room_response(
@@ -1758,7 +1826,7 @@ class WatchPartyRepository:
             )
             event_id = int(cur.lastrowid)
 
-            # Bounded ephemeral retention per room.
+            # Bounded ephemeral retention per room via indexed OFFSET lookup (avoids O(R) NOT IN scan).
             conn.execute(
                 "DELETE FROM lb_watch_party_reactions WHERE room_id = ? AND expires_at_ms <= ?",
                 (room["room_id"], current_ms),
@@ -1767,23 +1835,26 @@ class WatchPartyRepository:
                 """
                 DELETE FROM lb_watch_party_reactions
                 WHERE room_id = ?
-                  AND event_id NOT IN (
-                      SELECT event_id FROM lb_watch_party_reactions
-                      WHERE room_id = ?
-                      ORDER BY event_id DESC
-                      LIMIT ?
+                  AND event_id < COALESCE(
+                      (SELECT event_id FROM lb_watch_party_reactions
+                       WHERE room_id = ?
+                       ORDER BY event_id DESC
+                       LIMIT 1 OFFSET ?),
+                      0
                   )
                 """,
-                (room["room_id"], room["room_id"], MAX_REACTIONS_PER_ROOM),
+                (room["room_id"], room["room_id"], MAX_REACTIONS_PER_ROOM - 1),
             )
 
-        self._notify_reaction_waiters(room["room_id"])
-        return WatchPartyReactionEvent(
+        ev_obj = WatchPartyReactionEvent(
             event_id=event_id,
             participant_id=caller_row["participant_id"],
             reaction_id=clean_reaction_id,
             created_at_ms=current_ms,
         )
+        self._publish_reaction_frame(room["room_id"], ev_obj, expires_at_ms)
+        self._notify_reaction_waiters(room["room_id"])
+        return ev_obj
 
     def check_reaction_stream_access(
         self,

@@ -1,7 +1,7 @@
 """Access control, validation, and operational hardening for MovieBox API."""
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import hashlib
 import hmac
 import ipaddress
@@ -51,14 +51,22 @@ _jwks_lock = threading.Lock()
 _jwks_refresh_lock = threading.Lock()
 _jwks_cache: Optional[Dict[str, Any]] = None
 _jwks_fetched_at: float = 0.0
-_jwks_parsed_source_id: int = 0
+_jwks_generation: int = 0
+_jwks_parsed_generation: int = -1
 _jwks_parsed_keys: Dict[str, Any] = {}
 _jwks_http_client: Any = None
 
+_APPCHECK_VERIFIED_LOCK = threading.Lock()
+_APPCHECK_VERIFIED_CACHE: "OrderedDict[Tuple[int, str, bytes], Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_APPCHECK_VERIFIED_MAX_ENTRIES = 4096
+_APPCHECK_VERIFIED_MAX_TTL_SEC = 120.0
+
 _guest_rate_lock = threading.Lock()
-_guest_rate_buckets: OrderedDict[str, List[float]] = OrderedDict()
-_guest_failure_buckets: OrderedDict[str, List[float]] = OrderedDict()
+_guest_rate_buckets: "OrderedDict[str, deque]" = OrderedDict()
+_guest_failure_buckets: "OrderedDict[str, deque]" = OrderedDict()
 _MAX_RATE_BUCKET_KEYS = 5000
+_MAX_GUEST_RATE_WINDOW_SEC = 300.0
+_last_rate_prune_mono: float = 0.0
 
 # Explicit allowlist of (HTTP_METHOD, FastAPI_route_template) accessible via lower-trust
 # Firebase Anonymous guest authentication. Bounded /ai/v1/capabilities/manifest,
@@ -313,18 +321,31 @@ class InMemoryNonceStore(NonceStore):
     """
 
     def __init__(self) -> None:
-        self._nonces: Dict[str, float] = {}
+        self._nonces: "OrderedDict[str, float]" = OrderedDict()
         self._lock = threading.Lock()
+        self._max_entries = 50_000
 
     def record_if_absent(self, nonce: str, ttl_seconds: int) -> bool:
         now = time.time()
         with self._lock:
-            # Prune expired entries
-            expired = [k for k, v in self._nonces.items() if v <= now]
-            for k in expired:
-                del self._nonces[k]
-            if nonce in self._nonces:
-                return False
+            # O(1) amortized head-eviction for uniform-TTL nonces.
+            while self._nonces:
+                oldest_k, oldest_exp = next(iter(self._nonces.items()))
+                if oldest_exp <= now:
+                    self._nonces.popitem(last=False)
+                else:
+                    break
+            existing = self._nonces.get(nonce)
+            if existing is not None:
+                if existing > now:
+                    return False
+                self._nonces.pop(nonce, None)
+            if len(self._nonces) >= self._max_entries:
+                expired = [k for k, v in self._nonces.items() if v <= now]
+                for k in expired:
+                    self._nonces.pop(k, None)
+                if len(self._nonces) >= self._max_entries:
+                    return False
             self._nonces[nonce] = now + ttl_seconds
             return True
 
@@ -472,12 +493,15 @@ def get_cors_origins() -> List[str]:
 
 
 def reset_jwks_cache() -> None:
-    global _jwks_cache, _jwks_fetched_at, _jwks_parsed_source_id, _jwks_parsed_keys
+    global _jwks_cache, _jwks_fetched_at, _jwks_generation, _jwks_parsed_generation, _jwks_parsed_keys
     with _jwks_lock:
         _jwks_cache = None
         _jwks_fetched_at = 0.0
-        _jwks_parsed_source_id = 0
+        _jwks_generation += 1
+        _jwks_parsed_generation = -1
         _jwks_parsed_keys = {}
+    with _APPCHECK_VERIFIED_LOCK:
+        _APPCHECK_VERIFIED_CACHE.clear()
 
 
 def _get_jwks_http_client():
@@ -505,7 +529,7 @@ def _fetch_appcheck_jwks() -> Dict[str, Any]:
 
 
 def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
-    global _jwks_cache, _jwks_fetched_at, _jwks_parsed_source_id, _jwks_parsed_keys
+    global _jwks_cache, _jwks_fetched_at, _jwks_generation, _jwks_parsed_generation, _jwks_parsed_keys
     now = time.monotonic()
     with _jwks_lock:
         if (
@@ -542,24 +566,26 @@ def _get_jwks(force_refresh: bool = False) -> Dict[str, Any]:
         with _jwks_lock:
             _jwks_cache = fresh
             _jwks_fetched_at = time.monotonic()
-            _jwks_parsed_source_id = 0
+            _jwks_generation += 1
+            _jwks_parsed_generation = -1
             _jwks_parsed_keys = {}
         return fresh
 
 
 def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
-    global _jwks_parsed_source_id, _jwks_parsed_keys
-    src_id = id(jwks_data)
+    global _jwks_parsed_generation, _jwks_parsed_keys
     with _jwks_lock:
-        if _jwks_parsed_source_id == src_id and _jwks_parsed_keys:
+        gen = _jwks_generation
+        if _jwks_parsed_generation == gen and _jwks_parsed_keys:
             return _jwks_parsed_keys
 
     jwt_mod = _get_jwt()
     jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
     parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
     with _jwks_lock:
-        _jwks_parsed_source_id = src_id
-        _jwks_parsed_keys = parsed
+        if _jwks_generation == gen:
+            _jwks_parsed_generation = gen
+            _jwks_parsed_keys = parsed
     return parsed
 
 
@@ -570,6 +596,27 @@ def verify_app_check_token(
 ) -> Dict[str, Any]:
     if not token:
         raise ValueError("Missing App Check token")
+
+    # Fast-path: check verified App Check LRU cache to skip RS256 crypto on repeated valid tokens.
+    now_mono = time.monotonic()
+    with _jwks_lock:
+        gen = _jwks_generation
+        jwks_warm = _jwks_cache is not None and (now_mono - _jwks_fetched_at) < _JWKS_TTL_SECONDS
+    token_digest = hashlib.sha256(token.encode("utf-8")).digest()
+    cache_key = (gen, project_number, token_digest)
+    if jwks_warm:
+        with _APPCHECK_VERIFIED_LOCK:
+            cached_ac = _APPCHECK_VERIFIED_CACHE.get(cache_key)
+            if cached_ac is not None:
+                if cached_ac[0] > now_mono:
+                    _APPCHECK_VERIFIED_CACHE.move_to_end(cache_key)
+                    claims_hit = cached_ac[1]
+                    sub_hit = str(claims_hit.get("sub") or claims_hit.get("app_id") or "").strip()
+                    if allowed_app_ids and sub_hit not in allowed_app_ids:
+                        raise ValueError("App Check token subject is not in allowed app IDs")
+                    return dict(claims_hit)
+                _APPCHECK_VERIFIED_CACHE.pop(cache_key, None)
+
     jwt_mod = _get_jwt()
     try:
         header = jwt_mod.get_unverified_header(token)
@@ -611,6 +658,21 @@ def verify_app_check_token(
     sub = str(claims.get("sub") or claims.get("app_id") or "").strip()
     if not sub:
         raise ValueError("App Check token missing subject")
+
+    # Cache verified RS256 claims (before checking caller-specific allowed_app_ids, which is verified on hit).
+    exp_val = claims.get("exp")
+    if isinstance(exp_val, (int, float)):
+        remaining_sec = float(exp_val) + 30.0 - time.time()
+        ttl = min(_APPCHECK_VERIFIED_MAX_TTL_SEC, remaining_sec)
+        if ttl >= 2.0:
+            with _jwks_lock:
+                store_gen = _jwks_generation
+            store_key = (store_gen, project_number, token_digest)
+            with _APPCHECK_VERIFIED_LOCK:
+                while len(_APPCHECK_VERIFIED_CACHE) >= _APPCHECK_VERIFIED_MAX_ENTRIES:
+                    _APPCHECK_VERIFIED_CACHE.popitem(last=False)
+                _APPCHECK_VERIFIED_CACHE[store_key] = (time.monotonic() + ttl, dict(claims))
+
     if allowed_app_ids and sub not in allowed_app_ids:
         raise ValueError("App Check token subject is not in allowed app IDs")
 
@@ -854,12 +916,18 @@ def _resolve_request_route_template(request: Request) -> str:
     return raw_path
 
 
-def _prune_bucket_map(buckets: OrderedDict[str, List[float]], cutoff: float) -> None:
+def _prune_bucket_map(buckets: "OrderedDict[str, deque]", now: float) -> None:
+    global _last_rate_prune_mono
     if len(buckets) < _MAX_RATE_BUCKET_KEYS:
         return
-    stale_keys = [k for k, vals in buckets.items() if not vals or vals[-1] <= cutoff]
-    for k in stale_keys:
-        buckets.pop(k, None)
+    # Sweep stale entries across the maximum window (300s) at most once every 10s, avoiding
+    # per-request O(N) scans and preventing short-window categories from wiping 300s buckets.
+    if (now - _last_rate_prune_mono) >= 10.0:
+        _last_rate_prune_mono = now
+        global_cutoff = now - _MAX_GUEST_RATE_WINDOW_SEC
+        stale_keys = [k for k, vals in buckets.items() if not vals or vals[-1] <= global_cutoff]
+        for k in stale_keys:
+            buckets.pop(k, None)
     while len(buckets) >= _MAX_RATE_BUCKET_KEYS:
         buckets.popitem(last=False)
 
@@ -868,10 +936,15 @@ def _check_auth_failure_rate_limit(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_failure_buckets, cutoff)
-        entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
-        _guest_failure_buckets[ip] = entries
-        _guest_failure_buckets.move_to_end(ip)
+        _prune_bucket_map(_guest_failure_buckets, now)
+        entries = _guest_failure_buckets.get(ip)
+        if entries is None:
+            entries = deque()
+            _guest_failure_buckets[ip] = entries
+        else:
+            while entries and entries[0] <= cutoff:
+                entries.popleft()
+            _guest_failure_buckets.move_to_end(ip)
         if len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
             retry_after = max(1, int(round(_GUEST_FAILURE_WINDOW_SECONDS - (now - entries[0]))))
             raise HTTPException(
@@ -889,11 +962,16 @@ def _record_auth_failure(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_failure_buckets, cutoff)
-        entries = [ts for ts in _guest_failure_buckets.get(ip, []) if ts > cutoff]
+        _prune_bucket_map(_guest_failure_buckets, now)
+        entries = _guest_failure_buckets.get(ip)
+        if entries is None:
+            entries = deque()
+            _guest_failure_buckets[ip] = entries
+        else:
+            while entries and entries[0] <= cutoff:
+                entries.popleft()
+            _guest_failure_buckets.move_to_end(ip)
         entries.append(now)
-        _guest_failure_buckets[ip] = entries
-        _guest_failure_buckets.move_to_end(ip)
 
 
 def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
@@ -903,12 +981,22 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
     uid_key = f"uid:{category}:{uid}"
     ip_key = f"ip:{category}:{ip}"
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_rate_buckets, cutoff)
-        uid_entries = [ts for ts in _guest_rate_buckets.get(uid_key, []) if ts > cutoff]
-        ip_entries = [ts for ts in _guest_rate_buckets.get(ip_key, []) if ts > cutoff]
-        if uid_key in _guest_rate_buckets:
+        _prune_bucket_map(_guest_rate_buckets, now)
+        uid_entries = _guest_rate_buckets.get(uid_key)
+        if uid_entries is None:
+            uid_entries = deque()
+            _guest_rate_buckets[uid_key] = uid_entries
+        else:
+            while uid_entries and uid_entries[0] <= cutoff:
+                uid_entries.popleft()
             _guest_rate_buckets.move_to_end(uid_key)
-        if ip_key in _guest_rate_buckets:
+        ip_entries = _guest_rate_buckets.get(ip_key)
+        if ip_entries is None:
+            ip_entries = deque()
+            _guest_rate_buckets[ip_key] = ip_entries
+        else:
+            while ip_entries and ip_entries[0] <= cutoff:
+                ip_entries.popleft()
             _guest_rate_buckets.move_to_end(ip_key)
         if len(uid_entries) >= max_uid:
             retry_after = max(1, int(round(window - (now - uid_entries[0]))))
@@ -934,8 +1022,6 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
             )
         uid_entries.append(now)
         ip_entries.append(now)
-        _guest_rate_buckets[uid_key] = uid_entries
-        _guest_rate_buckets[ip_key] = ip_entries
 
 
 _INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{6,128}$")
@@ -974,11 +1060,21 @@ def _parse_install_id_header(request: Request) -> Optional[str]:
     return None
 
 
+class _IdTokenFlight:
+    __slots__ = ("event", "claims", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.claims: Optional[Dict[str, Any]] = None
+        self.error: Optional[BaseException] = None
+
+
 _VERIFIED_ID_TOKEN_CACHE_LOCK = threading.Lock()
-_VERIFIED_ID_TOKEN_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-_VERIFIED_ID_TOKEN_INFLIGHT: Dict[str, threading.Event] = {}
-_VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES = 512
-_VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC = 60.0
+_VERIFIED_ID_TOKEN_CACHE: "OrderedDict[Tuple[int, int, bytes], Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_VERIFIED_ID_TOKEN_INFLIGHT: Dict[Tuple[int, int, bytes], _IdTokenFlight] = {}
+_VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES = 4096
+_VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC = 120.0
+_VERIFIED_GUEST_TOKEN_CACHE_MAX_TTL_SEC = 300.0
 
 
 def _clear_verified_id_token_cache_for_tests() -> None:
@@ -1011,103 +1107,117 @@ def _verify_firebase_id_token_common(token: str, *, require_anonymous: Optional[
             ) from exc
         raise
 
-    token_hash = hashlib.sha256(f"{id(app)}:{id(config_auth.fb_auth)}:{token}".encode("utf-8")).hexdigest()
+    cache_key = (id(app), id(config_auth.fb_auth), hashlib.sha256(token.encode("utf-8")).digest())
     now_mono = time.monotonic()
     is_owner = False
-    wait_event: Optional[threading.Event] = None
+    flight: Optional[_IdTokenFlight] = None
     with _VERIFIED_ID_TOKEN_CACHE_LOCK:
-        cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(token_hash)
+        cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(cache_key)
         if cached_entry is not None and cached_entry[0] > now_mono:
+            _VERIFIED_ID_TOKEN_CACHE.move_to_end(cache_key)
             claims = dict(cached_entry[1])
             cached_hit = True
         else:
+            if cached_entry is not None:
+                _VERIFIED_ID_TOKEN_CACHE.pop(cache_key, None)
             claims = None
             cached_hit = False
-            wait_event = _VERIFIED_ID_TOKEN_INFLIGHT.get(token_hash)
-            if wait_event is None:
-                wait_event = threading.Event()
-                _VERIFIED_ID_TOKEN_INFLIGHT[token_hash] = wait_event
+            flight = _VERIFIED_ID_TOKEN_INFLIGHT.get(cache_key)
+            if flight is None:
+                flight = _IdTokenFlight()
+                _VERIFIED_ID_TOKEN_INFLIGHT[cache_key] = flight
                 is_owner = True
 
-    if not cached_hit and not is_owner and wait_event is not None:
-        wait_event.wait(timeout=5.0)
-        now_after = time.monotonic()
-        with _VERIFIED_ID_TOKEN_CACHE_LOCK:
-            cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(token_hash)
-            if cached_entry is not None and cached_entry[0] > now_after:
-                claims = dict(cached_entry[1])
-                cached_hit = True
+    if not cached_hit and not is_owner and flight is not None:
+        flight.event.wait(timeout=5.0)
+        if flight.error is not None:
+            raise flight.error
+        if flight.claims is not None:
+            claims = dict(flight.claims)
+            cached_hit = True
+        else:
+            now_after = time.monotonic()
+            with _VERIFIED_ID_TOKEN_CACHE_LOCK:
+                cached_entry = _VERIFIED_ID_TOKEN_CACHE.get(cache_key)
+                if cached_entry is not None and cached_entry[0] > now_after:
+                    _VERIFIED_ID_TOKEN_CACHE.move_to_end(cache_key)
+                    claims = dict(cached_entry[1])
+                    cached_hit = True
 
     if not cached_hit:
+        raised_exc: Optional[BaseException] = None
         try:
             claims = config_auth.fb_auth.verify_id_token(token, app=app, check_revoked=True)
         except HTTPException as exc:
             if exc.status_code == 503:
-                raise HTTPException(
+                raised_exc = HTTPException(
                     status_code=503,
                     detail={
                         "code": "auth_service_unavailable",
                         "message": "Authentication service is temporarily unavailable.",
                     },
-                ) from exc
+                )
+                raise raised_exc from exc
+            raised_exc = exc
             raise
         except Exception as exc:
             fb_auth = config_auth.fb_auth
             if hasattr(fb_auth, "ExpiredIdTokenError") and isinstance(exc, fb_auth.ExpiredIdTokenError):
                 code = "guest_token_expired" if require_anonymous is True else "user_token_expired"
-                raise HTTPException(
+                raised_exc = HTTPException(
                     status_code=401,
                     detail={"code": code, "message": "Authentication token expired."},
-                ) from exc
+                )
+                raise raised_exc from exc
             if (
                 (hasattr(fb_auth, "RevokedIdTokenError") and isinstance(exc, fb_auth.RevokedIdTokenError))
                 or (hasattr(fb_auth, "UserDisabledError") and isinstance(exc, fb_auth.UserDisabledError))
             ):
                 code = "guest_session_revoked" if require_anonymous is True else "user_session_revoked"
-                raise HTTPException(
+                raised_exc = HTTPException(
                     status_code=401,
                     detail={"code": code, "message": "Session has been revoked or disabled."},
-                ) from exc
+                )
+                raise raised_exc from exc
             if hasattr(fb_auth, "CertificateFetchError") and isinstance(exc, fb_auth.CertificateFetchError):
-                raise HTTPException(
+                raised_exc = HTTPException(
                     status_code=503,
                     detail={
                         "code": "auth_service_unavailable",
                         "message": "Authentication certificates temporarily unavailable.",
                     },
-                ) from exc
+                )
+                raise raised_exc from exc
             code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"
-            raise HTTPException(
+            raised_exc = HTTPException(
                 status_code=401,
                 detail={"code": code, "message": "Invalid authentication token."},
-            ) from exc
+            )
+            raise raised_exc from exc
         finally:
-            if is_owner and wait_event is not None:
+            if is_owner and flight is not None:
+                flight.error = raised_exc
+                if raised_exc is None and isinstance(claims, dict):
+                    flight.claims = dict(claims)
                 with _VERIFIED_ID_TOKEN_CACHE_LOCK:
-                    _VERIFIED_ID_TOKEN_INFLIGHT.pop(token_hash, None)
-                wait_event.set()
+                    _VERIFIED_ID_TOKEN_INFLIGHT.pop(cache_key, None)
+                flight.event.set()
 
         if isinstance(claims, dict):
             now_wall = time.time()
+            max_ttl = _VERIFIED_GUEST_TOKEN_CACHE_MAX_TTL_SEC if require_anonymous is True else _VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC
             exp_val = claims.get("exp")
             remaining_sec = (
                 max(0.0, float(exp_val) - now_wall)
                 if isinstance(exp_val, (int, float))
-                else _VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC
+                else max_ttl
             )
-            ttl = min(_VERIFIED_ID_TOKEN_CACHE_MAX_TTL_SEC, remaining_sec)
+            ttl = min(max_ttl, remaining_sec)
             if ttl >= 2.0:
                 with _VERIFIED_ID_TOKEN_CACHE_LOCK:
-                    if len(_VERIFIED_ID_TOKEN_CACHE) >= _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES:
-                        expired_keys = [
-                            k for k, (exp_t, _) in _VERIFIED_ID_TOKEN_CACHE.items() if exp_t <= now_mono
-                        ]
-                        for k in expired_keys:
-                            _VERIFIED_ID_TOKEN_CACHE.pop(k, None)
-                        if len(_VERIFIED_ID_TOKEN_CACHE) >= _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES:
-                            for k in list(_VERIFIED_ID_TOKEN_CACHE.keys())[:64]:
-                                _VERIFIED_ID_TOKEN_CACHE.pop(k, None)
-                    _VERIFIED_ID_TOKEN_CACHE[token_hash] = (time.monotonic() + ttl, dict(claims))
+                    while len(_VERIFIED_ID_TOKEN_CACHE) >= _VERIFIED_ID_TOKEN_CACHE_MAX_ENTRIES:
+                        _VERIFIED_ID_TOKEN_CACHE.popitem(last=False)
+                    _VERIFIED_ID_TOKEN_CACHE[cache_key] = (time.monotonic() + ttl, dict(claims))
 
     if not isinstance(claims, dict):
         code = "guest_token_invalid" if require_anonymous is True else "user_token_invalid"

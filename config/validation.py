@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import functools
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
@@ -60,16 +61,20 @@ def _contains_unsafe_markup(text: str) -> bool:
     return bool(_HTML_OR_SCRIPT_RE.search(text or ""))
 
 
-def _parse_iso_dt(raw: Optional[str]) -> Optional[datetime]:
-    if not raw or not raw.strip():
-        return None
-    normalized = raw.strip()
+@functools.lru_cache(maxsize=256)
+def _parse_iso_dt_cached(normalized: str) -> datetime:
     if normalized.endswith("Z"):
         normalized = normalized[:-1] + "+00:00"
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _parse_iso_dt(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not raw.strip():
+        return None
+    return _parse_iso_dt_cached(raw.strip())
 
 
 def _format_utc_iso(dt: datetime) -> str:
@@ -693,8 +698,7 @@ def filter_config_for_client(
     notices, and native UI components compatible with their versionCode, capabilities,
     and active notice schedule timers.
     """
-    data = config.model_dump(mode="json")
-    data.pop("intelligence", None)
+    data = config.model_dump(mode="json", exclude={"intelligence"})
     # Expose only safe, non-secret active experiment definitions to clients
     raw_exps = (data.get("experiments") or {}).get("experiments") or []
     active_exps = [

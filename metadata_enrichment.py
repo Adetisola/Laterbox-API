@@ -44,7 +44,7 @@ _TVMAZE_API_BASE = "https://api.tvmaze.com"
 
 _CACHE_HIT_TTL_SEC = 6 * 3600
 _CACHE_MISS_TTL_SEC = 15 * 60
-_MAX_CACHE_ENTRIES = 512
+_MAX_CACHE_ENTRIES = 4096
 
 _cache_lock = threading.Lock()
 _episode_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
@@ -299,6 +299,7 @@ def resolve_season_episode_metadata(
     season: int,
     imdb_id: Optional[str] = None,
     http_client_factory: Optional[Callable[[], httpx.Client]] = None,
+    include_stills_fallback: bool = True,
 ) -> Dict[str, Any]:
     """
     Returns enriched episode metadata + still URLs for `(imdb_id, season)`.
@@ -338,7 +339,7 @@ def resolve_season_episode_metadata(
                 pass
 
         # Fallback or fill gaps from TVMaze when TMDB is unavailable or lacks episode stills
-        needs_tvmaze = not merged or any(not ep.get("still_url") for ep in merged.values())
+        needs_tvmaze = (not merged) or (include_stills_fallback and any(not ep.get("still_url") for ep in merged.values()))
         if needs_tvmaze:
             try:
                 tvmaze_eps = _fetch_tvmaze_season_episodes(client, norm_imdb, season)
@@ -753,6 +754,12 @@ def resolve_imdb_id_for_title(
         return existing
 
     clean_sid = str(subject_id or "").strip()
+    sid_cache_key = f"imdb_sid:{clean_sid}" if clean_sid else ""
+    if sid_cache_key:
+        cached_sid = _cache_get(_imdb_title_resolve_cache, sid_cache_key)
+        if cached_sid is not None:
+            return cached_sid or None
+
     if clean_sid:
         try:
             from ei.v3_repository import get_ei_v3_repository
@@ -760,6 +767,7 @@ def resolve_imdb_id_for_title(
             if rec and rec.imdbId:
                 cat_imdb = normalize_imdb_id(rec.imdbId)
                 if cat_imdb:
+                    _cache_set(_imdb_title_resolve_cache, sid_cache_key, cat_imdb, _IMDB_TTL_SECONDS)
                     return cat_imdb
         except Exception:
             pass

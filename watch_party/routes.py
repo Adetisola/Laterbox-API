@@ -357,7 +357,8 @@ async def stream_watch_party_reactions(
     repo = get_watch_party_repository()
     identity_key = _resolve_caller_identity_key(request)
     try:
-        room_id, room_state, latest_event_id, server_time_ms = repo.check_reaction_stream_access(
+        room_id, room_state, latest_event_id, server_time_ms = await asyncio.to_thread(
+            repo.check_reaction_stream_access,
             invite_token=invite_token,
             caller_identity_key=identity_key,
             session_id=session_id,
@@ -365,6 +366,7 @@ async def stream_watch_party_reactions(
     except WatchPartyError as exc:
         _raise_http(exc)
 
+    has_replay_backlog = after_id is not None and int(after_id) > 0 and int(after_id) < latest_event_id
     start_cursor = int(after_id) if (after_id is not None and int(after_id) > 0) else latest_event_id
 
     async def _event_generator():
@@ -372,6 +374,7 @@ async def stream_watch_party_reactions(
         event = asyncio.Event()
         repo.register_reaction_waiter(room_id, loop, event)
         cursor = start_cursor
+        needs_poll = has_replay_backlog
         try:
             ready_payload = json.dumps(
                 {
@@ -388,39 +391,74 @@ async def stream_watch_party_reactions(
 
             deadline = loop.time() + 300.0
             while loop.time() < deadline:
-                event.clear()
-                try:
-                    page = await asyncio.to_thread(
-                        repo.list_reactions,
-                        invite_token=invite_token,
+                if await request.is_disconnected():
+                    break
+                if needs_poll:
+                    event.clear()
+                    # Fast-path: check in-memory pre-serialized reaction ring buffer before touching SQLite.
+                    fast_frames, fast_ended = repo.try_read_reaction_frames_fast(
+                        room_id=room_id,
                         caller_identity_key=identity_key,
-                        after_id=cursor,
-                        limit=50,
                         session_id=session_id,
-                        include_from_zero=True,
+                        after_id=cursor,
                     )
-                except WatchPartyError as exc:
-                    ended_payload = json.dumps({"room_state": exc.code, "server_time_ms": repo.now_ms()})
-                    yield f"event: room_ended\ndata: {ended_payload}\n\n"
-                    break
+                    if fast_ended is not None:
+                        ended_payload = json.dumps({"room_state": fast_ended, "server_time_ms": repo.now_ms()})
+                        yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                        break
+                    if fast_frames is not None:
+                        for ev_id, frame in fast_frames:
+                            yield frame
+                            if ev_id > cursor:
+                                cursor = ev_id
+                    else:
+                        try:
+                            page = await asyncio.to_thread(
+                                repo.list_reactions,
+                                invite_token=invite_token,
+                                caller_identity_key=identity_key,
+                                after_id=cursor,
+                                limit=50,
+                                session_id=session_id,
+                                include_from_zero=True,
+                            )
+                        except WatchPartyError as exc:
+                            ended_payload = json.dumps({"room_state": exc.code, "server_time_ms": repo.now_ms()})
+                            yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                            break
 
-                for item in page.events:
-                    yield f"id: {item.event_id}\nevent: reaction\ndata: {item.model_dump_json()}\n\n"
-                    if item.event_id > cursor:
-                        cursor = item.event_id
+                        for item in page.events:
+                            yield f"id: {item.event_id}\nevent: reaction\ndata: {item.model_dump_json()}\n\n"
+                            if item.event_id > cursor:
+                                cursor = item.event_id
 
-                if page.room_state != "LIVE":
-                    ended_payload = json.dumps(
-                        {"room_state": page.room_state, "server_time_ms": page.server_time_ms}
-                    )
-                    yield f"event: room_ended\ndata: {ended_payload}\n\n"
-                    break
+                        if page.room_state != "LIVE":
+                            ended_payload = json.dumps(
+                                {"room_state": page.room_state, "server_time_ms": page.server_time_ms}
+                            )
+                            yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                            break
 
                 remaining = max(0.1, min(15.0, deadline - loop.time()))
                 try:
                     await asyncio.wait_for(event.wait(), timeout=remaining)
+                    needs_poll = True
                 except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    # Check room end state without hammering SQLite on every idle keepalive tick.
+                    fast_frames_ka, fast_ended_ka = repo.try_read_reaction_frames_fast(
+                        room_id=room_id,
+                        caller_identity_key=identity_key,
+                        session_id=session_id,
+                        after_id=cursor,
+                    )
+                    if fast_ended_ka is not None:
+                        ended_payload = json.dumps({"room_state": fast_ended_ka, "server_time_ms": repo.now_ms()})
+                        yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                        break
                     yield ": keepalive\n\n"
+                    needs_poll = fast_frames_ka is None
         finally:
             repo.unregister_reaction_waiter(room_id, loop, event)
 

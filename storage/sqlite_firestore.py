@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -152,6 +153,28 @@ def _is_server_timestamp(val: Any) -> bool:
     return False
 
 
+_SAFE_JSON_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def _clone_doc(val: Any) -> Any:
+    """Fast recursive copy for JSON-like dicts/lists/primitives/datetimes (~5-10x faster than copy.deepcopy)."""
+    t = type(val)
+    if t is dict:
+        return {k: _clone_doc(v) for k, v in val.items()}
+    if t is list:
+        return [_clone_doc(v) for v in val]
+    if t in (str, int, float, bool, type(None), datetime):
+        return val
+    return copy.deepcopy(val)
+
+
+def _json_encode_default(obj: Any) -> Any:
+    if isinstance(obj, datetime):
+        dt = obj if obj.tzinfo is not None else obj.replace(tzinfo=timezone.utc)
+        return {_DATETIME_TAG: dt.isoformat()}
+    return str(obj)
+
+
 def _encode_value(val: Any) -> Any:
     if isinstance(val, datetime):
         dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
@@ -161,6 +184,15 @@ def _encode_value(val: Any) -> Any:
     if isinstance(val, (list, tuple)):
         return [_encode_value(v) for v in val]
     return val
+
+
+def _decode_dt_object_hook(d: Dict[str, Any]) -> Any:
+    if len(d) == 1 and _DATETIME_TAG in d and isinstance(d[_DATETIME_TAG], str):
+        try:
+            return datetime.fromisoformat(d[_DATETIME_TAG])
+        except Exception:
+            return d[_DATETIME_TAG]
+    return d
 
 
 def _decode_value(val: Any) -> Any:
@@ -177,17 +209,34 @@ def _decode_value(val: Any) -> Any:
 
 
 def _dumps_doc(data: Dict[str, Any]) -> str:
-    return json.dumps(_encode_value(data), separators=(",", ":"), default=str)
+    try:
+        return json.dumps(data, separators=(",", ":"), default=_json_encode_default)
+    except TypeError:
+        return json.dumps(_encode_value(data), separators=(",", ":"), default=str)
 
 
 def _loads_doc(raw: str) -> Dict[str, Any]:
-    parsed = json.loads(raw)
-    decoded = _decode_value(parsed)
-    return decoded if isinstance(decoded, dict) else {}
+    if _DATETIME_TAG in raw:
+        parsed = json.loads(raw, object_hook=_decode_dt_object_hook)
+    else:
+        parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
-def _apply_field_value(existing_val: Any, new_val: Any) -> Tuple[bool, Any]:
+def _apply_field_value(existing_val: Any, new_val: Any, *, inplace: bool = False) -> Tuple[bool, Any]:
     """Apply a value or Firestore transform. Returns (should_set, resolved_value)."""
+    t = type(new_val)
+    if t in (str, int, float, bool, type(None), datetime):
+        return True, new_val
+    if t is dict:
+        resolved: Dict[str, Any] = {}
+        for k, v in new_val.items():
+            ok, sub_v = _apply_field_value(None, v, inplace=inplace)
+            if ok:
+                resolved[str(k)] = sub_v
+        return True, resolved
+    if t is list:
+        return True, (new_val if inplace else _clone_doc(new_val))
     if _is_delete_field(new_val):
         return False, None
     if _is_server_timestamp(new_val):
@@ -199,27 +248,19 @@ def _apply_field_value(existing_val: Any, new_val: Any) -> Tuple[bool, Any]:
             return True, float(base) + float(delta)
         return True, int(base) + int(delta)
     if _is_array_union(new_val):
-        current = list(existing_val) if isinstance(existing_val, list) else []
+        current = existing_val if (inplace and isinstance(existing_val, list)) else (list(existing_val) if isinstance(existing_val, list) else [])
         for item in new_val.values:
             if item not in current:
-                current.append(copy.deepcopy(item))
+                current.append(item if inplace else _clone_doc(item))
         return True, current
     if _is_array_remove(new_val):
         current = list(existing_val) if isinstance(existing_val, list) else []
         remove_vals = list(new_val.values)
         return True, [item for item in current if item not in remove_vals]
-    if isinstance(new_val, dict):
-        # Resolve nested transforms inside brand-new dict values
-        resolved: Dict[str, Any] = {}
-        for k, v in new_val.items():
-            ok, sub_v = _apply_field_value(None, v)
-            if ok:
-                resolved[str(k)] = sub_v
-        return True, resolved
-    return True, copy.deepcopy(new_val)
+    return True, (new_val if inplace else _clone_doc(new_val))
 
 
-def _set_dotted_path(target: Dict[str, Any], path: str, val: Any) -> None:
+def _set_dotted_path(target: Dict[str, Any], path: str, val: Any, *, inplace: bool = False) -> None:
     parts = path.split(".")
     cur = target
     for part in parts[:-1]:
@@ -229,30 +270,28 @@ def _set_dotted_path(target: Dict[str, Any], path: str, val: Any) -> None:
             cur[part] = nxt
         cur = nxt
     leaf = parts[-1]
-    ok, resolved = _apply_field_value(cur.get(leaf), val)
+    ok, resolved = _apply_field_value(cur.get(leaf), val, inplace=inplace)
     if ok:
         cur[leaf] = resolved
     else:
         cur.pop(leaf, None)
 
 
-def _merge_dict(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
-    out = copy.deepcopy(base)
+def _merge_dict(base: Dict[str, Any], patch: Dict[str, Any], *, inplace: bool = False) -> Dict[str, Any]:
+    out = base if inplace else _clone_doc(base)
     for raw_k, val in patch.items():
-        k = str(raw_k)
+        k = raw_k if type(raw_k) is str else str(raw_k)
         if "." in k:
-            _set_dotted_path(out, k, val)
+            _set_dotted_path(out, k, val, inplace=inplace)
             continue
-        if isinstance(val, dict) and not any(
-            fn(val) for fn in (_is_increment, _is_array_union, _is_array_remove, _is_delete_field, _is_server_timestamp)
-        ):
+        if type(val) is dict:
             existing = out.get(k)
-            if isinstance(existing, dict):
-                out[k] = _merge_dict(existing, val)
+            if type(existing) is dict:
+                out[k] = _merge_dict(existing, val, inplace=inplace)
             else:
-                out[k] = _merge_dict({}, val)
+                out[k] = _merge_dict({}, val, inplace=inplace)
         else:
-            ok, resolved = _apply_field_value(out.get(k), val)
+            ok, resolved = _apply_field_value(out.get(k), val, inplace=inplace)
             if ok:
                 out[k] = resolved
             else:
@@ -321,20 +360,27 @@ def _matches_filter(doc: Dict[str, Any], field_path: str, op: str, target: Any) 
 # ---------------------------------------------------------------------------
 
 class SqliteDocumentSnapshot:
-    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]], reference: Optional["SqliteDocumentRef"] = None) -> None:
+    def __init__(
+        self,
+        doc_id: str,
+        data: Optional[Dict[str, Any]],
+        reference: Optional["SqliteDocumentRef"] = None,
+        *,
+        _owned: bool = False,
+    ) -> None:
         self.id = doc_id
-        self._data = copy.deepcopy(data) if data is not None else None
+        self._data = (data if _owned else _clone_doc(data)) if data is not None else None
         self.exists = data is not None
         self.reference = reference
 
     def to_dict(self) -> Optional[Dict[str, Any]]:
-        return copy.deepcopy(self._data) if self._data is not None else None
+        return _clone_doc(self._data) if self._data is not None else None
 
     def get(self, field_path: str) -> Any:
         if self._data is None:
             return None
         exists, val = _get_field_path(self._data, field_path)
-        return copy.deepcopy(val) if exists else None
+        return _clone_doc(val) if exists else None
 
 
 class SqliteDocumentRef:
@@ -441,11 +487,19 @@ class SqliteQuery:
         )
 
     def stream(self, *args: Any, **kwargs: Any) -> List[SqliteDocumentSnapshot]:
-        rows = self._client._scan_collection(self._collection_path, is_group=self._is_group)
+        rows = self._client._scan_collection(
+            self._collection_path,
+            is_group=self._is_group,
+            filters=self._filters,
+            limit_hint=(self._limit_n if not self._orderings else None),
+        )
         matched: List[Tuple[str, str, Dict[str, Any]]] = []
+        limit_early = self._limit_n if not self._orderings else None
         for col_path, doc_id, data in rows:
-            if all(_matches_filter(data, fp, op, val) for fp, op, val in self._filters):
+            if not self._filters or all(_matches_filter(data, fp, op, val) for fp, op, val in self._filters):
                 matched.append((col_path, doc_id, data))
+                if limit_early is not None and len(matched) >= limit_early:
+                    break
 
         for field_path, desc in reversed(self._orderings):
             def _sort_key(item: Tuple[str, str, Dict[str, Any]]):
@@ -471,12 +525,12 @@ class SqliteQuery:
                 for fp in self._selected_fields:
                     exists, val = _get_field_path(data, fp)
                     if exists:
-                        _set_dotted_path(projected, fp, val)
+                        _set_dotted_path(projected, fp, val, inplace=True)
                 out_data = projected
             else:
                 out_data = data
             ref = SqliteDocumentRef(self._client, col_path, doc_id)
-            snaps.append(SqliteDocumentSnapshot(doc_id, out_data, reference=ref))
+            snaps.append(SqliteDocumentSnapshot(doc_id, out_data, reference=ref, _owned=True))
         return snaps
 
     def get(self, *args: Any, **kwargs: Any) -> List[SqliteDocumentSnapshot]:
@@ -562,6 +616,7 @@ class SqliteTransaction:
         try:
             self._client._conn.execute("BEGIN IMMEDIATE")
             self._in_tx = True
+            self._client._tx_local.depth = getattr(self._client._tx_local, "depth", 0) + 1
             self._id = retry_id if retry_id is not None else os.urandom(8)
         except Exception:
             self._in_tx = False
@@ -576,6 +631,7 @@ class SqliteTransaction:
         try:
             self._client._conn.execute("COMMIT")
             self._in_tx = False
+            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
             self._id = None
         except Exception:
             try:
@@ -583,6 +639,7 @@ class SqliteTransaction:
             except Exception:
                 pass
             self._in_tx = False
+            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
             self._id = None
             raise
         finally:
@@ -595,6 +652,7 @@ class SqliteTransaction:
             except sqlite3.OperationalError:
                 pass
             self._in_tx = False
+            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
         self._id = None
         self._release_lock()
 
@@ -626,7 +684,7 @@ class SqliteTransaction:
                 (doc_ref._collection_path, doc_ref.id),
             ).fetchone()
             data = _loads_doc(row[0]) if row is not None else None
-            return SqliteDocumentSnapshot(doc_ref.id, data, reference=doc_ref)
+            return SqliteDocumentSnapshot(doc_ref.id, data, reference=doc_ref, _owned=True)
         return self._client._get_doc(doc_ref._collection_path, doc_ref.id, ref=doc_ref)
 
     def create(self, doc_ref: SqliteDocumentRef, document_data: Dict[str, Any]) -> None:
@@ -667,18 +725,53 @@ class SqliteFirestoreClient:
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._is_memory = db_path == ":memory:" or db_path.startswith("file::memory:")
+        if not self._is_memory:
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = self._open_conn()
+        self._tx_local = threading.local()
+        self._reader_tls = threading.local()
+        self._reader_conns_lock = threading.Lock()
+        self._reader_conns: List[sqlite3.Connection] = []
+        self._closed = False
+        self._conn = self._open_conn(read_only=False)
         self._init_schema()
 
-    def _open_conn(self) -> sqlite3.Connection:
+    def _open_conn(self, *, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        if not read_only:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA journal_size_limit=67108864;")
+        else:
+            conn.execute("PRAGMA query_only=ON;")
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-32000;")
+        try:
+            conn.execute("PRAGMA mmap_size=268435456;")
+        except sqlite3.Error:
+            pass
         return conn
+
+    def _get_reader_conn(self) -> Tuple[sqlite3.Connection, bool]:
+        """Return (conn, needs_write_lock). Uses lock-free thread-local WAL reader outside write txs."""
+        if self._is_memory or getattr(self._tx_local, "depth", 0) > 0:
+            return self._conn, True
+        rconn = getattr(self._reader_tls, "conn", None)
+        if rconn is not None:
+            return rconn, False
+        rconn = self._open_conn(read_only=True)
+        self._reader_tls.conn = rconn
+        with self._reader_conns_lock:
+            if self._closed:
+                try:
+                    rconn.close()
+                except Exception:
+                    pass
+                return self._conn, True
+            self._reader_conns.append(rconn)
+        return rconn, False
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -689,13 +782,69 @@ class SqliteFirestoreClient:
                     doc_id TEXT NOT NULL,
                     data_json TEXT NOT NULL,
                     updated_at_ms INTEGER NOT NULL,
+                    expire_at_ms INTEGER,
+                    collection_leaf TEXT,
                     PRIMARY KEY (collection, doc_id)
                 );
                 """
             )
+            doc_cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(lb_docs);").fetchall()
+            }
+            added_expire = False
+            added_leaf = False
+            if "expire_at_ms" not in doc_cols:
+                self._conn.execute("ALTER TABLE lb_docs ADD COLUMN expire_at_ms INTEGER;")
+                added_expire = True
+            if "collection_leaf" not in doc_cols:
+                self._conn.execute("ALTER TABLE lb_docs ADD COLUMN collection_leaf TEXT;")
+                added_leaf = True
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection ON lb_docs(collection);"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_docs_expire_at ON lb_docs(expire_at_ms) WHERE expire_at_ms IS NOT NULL;"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection_leaf ON lb_docs(collection_leaf);"
+            )
+            if added_leaf:
+                self._conn.execute(
+                    "UPDATE lb_docs SET collection_leaf = "
+                    "CASE WHEN instr(collection, '/') > 0 THEN substr(collection, length(collection) - instr(collection, '/') + 1) ELSE collection END "
+                    "WHERE collection_leaf IS NULL;"
+                )
+                # Ensure nested multi-slash paths have exact rightmost leaf segment.
+                bad_rows = self._conn.execute(
+                    "SELECT rowid, collection FROM lb_docs WHERE collection LIKE '%/%';"
+                ).fetchall()
+                if bad_rows:
+                    self._conn.executemany(
+                        "UPDATE lb_docs SET collection_leaf = ? WHERE rowid = ?",
+                        [(str(c).rsplit("/", 1)[-1], int(rid)) for rid, c in bad_rows],
+                    )
+            if added_expire:
+                exp_rows = self._conn.execute(
+                    "SELECT rowid, data_json FROM lb_docs WHERE data_json LIKE ?",
+                    ('%"expireAt"%',),
+                ).fetchall()
+                if exp_rows:
+                    updates_exp: List[Tuple[int, int]] = []
+                    for rid, raw_j in exp_rows:
+                        try:
+                            parsed = json.loads(raw_j)
+                            if isinstance(parsed, dict):
+                                exp_ms = _extract_expire_at_ms(parsed)
+                                if exp_ms is not None:
+                                    updates_exp.append((exp_ms, int(rid)))
+                        except Exception:
+                            continue
+                    if updates_exp:
+                        self._conn.executemany(
+                            "UPDATE lb_docs SET expire_at_ms = ? WHERE rowid = ?",
+                            updates_exp,
+                        )
 
             # Dedicated indexed analytics / EI / notification rollup tables.
             self._conn.execute(
@@ -824,6 +973,9 @@ class SqliteFirestoreClient:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_updated_at ON lb_notif_instances(updated_at_ms);"
+            )
 
             self._conn.execute(
                 """
@@ -883,9 +1035,8 @@ class SqliteFirestoreClient:
             }
             if "start_mode" not in wp_cols:
                 self._conn.execute("ALTER TABLE lb_watch_party_rooms ADD COLUMN start_mode TEXT;")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_invite_token ON lb_watch_party_rooms(invite_token);"
-            )
+            # Drop redundant index duplicating UNIQUE(invite_token).
+            self._conn.execute("DROP INDEX IF EXISTS idx_lb_wp_rooms_invite_token;")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_wp_rooms_host_identity ON lb_watch_party_rooms(host_identity_key);"
             )
@@ -937,14 +1088,27 @@ class SqliteFirestoreClient:
                 """
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_lb_wp_reactions_room_event ON lb_watch_party_reactions(room_id, event_id);"
+                "CREATE INDEX IF NOT EXISTS idx_lb_wp_reactions_room_event ON lb_watch_party_reactions(room_id, event_id, expires_at_ms);"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_wp_reactions_expires_at ON lb_watch_party_reactions(expires_at_ms);"
             )
 
     def close(self) -> None:
+        with self._reader_conns_lock:
+            self._closed = True
+            readers = list(self._reader_conns)
+            self._reader_conns.clear()
+        for rconn in readers:
+            try:
+                rconn.close()
+            except Exception:
+                pass
         with self._lock:
+            try:
+                self._conn.execute("PRAGMA optimize;")
+            except Exception:
+                pass
             try:
                 self._conn.close()
             except Exception:
@@ -968,15 +1132,20 @@ class SqliteFirestoreClient:
 
     @contextmanager
     def sql_read(self) -> Iterator[sqlite3.Connection]:
-        """Yield the SQLite connection under the client lock without BEGIN IMMEDIATE write lock."""
-        with self._lock:
-            yield self._conn
+        """Yield a read-only WAL connection (lock-free across reader threads outside write txs)."""
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                yield conn
+        else:
+            yield conn
 
     @contextmanager
     def sql_transaction(self) -> Iterator[sqlite3.Connection]:
         """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE transaction."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_local.depth = getattr(self._tx_local, "depth", 0) + 1
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
@@ -986,9 +1155,18 @@ class SqliteFirestoreClient:
                 except sqlite3.OperationalError:
                     pass
                 raise
+            finally:
+                self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
 
     def execute_sql(self, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
-        """Execute a single SQL statement safely under the client lock and return fetched rows."""
+        """Execute a single SQL statement safely (using lock-free WAL reader for pure SELECTs)."""
+        sql_head = sql.lstrip()[:7].upper()
+        if sql_head.startswith("SELECT ") or sql_head.startswith("WITH "):
+            conn, needs_lock = self._get_reader_conn()
+            if needs_lock:
+                with self._lock:
+                    return conn.execute(sql, tuple(params)).fetchall()
+            return conn.execute(sql, tuple(params)).fetchall()
         with self._lock:
             cur = self._conn.execute(sql, tuple(params))
             return cur.fetchall()
@@ -1046,48 +1224,27 @@ class SqliteFirestoreClient:
             }
 
         docs_deleted = 0
-        last_rowid = 0
         while docs_deleted < _PRUNE_MAX_DELETES:
+            batch_limit = min(_PRUNE_SCAN_CHUNK, _PRUNE_MAX_DELETES - docs_deleted)
             with self._lock:
-                rows = self._conn.execute(
-                    "SELECT rowid, collection, doc_id, data_json FROM lb_docs "
-                    "WHERE rowid > ? AND data_json LIKE ? ORDER BY rowid ASC LIMIT ?",
-                    (last_rowid, '%"expireAt"%', _PRUNE_SCAN_CHUNK),
-                ).fetchall()
-            if not rows:
-                break
-            expired_keys: List[Tuple[str, str]] = []
-            for rowid, col, doc_id, raw_json in rows:
-                last_rowid = int(rowid)
+                self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    parsed = json.loads(raw_json)
+                    cur = self._conn.execute(
+                        "DELETE FROM lb_docs WHERE rowid IN ("
+                        "SELECT rowid FROM lb_docs WHERE expire_at_ms IS NOT NULL AND expire_at_ms < ? LIMIT ?"
+                        ")",
+                        (current_ms, batch_limit),
+                    )
+                    self._conn.execute("COMMIT")
+                    deleted_now = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+                    docs_deleted += deleted_now
                 except Exception:
-                    continue
-                if not isinstance(parsed, dict):
-                    continue
-                exp_ms = _extract_expire_at_ms(parsed)
-                if exp_ms is not None and exp_ms < current_ms:
-                    expired_keys.append((col, doc_id))
-            if expired_keys:
-                remaining = _PRUNE_MAX_DELETES - docs_deleted
-                if len(expired_keys) > remaining:
-                    expired_keys = expired_keys[:remaining]
-                with self._lock:
-                    self._conn.execute("BEGIN IMMEDIATE")
                     try:
-                        cur = self._conn.executemany(
-                            "DELETE FROM lb_docs WHERE collection = ? AND doc_id = ?",
-                            expired_keys,
-                        )
-                        self._conn.execute("COMMIT")
-                        docs_deleted += int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(expired_keys))
-                    except Exception:
-                        try:
-                            self._conn.execute("ROLLBACK")
-                        except sqlite3.OperationalError:
-                            pass
-                        raise
-            if len(rows) < _PRUNE_SCAN_CHUNK:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.OperationalError:
+                        pass
+                    raise
+            if deleted_now < batch_limit:
                 break
 
         cutoff_ms = current_ms - _NOTIF_RETENTION_MS
@@ -1095,11 +1252,17 @@ class SqliteFirestoreClient:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = self._conn.execute(
-                    "DELETE FROM lb_notif_instances WHERE updated_at_ms < ? OR local_day < ?",
-                    (cutoff_ms, cutoff_day),
+                cur1 = self._conn.execute(
+                    "DELETE FROM lb_notif_instances WHERE updated_at_ms < ?",
+                    (cutoff_ms,),
                 )
-                notif_deleted = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+                cur2 = self._conn.execute(
+                    "DELETE FROM lb_notif_instances WHERE local_day < ?",
+                    (cutoff_day,),
+                )
+                notif_deleted = int(cur1.rowcount if cur1.rowcount is not None and cur1.rowcount >= 0 else 0) + int(
+                    cur2.rowcount if cur2.rowcount is not None and cur2.rowcount >= 0 else 0
+                )
                 self._conn.execute(
                     "DELETE FROM lb_watch_party_participants "
                     "WHERE room_id IN (SELECT room_id FROM lb_watch_party_rooms WHERE expires_at_ms < ?)",
@@ -1110,13 +1273,17 @@ class SqliteFirestoreClient:
                     (current_ms,),
                 )
                 watch_party_rooms_deleted = int(wp_cur.rowcount if wp_cur.rowcount is not None and wp_cur.rowcount >= 0 else 0)
-                rx_cur = self._conn.execute(
-                    "DELETE FROM lb_watch_party_reactions "
-                    "WHERE expires_at_ms < ? "
-                    "OR room_id NOT IN (SELECT room_id FROM lb_watch_party_rooms WHERE state IN ('SCHEDULED', 'LIVE'))",
+                rx_cur1 = self._conn.execute(
+                    "DELETE FROM lb_watch_party_reactions WHERE expires_at_ms < ?",
                     (current_ms,),
                 )
-                watch_party_reactions_deleted = int(rx_cur.rowcount if rx_cur.rowcount is not None and rx_cur.rowcount >= 0 else 0)
+                rx_cur2 = self._conn.execute(
+                    "DELETE FROM lb_watch_party_reactions "
+                    "WHERE NOT EXISTS (SELECT 1 FROM lb_watch_party_rooms r WHERE r.room_id = lb_watch_party_reactions.room_id AND r.state IN ('SCHEDULED', 'LIVE'))",
+                )
+                watch_party_reactions_deleted = int(
+                    rx_cur1.rowcount if rx_cur1.rowcount is not None and rx_cur1.rowcount >= 0 else 0
+                ) + int(rx_cur2.rowcount if rx_cur2.rowcount is not None and rx_cur2.rowcount >= 0 else 0)
                 if docs_deleted < _PRUNE_MAX_DELETES:
                     self._conn.execute(
                         "INSERT INTO lb_rollup_meta(meta_key, meta_value, updated_at_ms) "
@@ -1147,38 +1314,123 @@ class SqliteFirestoreClient:
         refs = list(references)
         if not refs:
             return []
-        with self._lock:
-            snaps: List[SqliteDocumentSnapshot] = []
-            for ref in refs:
-                row = self._conn.execute(
-                    "SELECT data_json FROM lb_docs WHERE collection = ? AND doc_id = ?",
-                    (ref._collection_path, ref.id),
-                ).fetchone()
-                data = _loads_doc(row[0]) if row is not None else None
-                snaps.append(SqliteDocumentSnapshot(ref.id, data, reference=ref))
-            return snaps
+        by_col: Dict[str, List[str]] = {}
+        for ref in refs:
+            by_col.setdefault(ref._collection_path, []).append(ref.id)
+
+        raw_by_key: Dict[Tuple[str, str], str] = {}
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                for col, doc_ids in by_col.items():
+                    unique_ids = list(dict.fromkeys(doc_ids))
+                    for i in range(0, len(unique_ids), 500):
+                        chunk = unique_ids[i : i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({placeholders})",
+                            [col, *chunk],
+                        ).fetchall()
+                        for d_id, raw in rows:
+                            raw_by_key[(col, str(d_id))] = raw
+        else:
+            for col, doc_ids in by_col.items():
+                unique_ids = list(dict.fromkeys(doc_ids))
+                for i in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({placeholders})",
+                        [col, *chunk],
+                    ).fetchall()
+                    for d_id, raw in rows:
+                        raw_by_key[(col, str(d_id))] = raw
+
+        snaps: List[SqliteDocumentSnapshot] = []
+        for ref in refs:
+            raw = raw_by_key.get((ref._collection_path, ref.id))
+            data = _loads_doc(raw) if raw is not None else None
+            snaps.append(SqliteDocumentSnapshot(ref.id, data, reference=ref, _owned=True))
+        return snaps
 
     def _get_doc(self, collection_path: str, doc_id: str, *, ref: SqliteDocumentRef) -> SqliteDocumentSnapshot:
-        with self._lock:
-            row = self._conn.execute(
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                row = conn.execute(
+                    "SELECT data_json FROM lb_docs WHERE collection = ? AND doc_id = ?",
+                    (collection_path, doc_id),
+                ).fetchone()
+        else:
+            row = conn.execute(
                 "SELECT data_json FROM lb_docs WHERE collection = ? AND doc_id = ?",
                 (collection_path, doc_id),
             ).fetchone()
         data = _loads_doc(row[0]) if row is not None else None
-        return SqliteDocumentSnapshot(doc_id, data, reference=ref)
+        return SqliteDocumentSnapshot(doc_id, data, reference=ref, _owned=True)
 
-    def _scan_collection(self, collection_path: str, *, is_group: bool) -> List[Tuple[str, str, Dict[str, Any]]]:
-        with self._lock:
-            if is_group:
-                rows = self._conn.execute(
-                    "SELECT collection, doc_id, data_json FROM lb_docs WHERE collection = ? OR collection LIKE ?",
-                    (collection_path, f"%/{collection_path}"),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT collection, doc_id, data_json FROM lb_docs WHERE collection = ?",
-                    (collection_path,),
-                ).fetchall()
+    @staticmethod
+    def _build_sql_filter_clauses(
+        filters: Optional[Sequence[Tuple[str, str, Any]]],
+    ) -> Tuple[List[str], List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if not filters:
+            return clauses, params
+        for fp, op, val in filters:
+            if not isinstance(fp, str) or not _SAFE_JSON_FIELD_RE.fullmatch(fp):
+                continue
+            jpath = f"$.{fp}"
+            if op in ("==", "<", "<=", ">", ">=") and isinstance(val, (int, float, str)) and not isinstance(val, bool):
+                sql_op = "=" if op == "==" else op
+                clauses.append(f"json_extract(data_json, ?) {sql_op} ?")
+                params.extend([jpath, val])
+            elif op == "==" and isinstance(val, bool):
+                clauses.append("json_extract(data_json, ?) = ?")
+                params.extend([jpath, 1 if val else 0])
+            elif op == "in" and isinstance(val, (list, tuple, set)) and 0 < len(val) <= 200:
+                if all(isinstance(x, (int, float, str)) and not isinstance(x, bool) for x in val):
+                    placeholders = ",".join("?" for _ in val)
+                    clauses.append(f"json_extract(data_json, ?) IN ({placeholders})")
+                    params.append(jpath)
+                    params.extend(val)
+        return clauses, params
+
+    def _scan_collection(
+        self,
+        collection_path: str,
+        *,
+        is_group: bool,
+        filters: Optional[Sequence[Tuple[str, str, Any]]] = None,
+        limit_hint: Optional[int] = None,
+    ) -> List[Tuple[str, str, Dict[str, Any]]]:
+        where_parts: List[str] = []
+        params: List[Any] = []
+        if is_group:
+            where_parts.append("collection_leaf = ?")
+            params.append(collection_path)
+        else:
+            where_parts.append("collection = ?")
+            params.append(collection_path)
+
+        extra_clauses, extra_params = self._build_sql_filter_clauses(filters)
+        where_parts.extend(extra_clauses)
+        params.extend(extra_params)
+
+        sql = f"SELECT collection, doc_id, data_json FROM lb_docs WHERE {' AND '.join(where_parts)}"
+        # Only push LIMIT into SQL when every filter was pushed down cleanly.
+        all_pushed = (not filters) or (len(extra_clauses) == len(filters))
+        if limit_hint is not None and all_pushed:
+            sql += " LIMIT ?"
+            params.append(int(limit_hint))
+
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                rows = conn.execute(sql, params).fetchall()
+        else:
+            rows = conn.execute(sql, params).fetchall()
+
         out: List[Tuple[str, str, Dict[str, Any]]] = []
         for col, doc_id, raw in rows:
             try:
@@ -1191,12 +1443,15 @@ class SqliteFirestoreClient:
         if op == "delete":
             self._conn.execute("DELETE FROM lb_docs WHERE collection = ? AND doc_id = ?", (col, doc_id))
             return
+        leaf = col.rsplit("/", 1)[-1]
         if op == "create":
-            resolved = _merge_dict({}, payload or {})
+            resolved = _merge_dict({}, payload or {}, inplace=True)
+            exp_ms = _extract_expire_at_ms(resolved)
             try:
                 self._conn.execute(
-                    "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms) VALUES (?, ?, ?, ?)",
-                    (col, doc_id, _dumps_doc(resolved), now_ms),
+                    "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms, expire_at_ms, collection_leaf) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (col, doc_id, _dumps_doc(resolved), now_ms, exp_ms, leaf),
                 )
             except sqlite3.IntegrityError as exc:
                 raise _GoogleAlreadyExists(f"Document already exists: {col}/{doc_id}") from exc
@@ -1209,10 +1464,12 @@ class SqliteFirestoreClient:
             if row is None:
                 raise _GoogleNotFound(f"Document not found: {col}/{doc_id}")
             existing = _loads_doc(row[0])
-            merged = _merge_dict(existing, payload or {})
+            merged = _merge_dict(existing, payload or {}, inplace=True)
+            exp_ms = _extract_expire_at_ms(merged)
             self._conn.execute(
-                "UPDATE lb_docs SET data_json = ?, updated_at_ms = ? WHERE collection = ? AND doc_id = ?",
-                (_dumps_doc(merged), now_ms, col, doc_id),
+                "UPDATE lb_docs SET data_json = ?, updated_at_ms = ?, expire_at_ms = ?, collection_leaf = ? "
+                "WHERE collection = ? AND doc_id = ?",
+                (_dumps_doc(merged), now_ms, exp_ms, leaf, col, doc_id),
             )
             return
         if op == "set":
@@ -1222,13 +1479,17 @@ class SqliteFirestoreClient:
                     (col, doc_id),
                 ).fetchone()
                 existing = _loads_doc(row[0]) if row is not None else {}
-                final_doc = _merge_dict(existing, payload or {})
+                final_doc = _merge_dict(existing, payload or {}, inplace=True)
             else:
-                final_doc = _merge_dict({}, payload or {})
+                final_doc = _merge_dict({}, payload or {}, inplace=True)
+            exp_ms = _extract_expire_at_ms(final_doc)
             self._conn.execute(
-                "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(collection, doc_id) DO UPDATE SET data_json = excluded.data_json, updated_at_ms = excluded.updated_at_ms",
-                (col, doc_id, _dumps_doc(final_doc), now_ms),
+                "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms, expire_at_ms, collection_leaf) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(collection, doc_id) DO UPDATE SET "
+                "data_json = excluded.data_json, updated_at_ms = excluded.updated_at_ms, "
+                "expire_at_ms = excluded.expire_at_ms, collection_leaf = excluded.collection_leaf",
+                (col, doc_id, _dumps_doc(final_doc), now_ms, exp_ms, leaf),
             )
 
     def _create_doc(self, col: str, doc_id: str, data: Dict[str, Any]) -> None:

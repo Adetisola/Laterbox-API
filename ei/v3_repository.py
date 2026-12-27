@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -97,6 +98,11 @@ class CatalogIndexEntry:
         "audioLanguages",
         "searchTokens",
         "embedding256",
+        "genresLower",
+        "themesLower",
+        "clustersSet",
+        "countriesSet",
+        "embeddingUnit",
     )
 
     def __init__(
@@ -136,7 +142,7 @@ class CatalogIndexEntry:
         self.mediaKey = media_key
         self.providerMediaKeys = provider_media_keys
         self.title = title
-        self.normalizedTitle = normalized_title
+        self.normalizedTitle = normalized_title or _catalog_norm_title(title)
         self.contentType = content_type
         self.format = fmt
         self.releaseDate = release_date
@@ -161,6 +167,19 @@ class CatalogIndexEntry:
         self.audioLanguages = audio_languages
         self.searchTokens = search_tokens
         self.embedding256 = embedding256
+        self.genresLower = frozenset(g.lower() for g in genres if g)
+        self.themesLower = frozenset(t.lower() for t in themes if t)
+        self.clustersSet = frozenset(cinema_industry_clusters)
+        self.countriesSet = frozenset(production_countries)
+        if embedding256:
+            norm_sq = sum(v * v for v in embedding256)
+            if norm_sq > 0.0:
+                inv_norm = 1.0 / math.sqrt(norm_sq)
+                self.embeddingUnit: Optional[Tuple[float, ...]] = tuple(v * inv_norm for v in embedding256)
+            else:
+                self.embeddingUnit = None
+        else:
+            self.embeddingUnit = None
 
     def is_eligible(
         self,
@@ -169,11 +188,16 @@ class CatalogIndexEntry:
         exclude_unreleased: bool = True,
         exclude_cam: bool = False,
         now_ms: Optional[int] = None,
+        today_iso: Optional[str] = None,
     ) -> Tuple[bool, int]:
-        from ei.v3_catalog import is_unreleased_release_date
-
-        if exclude_unreleased and is_unreleased_release_date(self.releaseDate, self.releaseYear):
-            return False, 0
+        if exclude_unreleased:
+            fn = _UNRELEASED_DATE_FN
+            if fn is None:
+                from ei.v3_catalog import is_unreleased_release_date as _fn
+                _set_unreleased_date_fn(_fn)
+                fn = _fn
+            if fn(self.releaseDate, self.releaseYear, today_iso=today_iso):
+                return False, 0
         if exclude_cam and self.isCam:
             return False, 0
         if self.hasPlayable:
@@ -419,6 +443,14 @@ class CatalogIndexEntry:
         )
 
 
+_UNRELEASED_DATE_FN: Optional[Callable[..., bool]] = None
+
+
+def _set_unreleased_date_fn(fn: Callable[..., bool]) -> None:
+    global _UNRELEASED_DATE_FN
+    _UNRELEASED_DATE_FN = fn
+
+
 def _is_quota_or_rate_error(exc: Exception) -> bool:
     name = type(exc).__name__
     msg = str(exc).lower()
@@ -460,6 +492,8 @@ class EiV3Repository:
         self._manifest_shards: Dict[str, CatalogShardV3] = {}
         self._manifests_have_lookup_index: bool = False
         self._point_record_cache: Dict[str, Tuple[CatalogRecordV3, float]] = {}
+        self._point_record_miss_exp: Dict[str, float] = {}
+        self._canonical_ids_set: Set[str] = set()
         self._provider_to_canonical: Dict[str, str] = {}
         self._ext_id_to_canonical: Dict[str, str] = {}
         self._title_year_to_canonical: Dict[str, str] = {}
@@ -481,6 +515,7 @@ class EiV3Repository:
         self._serving_pool_records: Optional[List[CatalogRecordV3]] = None
         self._serving_pool_cache_exp: float = 0.0
         self._scoring_index: Optional[List[CatalogIndexEntry]] = None
+        self._scoring_index_pos: Dict[str, int] = {}
         self._scoring_index_exp: float = 0.0
 
         # Observable counters for quota governance
@@ -1698,8 +1733,10 @@ class EiV3Repository:
         prov_map: Dict[str, str] = {}
         ext_map: Dict[str, str] = {}
         ty_map: Dict[str, str] = {}
+        cids_set: Set[str] = set()
         for shard in self._catalog_shards.values():
             for cid, rec in shard.records.items():
+                cids_set.add(cid)
                 if rec.mediaKey:
                     prov_map[rec.mediaKey] = cid
                 if rec.providerId and rec.titleId:
@@ -1718,6 +1755,7 @@ class EiV3Repository:
                 if norm and rec.releaseYear:
                     ctype = (rec.contentType or rec.format or "movie").lower()
                     ty_map[f"{ctype}:{norm}:{rec.releaseYear}"] = cid
+        self._canonical_ids_set = cids_set
         self._provider_to_canonical = prov_map
         self._ext_id_to_canonical = ext_map
         self._title_year_to_canonical = ty_map
@@ -1728,6 +1766,8 @@ class EiV3Repository:
             self._manifest_shards.clear()
             self._manifests_have_lookup_index = False
             self._point_record_cache.clear()
+            self._point_record_miss_exp.clear()
+            self._canonical_ids_set.clear()
             self._provider_to_canonical.clear()
             self._ext_id_to_canonical.clear()
             self._title_year_to_canonical.clear()
@@ -1736,41 +1776,74 @@ class EiV3Repository:
             self._serving_pool_records = None
             self._serving_pool_cache_exp = 0.0
             self._scoring_index = None
+            self._scoring_index_pos.clear()
             self._scoring_index_exp = 0.0
 
     def _cache_point_record_locked(self, cid: str, rec: CatalogRecordV3) -> None:
+        self._point_record_miss_exp.pop(cid, None)
         if len(self._point_record_cache) >= MAX_POINT_RECORD_CACHE_ENTRIES:
             oldest_key = min(self._point_record_cache, key=lambda k: self._point_record_cache[k][1])
             self._point_record_cache.pop(oldest_key, None)
         self._point_record_cache[cid] = (rec.model_copy(deep=True), time.monotonic() + POINT_RECORD_CACHE_TTL_SEC)
 
-    def _load_catalog_manifests_only(self) -> Dict[str, CatalogShardV3]:
-        """Reads only the 8 shard manifest docs (0 subcollection streams) to serve stats and index lookups."""
+    def _patch_scoring_index_locked(
+        self,
+        records_to_upsert: Sequence[CatalogRecordV3],
+        removed_cids: Sequence[str] = (),
+    ) -> None:
+        """Incrementally updates the warm _scoring_index in O(M) without triggering a full SQLite reload."""
+        if self._scoring_index is None:
+            return
+        if removed_cids:
+            removed_set = set(removed_cids)
+            self._scoring_index = [e for e in self._scoring_index if e.canonicalId not in removed_set]
+            self._scoring_index_pos = {e.canonicalId: idx for idx, e in enumerate(self._scoring_index)}
+        for rec in records_to_upsert:
+            cid = rec.canonicalId or rec.mediaKey
+            if not cid:
+                continue
+            entry = CatalogIndexEntry.from_record(rec)
+            pos = self._scoring_index_pos.get(cid)
+            if pos is not None and 0 <= pos < len(self._scoring_index) and self._scoring_index[pos].canonicalId == cid:
+                self._scoring_index[pos] = entry
+            else:
+                self._scoring_index_pos[cid] = len(self._scoring_index)
+                self._scoring_index.append(entry)
+            self._canonical_ids_set.add(cid)
+            if rec.mediaKey:
+                self._provider_to_canonical[rec.mediaKey] = cid
+            for pval in rec.providers.values():
+                if pval.mediaKey:
+                    self._provider_to_canonical[pval.mediaKey] = cid
+                self._provider_to_canonical[f"{pval.providerId}:{pval.providerItemId}"] = cid
+
+    def _load_catalog_manifests_readonly(self) -> Dict[str, CatalogShardV3]:
+        """Internal zero-copy variant of _load_catalog_manifests_only() for read-only lookups."""
         now = time.monotonic()
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
                 self._cache_hits += 1
-                return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                return self._catalog_shards
             if self._manifest_shards and now < self._index_cache_exp:
                 self._cache_hits += 1
-                return {k: v.model_copy(deep=True) for k, v in self._manifest_shards.items()}
+                return self._manifest_shards
 
         def _load() -> Dict[str, CatalogShardV3]:
             inner_now = time.monotonic()
             with self._lock:
                 if self._catalog_shards and inner_now < self._catalog_cache_exp:
                     self._cache_hits += 1
-                    return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                    return self._catalog_shards
                 if self._manifest_shards and inner_now < self._index_cache_exp:
                     self._cache_hits += 1
-                    return {k: v.model_copy(deep=True) for k, v in self._manifest_shards.items()}
+                    return self._manifest_shards
                 self._cache_misses += 1
 
             db = self._require_db()
             if db is None:
                 with self._lock:
                     self._index_cache_exp = inner_now + CATALOG_INDEX_CACHE_TTL_SEC
-                    return {k: v.model_copy(deep=True) for k, v in self._catalog_shards.items()}
+                    return self._catalog_shards
 
             refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
             try:
@@ -1778,6 +1851,7 @@ class EiV3Repository:
                 manifests: Dict[str, CatalogShardV3] = {}
                 prov_map: Dict[str, str] = {}
                 ext_map: Dict[str, str] = {}
+                cids_set: Set[str] = set()
                 has_lookup = False
                 for i, snap in enumerate(snaps):
                     sid = f"shard_{i:02d}"
@@ -1785,14 +1859,18 @@ class EiV3Repository:
                         shard_obj = CatalogShardV3.model_validate(snap.to_dict())
                     else:
                         shard_obj = CatalogShardV3(shardId=sid)
+                    if shard_obj.canonicalIds:
+                        cids_set.update(shard_obj.canonicalIds)
                     if shard_obj.lookupIndex:
                         has_lookup = True
                         for k, cid in shard_obj.lookupIndex.items():
+                            cids_set.add(cid)
                             if k.startswith("imdb:") or k.startswith("tmdb:"):
                                 ext_map[k.lower()] = cid
                             else:
                                 prov_map[k] = cid
                     for cid, rec in shard_obj.records.items():
+                        cids_set.add(cid)
                         if rec.mediaKey:
                             prov_map[rec.mediaKey] = cid
                         if rec.providerId and rec.titleId:
@@ -1813,12 +1891,14 @@ class EiV3Repository:
                     self._fs_reads += len(refs)
                     self._manifest_shards = manifests
                     self._manifests_have_lookup_index = has_lookup
+                    if cids_set:
+                        self._canonical_ids_set.update(cids_set)
                     if prov_map:
                         self._provider_to_canonical.update(prov_map)
                     if ext_map:
                         self._ext_id_to_canonical.update(ext_map)
                     self._index_cache_exp = time.monotonic() + CATALOG_INDEX_CACHE_TTL_SEC
-                    return {k: v.model_copy(deep=True) for k, v in manifests.items()}
+                    return manifests
             except Exception as exc:
                 if _is_quota_or_rate_error(exc):
                     with self._lock:
@@ -1826,9 +1906,13 @@ class EiV3Repository:
                         self._index_cache_exp = time.monotonic() + 120.0
                 logger.warning("Failed loading catalog manifests: %s", type(exc).__name__)
                 with self._lock:
-                    return {k: v.model_copy(deep=True) for k, v in (self._manifest_shards or self._catalog_shards).items()}
+                    return self._manifest_shards or self._catalog_shards
 
-        res = self._manifest_flight.do("catalog_manifests", _load)
+        return self._manifest_flight.do("catalog_manifests", _load)
+
+    def _load_catalog_manifests_only(self) -> Dict[str, CatalogShardV3]:
+        """Reads only the 8 shard manifest docs (0 subcollection streams) to serve stats and index lookups."""
+        res = self._load_catalog_manifests_readonly()
         return {k: v.model_copy(deep=True) for k, v in res.items()}
 
     def _fetch_single_catalog_record(self, cid: str) -> Optional[CatalogRecordV3]:
@@ -1956,6 +2040,53 @@ class EiV3Repository:
                 self._rebuild_catalog_indexes_locked()
                 return dict(self._catalog_shards)
 
+    def resolve_canonical_ids_cached(self, keys: Iterable[str]) -> Set[str]:
+        """Fast O(1) in-memory alias-to-canonical-ID expansion (0 DB point reads, 0 manifest deep-copies)."""
+        out: Set[str] = set()
+        now = time.monotonic()
+        with self._lock:
+            has_warm_index = (
+                (self._catalog_shards and now < self._catalog_cache_exp)
+                or (self._scoring_index is not None and now < self._scoring_index_exp)
+                or (self._manifest_shards and now < self._index_cache_exp)
+            )
+            if has_warm_index:
+                cids = self._canonical_ids_set
+                prov = self._provider_to_canonical
+                ext = self._ext_id_to_canonical
+                for raw_k in keys:
+                    clean = (raw_k or "").strip()
+                    if not clean:
+                        continue
+                    if clean in cids:
+                        out.add(clean)
+                    elif clean in prov:
+                        out.add(prov[clean])
+                    else:
+                        low = clean.lower()
+                        if low in ext:
+                            out.add(ext[low])
+                return out
+        # Warm manifests once (zero copy) if no index is loaded yet
+        self._load_catalog_manifests_readonly()
+        with self._lock:
+            cids = self._canonical_ids_set
+            prov = self._provider_to_canonical
+            ext = self._ext_id_to_canonical
+            for raw_k in keys:
+                clean = (raw_k or "").strip()
+                if not clean:
+                    continue
+                if clean in cids:
+                    out.add(clean)
+                elif clean in prov:
+                    out.add(prov[clean])
+                else:
+                    low = clean.lower()
+                    if low in ext:
+                        out.add(ext[low])
+        return out
+
     def resolve_canonical_id(self, key_or_id: str) -> Optional[str]:
         clean = (key_or_id or "").strip()
         if not clean:
@@ -1963,16 +2094,17 @@ class EiV3Repository:
         now = time.monotonic()
         with self._lock:
             if self._catalog_shards and now < self._catalog_cache_exp:
-                for s in self._catalog_shards.values():
-                    if clean in s.records:
-                        return clean
+                if clean in self._canonical_ids_set:
+                    return clean
                 if clean in self._provider_to_canonical:
                     return self._provider_to_canonical[clean]
                 lowered = clean.lower()
                 if lowered in self._ext_id_to_canonical:
                     return self._ext_id_to_canonical[lowered]
                 return None
-            if self._index_cache_exp > now:
+            if (self._scoring_index is not None and now < self._scoring_index_exp) or self._index_cache_exp > now:
+                if clean in self._canonical_ids_set:
+                    return clean
                 if clean in self._provider_to_canonical:
                     return self._provider_to_canonical[clean]
                 lowered = clean.lower()
@@ -1980,23 +2112,32 @@ class EiV3Repository:
                     return self._ext_id_to_canonical[lowered]
                 if clean in self._point_record_cache and now < self._point_record_cache[clean][1]:
                     return clean
+                miss_exp = self._point_record_miss_exp.get(clean, 0.0)
+                if miss_exp > now:
+                    return None
 
-        manifests = self._load_catalog_manifests_only()
+        manifests = self._load_catalog_manifests_readonly()
         with self._lock:
+            if clean in self._canonical_ids_set:
+                return clean
             if clean in self._provider_to_canonical:
                 return self._provider_to_canonical[clean]
             lowered = clean.lower()
             if lowered in self._ext_id_to_canonical:
                 return self._ext_id_to_canonical[lowered]
-            for s in manifests.values():
-                if clean in s.canonicalIds or clean in s.records:
-                    return clean
+            miss_exp = self._point_record_miss_exp.get(clean, 0.0)
+            if miss_exp > now:
+                return None
 
         # Direct canonical ID point-lookup (1 read, no subcollection scan)
         if ":" in clean:
             direct = self._fetch_single_catalog_record(clean)
             if direct is not None:
                 return direct.canonicalId or clean
+            with self._lock:
+                if len(self._point_record_miss_exp) >= 4096:
+                    self._point_record_miss_exp.clear()
+                self._point_record_miss_exp[clean] = time.monotonic() + 120.0
 
         # Legacy fallback only if shard manifests exist without lookupIndex
         has_legacy_unindexed = any(
@@ -2532,6 +2673,7 @@ class EiV3Repository:
                 removed_records.discard((sid, canonical_id))
                 upserted += 1
                 # Incremental O(1) index update so intra-batch dedup stays accurate without O(N*M) full rebuilds.
+                self._canonical_ids_set.add(canonical_id)
                 if merged.imdbId:
                     self._ext_id_to_canonical[f"imdb:{merged.imdbId.strip().lower()}"] = canonical_id
                 if merged.tmdbId:
@@ -2591,8 +2733,13 @@ class EiV3Repository:
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
             self._serving_pool_records = list(pool_records)
             self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
-            self._scoring_index = None
-            self._scoring_index_exp = 0.0
+            self._point_record_miss_exp.clear()
+            if self._scoring_index is not None:
+                self._patch_scoring_index_locked(
+                    list(changed_records.values()),
+                    removed_cids=[cid for _, cid in removed_records],
+                )
+                self._scoring_index_exp = now_after + CATALOG_CACHE_TTL_SEC
         if upserted > 0 or removed_records:
             try:
                 from ei.routes import invalidate_admin_ei_overview_cache
@@ -2767,8 +2914,8 @@ class EiV3Repository:
             if sid in self._catalog_shards:
                 self._catalog_shards[sid].records[cid] = rec_copy
                 self._catalog_shards[sid].updatedAtMs = now_ms
-            self._scoring_index = None
-            self._scoring_index_exp = 0.0
+            if self._scoring_index is not None:
+                self._patch_scoring_index_locked([rec_copy])
             return rec_copy
 
     @staticmethod
@@ -2954,6 +3101,7 @@ class EiV3Repository:
                     for rec in shard.records.values()
                 ]
                 self._scoring_index = entries
+                self._scoring_index_pos = {e.canonicalId: i for i, e in enumerate(entries)}
                 self._scoring_index_exp = self._catalog_cache_exp
                 if include_unavailable:
                     return list(entries)
@@ -2963,31 +3111,52 @@ class EiV3Repository:
         if db is None or not callable(getattr(db, "sql_read", None)):
             return None
 
-        col_pattern = f"{self._prefix}_ei_v3_catalog/shard_%/records"
-        entries: List[CatalogIndexEntry] = []
-        try:
-            with db.sql_read() as conn:
-                rows = conn.execute(
-                    "SELECT data_json FROM lb_docs WHERE collection LIKE ?",
-                    (col_pattern,),
-                ).fetchall()
-            for (dj,) in rows:
-                try:
-                    raw = json.loads(dj)
-                except Exception:
-                    continue
-                if isinstance(raw, dict):
-                    entry = CatalogIndexEntry.from_raw_dict(raw)
-                    if entry is not None:
-                        entries.append(entry)
-        except Exception as exc:
-            logger.warning("Failed building SQLite catalog scoring index: %s", type(exc).__name__)
-            return None
+        def _load_sqlite_index() -> Optional[List[CatalogIndexEntry]]:
+            inner_now = time.monotonic()
+            with self._lock:
+                if self._scoring_index is not None and inner_now < self._scoring_index_exp:
+                    return self._scoring_index
+            shard_cols = [f"{self._prefix}_ei_v3_catalog/shard_{i:02d}/records" for i in range(CATALOG_SHARD_COUNT)]
+            placeholders = ",".join("?" for _ in shard_cols)
+            loaded_entries: List[CatalogIndexEntry] = []
+            cids_set: Set[str] = set()
+            prov_map: Dict[str, str] = {}
+            try:
+                with db.sql_read() as conn:
+                    rows = conn.execute(
+                        f"SELECT data_json FROM lb_docs WHERE collection IN ({placeholders})",
+                        shard_cols,
+                    ).fetchall()
+                for (dj,) in rows:
+                    try:
+                        raw = json.loads(dj)
+                    except Exception:
+                        continue
+                    if isinstance(raw, dict):
+                        entry = CatalogIndexEntry.from_raw_dict(raw)
+                        if entry is not None:
+                            loaded_entries.append(entry)
+                            cids_set.add(entry.canonicalId)
+                            if entry.mediaKey:
+                                prov_map[entry.mediaKey] = entry.canonicalId
+                            for pmk in entry.providerMediaKeys:
+                                prov_map[pmk] = entry.canonicalId
+            except Exception as exc:
+                logger.warning("Failed building SQLite catalog scoring index: %s", type(exc).__name__)
+                return None
 
-        with self._lock:
-            self._scoring_index = entries
-            self._scoring_index_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
-            self._cache_misses += 1
+            with self._lock:
+                self._scoring_index = loaded_entries
+                self._scoring_index_pos = {e.canonicalId: i for i, e in enumerate(loaded_entries)}
+                self._scoring_index_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
+                self._canonical_ids_set.update(cids_set)
+                self._provider_to_canonical.update(prov_map)
+                self._cache_misses += 1
+            return loaded_entries
+
+        entries = self._manifest_flight.do("sqlite_scoring_index", _load_sqlite_index)
+        if entries is None:
+            return None
         if include_unavailable:
             return list(entries)
         return [e for e in entries if _is_entry_available_or_retryable(e)]
@@ -3021,30 +3190,61 @@ class EiV3Repository:
 
         db = self._get_db()
         if db is not None and callable(getattr(db, "sql_read", None)):
-            col_pattern = f"{self._prefix}_ei_v3_catalog/shard_%/records"
-            doc_id_to_cid = {_safe_doc_id(cid): cid for cid in missing}
-            doc_ids = list(doc_id_to_cid.keys())
+            # Group by deterministic shard collection so SQLite uses PRIMARY KEY (collection, doc_id) index seeks.
+            by_shard_col: Dict[str, List[Tuple[str, str]]] = {}
+            for cid in missing:
+                sid = _shard_id_for_media_key(cid)
+                col = f"{self._prefix}_ei_v3_catalog/{sid}/records"
+                by_shard_col.setdefault(col, []).append((_safe_doc_id(cid), cid))
             try:
                 with db.sql_read() as conn:
-                    # Query in bounded SQLite parameter chunks
-                    for start in range(0, len(doc_ids), 200):
-                        chunk = doc_ids[start : start + 200]
-                        placeholders = ",".join("?" for _ in chunk)
-                        rows = conn.execute(
-                            f"SELECT doc_id, data_json FROM lb_docs WHERE collection LIKE ? AND doc_id IN ({placeholders})",
-                            [col_pattern, *chunk],
-                        ).fetchall()
-                        for doc_id, dj in rows:
-                            try:
-                                rec = CatalogRecordV3.model_validate(json.loads(dj))
-                            except Exception:
-                                continue
-                            orig_cid = doc_id_to_cid.get(doc_id, rec.canonicalId or rec.mediaKey)
-                            found[orig_cid] = rec
-                            if rec.canonicalId:
-                                found[rec.canonicalId] = rec
-                            with self._lock:
-                                self._cache_point_record_locked(orig_cid, rec)
+                    for col, pairs in by_shard_col.items():
+                        doc_id_to_cid = {did: orig for did, orig in pairs}
+                        doc_ids = list(doc_id_to_cid.keys())
+                        for start in range(0, len(doc_ids), 200):
+                            chunk = doc_ids[start : start + 200]
+                            placeholders = ",".join("?" for _ in chunk)
+                            rows = conn.execute(
+                                f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({placeholders})",
+                                [col, *chunk],
+                            ).fetchall()
+                            for doc_id, dj in rows:
+                                try:
+                                    rec = CatalogRecordV3.model_validate(json.loads(dj))
+                                except Exception:
+                                    continue
+                                orig_cid = doc_id_to_cid.get(doc_id, rec.canonicalId or rec.mediaKey)
+                                found[orig_cid] = rec
+                                if rec.canonicalId:
+                                    found[rec.canonicalId] = rec
+                                with self._lock:
+                                    self._cache_point_record_locked(orig_cid, rec)
+                # Fallback only for any unfound legacy IDs stored under a non-canonical shard.
+                still_missing = [cid for cid in missing if cid not in found]
+                if still_missing:
+                    shard_cols = [f"{self._prefix}_ei_v3_catalog/shard_{i:02d}/records" for i in range(CATALOG_SHARD_COUNT)]
+                    col_ph = ",".join("?" for _ in shard_cols)
+                    sm_map = {_safe_doc_id(cid): cid for cid in still_missing}
+                    sm_ids = list(sm_map.keys())
+                    with db.sql_read() as conn:
+                        for start in range(0, len(sm_ids), 200):
+                            chunk = sm_ids[start : start + 200]
+                            id_ph = ",".join("?" for _ in chunk)
+                            rows = conn.execute(
+                                f"SELECT doc_id, data_json FROM lb_docs WHERE collection IN ({col_ph}) AND doc_id IN ({id_ph})",
+                                [*shard_cols, *chunk],
+                            ).fetchall()
+                            for doc_id, dj in rows:
+                                try:
+                                    rec = CatalogRecordV3.model_validate(json.loads(dj))
+                                except Exception:
+                                    continue
+                                orig_cid = sm_map.get(doc_id, rec.canonicalId or rec.mediaKey)
+                                found[orig_cid] = rec
+                                if rec.canonicalId:
+                                    found[rec.canonicalId] = rec
+                                with self._lock:
+                                    self._cache_point_record_locked(orig_cid, rec)
                 return found
             except Exception as exc:
                 logger.warning("Batched SQLite catalog record fetch failed: %s", type(exc).__name__)

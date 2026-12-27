@@ -592,9 +592,9 @@ class InMemoryStatusRepository:
 
 
 def get_status_firestore_client() -> Optional[Any]:
-    """Returns the configured Firestore client (reusing config repository's REST-transport client)."""
+    """Returns the configured Firestore client (reusing config service's REST-transport client)."""
     try:
-        from config.repository import get_config_repository
+        from config.service import get_config_repository
 
         cfg_repo = get_config_repository()
         db_fn = getattr(cfg_repo, "_db", None)
@@ -631,6 +631,7 @@ class FirestoreStatusRepository:
             or "laterbox"
         )
         self._db_override = db_override
+        self._cached_db: Optional[Any] = None
         self._lock = threading.Lock()
         self._local_lock_until_ms: int = 0
         self._cached_meta: Optional[Dict[str, Any]] = None
@@ -666,9 +667,12 @@ class FirestoreStatusRepository:
 
         if is_sqlite_backend_enabled():
             return get_sqlite_firestore_client()
+        if self._cached_db is not None:
+            return self._cached_db
         client = get_status_firestore_client()
         if client is None:
             raise RuntimeError("Firestore client is unavailable.")
+        self._cached_db = client
         return client
 
     def _meta_ref(self, db: Any):
