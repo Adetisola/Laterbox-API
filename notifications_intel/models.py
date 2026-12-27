@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -120,7 +120,12 @@ _LOCAL_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNSAFE_HTML_RE = re.compile(r"<\s*/?\s*(script|iframe|object|embed|svg|html|style)\b", re.IGNORECASE)
 
 
-def validate_local_day_utc_skew(value: Optional[str]) -> Optional[str]:
+def validate_local_day_utc_skew(
+    value: Optional[str],
+    *,
+    timestamp_ms: Optional[int] = None,
+    max_past_days: int = RETENTION_DAYS,
+) -> Optional[str]:
     if value is None:
         return None
     clean = value.strip()
@@ -133,7 +138,15 @@ def validate_local_day_utc_skew(value: Optional[str]) -> Optional[str]:
     except ValueError as exc:
         raise ValueError("localDay must be a valid calendar date.") from exc
     utc_today = datetime.now(timezone.utc).date()
-    if abs((parsed_date - utc_today).days) > 1:
+    if timestamp_ms is not None:
+        event_utc_date = datetime.fromtimestamp(timestamp_ms / 1000.0, tz=timezone.utc).date()
+        if parsed_date > utc_today + timedelta(days=1) or parsed_date < utc_today - timedelta(days=max_past_days):
+            raise ValueError(
+                f"localDay must be within the last {max_past_days} days and at most +1 day ahead of UTC."
+            )
+        if abs((parsed_date - event_utc_date).days) > 1:
+            raise ValueError("localDay must be within +/- 1 day of event timestampMs UTC date.")
+    elif abs((parsed_date - utc_today).days) > 1:
         raise ValueError("localDay must be within +/- 1 day of server UTC date.")
     return clean
 
@@ -185,7 +198,18 @@ class NotificationEventInput(BaseModel):
     @field_validator("localDay")
     @classmethod
     def _validate_local_day(cls, value: Optional[str]) -> Optional[str]:
-        return validate_local_day_utc_skew(value)
+        if value is None:
+            return None
+        clean = value.strip()
+        if not clean:
+            return None
+        if not _LOCAL_DAY_RE.match(clean):
+            raise ValueError("localDay must use YYYY-MM-DD format.")
+        try:
+            datetime.strptime(clean, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("localDay must be a valid calendar date.") from exc
+        return clean
 
     @field_validator("policyVersion", "experimentId", "experimentArm")
     @classmethod
@@ -243,6 +267,12 @@ class NotificationEventInput(BaseModel):
     def _validate_outcome_fields(self) -> "NotificationEventInput":
         if self.outcome == "suppressed" and not self.suppressionReason:
             self.suppressionReason = "unspecified"
+        if self.localDay is not None:
+            validate_local_day_utc_skew(
+                self.localDay,
+                timestamp_ms=self.timestampMs,
+                max_past_days=RETENTION_DAYS,
+            )
         return self
 
 

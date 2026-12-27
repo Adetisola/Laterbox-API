@@ -276,3 +276,25 @@ def test_decision1_validation_accepts_valid_and_rejects_corrupt_responses():
     with pytest.raises(GatewayError) as bad_exc:
         validate_decisions_response(bad_payload, questions)
     assert bad_exc.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
+
+
+def test_default_generative_task_routes_include_secondary_flash_fallbacks():
+    from gateway.models import DEFAULT_TASK_ROUTES
+
+    generative_tasks = (
+        "routine_extraction",
+        "user_understanding",
+        "catalogue_enrichment",
+        "recommendation_reasoning",
+        "homepage_composition",
+        "assistant_reasoning",
+        "title_generation",
+        "speech_transcribe",
+    )
+    for task in generative_tasks:
+        route = DEFAULT_TASK_ROUTES[task]
+        assert len(route.fallbackModels) <= 6, f"{task} exceeds TaskRouteSpec max_length=6"
+        chain = [route.primaryModel, *route.fallbackModels]
+        assert "gemini-3-flash-preview" in chain, f"{task} missing gemini-3-flash-preview fallback"
+        assert "gemini-3.6-flash" in chain, f"{task} missing gemini-3.6-flash fallback"
+

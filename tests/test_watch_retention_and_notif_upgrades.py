@@ -239,6 +239,56 @@ def test_local_day_utc_skew_validation():
                 timestampMs=now_ms,
             )
 
+    # Valid offline replay: event timestamp and localDay match within retention window
+    replay_ts_ms = now_ms - (3 * 86_400 * 1000)
+    replay_day = (utc_today - timedelta(days=3)).strftime("%Y-%m-%d")
+    ev_replay = _mk_watch_event(
+        "ev_ld_replay1",
+        "inst_ld_001",
+        "watch_cycle_qualified",
+        replay_ts_ms,
+        localDay=replay_day,
+        isOfflineReplay=True,
+    )
+    assert ev_replay.localDay == replay_day
+    nev_replay = NotificationEventInput(
+        eventId="nev_ld_replay1",
+        installId="inst_ld_001",
+        domain="movies_tv",
+        category="movies_resume",
+        tier=3,
+        outcome="posted",
+        localDay=replay_day,
+        timestampMs=replay_ts_ms,
+    )
+    assert nev_replay.localDay == replay_day
+
+    # Invalid: beyond retention window even when timestampMs matches localDay
+    stale_analytics_ts_ms = now_ms - (46 * 86_400 * 1000)
+    stale_analytics_day = (utc_today - timedelta(days=46)).strftime("%Y-%m-%d")
+    with pytest.raises(ValueError):
+        _mk_watch_event(
+            "ev_ld_stale1",
+            "inst_ld_001",
+            "watch_cycle_qualified",
+            stale_analytics_ts_ms,
+            localDay=stale_analytics_day,
+            isOfflineReplay=True,
+        )
+    stale_notif_ts_ms = now_ms - (91 * 86_400 * 1000)
+    stale_notif_day = (utc_today - timedelta(days=91)).strftime("%Y-%m-%d")
+    with pytest.raises(ValueError):
+        NotificationEventInput(
+            eventId="nev_ld_stale1",
+            installId="inst_ld_001",
+            domain="movies_tv",
+            category="movies_resume",
+            tier=3,
+            outcome="posted",
+            localDay=stale_notif_day,
+            timestampMs=stale_notif_ts_ms,
+        )
+
 
 def test_remote_config_flags_notification_policy_parity_and_experiments():
     expected_flags = {
