@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import contextmanager
@@ -338,7 +339,7 @@ async def post_internal_cron_v3(request: Request) -> Dict[str, Any]:
         if is_sqlite_backend_enabled():
             from storage.sqlite_firestore import get_sqlite_firestore_client
 
-            sqlite_prune = get_sqlite_firestore_client().prune_expired_docs()
+            sqlite_prune = await asyncio.to_thread(get_sqlite_firestore_client().prune_expired_docs)
     except Exception as exc:
         logger.debug("SQLite prune during EI cron skipped: %s", type(exc).__name__)
     return {

@@ -136,10 +136,16 @@ SERVICE_DEFINITIONS: Tuple[ServiceDefinition, ...] = (
         sort_order=8,
     ),
     ServiceDefinition(
+        id="watch_party",
+        label="Watch Party",
+        description="Synchronized watch party rooms, heartbeats, passcodes, and live reaction streams.",
+        sort_order=9,
+    ),
+    ServiceDefinition(
         id="other_unclassified",
         label="Other / Unclassified",
         description="Unknown or unmatched incoming HTTP requests outside excluded internal routes.",
-        sort_order=9,
+        sort_order=10,
     ),
 )
 

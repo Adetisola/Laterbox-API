@@ -390,7 +390,8 @@ async def stream_watch_party_reactions(
             while loop.time() < deadline:
                 event.clear()
                 try:
-                    page = repo.list_reactions(
+                    page = await asyncio.to_thread(
+                        repo.list_reactions,
                         invite_token=invite_token,
                         caller_identity_key=identity_key,
                         after_id=cursor,
