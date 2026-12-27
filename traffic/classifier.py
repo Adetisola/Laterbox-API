@@ -105,6 +105,7 @@ _PREFIX_ANALYTICS = (
 )
 _PREFIX_WATCH_PARTY = (
     "/watch-party/v1/",
+    "/share/v1/watch-party/",
 )
 
 
@@ -179,7 +180,11 @@ def classify_request(method: str, raw_path: Optional[str]) -> ClassifiedRoute:
     if path == "/analytics/v1" or any(path.startswith(p) for p in _PREFIX_ANALYTICS):
         return ClassifiedRoute(kind="product", category_id="analytics_telemetry")
 
-    if path == "/watch-party/v1" or any(path.startswith(p) for p in _PREFIX_WATCH_PARTY):
+    if (
+        path == "/watch-party/v1"
+        or path == "/share/v1/watch-party"
+        or any(path.startswith(p) for p in _PREFIX_WATCH_PARTY)
+    ):
         return ClassifiedRoute(kind="product", category_id="watch_party")
 
     # 3. Unknown / unmatched routes stay visible instead of being silently dropped.
