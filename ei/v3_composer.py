@@ -1560,6 +1560,9 @@ async def compose_homepage_v3(
                     continue
                 am_pool = anchor_candidates_by_key.get(akey) or anchor_candidates_by_key.get(ak) or []
                 picked_anchor_items: List[HomepageRailItemV3] = []
+                pending_keys: List[str] = []
+                pending_canonicals: List[str] = []
+                pending_titles: List[str] = []
                 rec_id = f"rec_byw_active_{uuid.uuid4().hex[:8]}"
                 for am in am_pool:
                     if len(picked_anchor_items) >= 8:
@@ -1569,9 +1572,17 @@ async def compose_homepage_v3(
                         am.mediaKey in excluded_keys
                         or am.mediaKey in d1_rejected
                         or am.mediaKey in used_item_keys
+                        or am.mediaKey in pending_keys
                         or am.mediaKey in watch_avoid
-                        or (am.canonicalId and (am.canonicalId in used_canonicals or am.canonicalId in watch_avoid))
-                        or (am_nt and am_nt in used_titles)
+                        or (
+                            am.canonicalId
+                            and (
+                                am.canonicalId in used_canonicals
+                                or am.canonicalId in pending_canonicals
+                                or am.canonicalId in watch_avoid
+                            )
+                        )
+                        or (am_nt and (am_nt in used_titles or am_nt in pending_titles))
                     ):
                         continue
                     picked_anchor_items.append(
@@ -1583,12 +1594,15 @@ async def compose_homepage_v3(
                             matched_dimensions=_matched_dimensions_for_record(am, profile),
                         )
                     )
-                    used_item_keys.add(am.mediaKey)
+                    pending_keys.append(am.mediaKey)
                     if am.canonicalId:
-                        used_canonicals.add(am.canonicalId)
+                        pending_canonicals.append(am.canonicalId)
                     if am_nt:
-                        used_titles.add(am_nt)
+                        pending_titles.append(am_nt)
                 if len(picked_anchor_items) >= 4:
+                    used_item_keys.update(pending_keys)
+                    used_canonicals.update(pending_canonicals)
+                    used_titles.update(pending_titles)
                     validated_rails.append(
                         HomepageRailV3(
                             id=f"byw_watching_{_sanitize_id(arec.title)[:32] or 'series'}",

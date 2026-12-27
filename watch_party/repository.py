@@ -772,7 +772,46 @@ class WatchPartyRepository:
             backend_duration_ms=backend_duration_ms,
             client_duration_ms=validated["client_duration_ms"],
         )
-        passcode_hash = hash_passcode(validated["passcode"]) if validated["passcode"] is not None else None
+        client = self._get_client()
+
+        # Pre-check active hosted party BEFORE running expensive scrypt hashing so callers
+        # who already host a room cannot bypass rate limits to burn CPU on scrypt.
+        with client.sql_transaction() as conn:
+            existing_rows = conn.execute(
+                f"""
+                {_ROOM_SELECT_SQL}
+                WHERE host_identity_key = ?
+                AND state IN ('SCHEDULED', 'LIVE')
+                ORDER BY created_at_ms DESC
+                """,
+                (host_identity_key,),
+            ).fetchall()
+            for existing_row in existing_rows:
+                existing_room = _row_to_dict(_ROOM_COLUMNS, existing_row)
+                existing_participants = self._fetch_participants_locked(conn, existing_room["room_id"])
+                existing_room, _ = self._evaluate_room_state_locked(
+                    conn, existing_room, existing_participants, current_ms
+                )
+                if existing_room["state"] in ("SCHEDULED", "LIVE"):
+                    self._create_limiter.release_last(host_identity_key, current_ms)
+                    raise WatchPartyError(
+                        "active_hosted_party_exists",
+                        "You already have an active Watch Party. Finish or cancel it before creating another.",
+                        409,
+                        extra={
+                            "active_room": {
+                                "invite_token": existing_room["invite_token"],
+                                "party_name": existing_room["party_name"],
+                                "state": existing_room["state"],
+                            }
+                        },
+                    )
+
+        if validated["passcode"] is not None:
+            with _SCRYPT_SEMAPHORE:
+                passcode_hash = hash_passcode(validated["passcode"])
+        else:
+            passcode_hash = None
         room_id = f"wp_r_{uuid.uuid4().hex}"
         start_mode = str(validated.get("start_mode") or "now")
         if start_mode == "now":
@@ -782,7 +821,6 @@ class WatchPartyRepository:
         expires_at_ms = scheduled_start_at_ms + duration_ms + RETENTION_AFTER_END_MS
         state = "SCHEDULED"
 
-        client = self._get_client()
         try:
             with client.sql_transaction() as conn:
                 existing_rows = conn.execute(

@@ -8,15 +8,17 @@ media bytes.
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
@@ -104,6 +106,64 @@ class ResolveUrlRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     url: str = Field(min_length=8, max_length=2048)
+
+
+def _is_public_global_host(host: str) -> bool:
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean or clean == "localhost":
+        return False
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ip.is_global
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
+
+
+def _resolve_spotify_short_url(clean_url: str, client: Any) -> str:
+    """Follow at most 3 redirects for allowlisted Spotify shortener URLs without SSRF."""
+    current = clean_url
+    for _ in range(4):
+        parsed = urlsplit(current)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() not in ("http", "https") or host not in _SPOTIFY_HOSTS:
+            return ""
+        if not _is_public_global_host(host):
+            return ""
+        resp = client.head(
+            current,
+            headers={"User-Agent": _BROWSER_USER_AGENT},
+            timeout=_SPOTIFY_API_TIMEOUT_SEC,
+            follow_redirects=False,
+        )
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return str(resp.url)
+        location = (resp.headers.get("location") or "").strip()
+        if not location:
+            return str(resp.url)
+        next_url = urljoin(current, location)
+        next_parsed = urlsplit(next_url)
+        next_host = (next_parsed.hostname or "").lower()
+        if next_parsed.scheme.lower() not in ("http", "https") or next_host not in _SPOTIFY_HOSTS:
+            return ""
+        current = next_url
+    return current
 
 
 def _normalize_http_url(raw_url: str, allowed_hosts: set[str], label: str) -> Tuple[str, str]:
@@ -721,17 +781,13 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
 
     spotify_meta: Optional[Dict[str, Any]] = None
     try:
-        with hx.Client(timeout=_PIPED_TIMEOUT_SEC, follow_redirects=True) as client:
+        with hx.Client(timeout=_PIPED_TIMEOUT_SEC, follow_redirects=False) as client:
             if not match:
-                resolved_resp = client.head(
-                    clean_url,
-                    headers={"User-Agent": _BROWSER_USER_AGENT},
-                    timeout=_SPOTIFY_API_TIMEOUT_SEC,
-                )
-                resolved_url = str(resolved_resp.url)
-                resolved_parsed = urlsplit(resolved_url)
-                if (resolved_parsed.hostname or "").lower() in _SPOTIFY_HOSTS:
-                    match = _SPOTIFY_TRACK_RE.search(resolved_parsed.path or "")
+                resolved_url = _resolve_spotify_short_url(clean_url, client)
+                if resolved_url:
+                    resolved_parsed = urlsplit(resolved_url)
+                    if (resolved_parsed.hostname or "").lower() in _SPOTIFY_HOSTS:
+                        match = _SPOTIFY_TRACK_RE.search(resolved_parsed.path or "")
 
             if not match:
                 logger.info("inbox.resolve.spotify missing_track_id")

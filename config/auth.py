@@ -156,10 +156,11 @@ def check_rate_limit(bucket_key: str, *, max_requests: int, window_seconds: floa
         if len(entries) >= max_requests:
             _rate_buckets[bucket_key] = entries
             _rate_buckets.move_to_end(bucket_key)
+            retry_after = max(1, int(window_seconds - (now - entries[0]) + 0.999))
             raise HTTPException(
                 status_code=429,
                 detail="Too many administrative requests. Please wait and try again.",
-                headers={"Retry-After": str(max(1, int(window_seconds)))},
+                headers={"Retry-After": str(retry_after)},
             )
         entries.append(now)
         _rate_buckets[bucket_key] = entries
@@ -271,11 +272,6 @@ def require_admin_auth(request: Request) -> AdminPrincipal:
     """
     ip = _client_ip(request)
     is_write = request.method.upper() in ("POST", "PUT", "PATCH", "DELETE")
-    check_rate_limit(
-        f"admin:{'w' if is_write else 'r'}:{ip}",
-        max_requests=30 if is_write else 120,
-        window_seconds=60.0,
-    )
 
     auth_header = request.headers.get("authorization", "").strip()
     bearer_token = ""
@@ -287,9 +283,23 @@ def require_admin_auth(request: Request) -> AdminPrincipal:
         or request.cookies.get(ADMIN_SESSION_COOKIE_NAME, "").strip()
     )
 
-    if session_cookie:
-        return verify_firebase_admin_session_cookie(session_cookie)
-    if bearer_token:
-        return verify_firebase_admin_id_token(bearer_token)
+    principal: Optional[AdminPrincipal] = None
+    try:
+        if session_cookie:
+            principal = verify_firebase_admin_session_cookie(session_cookie)
+        elif bearer_token:
+            principal = verify_firebase_admin_id_token(bearer_token)
+    except HTTPException:
+        check_rate_limit(f"admin:auth_fail:{ip}", max_requests=60, window_seconds=60.0)
+        raise
 
-    raise HTTPException(status_code=401, detail="Administrator authentication required.")
+    if principal is None:
+        check_rate_limit(f"admin:auth_fail:{ip}", max_requests=60, window_seconds=60.0)
+        raise HTTPException(status_code=401, detail="Administrator authentication required.")
+
+    check_rate_limit(
+        f"admin:{'w' if is_write else 'r'}:uid:{principal.uid}",
+        max_requests=30 if is_write else 120,
+        window_seconds=60.0,
+    )
+    return principal
