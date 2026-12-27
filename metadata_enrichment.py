@@ -17,7 +17,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _IMDB_RE = re.compile(r"^tt\d{5,12}$", re.IGNORECASE)
 
@@ -500,6 +500,59 @@ def _get_shared_enrichment_client():
         return client
 
 
+def _movie_runtime_cache_key(
+    *,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+) -> Optional[str]:
+    clean_kind = (kind or "movie").strip().lower()
+    if clean_kind not in ("movie", "film", "movies"):
+        return None
+
+    norm_imdb = normalize_imdb_id(imdb_id)
+    valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+    norm_title = _normalize_match_title(title)
+    valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
+
+    if norm_imdb:
+        return f"movie_rt:imdb:{norm_imdb}"
+    if valid_tmdb:
+        return f"movie_rt:tmdb:{valid_tmdb}"
+    if norm_title and valid_year is not None:
+        return f"movie_rt:ty:{norm_title}:{valid_year}"
+    return None
+
+
+def get_cached_movie_runtime_minutes(
+    *,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+) -> Tuple[bool, Optional[int]]:
+    """
+    Fast lock-only synchronous lookup into `_movie_runtime_cache` (~0.01ms, zero network calls).
+    Returns `(True, runtime_minutes_or_None)` on a fresh cache entry, or `(False, None)` on miss.
+    """
+    cache_key = _movie_runtime_cache_key(
+        title=title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        kind=kind,
+    )
+    if not cache_key:
+        return False, None
+    cached = _cache_get(_movie_runtime_cache, cache_key)
+    if isinstance(cached, dict):
+        return True, cached.get("runtime_minutes")
+    return False, None
+
+
 def resolve_movie_runtime_minutes(
     *,
     subject_id: str,
@@ -516,23 +569,19 @@ def resolve_movie_runtime_minutes(
     2. Unambiguous exact normalized title + exact release year match.
     Never invents approximations and never applies to TV series or short dramas.
     """
-    clean_kind = (kind or "movie").strip().lower()
-    if clean_kind not in ("movie", "film", "movies"):
+    cache_key = _movie_runtime_cache_key(
+        title=title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        kind=kind,
+    )
+    if not cache_key:
         return None
 
     norm_imdb = normalize_imdb_id(imdb_id)
     valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
-    norm_title = _normalize_match_title(title)
     valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
-
-    if norm_imdb:
-        cache_key = f"movie_rt:imdb:{norm_imdb}"
-    elif valid_tmdb:
-        cache_key = f"movie_rt:tmdb:{valid_tmdb}"
-    elif norm_title and valid_year is not None:
-        cache_key = f"movie_rt:ty:{norm_title}:{valid_year}"
-    else:
-        return None
 
     cached = _cache_get(_movie_runtime_cache, cache_key)
     if isinstance(cached, dict):
@@ -589,6 +638,9 @@ def resolve_movie_runtime_minutes(
                 ev.set()
 
     return runtime_minutes
+
+
+_DEFAULT_RESOLVE_MOVIE_RUNTIME_MINUTES = resolve_movie_runtime_minutes
 
 
 def resolve_movie_runtimes_batch(
