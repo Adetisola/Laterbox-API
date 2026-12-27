@@ -938,6 +938,7 @@ class MovieBoxEngine:
         self._session_lock = threading.Lock()
         self._shared_httpx_client: Any = None
         self._shared_executor = ThreadPoolExecutor(max_workers=20, thread_name_prefix="moviebox-io")
+        self._dub_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="moviebox-dub")
         self._meta_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="moviebox-meta")
         self._sizes_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="moviebox-sizes")
         self._host_rate_limited_until: Dict[str, float] = {}
@@ -4457,9 +4458,10 @@ class MovieBoxEngine:
                 except Exception:
                     return ([], None)
 
-            # Probe candidate dubs in parallel when >=2 candidates exist (preserving original priority order).
+            # Probe candidate dubs in parallel on a dedicated pool (not _shared_executor, which
+            # recursive get_streams() calls also submit to, avoiding thread-pool starvation deadlock).
             dub_results: List[Tuple[Dict[str, Any], str, List[Dict[str, Any]]]] = []
-            dub_exec = getattr(self, "_shared_executor", None)
+            dub_exec = getattr(self, "_dub_executor", None)
             if len(candidate_dubs) >= 2 and dub_exec is not None and "get_streams" not in self.__dict__:
                 futs = [
                     (dub, d_sid, dub_exec.submit(_probe_single_dub, d_sid, d_path))
@@ -6765,10 +6767,12 @@ def _catalogue_response(request: Request, payload: Dict[str, Any]) -> Response:
             while len(_CATALOGUE_ENCODED_CACHE) > 200:
                 _CATALOGUE_ENCODED_CACHE.popitem(last=False)
     accept_enc = request.headers.get("accept-encoding", "")
-    headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+    headers = {
+        "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
+        "Vary": "Accept-Encoding",
+    }
     if gz_bytes and "gzip" in accept_enc.lower():
         headers["Content-Encoding"] = "gzip"
-        headers["Vary"] = "Accept-Encoding"
         return Response(content=gz_bytes, media_type="application/json", headers=headers)
     return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
@@ -6982,10 +6986,12 @@ def get_home(
             background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, filtered)
 
     accept_enc = request.headers.get("accept-encoding", "")
-    headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+    headers = {
+        "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
+        "Vary": "Accept-Encoding",
+    }
     if gz_bytes and "gzip" in accept_enc.lower():
         headers["Content-Encoding"] = "gzip"
-        headers["Vary"] = "Accept-Encoding"
         return Response(content=gz_bytes, media_type="application/json", headers=headers)
     return Response(content=raw_bytes, media_type="application/json", headers=headers)
 

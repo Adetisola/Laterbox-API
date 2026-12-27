@@ -300,6 +300,16 @@ class WatchPartyRepository:
                 self._room_ended_state.pop(next(iter(self._room_ended_state)), None)
             self._room_ended_state[room_id] = state
 
+    def _sync_terminal_room_state(self, room: Dict[str, Any]) -> None:
+        state = str(room.get("state") or "")
+        if state in ("CANCELLED", "COMPLETED", "EXPIRED"):
+            room_id = str(room["room_id"])
+            with self._reaction_waiters_lock:
+                already_marked = self._room_ended_state.get(room_id) == state
+            if not already_marked:
+                self._mark_room_ended(room_id, state)
+                self._notify_reaction_waiters(room_id)
+
     def _invalidate_room_member_cache(self, room_id: str, identity_key: str, session_id: Optional[str]) -> None:
         with self._reaction_waiters_lock:
             if len(self._room_session_versions) >= 4096:
@@ -331,7 +341,7 @@ class WatchPartyRepository:
                 return None, None
             # If caller cursor predates our in-memory ring buffer, fall back to SQLite replay.
             oldest_ev_id = ring[0][0]
-            if after_id > 0 and after_id < oldest_ev_id - 1:
+            if after_id >= 0 and after_id < oldest_ev_id - 1:
                 return None, None
             frames = [
                 (ev_id, frame)
@@ -1266,7 +1276,9 @@ class WatchPartyRepository:
                 if room is None:
                     raise WatchPartyError("room_not_found", "Watch party not found.", 404)
                 participants = self._fetch_participants_locked(conn, room["room_id"])
-                return self._evaluate_room_state_locked(conn, room, participants, current_ms)
+                room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
+            self._sync_terminal_room_state(room)
+            return room, participants
         raise WatchPartyError("room_not_found", "Watch party not found.", 404)
 
     def get_room_preview(
@@ -1437,7 +1449,7 @@ class WatchPartyRepository:
                     (current_ms, new_session_id, existing["participant_id"]),
                 )
             else:
-                self._insert_participant_atomic_locked(
+                inserted = self._insert_participant_atomic_locked(
                     conn,
                     room_id=room["room_id"],
                     identity_key=caller_identity_key,
@@ -1445,8 +1457,13 @@ class WatchPartyRepository:
                     role="guest",
                     now_ms=current_ms,
                 )
+                new_session_id = str(inserted.get("session_id") or "").strip() or None
 
             participants = self._fetch_participants_locked(conn, room["room_id"])
+
+        self._invalidate_room_member_cache(room["room_id"], caller_identity_key, new_session_id)
+        if existing is not None:
+            self._notify_reaction_waiters(room["room_id"])
 
         return self._build_room_response(
             room,
@@ -1633,6 +1650,8 @@ class WatchPartyRepository:
             if prev_duration_source != "calibrated" and room["duration_source"] == "calibrated":
                 room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
 
+        self._sync_terminal_room_state(room)
+
         return self._build_room_response(
             room,
             participants,
@@ -1679,6 +1698,10 @@ class WatchPartyRepository:
                 (caller_row["participant_id"],),
             )
             caller_row["presence"] = "left"
+
+        self._sync_terminal_room_state(room)
+        self._invalidate_room_member_cache(room["room_id"], caller_identity_key, "__LEFT__")
+        self._notify_reaction_waiters(room["room_id"])
 
         return self._build_room_response(
             room,

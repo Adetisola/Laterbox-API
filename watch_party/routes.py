@@ -375,6 +375,8 @@ async def stream_watch_party_reactions(
         repo.register_reaction_waiter(room_id, loop, event)
         cursor = start_cursor
         needs_poll = has_replay_backlog
+        last_db_check = loop.time()
+        periodic_db_check_sec = 30.0
         try:
             ready_payload = json.dumps(
                 {
@@ -389,13 +391,35 @@ async def stream_watch_party_reactions(
                 yield f"event: room_ended\ndata: {ended_payload}\n\n"
                 return
 
+            # Close the race window between check_reaction_stream_access and register_reaction_waiter
+            # with a zero-DB in-memory ring check when there is no SQLite replay backlog.
+            if not has_replay_backlog:
+                init_frames, init_ended = repo.try_read_reaction_frames_fast(
+                    room_id=room_id,
+                    caller_identity_key=identity_key,
+                    session_id=session_id,
+                    after_id=cursor,
+                )
+                if init_ended is not None:
+                    ended_payload = json.dumps({"room_state": init_ended, "server_time_ms": repo.now_ms()})
+                    yield f"event: room_ended\ndata: {ended_payload}\n\n"
+                    return
+                if init_frames:
+                    for ev_id, frame in init_frames:
+                        yield frame
+                        if ev_id > cursor:
+                            cursor = ev_id
+
             deadline = loop.time() + 300.0
             while loop.time() < deadline:
                 if await request.is_disconnected():
                     break
                 if needs_poll:
                     event.clear()
-                    # Fast-path: check in-memory pre-serialized reaction ring buffer before touching SQLite.
+                    needs_poll = False
+                    db_check_due = (loop.time() - last_db_check) >= periodic_db_check_sec
+                    # Fast-path: check in-memory pre-serialized reaction ring buffer before touching SQLite,
+                    # unless a periodic authoritative DB check is due.
                     fast_frames, fast_ended = repo.try_read_reaction_frames_fast(
                         room_id=room_id,
                         caller_identity_key=identity_key,
@@ -406,7 +430,7 @@ async def stream_watch_party_reactions(
                         ended_payload = json.dumps({"room_state": fast_ended, "server_time_ms": repo.now_ms()})
                         yield f"event: room_ended\ndata: {ended_payload}\n\n"
                         break
-                    if fast_frames is not None:
+                    if fast_frames is not None and not db_check_due:
                         for ev_id, frame in fast_frames:
                             yield frame
                             if ev_id > cursor:
@@ -422,6 +446,7 @@ async def stream_watch_party_reactions(
                                 session_id=session_id,
                                 include_from_zero=True,
                             )
+                            last_db_check = loop.time()
                         except WatchPartyError as exc:
                             ended_payload = json.dumps({"room_state": exc.code, "server_time_ms": repo.now_ms()})
                             yield f"event: room_ended\ndata: {ended_payload}\n\n"
@@ -446,7 +471,6 @@ async def stream_watch_party_reactions(
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         break
-                    # Check room end state without hammering SQLite on every idle keepalive tick.
                     fast_frames_ka, fast_ended_ka = repo.try_read_reaction_frames_fast(
                         room_id=room_id,
                         caller_identity_key=identity_key,
@@ -457,8 +481,14 @@ async def stream_watch_party_reactions(
                         ended_payload = json.dumps({"room_state": fast_ended_ka, "server_time_ms": repo.now_ms()})
                         yield f"event: room_ended\ndata: {ended_payload}\n\n"
                         break
+                    if fast_frames_ka:
+                        for ev_id, frame in fast_frames_ka:
+                            yield frame
+                            if ev_id > cursor:
+                                cursor = ev_id
                     yield ": keepalive\n\n"
-                    needs_poll = fast_frames_ka is None
+                    if fast_frames_ka is None or (loop.time() - last_db_check) >= periodic_db_check_sec:
+                        needs_poll = True
         finally:
             repo.unregister_reaction_waiter(room_id, loop, event)
 

@@ -1381,19 +1381,47 @@ class SqliteFirestoreClient:
             if not isinstance(fp, str) or not _SAFE_JSON_FIELD_RE.fullmatch(fp):
                 continue
             jpath = f"$.{fp}"
-            if op in ("==", "<", "<=", ">", ">=") and isinstance(val, (int, float, str)) and not isinstance(val, bool):
-                sql_op = "=" if op == "==" else op
-                clauses.append(f"json_extract(data_json, ?) {sql_op} ?")
-                params.extend([jpath, val])
+            if op in ("<", "<=", ">", ">=") and isinstance(val, (int, float)) and not isinstance(val, bool):
+                # Guard SQLite storage-class ordering so TEXT/array/object values never displace
+                # real numeric matches when LIMIT is pushed into SQL.
+                clauses.append(
+                    f"json_type(data_json, ?) IN ('integer', 'real') AND json_extract(data_json, ?) {op} ?"
+                )
+                params.extend([jpath, jpath, val])
+            elif op in ("<", "<=", ">", ">=") and isinstance(val, str):
+                clauses.append(
+                    f"json_type(data_json, ?) = 'text' AND json_extract(data_json, ?) {op} ?"
+                )
+                params.extend([jpath, jpath, val])
+            elif op == "==" and isinstance(val, str):
+                clauses.append("json_type(data_json, ?) = 'text' AND json_extract(data_json, ?) = ?")
+                params.extend([jpath, jpath, val])
+            elif op == "==" and isinstance(val, (int, float)) and not isinstance(val, bool):
+                clauses.append(
+                    "json_type(data_json, ?) IN ('integer', 'real', 'true', 'false') "
+                    "AND json_extract(data_json, ?) = ?"
+                )
+                params.extend([jpath, jpath, val])
             elif op == "==" and isinstance(val, bool):
-                clauses.append("json_extract(data_json, ?) = ?")
-                params.extend([jpath, 1 if val else 0])
+                clauses.append(
+                    "json_type(data_json, ?) IN ('true', 'false', 'integer', 'real') "
+                    "AND json_extract(data_json, ?) = ?"
+                )
+                params.extend([jpath, jpath, 1 if val else 0])
             elif op == "in" and isinstance(val, (list, tuple, set)) and 0 < len(val) <= 200:
-                if all(isinstance(x, (int, float, str)) and not isinstance(x, bool) for x in val):
+                if all(isinstance(x, str) for x in val):
                     placeholders = ",".join("?" for _ in val)
-                    clauses.append(f"json_extract(data_json, ?) IN ({placeholders})")
-                    params.append(jpath)
-                    params.extend(val)
+                    clauses.append(
+                        f"json_type(data_json, ?) = 'text' AND json_extract(data_json, ?) IN ({placeholders})"
+                    )
+                    params.extend([jpath, jpath, *val])
+                elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val):
+                    placeholders = ",".join("?" for _ in val)
+                    clauses.append(
+                        f"json_type(data_json, ?) IN ('integer', 'real', 'true', 'false') "
+                        f"AND json_extract(data_json, ?) IN ({placeholders})"
+                    )
+                    params.extend([jpath, jpath, *val])
         return clauses, params
 
     def _scan_collection(
