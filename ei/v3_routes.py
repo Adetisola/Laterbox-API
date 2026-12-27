@@ -238,6 +238,7 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
         if not consent.cloudPersonalizationConsent:
             return FeedbackBatchResponseV3(scopeKey=identity.scope_key)
         accepted, deduped, _ = repo.ingest_feedback(identity.scope_key, body.events)
+        profile_dirty = False
         if accepted:
             accepted_set = set(accepted)
             accepted_events = [ev for ev in body.events if ev.feedbackId in accepted_set]
@@ -245,6 +246,11 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
                 ev
                 for ev in accepted_events
                 if ev.action in ("explicit_like", "explicit_dislike", "dismiss", "reaction_cleared", "unhide")
+            ]
+            # Passive card impressions must not dirty the user profile, force profile writes,
+            # or bust the admin EI overview cache on every scroll event.
+            engagement_events = [
+                ev for ev in accepted_events if ev.action != "impression"
             ]
             if mutating_events:
                 from ei.v3_models import UserUnderstandingProfileV3
@@ -270,6 +276,7 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
                 )
                 if has_reversal:
                     updated_prof.dirty = True
+                profile_dirty = bool(updated_prof.dirty)
                 repo.save_profile(identity.scope_key, updated_prof)
                 if has_reversal and hasattr(repo, "invalidate_snapshot"):
                     repo.invalidate_snapshot(identity.scope_key)
@@ -282,24 +289,26 @@ def post_feedback_v3(request: Request, body: FeedbackBatchRequestV3) -> Feedback
                             action=ev.action,
                             now_ms=ev.createdAtMs,
                         )
-            else:
+            elif engagement_events:
                 prof = repo.get_profile(identity.scope_key)
                 if prof is not None:
                     prof.dirty = True
+                    profile_dirty = True
                     repo.save_profile(identity.scope_key, prof)
-            try:
-                from ei.routes import invalidate_admin_ei_overview_cache
+            if engagement_events:
+                try:
+                    from ei.routes import invalidate_admin_ei_overview_cache
 
-                invalidate_admin_ei_overview_cache()
-            except Exception:
-                pass
+                    invalidate_admin_ei_overview_cache()
+                except Exception:
+                    pass
     return FeedbackBatchResponseV3(
         scopeKey=identity.scope_key,
         acceptedIds=accepted,
         deduplicatedIds=deduped,
         acceptedCount=len(accepted),
         deduplicatedCount=len(deduped),
-        profileDirty=bool(accepted),
+        profileDirty=profile_dirty,
     )
 
 

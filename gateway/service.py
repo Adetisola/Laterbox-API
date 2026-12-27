@@ -117,6 +117,7 @@ class ModelGateway:
         self._model_stats: Dict[str, Dict[str, Any]] = {}
         self._error_counts: Dict[str, int] = {}
         self._task_counts: Dict[str, int] = {}
+        self._task_error_counts: Dict[str, int] = {}
         self._task_costs: Dict[str, float] = {}
         self._fallback_counts: Dict[str, int] = {}
 
@@ -151,6 +152,7 @@ class ModelGateway:
             self._daily_tokens = 0
             self._daily_cost_usd = 0.0
             self._task_counts.clear()
+            self._task_error_counts.clear()
             self._task_costs.clear()
             self._fallback_counts.clear()
             self._error_counts.clear()
@@ -356,11 +358,20 @@ class ModelGateway:
             ms["cachedTokens"] += cached_tokens
             ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
 
-    def _record_failure(self, model: Optional[str], err: GatewayError, policy: GatewayRuntimeConfig) -> None:
+    def _record_failure(
+        self,
+        model: Optional[str],
+        err: GatewayError,
+        policy: GatewayRuntimeConfig,
+        task: Optional[str] = None,
+    ) -> None:
         now = time.monotonic()
         with self._lock:
+            self._roll_periods_if_needed_locked()
             key = err.kind.value
             self._error_counts[key] = self._error_counts.get(key, 0) + 1
+            if task:
+                self._task_error_counts[task] = self._task_error_counts.get(task, 0) + 1
             if model:
                 ms = self._model_stats.setdefault(
                     model,
@@ -491,7 +502,7 @@ class ModelGateway:
                         retryable=False,
                         provider=provider_id,
                     )
-                    self._record_failure(None, err, policy)
+                    self._record_failure(None, err, policy, task=options.task)
                     raise err
 
                 models = self._candidate_models(options.task, policy)
@@ -502,7 +513,7 @@ class ModelGateway:
                         retryable=False,
                         provider=provider_id,
                     )
-                    self._record_failure(None, err, policy)
+                    self._record_failure(None, err, policy, task=options.task)
                     raise err
 
                 route = self._resolve_route(options.task, policy)
@@ -580,7 +591,7 @@ class ModelGateway:
                                             output_tokens=out_tok,
                                             cached_tokens=cached_tok,
                                         )
-                                        self._record_failure(model, schema_err, policy)
+                                        self._record_failure(model, schema_err, policy, task=options.task)
                                         last_err = schema_err
                                         attempt_errors.append(f"{model}:SCHEMA_MISMATCH")
                                         break
@@ -621,7 +632,7 @@ class ModelGateway:
                             except asyncio.CancelledError:
                                 raise
                             except GatewayError as exc:
-                                self._record_failure(model, exc, policy)
+                                self._record_failure(model, exc, policy, task=options.task)
                                 last_err = exc
                                 attempt_errors.append(f"{model}:{exc.kind.value}")
                                 if exc.kind in (
@@ -684,7 +695,7 @@ class ModelGateway:
                     model="gemini-decision-1",
                     provider=provider_id,
                 )
-                self._record_failure(None, err, policy)
+                self._record_failure(None, err, policy, task=options.task)
                 raise err
 
             models = self._candidate_models(options.task, policy) or ["gemini-decision-1"]
@@ -695,7 +706,7 @@ class ModelGateway:
                     retryable=False,
                     provider=provider_id,
                 )
-                self._record_failure(None, err, policy)
+                self._record_failure(None, err, policy, task=options.task)
                 raise err
 
             route = self._resolve_route(options.task, policy)
@@ -759,7 +770,7 @@ class ModelGateway:
                         except asyncio.CancelledError:
                             raise
                         except GatewayError as exc:
-                            self._record_failure(model, exc, policy)
+                            self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
                             if exc.kind in (
                                 GatewayErrorKind.INVALID_REQUEST,
@@ -819,7 +830,7 @@ class ModelGateway:
                     retryable=False,
                     provider=provider_id,
                 )
-                self._record_failure(None, err, policy)
+                self._record_failure(None, err, policy, task=options.task)
                 raise err
 
             models = self._candidate_models(options.task, policy)
@@ -830,7 +841,7 @@ class ModelGateway:
                     retryable=False,
                     provider=provider_id,
                 )
-                self._record_failure(None, err, policy)
+                self._record_failure(None, err, policy, task=options.task)
                 raise err
 
             route = self._resolve_route(options.task, policy)
@@ -876,7 +887,7 @@ class ModelGateway:
                                     model=model,
                                     provider=provider_id,
                                 )
-                                self._record_failure(model, schema_err, policy)
+                                self._record_failure(model, schema_err, policy, task=options.task)
                                 last_err = schema_err
                                 attempt_errors.append(f"{model}:SCHEMA_MISMATCH")
                                 break
@@ -914,7 +925,7 @@ class ModelGateway:
                         except asyncio.CancelledError:
                             raise
                         except GatewayError as exc:
-                            self._record_failure(model, exc, policy)
+                            self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
                             attempt_errors.append(f"{model}:{exc.kind.value}")
                             if exc.kind in (
@@ -961,7 +972,7 @@ class ModelGateway:
             )
         else:
             policy = self.get_policy()
-            self._record_failure(model, GatewayError(error_kind, error_kind.value, model=model), policy)
+            self._record_failure(model, GatewayError(error_kind, error_kind.value, model=model), policy, task=task)
 
     def get_metrics_snapshot(self) -> Dict[str, Any]:
         policy = self.get_policy()
@@ -1023,6 +1034,7 @@ class ModelGateway:
                 "openCircuits": open_circuits,
                 "errorCounts": dict(self._error_counts),
                 "taskCounts": dict(self._task_counts),
+                "taskErrorCounts": dict(self._task_error_counts),
                 "taskCostsUsd": dict(self._task_costs),
                 "fallbackCounts": dict(self._fallback_counts),
                 "models": models_summary,
