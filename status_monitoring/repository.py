@@ -862,10 +862,11 @@ class FirestoreStatusRepository:
             "latestRun": run.model_dump(mode="json"),
             "streaks": next_streaks,
             "incidents": updated_incidents,
-            "alertedOutageServiceIds": existing_alerted,
             "lastRefreshAtMs": run.checkedAtMs,
             "refreshLockUntilMs": 0,
         }
+        if "alertedOutageServiceIds" not in meta:
+            new_meta["alertedOutageServiceIds"] = existing_alerted
         day_payload = {
             "date": day,
             "expireAt": expire_dt,
@@ -875,18 +876,19 @@ class FirestoreStatusRepository:
 
         if hasattr(db, "batch"):
             batch = db.batch()
-            batch.set(self._meta_ref(db), new_meta, merge=False)
+            batch.set(self._meta_ref(db), new_meta, merge=True)
             batch.set(day_ref, day_payload, merge=True)
             batch.commit()
         else:
-            self._meta_ref(db).set(new_meta, merge=False)
+            self._meta_ref(db).set(new_meta, merge=True)
             day_ref.set(day_payload, merge=True)
 
+        merged_cache_meta = {**meta, **new_meta}
         record_firestore_op(repository="status", collection="system_status_write", op_type="write", count=2)
         with self._lock:
             self._local_lock_until_ms = 0
             self._last_seen_remote_refresh_ms = max(self._last_seen_remote_refresh_ms, run.checkedAtMs)
-            self._cached_meta = new_meta
+            self._cached_meta = merged_cache_meta
             self._cached_meta_exp = time.monotonic() + 30.0
             self._cached_overview.clear()
 

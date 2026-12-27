@@ -3249,10 +3249,44 @@ class EiV3Repository:
         return True, saved
 
     def release_catalog_sync_lock(self, owner_id: str, final_state: Optional[CatalogIngestionStatusV3] = None) -> CatalogIngestionStatusV3:
+        now_ms = _utc_now_ms()
         state = (final_state or self.get_catalog_sync_state()).model_copy(deep=True)
-        if state.lockOwner in ("", owner_id):
-            state.lockOwner = ""
-            state.lockExpiresAtMs = 0
+        db = self._require_db()
+        fb_fs = _get_fb_firestore()
+
+        if db is not None and hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+            sync_ref = self._catalog_col(db).document("sync_state")
+
+            @fb_fs.transactional
+            def _txn_release_lock(transaction: Any) -> Tuple[bool, CatalogIngestionStatusV3]:
+                snap = sync_ref.get(transaction=transaction)
+                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                    cur = CatalogIngestionStatusV3.model_validate(snap.to_dict())
+                    # Do not clobber another worker's active lock if ours expired.
+                    if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
+                        return False, cur
+                to_save = state.model_copy(deep=True)
+                to_save.lockOwner = ""
+                to_save.lockExpiresAtMs = 0
+                transaction.set(sync_ref, to_save.model_dump(mode="json"), merge=False)
+                return True, to_save
+
+            try:
+                released, result_state = _txn_release_lock(db.transaction())
+                with self._lock:
+                    self._fs_reads += 1
+                    if released:
+                        self._fs_writes += 1
+                    self._catalog_sync_status = result_state.model_copy(deep=True)
+                return result_state.model_copy(deep=True)
+            except Exception as exc:
+                logger.warning("Transactional catalog sync unlock fallback: %s", type(exc).__name__)
+
+        cur = self.get_catalog_sync_state()
+        if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
+            return cur
+        state.lockOwner = ""
+        state.lockExpiresAtMs = 0
         return self.save_catalog_sync_state(state)
 
     def get_catalog_index_stats(self) -> CatalogIndexStatsV3:

@@ -55,8 +55,27 @@ def is_firestore_quota_error(exc: Optional[BaseException]) -> bool:
         name = type(cur).__name__
         if name in ("ResourceExhausted", "TooManyRequests"):
             return True
+        code = getattr(cur, "code", None)
+        if callable(code):
+            try:
+                code_val = code()
+            except Exception:
+                code_val = None
+        else:
+            code_val = code
+        if code_val is not None:
+            code_str = str(code_val).upper()
+            if "RESOURCE_EXHAUSTED" in code_str or code_val == 429:
+                return True
         msg = str(cur).lower()
-        if "quota" in msg or "resource_exhausted" in msg or "resourceexhausted" in msg or "429" in msg:
+        if (
+            "resource_exhausted" in msg
+            or "resourceexhausted" in msg
+            or "quota exceeded" in msg
+            or "quota_exceeded" in msg
+            or "quotaexhausted" in msg
+            or "insufficient quota" in msg
+        ):
             return True
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
     return False

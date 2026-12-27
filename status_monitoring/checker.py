@@ -545,16 +545,25 @@ def run_status_check(
     elif (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
         cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
     ) or (total_events >= 20 and cat_meta_errs / total_events >= 0.15):
-        cat_is_high_lat = (cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS) or (
-            cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
-        )
+        cat_probe_high_lat = cat_lat is not None and cat_lat > CATALOGUE_DEGRADED_LATENCY_MS
+        cat_client_high_lat = cat_p95 is not None and cat_p95_samples >= 10 and int(cat_p95) > 8000
+        cat_is_high_lat = cat_probe_high_lat or cat_client_high_lat
+        if cat_probe_high_lat:
+            cat_reason = f"Elevated probe latency ({int(cat_lat)}ms > {CATALOGUE_DEGRADED_LATENCY_MS}ms)."
+        elif cat_client_high_lat:
+            cat_reason = (
+                f"Elevated client catalogue load latency (p95 ~{int(cat_p95)}ms across "
+                f"{cat_p95_samples} samples in {window_label})."
+            )
+        else:
+            cat_reason = f"Elevated metadata errors ({cat_meta_errs} in {window_label})."
         results["catalogue"] = _finalize_service(
             service_id="catalogue",
             raw_status="degraded",
             prev_streaks=streaks,
             checked_at_ms=cur_ms,
             latency_ms=cat_lat,
-            diagnostic=f"{cat_msg} Elevated latency or metadata errors ({cat_meta_errs} in {window_label}).",
+            diagnostic=f"{cat_msg} {cat_reason}",
             failure_category="high_latency" if cat_is_high_lat else "metadata_fetch_error",
             source="synthetic_probe",
         )

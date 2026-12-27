@@ -405,7 +405,7 @@ async def spot_verify_catalog_streams(
 
         try:
             await circuit.pace_async(0.12)
-            se = 1 if (rec.contentType == "series" and rec.seasons) else 0
+            se = 1 if rec.contentType == "series" else 0
             ep = 1 if se == 1 else 0
             res = await checker(item_id, season=se, episode=ep, detail_path=detail_path)
             streams = res.get("streams") if isinstance(res, dict) else []
@@ -1151,6 +1151,12 @@ async def run_catalog_sync_cycle(
                 state.status = "COMPLETED"
                 state.lastSuccessfulSyncAtMs = int(time.time() * 1000)
                 state.lastError = ""
+    except BaseException as exc:
+        if state.status == "RUNNING":
+            state.status = "FAILED"
+            state.lastError = f"{type(exc).__name__}"
+        state.lastRunLatencyMs = int((time.monotonic() - t_start) * 1000)
+        raise
     finally:
         saved_state = repo.release_catalog_sync_lock(owner_id, final_state=state)
 
