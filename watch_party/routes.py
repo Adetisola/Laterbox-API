@@ -19,6 +19,8 @@ from watch_party.models import (
     LeaveWatchPartyRequest,
     MyActiveRoomsResponse,
     MyWatchPartyHistoryResponse,
+    QueueAdvanceRequest,
+    QueueUpdateRequest,
     SendReactionRequest,
     VerifyPasscodeRequest,
     VerifyPasscodeResponse,
@@ -140,6 +142,7 @@ def create_watch_party_room(request: Request, payload: CreateWatchPartyRequest) 
             host_alias=payload.alias if payload.alias is not None else payload.host_alias,
             now_ms=now_ms,
         )
+        validated["queue"] = repo.validate_queue(validated, payload.queue)
     except WatchPartyError as exc:
         _raise_http(exc)
 
@@ -271,6 +274,29 @@ def watch_party_heartbeat(
             caller_identity_key=identity_key,
             reported_duration_ms=payload.reported_duration_ms,
             session_id=payload.session_id,
+            queue_position=payload.queue_position,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+
+@router.put("/rooms/{invite_token}/queue", response_model=WatchPartyRoomResponse)
+def update_watch_party_queue(invite_token: str, payload: QueueUpdateRequest, request: Request) -> WatchPartyRoomResponse:
+    try:
+        return get_watch_party_repository().change_queue(
+            invite_token=invite_token, host_identity=_resolve_caller_identity_key(request),
+            expected_revision=payload.expected_revision, items=payload.queue, session_id=payload.session_id,
+        )
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+
+@router.post("/rooms/{invite_token}/queue/advance", response_model=WatchPartyRoomResponse)
+def advance_watch_party_queue(invite_token: str, payload: QueueAdvanceRequest, request: Request) -> WatchPartyRoomResponse:
+    try:
+        return get_watch_party_repository().change_queue(
+            invite_token=invite_token, host_identity=_resolve_caller_identity_key(request),
+            expected_revision=payload.expected_revision, items=None, session_id=payload.session_id,
         )
     except WatchPartyError as exc:
         _raise_http(exc)

@@ -2758,6 +2758,10 @@ class MovieBoxEngine:
                     "cover_height": cover_meta["height"] if cover_meta else None,
                     "stills": stills_meta,
                     "rating": sub.get("imdbRatingValue"),
+                    "popularity": sub.get("popularity") or sub.get("heat"),
+                    "imdb_id": sub.get("imdbId") or sub.get("imdb_id"),
+                    "original_title": sub.get("originalTitle"),
+                    "is_dub": sub.get("isDub") is True or sub.get("isDubbed") is True,
                     "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
                     "release_date": sub.get("releaseDate"),
                     "duration": sub.get("duration"),
@@ -2765,6 +2769,16 @@ class MovieBoxEngine:
                     "genre": sub.get("genre"),
                     "country": sub.get("countryName"),
                 })
+            raw_person = data.get("staff") or data.get("person")
+            raw_person = raw_person if isinstance(raw_person, dict) else {}
+            height = _coerce_int(raw_person.get("heightCm") or raw_person.get("height_cm"))
+            person = {
+                "biography": str(raw_person.get("biography") or "").strip()[:6000] or None,
+                "birthday": raw_person.get("birthday"),
+                "deathday": raw_person.get("deathday"),
+                "place_of_birth": raw_person.get("placeOfBirth"),
+                "height_cm": height if height is not None and 50 <= height <= 260 else None,
+            }
             pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
             result = {
                 "staff_id": staff_id,
@@ -2772,6 +2786,7 @@ class MovieBoxEngine:
                 "per_page": per_page,
                 "total": pager.get("totalCount") or len(items),
                 "items": items,
+                "person": person,
             }
             cache_now = time.monotonic()
             with self._meta_cache_lock:
@@ -4964,6 +4979,7 @@ class MovieBoxEngine:
             subs: List[Dict[str, Any]] = []
             seen_urls = set()
             resolved_stream_id = stream_id
+            had_upstream_error = False
 
             if not resolved_stream_id:
                 with self._stream_cache_lock:
@@ -5014,7 +5030,7 @@ class MovieBoxEngine:
                             )
                         break
                 except Exception:
-                    pass
+                    had_upstream_error = True
 
             def _add_sub(item: Dict[str, Any]):
                 u = item.get("url")
@@ -5028,7 +5044,6 @@ class MovieBoxEngine:
                         "size": item.get("size")
                     })
 
-            had_upstream_error = False
             if not self._is_native_region_blocked():
                 def _fetch_stream_caps() -> Tuple[List[Dict[str, Any]], bool]:
                     if not resolved_stream_id:
@@ -5065,24 +5080,27 @@ class MovieBoxEngine:
                     for fut in (f_stream, f_ext):
                         try:
                             items_res, errored = fut.result(timeout=cap_wait)
-                            if errored:
-                                had_upstream_error = True
+                            had_upstream_error = had_upstream_error or errored
                             for s in items_res:
                                 _add_sub(s)
                         except Exception:
                             had_upstream_error = True
+                            fut.cancel()
                 else:
-                    s_items, s_err = _fetch_stream_caps()
-                    e_items, e_err = _fetch_ext_caps()
-                    had_upstream_error = s_err or e_err
+                    s_items, stream_error = _fetch_stream_caps()
+                    e_items, external_error = _fetch_ext_caps()
+                    had_upstream_error = had_upstream_error or stream_error or external_error
                     for s in s_items:
                         _add_sub(s)
                     for s in e_items:
                         _add_sub(s)
 
-            if not (had_upstream_error and not subs):
+            if not subs and had_upstream_error:
+                raise HTTPException(status_code=503, detail="Subtitle lookup is temporarily unavailable.")
+
+            if subs:
                 cache_now = time.monotonic()
-                sub_ttl = 30.0 if (not subs and had_upstream_error) else self._SUBTITLE_CACHE_TTL_SEC
+                sub_ttl = self._SUBTITLE_CACHE_TTL_SEC
                 with self._meta_cache_lock:
                     if len(self._subtitle_cache) >= 256:
                         expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
@@ -6144,10 +6162,20 @@ def get_staff_titles(
     response: Response,
     page: int = Query(1, ge=1, le=200),
     per_page: int = Query(24, ge=1, le=50),
+    person_name: Optional[str] = Query(None, min_length=1, max_length=120),
 ):
     clean_staff_id = security.validate_staff_id(staff_id)
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    return _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+    result = _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+    if page == 1 and person_name:
+        person = dict(result.get("person") or {})
+        if not person.get("biography") or not person.get("birthday"):
+            supplemental = metadata_enrichment.resolve_tmdb_person_metadata(person_name, result["items"])
+            for key, value in supplemental.items():
+                if value and not person.get(key):
+                    person[key] = value
+        result["person"] = person
+    return result
 
 
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
@@ -6279,11 +6307,24 @@ def get_captions(
         if clean_stream_id is None:
             raise HTTPException(status_code=400, detail="Invalid stream_id parameter.")
     current_engine = _get_engine()
-    subs = current_engine.get_subtitles(clean_id, stream_id=clean_stream_id, season=se, episode=ep)
-    if not subs and dub_subject_id:
+    subjects = [(clean_id, clean_stream_id)]
+    if dub_subject_id:
         clean_dub_id = security.validate_subject_id(dub_subject_id)
         if clean_dub_id != clean_id:
-            subs = current_engine.get_subtitles(clean_dub_id, stream_id=None, season=se, episode=ep)
+            subjects.insert(0, (clean_dub_id, None))
+    subs = []
+    lookup_failed = False
+    for target_id, target_stream_id in subjects:
+        try:
+            subs = current_engine.get_subtitles(target_id, stream_id=target_stream_id, season=se, episode=ep)
+            if subs:
+                break
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            lookup_failed = True
+    if not subs and lookup_failed:
+        raise HTTPException(status_code=503, detail="Subtitle lookup is temporarily unavailable.")
     # Subtitle URLs are stable; let clients/CDN reuse non-empty results to avoid upstream fan-out.
     response.headers["Cache-Control"] = "private, max-age=900" if subs else "no-store"
     return {

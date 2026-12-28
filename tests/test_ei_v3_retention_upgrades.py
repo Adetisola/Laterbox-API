@@ -540,7 +540,7 @@ def test_next_best_watch_tonights_three_single_pass_and_grounded_reasons(monkeyp
     p_comp = p_res.json()["composition"]
     assert p_comp["personalized"] is True
     assert p_comp["experimentId"] == "ei_v3_nbw_t3"
-    assert p_comp["policyVersion"] == "v3.2-origin-diversity"
+    assert p_comp["policyVersion"] == "v3.3-candidate-coverage"
     assert p_comp["nextBestWatch"]["mediaKey"] == "moviebox:t1"
     # Fabricated watch/episode claim MUST be replaced with grounded copy
     nbw_reason = p_comp["nextBestWatch"]["whyThisReason"].lower()
@@ -570,7 +570,7 @@ def test_server_side_swr_schedules_non_blocking_refresh(monkeypatch):
     repo_v3.save_profile(scope, UserUnderstandingProfileV3(scopeKey=scope, profileVersion=1, dirty=False))
     stale = HomepageCompositionV3(
         snapshotId="snap-stale",
-        policyVersion="v3.2-origin-diversity",
+        policyVersion="v3.3-candidate-coverage",
         scopeKey=scope,
         profileVersion=1,
         generatedAtMs=now - 10_000,

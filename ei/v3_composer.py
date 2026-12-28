@@ -78,7 +78,7 @@ _ORIGIN_DIVERSITY_STRATEGIES = {
 _MAX_UNSUPPORTED_ORIGIN_PER_RAIL = 4
 
 
-_POLICY_VERSION = "v3.2-origin-diversity"
+_POLICY_VERSION = "v3.3-candidate-coverage"
 _EXPERIMENT_ID = "ei_v3_nbw_t3"
 
 _BACKGROUND_SWR_TASKS: Set[asyncio.Task[Any]] = set()

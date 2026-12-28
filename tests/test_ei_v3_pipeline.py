@@ -475,7 +475,7 @@ def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypat
     repo_v3.save_profile(scope_key, UserUnderstandingProfileV3(scopeKey=scope_key, profileVersion=2, dirty=False))
     snap = HomepageCompositionV3(
         snapshotId="snap-fresh",
-        policyVersion="v3.2-origin-diversity",
+        policyVersion="v3.3-candidate-coverage",
         scopeKey=scope_key,
         profileVersion=2,
         generatedAtMs=now - 10_000,

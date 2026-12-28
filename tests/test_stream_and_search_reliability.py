@@ -1289,3 +1289,24 @@ def test_trailer_normalization_reads_pascalcase_video_address_and_rejects_deprec
 
 
 
+
+
+def test_subtitles_recover_after_empty_first_response_and_cache_success(monkeypatch):
+    eng = _fresh_engine()
+    try:
+        replies = iter([
+            {"data": []},
+            {"data": [{"id": "en", "lan": "en", "url": "https://cdn.example/en.srt"}]},
+        ])
+
+        def native_response(method, path, *args, **kwargs):
+            return next(replies) if "get-stream-captions" in path else {"data": []}
+
+        monkeypatch.setattr(eng, "api_request", native_response)
+        first = eng.get_subtitles("4410", stream_id="valid_stream", season=1, episode=2)
+        second = eng.get_subtitles("4410", stream_id="valid_stream", season=1, episode=2)
+        assert not first
+        assert [track["code"] for track in second] == ["en"]
+        assert eng.get_subtitles("4410", stream_id="valid_stream", season=1, episode=2) == second
+    finally:
+        api.MovieBoxEngine.reset_instance()

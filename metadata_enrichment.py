@@ -122,6 +122,7 @@ def clear_caches() -> None:
         _in_flight_runtime_events.clear()
         _origin_cache.clear()
         _imdb_title_resolve_cache.clear()
+        _person_metadata_cache.clear()
 
 
 def _cache_get(cache: Dict[str, tuple[float, Any]], key: str) -> Optional[Any]:
@@ -881,3 +882,72 @@ def resolve_imdb_id_for_title(
         _CACHE_HIT_TTL_SEC if resolved_imdb else _CACHE_MISS_TTL_SEC,
     )
     return resolved_imdb
+
+
+_person_metadata_cache: Dict[str, tuple[float, Any]] = {}
+
+
+def _person_credit_match_key(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    return "".join(char for char in normalized if char.isalnum())
+
+
+def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve a person only when name and a dated catalogue credit agree."""
+    api_key = (os.getenv("TMDB_API_KEY") or "").strip()
+    normalized_name = _person_credit_match_key(name)
+    if not api_key or not normalized_name:
+        return {}
+
+    credits = {
+        (_person_credit_match_key(credit.get("title")), str(credit["year"]), credit.get("type"))
+        for credit in titles if credit.get("title") and credit.get("year")
+    }
+    if not credits:
+        return {}
+    cache_key = repr((normalized_name, sorted(credits)))
+    cached = _cache_get(_person_metadata_cache, cache_key)
+    if cached is not None:
+        return cached
+
+    result: Dict[str, Any] = {}
+    client = _get_shared_enrichment_client()
+    headers, params = _tmdb_request_args(api_key)
+    try:
+        search = client.get(
+            f"{_TMDB_API_BASE}/search/person",
+            headers=headers,
+            params={**params, "query": name.strip(), "include_adult": "false"},
+        )
+        search.raise_for_status()
+        matched = []
+        for candidate in search.json().get("results") or []:
+            if _person_credit_match_key(candidate.get("name")) != normalized_name:
+                continue
+            for known in candidate.get("known_for") or []:
+                media_type = known.get("media_type")
+                if media_type not in {"movie", "tv"}:
+                    continue
+                credit_key = (
+                    _person_credit_match_key(known.get("title") or known.get("name")),
+                    str(known.get("release_date") or known.get("first_air_date") or "")[:4],
+                    "Movie" if media_type == "movie" else "Series",
+                )
+                if credit_key in credits:
+                    matched.append(candidate.get("id"))
+                    break
+        if len(matched) == 1 and isinstance(matched[0], int):
+            response = client.get(f"{_TMDB_API_BASE}/person/{matched[0]}", headers=headers, params=params)
+            response.raise_for_status()
+            person = response.json()
+            result = {
+                "biography": str(person.get("biography") or "").strip()[:6000] or None,
+                "birthday": person.get("birthday"),
+                "deathday": person.get("deathday"),
+                "place_of_birth": person.get("place_of_birth"),
+                "source": "TMDB",
+            }
+    except Exception:
+        return {}
+    _cache_set(_person_metadata_cache, cache_key, result, _CACHE_HIT_TTL_SEC if result else _CACHE_MISS_TTL_SEC)
+    return result

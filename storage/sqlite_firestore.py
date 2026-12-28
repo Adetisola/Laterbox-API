@@ -1035,6 +1035,13 @@ class SqliteFirestoreClient:
             }
             if "start_mode" not in wp_cols:
                 self._conn.execute("ALTER TABLE lb_watch_party_rooms ADD COLUMN start_mode TEXT;")
+            for name, definition in (
+                ("queue_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("queue_position", "INTEGER NOT NULL DEFAULT 0"),
+                ("queue_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in wp_cols:
+                    self._conn.execute(f"ALTER TABLE lb_watch_party_rooms ADD COLUMN {name} {definition};")
             # Drop redundant index duplicating UNIQUE(invite_token).
             self._conn.execute("DROP INDEX IF EXISTS idx_lb_wp_rooms_invite_token;")
             self._conn.execute(

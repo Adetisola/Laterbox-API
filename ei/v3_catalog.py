@@ -1422,14 +1422,20 @@ async def retrieve_candidates_for_user(
                     regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
                 elif orig_entry and orig_entry.weight < 0:
                     negative_penalty += abs(orig_entry.weight) * 0.35
-            for pc in rec.productionCountries:
-                pc_entry = profile.productionCountryPreferences.get(pc)
-                if pc_entry and pc_entry.weight > 0:
-                    regional_bonus += min(1.8, pc_entry.weight * 0.4)
-            for cl in rec.cinemaIndustryClusters:
-                cl_entry = profile.cinemaIndustryPreferences.get(cl)
-                if cl_entry and cl_entry.weight > 0:
-                    regional_bonus += min(2.4, cl_entry.weight * 0.65)
+            # Co-production metadata can list several correlated countries and industries.
+            # Use the strongest evidence on each dimension so richer metadata doesn't inflate affinity.
+            country_affinity = max(
+                (entry.weight for pc in rec.productionCountries
+                 if (entry := profile.productionCountryPreferences.get(pc)) is not None),
+                default=0.0,
+            )
+            industry_affinity = max(
+                (entry.weight for cl in rec.cinemaIndustryClusters
+                 if (entry := profile.cinemaIndustryPreferences.get(cl)) is not None),
+                default=0.0,
+            )
+            regional_bonus += min(1.8, max(0.0, country_affinity) * 0.4)
+            regional_bonus += min(2.4, max(0.0, industry_affinity) * 0.65)
             # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
             if rec.audioLanguages and profile.audioTrackPreferences:
                 for al in rec.audioLanguages:
@@ -1440,9 +1446,9 @@ async def retrieve_candidates_for_user(
         if soft_lang_boosts and rec.originalLanguageCode in soft_lang_boosts:
             regional_bonus += soft_lang_boosts[rec.originalLanguageCode] * 0.65
         if soft_cluster_boosts:
-            for cl in rec.cinemaIndustryClusters:
-                if cl in soft_cluster_boosts:
-                    regional_bonus += soft_cluster_boosts[cl] * 0.55
+            regional_bonus += max(
+                (soft_cluster_boosts.get(cl, 0.0) for cl in rec.cinemaIndustryClusters), default=0.0,
+            ) * 0.55
 
         rec_unit = rec.embeddingUnit
         if q_unit is not None and rec_unit is not None and len(rec_unit) == q_unit_len:
@@ -1577,6 +1583,27 @@ async def retrieve_candidates_for_user(
 
     if not selected_entries:
         return [], used_embeddings
+
+    # Broaden the portion of the shortlist that a rail will consume first.
+    if mixed_origins and len(selected_entries) > 4:
+        prefix_size = min(12, len(selected_entries))
+        prefix_origin_cap = max(2, prefix_size // 3)
+        prefix: List[CatalogIndexEntry] = []
+        remainder: List[CatalogIndexEntry] = []
+        prefix_origins: Dict[str, int] = {}
+        for rec in selected_entries:
+            origin = origin_by_key[rec.canonicalId]
+            if len(prefix) >= prefix_size or (
+                origin
+                and prefix_origins.get(origin, 0) >= prefix_origin_cap
+                and not prefers_origin(rec.originalLanguageCode, rec.productionCountries, rec.cinemaIndustryClusters)
+            ):
+                remainder.append(rec)
+                continue
+            prefix.append(rec)
+            if origin:
+                prefix_origins[origin] = prefix_origins.get(origin, 0) + 1
+        selected_entries = prefix + remainder
 
     if records_by_cid:
         hydrated = [records_by_cid[e.canonicalId] for e in selected_entries if e.canonicalId in records_by_cid]
