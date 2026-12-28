@@ -775,6 +775,13 @@ def recommendation_origin_bucket(language: str, countries: Sequence[str], cluste
     return next((f"country:{c}" for c in countries if c not in {"", "UNKNOWN", "ZZ"}), "")
 
 
+_SEARCH_LANGUAGE_ALIASES: Dict[str, str] = {
+    alias: code
+    for alias, (code, _) in _LANGUAGE_ALIASES.items()
+    if len(alias) >= 4 or not alias.isascii()
+}
+
+
 def recommendation_origin_preference(profile: Optional[UserUnderstandingProfileV3], queries: Sequence[str]) -> Callable[[str, Sequence[str], Sequence[str]], bool]:
     """Build the same regional preference check for retrieval and rail composition."""
     languages = set()
@@ -790,10 +797,9 @@ def recommendation_origin_preference(profile: Optional[UserUnderstandingProfileV
     search_texts = [f" {' '.join(re.findall(r'[^\W_]+', query.casefold()))} " for query in queries]
     for query in search_texts:
         for token in query.split():
-            if len(token) > 2:
-                code, _ = normalize_language_value(token)
-                if code:
-                    languages.add(code)
+            code = _SEARCH_LANGUAGE_ALIASES.get(token)
+            if code:
+                languages.add(code)
         if " c drama " in query:
             industries.add("CHINESE_CINEMA")
 

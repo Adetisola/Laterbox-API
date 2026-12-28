@@ -431,7 +431,7 @@ def _assemble_overview_response(
 
         ei_repo = get_ei_v3_repository()
         sync_state = ei_repo.get_catalog_sync_state()
-        stats = ei_repo.get_catalog_index_stats()
+        stats = ei_repo.get_catalog_index_stats(sync_state=sync_state)
         last_comp = int(
             getattr(sync_state, "lastSuccessfulSyncAtMs", 0)
             or getattr(sync_state, "lastCompletedAtMs", 0)
@@ -637,6 +637,7 @@ class FirestoreStatusRepository:
         self._cached_meta: Optional[Dict[str, Any]] = None
         self._cached_meta_exp: float = 0.0
         self._cached_overview: Dict[str, Tuple[Dict[str, Any], float]] = {}
+        self._stale_overview: Dict[str, Tuple[Dict[str, Any], float]] = {}
         self._last_seen_remote_refresh_ms: int = 0
 
     def get_alerted_outage_ids(self) -> set[str]:
@@ -899,59 +900,85 @@ class FirestoreStatusRepository:
     def get_overview(
         self, range_key: StatusRange = "24h", *, now_ms: Optional[int] = None
     ) -> Dict[str, Any]:
-        from firestore_telemetry import record_firestore_op
+        from firestore_telemetry import (
+            get_firestore_quota_retry_after,
+            is_firestore_quota_error,
+            record_firestore_op,
+            trip_firestore_quota_breaker,
+        )
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
 
+        stale_fallback: Optional[Dict[str, Any]] = None
         if now_ms is None:
             now_mono = time.monotonic()
             with self._lock:
                 cached = self._cached_overview.get(range_key)
                 if cached is not None and now_mono < cached[1]:
                     return cached[0]
+                stale_entry = self._stale_overview.get(range_key)
+                if stale_entry is not None and now_mono < stale_entry[1]:
+                    stale_fallback = stale_entry[0]
+
+            if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after() > 0:
+                if stale_fallback is not None:
+                    return {**stale_fallback, "isStale": True, "degraded": True}
 
         cur = now_ms if now_ms is not None else _utc_now_ms()
-        db = self._db()
-        meta = self._read_meta()
+        try:
+            db = self._db()
+            meta = self._read_meta()
 
-        latest_run: Optional[StatusCheckRun] = None
-        raw_latest = meta.get("latestRun")
-        if isinstance(raw_latest, dict):
-            try:
-                latest_run = StatusCheckRun.model_validate(raw_latest)
-            except Exception:
-                latest_run = None
-
-        incidents = meta.get("incidents") if isinstance(meta.get("incidents"), list) else []
-        last_refresh_at_ms = int(meta.get("lastRefreshAtMs", 0) or 0)
-
-        days_needed = 2 if range_key == "24h" else (8 if range_key == "7d" else 31)
-        now_dt = datetime.fromtimestamp(cur / 1000.0, tz=timezone.utc)
-        target_days = [(now_dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_needed)]
-        refs = [self._day_ref(db, d) for d in target_days]
-
-        slots: List[Dict[str, Any]] = []
-        if refs:
-            if hasattr(db, "get_all"):
+            latest_run: Optional[StatusCheckRun] = None
+            raw_latest = meta.get("latestRun")
+            if isinstance(raw_latest, dict):
                 try:
-                    snaps = list(db.get_all(refs, timeout=10.0))
-                except TypeError:
-                    snaps = list(db.get_all(refs))
-            else:
-                def _get_one(r: Any) -> Any:
-                    try:
-                        return r.get(timeout=10.0)
-                    except TypeError:
-                        return r.get()
+                    latest_run = StatusCheckRun.model_validate(raw_latest)
+                except Exception:
+                    latest_run = None
 
-                snaps = [_get_one(r) for r in refs]
-            record_firestore_op(repository="status", collection="system_status_days", op_type="batch_read", count=len(refs))
-            for snap in snaps:
-                if getattr(snap, "exists", False):
-                    doc = snap.to_dict() or {}
-                    day_slots = doc.get("slots")
-                    if isinstance(day_slots, dict):
-                        for v in day_slots.values():
-                            if isinstance(v, dict):
-                                slots.append(v)
+            incidents = meta.get("incidents") if isinstance(meta.get("incidents"), list) else []
+            last_refresh_at_ms = int(meta.get("lastRefreshAtMs", 0) or 0)
+
+            days_needed = 2 if range_key == "24h" else (8 if range_key == "7d" else 31)
+            now_dt = datetime.fromtimestamp(cur / 1000.0, tz=timezone.utc)
+            target_days = [(now_dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_needed)]
+            refs = [self._day_ref(db, d) for d in target_days]
+
+            slots: List[Dict[str, Any]] = []
+            if refs:
+                if hasattr(db, "get_all"):
+                    try:
+                        snaps = list(db.get_all(refs, timeout=10.0))
+                    except TypeError:
+                        snaps = list(db.get_all(refs))
+                else:
+                    def _get_one(r: Any) -> Any:
+                        try:
+                            return r.get(timeout=10.0)
+                        except TypeError:
+                            return r.get()
+
+                    snaps = [_get_one(r) for r in refs]
+                record_firestore_op(repository="status", collection="system_status_days", op_type="batch_read", count=len(refs))
+                for snap in snaps:
+                    if getattr(snap, "exists", False):
+                        doc = snap.to_dict() or {}
+                        day_slots = doc.get("slots")
+                        if isinstance(day_slots, dict):
+                            for v in day_slots.values():
+                                if isinstance(v, dict):
+                                    slots.append(v)
+        except Exception as exc:
+            if is_firestore_quota_error(exc):
+                trip_firestore_quota_breaker(repository="status", collection="system_status")
+            if stale_fallback is not None:
+                logger.warning(
+                    "Serving stale system status overview for %s after %s",
+                    range_key,
+                    type(exc).__name__,
+                )
+                return {**stale_fallback, "isStale": True, "degraded": True}
+            raise
 
         result = _assemble_overview_response(
             range_key=range_key,
@@ -962,8 +989,10 @@ class FirestoreStatusRepository:
             last_refresh_at_ms=last_refresh_at_ms,
         )
         if now_ms is None:
+            now_done = time.monotonic()
             with self._lock:
-                self._cached_overview[range_key] = (result, time.monotonic() + 30.0)
+                self._cached_overview[range_key] = (result, now_done + 30.0)
+                self._stale_overview[range_key] = (result, now_done + 1800.0)
         return result
 
 

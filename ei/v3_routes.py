@@ -375,12 +375,22 @@ def get_admin_catalog_status_v3(
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
     """Returns unified canonical catalog coverage, cursor progress, provider availability, and error metrics."""
-    with _translate_v3_persistence_errors():
-        repo = get_ei_v3_repository()
-        return {
-            "status": repo.get_catalog_sync_state().model_dump(mode="json"),
-            "indexStats": repo.get_catalog_index_stats().model_dump(mode="json"),
-        }
+    from firestore_telemetry import get_firestore_quota_retry_after
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+    repo = get_ei_v3_repository()
+    sync_state = repo.get_catalog_sync_state()
+    index_stats = repo.get_catalog_index_stats(sync_state=sync_state)
+    payload: Dict[str, Any] = {
+        "status": sync_state.model_dump(mode="json"),
+        "indexStats": index_stats.model_dump(mode="json"),
+    }
+    retry_after = 0 if is_sqlite_backend_enabled() else get_firestore_quota_retry_after()
+    if retry_after > 0:
+        payload["degraded"] = True
+        payload["quotaThrottled"] = True
+        payload["retryAfterSeconds"] = retry_after
+    return payload
 
 
 @router.post("/admin/catalog/migrate")

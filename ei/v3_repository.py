@@ -498,6 +498,7 @@ class EiV3Repository:
         self._ext_id_to_canonical: Dict[str, str] = {}
         self._title_year_to_canonical: Dict[str, str] = {}
         self._catalog_sync_status: CatalogIngestionStatusV3 = CatalogIngestionStatusV3()
+        self._catalog_sync_status_exp: float = 0.0
         self._deletion_records: Dict[str, AccountDataDeletionStatusV3] = {}
         self._refresh_timestamps_by_scope: Dict[str, List[int]] = {}
         self._daily_stats_by_day: Dict[str, Dict[str, Any]] = {}
@@ -3375,16 +3376,35 @@ class EiV3Repository:
     # Catalog Sync State & Concurrency Lock
     # ------------------------------------------------------------------
 
-    def get_catalog_sync_state(self) -> CatalogIngestionStatusV3:
+    def get_catalog_sync_state(self, *, force_refresh: bool = False) -> CatalogIngestionStatusV3:
+        now_mono = time.monotonic()
+        if not force_refresh:
+            with self._lock:
+                if now_mono < self._catalog_sync_status_exp:
+                    self._cache_hits += 1
+                    return self._catalog_sync_status.model_copy(deep=True)
         db = self._require_db()
         if db is not None:
+            from firestore_telemetry import (
+                get_firestore_quota_retry_after,
+                is_firestore_quota_error,
+                trip_firestore_quota_breaker,
+            )
+            from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+            if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after() > 0:
+                with self._lock:
+                    return self._catalog_sync_status.model_copy(deep=True)
             try:
                 snap = self._catalog_col(db).document("sync_state").get()
                 with self._lock:
                     self._fs_reads += 1
                     if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
                         self._catalog_sync_status = CatalogIngestionStatusV3.model_validate(snap.to_dict())
+                    self._catalog_sync_status_exp = time.monotonic() + 15.0
             except Exception as exc:
+                if is_firestore_quota_error(exc):
+                    trip_firestore_quota_breaker(repository="ei_v3", collection="catalog_sync_state")
                 logger.warning("Failed reading catalog sync_state: %s", type(exc).__name__)
         with self._lock:
             return self._catalog_sync_status.model_copy(deep=True)
@@ -3401,6 +3421,7 @@ class EiV3Repository:
                 raise EiPersistenceError(f"Firestore save_catalog_sync_state failed ({type(exc).__name__})") from exc
         with self._lock:
             self._catalog_sync_status = stored
+            self._catalog_sync_status_exp = time.monotonic() + 15.0
             return stored.model_copy(deep=True)
 
     def try_acquire_catalog_sync_lock(self, owner_id: str, ttl_sec: float = 55.0) -> Tuple[bool, CatalogIngestionStatusV3]:
@@ -3434,11 +3455,12 @@ class EiV3Repository:
                     if ok:
                         self._fs_writes += 1
                     self._catalog_sync_status = result_state.model_copy(deep=True)
+                    self._catalog_sync_status_exp = time.monotonic() + 15.0
                 return ok, result_state.model_copy(deep=True)
             except Exception as exc:
                 logger.warning("Transactional catalog sync lock fallback: %s", type(exc).__name__)
 
-        cur = self.get_catalog_sync_state()
+        cur = self.get_catalog_sync_state(force_refresh=True)
         if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
             return False, cur
         cur.lockOwner = owner_id
@@ -3478,18 +3500,21 @@ class EiV3Repository:
                     if released:
                         self._fs_writes += 1
                     self._catalog_sync_status = result_state.model_copy(deep=True)
+                    self._catalog_sync_status_exp = time.monotonic() + 15.0
                 return result_state.model_copy(deep=True)
             except Exception as exc:
                 logger.warning("Transactional catalog sync unlock fallback: %s", type(exc).__name__)
 
-        cur = self.get_catalog_sync_state()
+        cur = self.get_catalog_sync_state(force_refresh=True)
         if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
             return cur
         state.lockOwner = ""
         state.lockExpiresAtMs = 0
         return self.save_catalog_sync_state(state)
 
-    def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
+    def get_catalog_index_stats(
+        self, *, sync_state: Optional[CatalogIngestionStatusV3] = None
+    ) -> CatalogIndexStatsV3:
         with self._lock:
             warm_shards = dict(self._catalog_shards)
         if warm_shards:
@@ -3511,17 +3536,17 @@ class EiV3Repository:
             emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
         else:
             shards = self._load_catalog_manifests_only()
-            sync_state = self.get_catalog_sync_state()
+            effective_sync_state = sync_state if sync_state is not None else self.get_catalog_sync_state()
             total_records = sum(max(s.recordCount, len(s.canonicalIds), len(s.records)) for s in shards.values())
             total_prov = sum(max(len(s.lookupIndex), s.recordCount) for s in shards.values())
             hydrated = 0
-            enriched = int(getattr(sync_state, "enrichedCompletedCount", 0) or 0)
-            embedded = int(getattr(sync_state, "embeddedCount", 0) or 0)
+            enriched = int(getattr(effective_sync_state, "enrichedCompletedCount", 0) or 0)
+            embedded = int(getattr(effective_sync_state, "embeddedCount", 0) or 0)
             playable = 0
             unavail = 0
             unknown_stream = 0
             hyd_failures = 0
-            emb_failures = int(getattr(sync_state, "enrichedFailedCount", 0) or 0)
+            emb_failures = int(getattr(effective_sync_state, "enrichedFailedCount", 0) or 0)
         migrated_cnt = sum(1 for s in shards.values() if s.migratedToPerRecordDocs)
         with self._lock:
             return CatalogIndexStatsV3(
