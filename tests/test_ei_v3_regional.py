@@ -334,3 +334,38 @@ def test_hydration_enriches_origin_via_tmdb_and_budget_stop_marks_partial(monkey
     assert "KR" in hydrated.productionCountries
     assert "KOREAN_CINEMA" in hydrated.cinemaIndustryClusters
     assert "tmdb_origin" in hydrated.regionalOriginSources
+
+
+def test_browsing_a_title_does_not_teach_a_regional_preference(monkeypatch):
+    repo, _ = _setup_env(monkeypatch)
+    record = v3_catalog.normalize_subject_to_catalog_record({
+        "subject_id": "regional_browsing",
+        "title": "Crime Series",
+        "subject_type": 2,
+        "original_language": "Chinese",
+        "country": "China",
+        "genres": ["Drama"],
+    })
+    assert record is not None
+    repo.upsert_catalog_records([record])
+    now = int(time.time() * 1000)
+    events = [
+        EiV3Event(
+            eventId=f"regional-event-{i}", signalType=signal, targetKey=record.mediaKey,
+            createdAtMs=now - 1000 + i, actualWatchDurationMs=5000,
+        )
+        for i, signal in enumerate(("DETAIL_OPEN", "TITLE_SELECTED", "PLAYBACK_START", "WATCH_PROGRESS"))
+    ]
+    profile = v3_understanding.apply_events_deterministic_v3(
+        UserUnderstandingProfileV3(scopeKey="u:regional-browsing"), events, now_ms=now,
+    )
+    assert profile.originalLanguagePreferences == {}
+    assert profile.productionCountryPreferences == {}
+    assert profile.cinemaIndustryPreferences == {}
+
+    completed = events[0].model_copy(update={
+        "signalType": "EPISODE_COMPLETED", "eventId": "regional-event-completed",
+        "actualWatchDurationMs": 1_400_000,
+    })
+    updated = v3_understanding.apply_events_deterministic_v3(profile, [completed], now_ms=now)
+    assert updated.originalLanguagePreferences["zh"].weight > 0

@@ -325,13 +325,6 @@ def apply_events_deterministic_v3(
         "OFFLINE_PLAYBACK",
         "TITLE_SHARE",
         "COLLECTION_ADD",
-        "RECOMMENDATION_SELECTED",
-        "AUTOPLAY_ACCEPTED",
-        "WATCH_PROGRESS",
-        "PLAYBACK_START",
-        "EPISODE_RESUMED",
-        "DETAIL_OPEN",
-        "TITLE_SELECTED",
     }
 
     for ev in new_events:
@@ -501,8 +494,9 @@ def apply_events_deterministic_v3(
                             3,
                         )
 
-            # Regional affinity accumulation ONLY from verified original origin (catalog join or explicit originalLanguage metadata)
-            if stype in _REGIONAL_ENGAGEMENT_SIGNALS:
+            # Browsing and playback starts can reflect the current feed's exposure bias.
+            # Learn production origin from deliberate engagement or meaningful watch progress.
+            if stype in _REGIONAL_ENGAGEMENT_SIGNALS or (stype == "WATCH_PROGRESS" and watch_ms >= 60_000):
                 reg_weight = delta * (0.55 if stype in ("WATCH_COMPLETED", "STORY_COMPLETED", "EPISODE_COMPLETED", "REWATCH", "TITLE_LIKE", "EPISODE_LIKE") else 0.3)
                 orig_code = ""
                 orig_name = ""

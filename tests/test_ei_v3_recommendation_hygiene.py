@@ -357,3 +357,68 @@ def test_active_3ep_series_anchor_and_reserve_items_populated(monkeypatch, tmp_p
 
     # Hero picks must exclude [CAM]
     assert all("CAM" not in h.title for h in comp.eiHeroPicks)
+
+
+def test_picked_for_you_balances_unfamiliar_origin_in_model_picks_and_backfill(monkeypatch, tmp_path):
+    chinese = [
+        _make_rec(f"cn_{i}", f"Chinese Thriller {i}", orig_lang="zh", country="CN", clusters=["C_DRAMA"],
+                  genres=["Thriller"], playable=True, popularity=200 - i)
+        for i in range(12)
+    ]
+    other = [
+        _make_rec(f"us_{i}", f"American Thriller {i}", genres=["Thriller"], playable=True)
+        for i in range(12)
+    ]
+
+    async def gen_handler(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        plan = {
+            "rails": [{
+                "id": "picked_for_you",
+                "title": "Picked For You",
+                "strategy": "picked_for_you",
+                "reasoning": "Thrillers with suspenseful plots.",
+                "mediaKeys": [item.mediaKey for item in chinese[:10]],
+            }]
+        }
+        return {"candidates": [{"content": {"parts": [{"text": json.dumps(plan)}]}}]}
+
+    adapter = _MockAdapter()
+    adapter.gen_handler = gen_handler
+    _, repo, _ = _setup(monkeypatch, tmp_path, adapter=adapter)
+    repo.upsert_catalog_records(chinese + other)
+    eligible_affinity = RegionalPreferenceEntryV3(weight=1.5, confidence=0.9, evidenceCount=3)
+
+    for language, country, expected_zh in (("en", "US", 4), ("zh", "CN", 10), ("", "", 4)):
+        scope = f"user:thriller_{language}"
+        repo.save_profile(scope, UserUnderstandingProfileV3(
+            scopeKey=scope,
+            longTermInterests={"thriller": 1.6},
+            originalLanguagePreferences={language: eligible_affinity} if language else {},
+            productionCountryPreferences={country: eligible_affinity} if country else {},
+        ))
+        response = asyncio.run(v3_composer.compose_homepage_v3(scope, ComposeRequestV3(refresh=True)))
+        rail = next(r for r in response.composition.rails if r.strategy == "picked_for_you")
+        assert len(rail.items) >= 8
+        assert sum(item.originalLanguageCode == "zh" for item in rail.items) == expected_zh
+        if language != "zh":
+            assert sum(item.originalLanguageCode == "zh" for item in rail.reserveItems) <= 3
+            assert len(rail.reserveItems) == 6
+
+    scope = "user:thriller_en"
+    snapshot = repo.get_snapshot(scope)
+    assert snapshot is not None
+    repo.save_snapshot(scope, snapshot.model_copy(update={"policyVersion": "v3.1-retention"}))
+    updated = asyncio.run(v3_composer.compose_homepage_v3(scope, ComposeRequestV3()))
+    assert not updated.servedFromCache
+    assert updated.composition.policyVersion == "v3.2-origin-diversity"
+
+    scope = "user:thriller_sparse"
+    repo.save_profile(scope, UserUnderstandingProfileV3(
+        scopeKey=scope, longTermInterests={"thriller": 1.6},
+    ))
+    response = asyncio.run(v3_composer.compose_homepage_v3(
+        scope, ComposeRequestV3(refresh=True, hiddenKeys=[item.mediaKey for item in other[1:]]),
+    ))
+    rail = next(r for r in response.composition.rails if r.strategy == "picked_for_you")
+    assert len(rail.items) == 8
+    assert any(item.originalLanguageCode == "en" for item in rail.items)

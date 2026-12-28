@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from ei.v3_models import UserUnderstandingProfileV3
 
 _LANGUAGE_ALIASES: Dict[str, Tuple[str, str]] = {
     "en": ("en", "English"),
@@ -762,3 +764,45 @@ def extract_regional_and_track_metadata(
         "legacyCountry": ", ".join(countries[:3])[:64] if countries else str(raw.get("country") or raw.get("countryName") or "").strip()[:64],
         "legacyLanguage": (orig_name or orig_code)[:48] if (orig_name or orig_code) else "",
     }
+
+def recommendation_origin_bucket(language: str, countries: Sequence[str], clusters: Sequence[str]) -> str:
+    """Group recommendations with a common production origin despite partial metadata."""
+    lang = language.strip().lower()
+    if lang in {"zh", "yue"} or "CHINESE_CINEMA" in clusters or any(c in {"CN", "HK", "TW"} for c in countries):
+        return "cinema:chinese"
+    if lang not in {"", "unknown", "und"}:
+        return f"language:{lang}"
+    return next((f"country:{c}" for c in countries if c not in {"", "UNKNOWN", "ZZ"}), "")
+
+
+def recommendation_origin_preference(profile: Optional[UserUnderstandingProfileV3], queries: Sequence[str]) -> Callable[[str, Sequence[str], Sequence[str]], bool]:
+    """Build the same regional preference check for retrieval and rail composition."""
+    languages = set()
+    countries = set()
+    industries = set()
+    if profile is not None:
+        for target, preferences in (
+            (languages, profile.originalLanguagePreferences),
+            (countries, profile.productionCountryPreferences),
+            (industries, profile.cinemaIndustryPreferences),
+        ):
+            target.update(key for key, entry in preferences.items() if entry.weight > 0.2 and entry.confidence >= 0.65)
+    search_texts = [f" {' '.join(re.findall(r'[^\W_]+', query.casefold()))} " for query in queries]
+    for query in search_texts:
+        for token in query.split():
+            if len(token) > 2:
+                code, _ = normalize_language_value(token)
+                if code:
+                    languages.add(code)
+        if " c drama " in query:
+            industries.add("CHINESE_CINEMA")
+
+    def prefers(language: str, production_countries: Sequence[str], clusters: Sequence[str]) -> bool:
+        if language in languages or any(c in countries for c in production_countries):
+            return True
+        return any(
+            cluster in industries or any(f" {cluster.lower().replace('_', ' ')} " in query for query in search_texts)
+            for cluster in clusters
+        )
+
+    return prefers
