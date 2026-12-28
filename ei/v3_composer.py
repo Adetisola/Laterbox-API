@@ -17,6 +17,7 @@ import logging
 import math
 import time
 import uuid
+from collections import Counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -37,6 +38,7 @@ from ei.v3_models import (
     NextBestWatchDecisionV3,
     TonightsPickV3,
 )
+from ei.v3_regional import recommendation_origin_bucket, recommendation_origin_preference
 from ei.v3_repository import get_ei_v3_repository
 from ei.v3_understanding import synthesize_user_understanding_v3
 from gateway import (
@@ -64,7 +66,19 @@ _ALLOWED_STRATEGIES = {
 }
 
 
-_POLICY_VERSION = "v3.1-retention"
+_ORIGIN_DIVERSITY_STRATEGIES = {
+    "picked_for_you",
+    "session_recommendations",
+    "discover_something_new",
+    "explore_different_genre",
+    "hidden_gems",
+    "similar_themes",
+    "trending_in_interests",
+}
+_MAX_UNSUPPORTED_ORIGIN_PER_RAIL = 4
+
+
+_POLICY_VERSION = "v3.3-candidate-coverage"
 _EXPERIMENT_ID = "ei_v3_nbw_t3"
 
 _BACKGROUND_SWR_TASKS: Set[asyncio.Task[Any]] = set()
@@ -726,8 +740,10 @@ def _build_non_personalized_composition(
     used_canonicals: Set[str] = set()
     used_titles: Set[str] = set()
 
-    def _take_unique(pool: List[CatalogRecordV3], limit: int) -> List[CatalogRecordV3]:
+    def _take_unique(pool: List[CatalogRecordV3], limit: int, *, balance_origins: bool = False) -> List[CatalogRecordV3]:
         picked: List[CatalogRecordV3] = []
+        deferred: List[CatalogRecordV3] = []
+        origin_counts: Counter[str] = Counter()
         for rec in pool:
             if len(picked) >= limit:
                 break
@@ -738,16 +754,25 @@ def _build_non_personalized_composition(
                 or (nt and nt in used_titles)
             ):
                 continue
+            if balance_origins:
+                origin = recommendation_origin_bucket(rec.originalLanguageCode, rec.productionCountries, rec.cinemaIndustryClusters)
+                if origin and origin_counts[origin] >= _MAX_UNSUPPORTED_ORIGIN_PER_RAIL:
+                    deferred.append(rec)
+                    continue
+                if origin:
+                    origin_counts[origin] += 1
             picked.append(rec)
             used_keys.add(rec.mediaKey)
             if rec.canonicalId:
                 used_canonicals.add(rec.canonicalId)
             if nt:
                 used_titles.add(nt)
+        if deferred and len(picked) < limit:
+            picked.extend(_take_unique(deferred, limit - len(picked)))
         return picked
 
     rails: List[HomepageRailV3] = []
-    pop_items = _take_unique(by_popular, 10)
+    pop_items = _take_unique(by_popular, 10, balance_origins=True)
     if pop_items:
         rid = f"rec_np_pop_{uuid.uuid4().hex[:8]}"
         rails.append(
@@ -928,7 +953,7 @@ async def compose_homepage_v3(
     prof_ver = existing_profile.profileVersion if existing_profile else 0
     is_dirty = bool(existing_profile and existing_profile.dirty)
 
-    if cached_snapshot is not None and not req.refresh:
+    if cached_snapshot is not None and not req.refresh and cached_snapshot.policyVersion == _POLICY_VERSION:
         if now_ms < cached_snapshot.expiresAtMs and not is_dirty and cached_snapshot.profileVersion == prof_ver:
             return ComposeResponseV3(
                 composition=cached_snapshot.model_copy(update={"refreshStatus": "FRESH"}),
@@ -1289,6 +1314,7 @@ async def compose_homepage_v3(
                         "scope": scope_key,
                         "surface": req.surfaceKey,
                         "pver": profile.profileVersion,
+                        "policy": _POLICY_VERSION,
                         "sess": profile.sessionIntent.classification,
                         "histHash": _hash_list(req.watchHistoryKeys[:50]),
                         "exclHash": _hash_list(sorted(excluded_keys)[:50]),
@@ -1349,6 +1375,17 @@ async def compose_homepage_v3(
             or bool(profile.sessionIntent.recentQueries)
         )
 
+        # Original language is independent of audio tracks. In broad rails, popularity
+        # and a model's choices can otherwise consume all slots from one market.
+        prefers_origin = recommendation_origin_preference(
+            profile, (*req.recentSearchHints, *profile.sessionIntent.recentQueries),
+        )
+
+        def unsupported_origin(item: CatalogRecordV3 | HomepageRailItemV3) -> str:
+            if prefers_origin(item.originalLanguageCode, item.productionCountries, item.cinemaIndustryClusters):
+                return ""
+            return recommendation_origin_bucket(item.originalLanguageCode, item.productionCountries, item.cinemaIndustryClusters)
+
         validated_rails: List[HomepageRailV3] = []
         used_item_keys: Set[str] = set()
         used_canonicals_early: Set[str] = set()
@@ -1358,6 +1395,8 @@ async def compose_homepage_v3(
         if gemini_plan is not None and gemini_plan.rails:
             for rplan in gemini_plan.rails:
                 valid_items: List[HomepageRailItemV3] = []
+                strat = rplan.strategy if rplan.strategy in _ALLOWED_STRATEGIES else "picked_for_you"
+                origin_counts: Counter[str] = Counter()
                 rec_id = f"rec_{_sanitize_id(rplan.id)}_{uuid.uuid4().hex[:8]}"
                 rail_keys_added: Set[str] = set()
                 rail_canonicals_added: Set[str] = set()
@@ -1377,6 +1416,11 @@ async def compose_homepage_v3(
                         or (nt and (nt in used_titles_early or nt in rail_titles_added))
                     ):
                         continue
+                    origin = unsupported_origin(cand) if strat in _ORIGIN_DIVERSITY_STRATEGIES else ""
+                    if origin and origin_counts[origin] >= _MAX_UNSUPPORTED_ORIGIN_PER_RAIL:
+                        continue
+                    if origin:
+                        origin_counts[origin] += 1
                     item_reason, _ = _validate_or_fallback_reason(
                         rplan.reasoning,
                         cand,
@@ -1406,7 +1450,6 @@ async def compose_homepage_v3(
                     if len(valid_items) >= 10:
                         break
                 if valid_items:
-                    strat = rplan.strategy if rplan.strategy in _ALLOWED_STRATEGIES else "picked_for_you"
                     title_low = (rplan.title or "").strip().lower()
                     is_byw_rail = (
                         strat == "because_you_enjoyed"
@@ -1669,6 +1712,10 @@ async def compose_homepage_v3(
                 rail_rec_id = rail.recommendationId or f"rec_{_sanitize_id(rail.id)}_{uuid.uuid4().hex[:8]}"
                 is_exploration_rail = rail.strategy in exploration_strategies
                 disallow_cam = rail.strategy == "picked_for_you" or is_exploration_rail
+                balance_origins = rail.strategy in _ORIGIN_DIVERSITY_STRATEGIES
+                origin_counts = Counter(
+                    origin for item in rail.items if balance_origins and (origin := unsupported_origin(item))
+                )
 
                 def _affinity_score(cand: CatalogRecordV3) -> float:
                     dims = _matched_dimensions_for_record(cand, profile)
@@ -1685,6 +1732,8 @@ async def compose_homepage_v3(
                                 score += 1.0
                     return score
 
+                reserve_origin_counts: Counter[str] = Counter()
+
                 def _try_append_pool(
                     pool: List[CatalogRecordV3],
                     allow_watched: bool,
@@ -1693,7 +1742,10 @@ async def compose_homepage_v3(
                     target_cap: int,
                     mark_global: bool = True,
                     allow_zero_affinity: bool = False,
+                    relax_origin_cap: bool = False,
                 ) -> None:
+                    counts = origin_counts if mark_global else reserve_origin_counts
+                    origin_cap = _MAX_UNSUPPORTED_ORIGIN_PER_RAIL if mark_global else 3
                     ranked_pool = sorted(
                         pool,
                         key=lambda r: (
@@ -1725,6 +1777,11 @@ async def compose_homepage_v3(
                         aff = _affinity_score(cand)
                         if profile_has_signals and not allow_zero_affinity and aff <= 0.0:
                             continue
+                        origin = unsupported_origin(cand) if balance_origins else ""
+                        if origin and counts[origin] >= origin_cap and not relax_origin_cap:
+                            continue
+                        if origin:
+                            counts[origin] += 1
                         conf = 0.72
                         if mk in d1_fit_scores:
                             conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
@@ -1813,6 +1870,16 @@ async def compose_homepage_v3(
                                 allow_zero_affinity=is_exploration_rail,
                             )
 
+                if balance_origins and len(rail.items) < 8:
+                    _try_append_pool(
+                        candidates + (fallback_catalog or []),
+                        allow_watched=False,
+                        target_list=rail.items,
+                        target_cap=8,
+                        allow_zero_affinity=is_exploration_rail,
+                        relax_origin_cap=True,
+                    )
+
                 # Populate up to 6 reserve items per rail so client dedup against Hero/Watchlist/Continue Watching
                 # can seamlessly replenish rails back to 8-10 cards without leaving 1-card orphan rails.
                 reserve_list: List[HomepageRailItemV3] = []
@@ -1844,6 +1911,16 @@ async def compose_homepage_v3(
                         target_cap=6,
                         mark_global=False,
                         allow_zero_affinity=is_exploration_rail,
+                    )
+                if balance_origins and len(reserve_list) < 6:
+                    _try_append_pool(
+                        candidates,
+                        allow_watched=False,
+                        target_list=reserve_list,
+                        target_cap=6,
+                        mark_global=False,
+                        allow_zero_affinity=is_exploration_rail,
+                        relax_origin_cap=True,
                     )
                 rail.reserveItems = reserve_list[:6]
 

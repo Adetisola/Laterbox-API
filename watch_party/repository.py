@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+import json
 import os
 import re
 import secrets
@@ -20,6 +21,7 @@ from watch_party.models import (
     MyWatchPartyHistoryResponse,
     WatchPartyHistoryItem,
     WatchPartyMyParticipant,
+    WatchPartyQueueItem,
     WatchPartyParticipantPublic,
     WatchPartyReactionEvent,
     WatchPartyReactionsResponse,
@@ -61,6 +63,13 @@ ALLOWED_CONTENT_TYPES = frozenset({"movie", "episode"})
 _SAFE_SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SCRYPT_SEMAPHORE = threading.BoundedSemaphore(4)
 
+MAX_QUEUE_SIZE = 5
+_MEDIA_COLUMNS = (
+    "content_type", "provider_id", "subject_id", "season_number", "episode_number",
+    "content_title", "episode_title", "poster_url", "backdrop_url", "release_year",
+)
+_MEDIA_ID_COLUMNS = ("provider_id", "subject_id", "season_number", "episode_number")
+
 _ROOM_COLUMNS = (
     "room_id",
     "invite_token",
@@ -87,6 +96,9 @@ _ROOM_COLUMNS = (
     "completed_at_ms",
     "expires_at_ms",
     "start_mode",
+    "queue_json",
+    "queue_position",
+    "queue_revision",
 )
 _ROOM_SELECT_SQL = f"SELECT {', '.join(_ROOM_COLUMNS)} FROM lb_watch_party_rooms"
 
@@ -420,10 +432,9 @@ class WatchPartyRepository:
         self._passcode_identity_limiter.record((identity_key, invite_token), now_ms)
         self._passcode_ip_limiter.record((client_ip, invite_token), now_ms)
 
-    def validate_create_inputs(
-        self,
+    @staticmethod
+    def _validate_queue_item(
         *,
-        party_name: Optional[str] = None,
         content_type: Optional[str] = None,
         provider_id: Optional[str] = None,
         subject_id: Optional[str] = None,
@@ -435,16 +446,7 @@ class WatchPartyRepository:
         backdrop_url: Optional[str] = None,
         release_year: Optional[str] = None,
         canonical_duration_ms: Optional[int] = None,
-        start_mode: Optional[str] = "now",
-        scheduled_start_at_ms: Optional[int] = None,
-        passcode: Optional[str] = None,
-        host_alias: Optional[str] = None,
-        now_ms: int,
     ) -> Dict[str, Any]:
-        clean_party_name = validate_party_name(party_name)
-        clean_alias = validate_alias(host_alias)
-        clean_passcode = validate_passcode(passcode)
-
         clean_content_type = (content_type or "").strip().lower()
         if clean_content_type not in ALLOWED_CONTENT_TYPES:
             raise WatchPartyError("invalid_content", "Content type must be 'movie' or 'episode'.", 400)
@@ -479,6 +481,88 @@ class WatchPartyRepository:
             clean_episode = None
             clean_episode_title = None
 
+        valid_client_duration: Optional[int] = None
+        if (
+            canonical_duration_ms is not None
+            and not isinstance(canonical_duration_ms, bool)
+            and MIN_CALIBRATED_DURATION_MS <= int(canonical_duration_ms) <= MAX_DURATION_MS
+        ):
+            valid_client_duration = int(canonical_duration_ms)
+
+        return {
+            "content_type": clean_content_type,
+            "provider_id": clean_provider_id,
+            "subject_id": clean_subject_id,
+            "season_number": clean_season,
+            "episode_number": clean_episode,
+            "content_title": clean_title,
+            "episode_title": clean_episode_title,
+            "poster_url": validate_optional_url(poster_url),
+            "backdrop_url": validate_optional_url(backdrop_url),
+            "release_year": validate_optional_text(release_year, max_len=16),
+            "client_duration_ms": valid_client_duration,
+        }
+
+    def validate_queue(
+        self,
+        current: Dict[str, Any],
+        items: List[WatchPartyQueueItem],
+        position: int = 0,
+    ) -> List[Dict[str, Any]]:
+        if position + len(items) >= MAX_QUEUE_SIZE:
+            raise WatchPartyError("queue_limit", "A Watch Party can play up to five items.", 400)
+        seen = {tuple(current[key] for key in _MEDIA_ID_COLUMNS)}
+        queue = []
+        for raw in items:
+            item = self._validate_queue_item(**raw.model_dump())
+            identity = tuple(item[key] for key in _MEDIA_ID_COLUMNS)
+            if identity in seen:
+                raise WatchPartyError("duplicate_queue_item", "Each movie or episode can only appear once in the queue.", 400)
+            seen.add(identity)
+            queue.append(item)
+        return queue
+
+    @staticmethod
+    def _read_queue(room: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return json.loads(room.get("queue_json") or "[]")
+
+    def _queue_duration_ms(self, queue: List[Dict[str, Any]]) -> int:
+        return sum(self._resolve_initial_duration(
+            content_type=item["content_type"], backend_duration_ms=None, client_duration_ms=item["client_duration_ms"],
+        )[0] for item in queue)
+
+    def validate_create_inputs(
+        self,
+        *,
+        party_name: Optional[str] = None,
+        content_type: Optional[str] = None,
+        provider_id: Optional[str] = None,
+        subject_id: Optional[str] = None,
+        season_number: Optional[int] = None,
+        episode_number: Optional[int] = None,
+        content_title: Optional[str] = None,
+        episode_title: Optional[str] = None,
+        poster_url: Optional[str] = None,
+        backdrop_url: Optional[str] = None,
+        release_year: Optional[str] = None,
+        canonical_duration_ms: Optional[int] = None,
+        start_mode: Optional[str] = "now",
+        scheduled_start_at_ms: Optional[int] = None,
+        passcode: Optional[str] = None,
+        host_alias: Optional[str] = None,
+        now_ms: int,
+    ) -> Dict[str, Any]:
+        clean_party_name = validate_party_name(party_name)
+        clean_alias = validate_alias(host_alias)
+        clean_passcode = validate_passcode(passcode)
+
+        media = self._validate_queue_item(
+            content_type=content_type, provider_id=provider_id, subject_id=subject_id,
+            season_number=season_number, episode_number=episode_number, content_title=content_title,
+            episode_title=episode_title, poster_url=poster_url, backdrop_url=backdrop_url,
+            release_year=release_year, canonical_duration_ms=canonical_duration_ms,
+        )
+
         clean_start_mode = (start_mode or "now").strip().lower()
         if clean_start_mode == "now":
             resolved_start_ms = now_ms + self._immediate_lead_seconds * 1000
@@ -498,29 +582,11 @@ class WatchPartyRepository:
         else:
             raise WatchPartyError("invalid_schedule", "Start mode must be 'now' or 'scheduled'.", 400)
 
-        valid_client_duration: Optional[int] = None
-        if (
-            canonical_duration_ms is not None
-            and not isinstance(canonical_duration_ms, bool)
-            and MIN_CALIBRATED_DURATION_MS <= int(canonical_duration_ms) <= MAX_DURATION_MS
-        ):
-            valid_client_duration = int(canonical_duration_ms)
-
         return {
             "party_name": clean_party_name,
             "host_alias": clean_alias,
             "passcode": clean_passcode,
-            "content_type": clean_content_type,
-            "provider_id": clean_provider_id,
-            "subject_id": clean_subject_id,
-            "season_number": clean_season,
-            "episode_number": clean_episode,
-            "content_title": clean_title,
-            "episode_title": clean_episode_title,
-            "poster_url": validate_optional_url(poster_url),
-            "backdrop_url": validate_optional_url(backdrop_url),
-            "release_year": validate_optional_text(release_year, max_len=16),
-            "client_duration_ms": valid_client_duration,
+            **media,
             "start_mode": clean_start_mode,
             "scheduled_start_at_ms": resolved_start_ms,
         }
@@ -569,6 +635,74 @@ class WatchPartyRepository:
         ).fetchall()
         return [_row_to_dict(_PARTICIPANT_COLUMNS, row) for row in rows]
 
+    def _advance_queue_locked(
+        self, conn: sqlite3.Connection, room: Dict[str, Any], starts_at_ms: int, now_ms: int,
+    ) -> Dict[str, Any]:
+        item, *remaining = self._read_queue(room)
+        duration, duration_source = self._resolve_initial_duration(
+            content_type=item["content_type"], backend_duration_ms=None, client_duration_ms=item["client_duration_ms"],
+        )
+        updated = {
+            **room,
+            **{key: item[key] for key in _MEDIA_COLUMNS},
+            "duration_ms": duration,
+            "duration_source": duration_source,
+            "playback_started_at_ms": starts_at_ms,
+            "queue_json": json.dumps(remaining),
+            "queue_position": int(room["queue_position"]) + 1,
+            "queue_revision": int(room["queue_revision"]) + 1,
+            "updated_at_ms": now_ms,
+            "state": "LIVE",
+        }
+        changed_columns = (*_MEDIA_COLUMNS, "duration_ms", "duration_source", "playback_started_at_ms",
+                           "queue_json", "queue_position", "queue_revision", "updated_at_ms", "state")
+        assignments = ", ".join(f"{key} = ?" for key in changed_columns)
+        conn.execute(
+            f"UPDATE lb_watch_party_rooms SET {assignments} WHERE room_id = ?",
+            (*[updated[key] for key in changed_columns], room["room_id"]),
+        )
+        conn.execute(
+            "UPDATE lb_watch_party_participants SET reported_duration_ms = NULL, reported_duration_hits = 0 WHERE room_id = ?",
+            (room["room_id"],),
+        )
+        return updated
+
+    def change_queue(
+        self, *, invite_token: str, host_identity: str, expected_revision: int,
+        items: Optional[List[WatchPartyQueueItem]], session_id: Optional[str],
+    ) -> WatchPartyRoomResponse:
+        if not validate_invite_token(invite_token):
+            raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+        now_ms = self.now_ms()
+        with self._get_client().sql_transaction() as conn:
+            room = self._fetch_room_by_token_locked(conn, invite_token.strip())
+            if room is None:
+                raise WatchPartyError("room_not_found", "Watch party not found.", 404)
+            if room["host_identity_key"] != host_identity:
+                raise WatchPartyError("not_host", "Only the host can edit the queue.", 403)
+            participants = self._fetch_participants_locked(conn, room["room_id"])
+            self._validate_member_session(participants, host_identity, session_id, require_session=True)
+            room, participants = self._evaluate_room_state_locked(conn, room, participants, now_ms)
+            if room["state"] not in ("SCHEDULED", "LIVE"):
+                raise WatchPartyError("room_ended", "This Watch Party has ended.", 409)
+            if room["queue_revision"] != expected_revision:
+                raise WatchPartyError("queue_changed", "The queue changed. Check the latest queue and try again.", 409)
+            if items is None:
+                if room["state"] != "LIVE" or not self._read_queue(room):
+                    raise WatchPartyError("no_next_item", "There's no upcoming item to start.", 409)
+                room = self._advance_queue_locked(conn, room, now_ms, now_ms)
+            else:
+                queue = self.validate_queue(room, items, position=room["queue_position"])
+                start_ms = room["playback_started_at_ms"] or room["scheduled_start_at_ms"]
+                expires = start_ms + room["duration_ms"] + self._queue_duration_ms(queue) + RETENTION_AFTER_END_MS
+                room = {**room, "queue_json": json.dumps(queue), "queue_revision": expected_revision + 1,
+                        "expires_at_ms": expires, "updated_at_ms": now_ms}
+                conn.execute(
+                    "UPDATE lb_watch_party_rooms SET queue_json = ?, queue_revision = ?, expires_at_ms = ?, updated_at_ms = ? WHERE room_id = ?",
+                    (room["queue_json"], room["queue_revision"], expires, now_ms, room["room_id"]),
+                )
+        return self._build_room_response(room, participants, caller_identity_key=host_identity, now_ms=now_ms)
+
     def _evaluate_room_state_locked(
         self,
         conn: sqlite3.Connection,
@@ -598,6 +732,13 @@ class WatchPartyRepository:
                 if playback_started_at_ms is None:
                     playback_started_at_ms = scheduled_start_at_ms
                     changed = True
+                while now_ms >= int(playback_started_at_ms) + duration_ms and self._read_queue(room):
+                    room = self._advance_queue_locked(
+                        conn, room, int(playback_started_at_ms) + duration_ms, now_ms,
+                    )
+                    playback_started_at_ms = room["playback_started_at_ms"]
+                    duration_ms = room["duration_ms"]
+                    participants = self._fetch_participants_locked(conn, room_id)
                 if now_ms >= int(playback_started_at_ms) + duration_ms:
                     state = "COMPLETED"
                     completed_at_ms = int(playback_started_at_ms) + duration_ms
@@ -735,6 +876,12 @@ class WatchPartyRepository:
             start_mode=self._infer_start_mode(room),
             my_participant=my_participant,
             participants=public_participants,
+            queue=[
+                WatchPartyQueueItem(**item, canonical_duration_ms=item["client_duration_ms"])
+                for item in self._read_queue(room)
+            ] if is_member or can_rejoin else [],
+            queue_position=room["queue_position"],
+            queue_revision=room["queue_revision"],
         )
 
     def _allocate_anonymous_alias_locked(self, conn: sqlite3.Connection, room_id: str) -> str:
@@ -894,7 +1041,8 @@ class WatchPartyRepository:
             scheduled_start_at_ms = current_ms + self._immediate_lead_seconds * 1000
         else:
             scheduled_start_at_ms = max(current_ms, int(validated["scheduled_start_at_ms"]))
-        expires_at_ms = scheduled_start_at_ms + duration_ms + RETENTION_AFTER_END_MS
+        queue = validated.get("queue", [])
+        expires_at_ms = scheduled_start_at_ms + duration_ms + self._queue_duration_ms(queue) + RETENTION_AFTER_END_MS
         state = "SCHEDULED"
 
         try:
@@ -939,8 +1087,8 @@ class WatchPartyRepository:
                                 content_title, episode_title, poster_url, backdrop_url, release_year,
                                 duration_ms, duration_source, scheduled_start_at_ms, playback_started_at_ms,
                                 state, passcode_hash, created_at_ms, updated_at_ms, completed_at_ms, expires_at_ms,
-                                start_mode
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+                                start_mode, queue_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?)
                             """,
                             (
                                 room_id,
@@ -966,6 +1114,7 @@ class WatchPartyRepository:
                                 current_ms,
                                 expires_at_ms,
                                 start_mode,
+                                json.dumps(queue),
                             ),
                         )
                         break
@@ -1573,7 +1722,7 @@ class WatchPartyRepository:
 
         if calibrated_ms is not None:
             started_at = room["playback_started_at_ms"] if room["playback_started_at_ms"] is not None else room["scheduled_start_at_ms"]
-            new_expires_at = int(started_at) + calibrated_ms + RETENTION_AFTER_END_MS
+            new_expires_at = int(started_at) + calibrated_ms + self._queue_duration_ms(self._read_queue(room)) + RETENTION_AFTER_END_MS
             conn.execute(
                 """
                 UPDATE lb_watch_party_rooms
@@ -1599,6 +1748,7 @@ class WatchPartyRepository:
         caller_identity_key: str,
         reported_duration_ms: Optional[int] = None,
         session_id: Optional[str] = None,
+        queue_position: Optional[int] = None,
     ) -> WatchPartyRoomResponse:
         if not validate_invite_token(invite_token):
             raise WatchPartyError("room_not_found", "Watch party not found.", 404)
@@ -1644,7 +1794,7 @@ class WatchPartyRepository:
                 room=room,
                 participants=participants,
                 caller_row=caller_row,
-                reported_duration_ms=reported_duration_ms,
+                reported_duration_ms=reported_duration_ms if (queue_position or 0) == room["queue_position"] else None,
                 now_ms=current_ms,
             )
             if prev_duration_source != "calibrated" and room["duration_source"] == "calibrated":
@@ -1769,18 +1919,22 @@ class WatchPartyRepository:
             now_ms=current_ms,
         )
 
-    def _validate_reaction_member(
+    def _validate_member_session(
         self,
         participants: List[Dict[str, Any]],
         caller_identity_key: str,
         session_id: Optional[str],
+        *,
+        require_session: bool = False,
     ) -> Dict[str, Any]:
         caller_row = next((p for p in participants if p["identity_key"] == caller_identity_key), None)
         if caller_row is None or caller_row["presence"] == "left":
             raise WatchPartyError("not_member", "You must join this watch party first.", 403)
         clean_session = (session_id or "").strip()
         stored_session = str(caller_row.get("session_id") or "").strip()
-        if clean_session and stored_session and clean_session != stored_session:
+        if (require_session and not clean_session) or (
+            clean_session != stored_session and (require_session or (clean_session and stored_session))
+        ):
             raise WatchPartyError(
                 "session_superseded",
                 "This watch party session has been superseded by a newer join.",
@@ -1811,7 +1965,7 @@ class WatchPartyRepository:
             if room["state"] == "EXPIRED":
                 raise WatchPartyError("room_expired", "This watch party has expired.", 410)
 
-            caller_row = self._validate_reaction_member(participants, caller_identity_key, session_id)
+            caller_row = self._validate_member_session(participants, caller_identity_key, session_id)
 
             if room["state"] == "CANCELLED":
                 raise WatchPartyError("room_cancelled", "This watch party was cancelled.", 409)
@@ -1893,7 +2047,7 @@ class WatchPartyRepository:
         room, participants = self._read_room_or_escalate(token, current_ms)
         if room["state"] == "EXPIRED":
             raise WatchPartyError("room_expired", "This watch party has expired.", 410)
-        self._validate_reaction_member(participants, caller_identity_key, session_id)
+        self._validate_member_session(participants, caller_identity_key, session_id)
         client = self._get_client()
         with client.sql_read() as conn:
             row = conn.execute(
@@ -1922,7 +2076,7 @@ class WatchPartyRepository:
         room, participants = self._read_room_or_escalate(token, current_ms)
         if room["state"] == "EXPIRED":
             raise WatchPartyError("room_expired", "This watch party has expired.", 410)
-        self._validate_reaction_member(participants, caller_identity_key, session_id)
+        self._validate_member_session(participants, caller_identity_key, session_id)
 
         client = self._get_client()
         events: List[WatchPartyReactionEvent] = []

@@ -7,10 +7,9 @@ from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class CreateWatchPartyRequest(BaseModel):
+class WatchPartyQueueItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    party_name: Optional[str] = None
     content_type: Optional[str] = None
     provider_id: Optional[str] = None
     subject_id: Optional[str] = None
@@ -22,11 +21,27 @@ class CreateWatchPartyRequest(BaseModel):
     backdrop_url: Optional[str] = None
     release_year: Optional[str] = None
     canonical_duration_ms: Optional[int] = None
+
+
+class CreateWatchPartyRequest(WatchPartyQueueItem):
+    party_name: Optional[str] = None
+    queue: List[WatchPartyQueueItem] = Field(default_factory=list, max_length=4)
     start_mode: Optional[str] = "now"
     scheduled_start_at_ms: Optional[int] = None
     passcode: Optional[str] = None
     alias: Optional[str] = None
     host_alias: Optional[str] = None
+
+
+class QueueUpdateRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    queue: List[WatchPartyQueueItem] = Field(default_factory=list, max_length=4)
+
+
+class QueueAdvanceRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    session_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class JoinWatchPartyRequest(BaseModel):
@@ -49,6 +64,7 @@ class HeartbeatRequest(BaseModel):
     reported_duration_ms: Optional[int] = None
     playback_position_ms: Optional[int] = None
     client_ended: Optional[bool] = None
+    queue_position: Optional[int] = Field(default=None, ge=0)
 
 
 class LeaveWatchPartyRequest(BaseModel):
@@ -127,6 +143,9 @@ class WatchPartyRoomResponse(BaseModel):
     can_rejoin: bool
     start_mode: Optional[str] = None
     my_participant: Optional[WatchPartyMyParticipant] = None
+    queue: List[WatchPartyQueueItem] = Field(default_factory=list)
+    queue_position: int = 0
+    queue_revision: int = 0
     participants: List[WatchPartyParticipantPublic] = Field(default_factory=list)
 
 

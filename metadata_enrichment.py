@@ -17,7 +17,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _IMDB_RE = re.compile(r"^tt\d{5,12}$", re.IGNORECASE)
 
@@ -122,6 +122,7 @@ def clear_caches() -> None:
         _in_flight_runtime_events.clear()
         _origin_cache.clear()
         _imdb_title_resolve_cache.clear()
+        _person_metadata_cache.clear()
 
 
 def _cache_get(cache: Dict[str, tuple[float, Any]], key: str) -> Optional[Any]:
@@ -500,6 +501,59 @@ def _get_shared_enrichment_client():
         return client
 
 
+def _movie_runtime_cache_key(
+    *,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+) -> Optional[str]:
+    clean_kind = (kind or "movie").strip().lower()
+    if clean_kind not in ("movie", "film", "movies"):
+        return None
+
+    norm_imdb = normalize_imdb_id(imdb_id)
+    valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
+    norm_title = _normalize_match_title(title)
+    valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
+
+    if norm_imdb:
+        return f"movie_rt:imdb:{norm_imdb}"
+    if valid_tmdb:
+        return f"movie_rt:tmdb:{valid_tmdb}"
+    if norm_title and valid_year is not None:
+        return f"movie_rt:ty:{norm_title}:{valid_year}"
+    return None
+
+
+def get_cached_movie_runtime_minutes(
+    *,
+    title: Optional[str] = None,
+    release_year: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    kind: str = "movie",
+) -> Tuple[bool, Optional[int]]:
+    """
+    Fast lock-only synchronous lookup into `_movie_runtime_cache` (~0.01ms, zero network calls).
+    Returns `(True, runtime_minutes_or_None)` on a fresh cache entry, or `(False, None)` on miss.
+    """
+    cache_key = _movie_runtime_cache_key(
+        title=title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        kind=kind,
+    )
+    if not cache_key:
+        return False, None
+    cached = _cache_get(_movie_runtime_cache, cache_key)
+    if isinstance(cached, dict):
+        return True, cached.get("runtime_minutes")
+    return False, None
+
+
 def resolve_movie_runtime_minutes(
     *,
     subject_id: str,
@@ -516,23 +570,19 @@ def resolve_movie_runtime_minutes(
     2. Unambiguous exact normalized title + exact release year match.
     Never invents approximations and never applies to TV series or short dramas.
     """
-    clean_kind = (kind or "movie").strip().lower()
-    if clean_kind not in ("movie", "film", "movies"):
+    cache_key = _movie_runtime_cache_key(
+        title=title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        kind=kind,
+    )
+    if not cache_key:
         return None
 
     norm_imdb = normalize_imdb_id(imdb_id)
     valid_tmdb = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
-    norm_title = _normalize_match_title(title)
     valid_year = release_year if isinstance(release_year, int) and 1888 <= release_year <= 2100 else None
-
-    if norm_imdb:
-        cache_key = f"movie_rt:imdb:{norm_imdb}"
-    elif valid_tmdb:
-        cache_key = f"movie_rt:tmdb:{valid_tmdb}"
-    elif norm_title and valid_year is not None:
-        cache_key = f"movie_rt:ty:{norm_title}:{valid_year}"
-    else:
-        return None
 
     cached = _cache_get(_movie_runtime_cache, cache_key)
     if isinstance(cached, dict):
@@ -589,6 +639,9 @@ def resolve_movie_runtime_minutes(
                 ev.set()
 
     return runtime_minutes
+
+
+_DEFAULT_RESOLVE_MOVIE_RUNTIME_MINUTES = resolve_movie_runtime_minutes
 
 
 def resolve_movie_runtimes_batch(
@@ -829,3 +882,72 @@ def resolve_imdb_id_for_title(
         _CACHE_HIT_TTL_SEC if resolved_imdb else _CACHE_MISS_TTL_SEC,
     )
     return resolved_imdb
+
+
+_person_metadata_cache: Dict[str, tuple[float, Any]] = {}
+
+
+def _person_credit_match_key(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    return "".join(char for char in normalized if char.isalnum())
+
+
+def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve a person only when name and a dated catalogue credit agree."""
+    api_key = (os.getenv("TMDB_API_KEY") or "").strip()
+    normalized_name = _person_credit_match_key(name)
+    if not api_key or not normalized_name:
+        return {}
+
+    credits = {
+        (_person_credit_match_key(credit.get("title")), str(credit["year"]), credit.get("type"))
+        for credit in titles if credit.get("title") and credit.get("year")
+    }
+    if not credits:
+        return {}
+    cache_key = repr((normalized_name, sorted(credits)))
+    cached = _cache_get(_person_metadata_cache, cache_key)
+    if cached is not None:
+        return cached
+
+    result: Dict[str, Any] = {}
+    client = _get_shared_enrichment_client()
+    headers, params = _tmdb_request_args(api_key)
+    try:
+        search = client.get(
+            f"{_TMDB_API_BASE}/search/person",
+            headers=headers,
+            params={**params, "query": name.strip(), "include_adult": "false"},
+        )
+        search.raise_for_status()
+        matched = []
+        for candidate in search.json().get("results") or []:
+            if _person_credit_match_key(candidate.get("name")) != normalized_name:
+                continue
+            for known in candidate.get("known_for") or []:
+                media_type = known.get("media_type")
+                if media_type not in {"movie", "tv"}:
+                    continue
+                credit_key = (
+                    _person_credit_match_key(known.get("title") or known.get("name")),
+                    str(known.get("release_date") or known.get("first_air_date") or "")[:4],
+                    "Movie" if media_type == "movie" else "Series",
+                )
+                if credit_key in credits:
+                    matched.append(candidate.get("id"))
+                    break
+        if len(matched) == 1 and isinstance(matched[0], int):
+            response = client.get(f"{_TMDB_API_BASE}/person/{matched[0]}", headers=headers, params=params)
+            response.raise_for_status()
+            person = response.json()
+            result = {
+                "biography": str(person.get("biography") or "").strip()[:6000] or None,
+                "birthday": person.get("birthday"),
+                "deathday": person.get("deathday"),
+                "place_of_birth": person.get("place_of_birth"),
+                "source": "TMDB",
+            }
+    except Exception:
+        return {}
+    _cache_set(_person_metadata_cache, cache_key, result, _CACHE_HIT_TTL_SEC if result else _CACHE_MISS_TTL_SEC)
+    return result

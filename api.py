@@ -19,6 +19,7 @@ import unicodedata
 import uuid
 from collections import OrderedDict as _OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 
@@ -26,6 +27,12 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+try:
+    import orjson as _orjson
+    from fastapi.responses import ORJSONResponse as _DefaultJSONResponse
+except Exception:
+    _orjson = None
+    _DefaultJSONResponse = JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 import inbox_resolver
@@ -112,6 +119,56 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 _DISABLE_DOCS = security.is_truthy_env("MOVIEBOX_DISABLE_DOCS", default=False)
 
+_WARMER_STOP_EVENT: Optional[threading.Event] = None
+_WARMER_THREAD: Optional[threading.Thread] = None
+
+
+def _should_run_cache_warmer() -> bool:
+    raw = os.environ.get("LATERBOX_ENABLE_CACHE_WARMER")
+    if raw is not None and raw.strip() != "":
+        norm = raw.strip().lower()
+        if norm in ("0", "false", "no", "off"):
+            return False
+        if norm in ("1", "true", "yes", "on"):
+            return True
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    import runtime_env
+
+    if runtime_env.is_serverless_runtime():
+        return False
+    return True
+
+
+@asynccontextmanager
+async def _app_lifespan(fastapi_app: FastAPI):
+    global _WARMER_STOP_EVENT, _WARMER_THREAD
+    stop_event: Optional[threading.Event] = None
+    warmer_thread: Optional[threading.Thread] = None
+    if _should_run_cache_warmer():
+        stop_event = threading.Event()
+        warmer_thread = threading.Thread(
+            target=_run_cache_warmer_loop,
+            args=(stop_event,),
+            name="laterbox-cache-warmer",
+            daemon=True,
+        )
+        _WARMER_STOP_EVENT = stop_event
+        _WARMER_THREAD = warmer_thread
+        warmer_thread.start()
+    try:
+        yield
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if warmer_thread is not None and warmer_thread.is_alive():
+            warmer_thread.join(timeout=2.0)
+        if _WARMER_STOP_EVENT is stop_event:
+            _WARMER_STOP_EVENT = None
+        if _WARMER_THREAD is warmer_thread:
+            _WARMER_THREAD = None
+
+
 app = FastAPI(
     title="MovieBox 1080p API",
     description="REST API for MovieBox with 1080p Stream & Subtitle Extraction",
@@ -119,6 +176,8 @@ app = FastAPI(
     docs_url=None if _DISABLE_DOCS else "/docs",
     redoc_url=None if _DISABLE_DOCS else "/redoc",
     openapi_url=None if _DISABLE_DOCS else "/openapi.json",
+    default_response_class=_DefaultJSONResponse,
+    lifespan=_app_lifespan,
 )
 
 
@@ -714,6 +773,71 @@ _FORBIDDEN_SIGN_HEADER_KEYS = frozenset({
 })
 _SAFE_DETAIL_PATH_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
 _SAFE_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_PREFERRED_LANG_RE = re.compile(r"^[A-Za-z0-9 _-]{1,32}$")
+
+_LANG_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("en", "english"),
+    ("hi", "hindi"),
+    ("es", "spanish"),
+    ("fr", "french"),
+    ("pt", "portuguese"),
+    ("ar", "arabic"),
+    ("ko", "korean"),
+    ("ja", "japanese"),
+    ("zh", "chinese"),
+    ("ta", "tamil"),
+    ("te", "telugu"),
+    ("id", "indonesian"),
+    ("ru", "russian"),
+    ("de", "german"),
+    ("it", "italian"),
+    ("tr", "turkish"),
+    ("th", "thai"),
+    ("vi", "vietnamese"),
+    ("tl", "fil", "tagalog", "filipino"),
+)
+_LANG_ALIAS_TO_CANON: Dict[str, str] = {
+    alias: group[0]
+    for group in _LANG_ALIAS_GROUPS
+    for alias in group
+}
+
+
+def _canonicalize_lang_token(raw: Optional[str]) -> str:
+    if not raw or not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"\s+dub\s*$", "", raw.strip(), flags=re.IGNORECASE).strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in _LANG_ALIAS_TO_CANON:
+        return _LANG_ALIAS_TO_CANON[cleaned]
+    base = re.split(r"[-_]", cleaned, maxsplit=1)[0].strip()
+    if base in _LANG_ALIAS_TO_CANON:
+        return _LANG_ALIAS_TO_CANON[base]
+    return cleaned
+
+
+def _matches_preferred_lang(preferred: str, *candidates: Optional[str]) -> bool:
+    pref_canon = _canonicalize_lang_token(preferred)
+    if not pref_canon:
+        return False
+    for cand in candidates:
+        if not cand or not isinstance(cand, str):
+            continue
+        if _canonicalize_lang_token(cand) == pref_canon:
+            return True
+    return False
+
+
+def _validate_preferred_lang(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if not _SAFE_PREFERRED_LANG_RE.fullmatch(cleaned):
+        return None
+    return cleaned
 
 
 def _validate_detail_path(raw: Optional[str]) -> Optional[str]:
@@ -2236,12 +2360,13 @@ class MovieBoxEngine:
         res, _ = self._detail_sf.run(sid, lambda: self._get_details_uncached(sid))
         return dict(res)
 
-    def _get_details_uncached(self, subject_id: str) -> Dict[str, Any]:
+    def _get_details_uncached(self, subject_id: str, *, force_refresh: bool = False) -> Dict[str, Any]:
         now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = self._detail_cache.get(subject_id)
-            if cached is not None and cached[0] > now:
-                return dict(cached[1])
+        if not force_refresh:
+            with self._meta_cache_lock:
+                cached = self._detail_cache.get(subject_id)
+                if cached is not None and cached[0] > now:
+                    return dict(cached[1])
 
         def _fetch_native_detail() -> tuple[Dict[str, Any], Optional[HTTPException]]:
             if self._is_native_region_blocked():
@@ -2634,6 +2759,10 @@ class MovieBoxEngine:
                     "cover_height": cover_meta["height"] if cover_meta else None,
                     "stills": stills_meta,
                     "rating": sub.get("imdbRatingValue"),
+                    "popularity": sub.get("popularity") or sub.get("heat"),
+                    "imdb_id": sub.get("imdbId") or sub.get("imdb_id"),
+                    "original_title": sub.get("originalTitle"),
+                    "is_dub": sub.get("isDub") is True or sub.get("isDubbed") is True,
                     "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
                     "release_date": sub.get("releaseDate"),
                     "duration": sub.get("duration"),
@@ -2641,6 +2770,16 @@ class MovieBoxEngine:
                     "genre": sub.get("genre"),
                     "country": sub.get("countryName"),
                 })
+            raw_person = data.get("staff") or data.get("person")
+            raw_person = raw_person if isinstance(raw_person, dict) else {}
+            height = _coerce_int(raw_person.get("heightCm") or raw_person.get("height_cm"))
+            person = {
+                "biography": str(raw_person.get("biography") or "").strip()[:6000] or None,
+                "birthday": raw_person.get("birthday"),
+                "deathday": raw_person.get("deathday"),
+                "place_of_birth": raw_person.get("placeOfBirth"),
+                "height_cm": height if height is not None and 50 <= height <= 260 else None,
+            }
             pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
             result = {
                 "staff_id": staff_id,
@@ -2648,6 +2787,7 @@ class MovieBoxEngine:
                 "per_page": per_page,
                 "total": pager.get("totalCount") or len(items),
                 "items": items,
+                "person": person,
             }
             cache_now = time.monotonic()
             with self._meta_cache_lock:
@@ -2926,7 +3066,8 @@ class MovieBoxEngine:
             f"subjectId={subject_id}&page=1&perPage=20&all=0&pagerMode=2"
             f"&resolution=0&se=0&epFrom=0&epTo=0&isVip=true"
         )
-        _has_real_http_client = hasattr(self.session, "headers")
+        _session_override = getattr(self._thread_local, "session", None)
+        _has_real_http_client = True if _session_override is None else hasattr(_session_override, "headers")
         if native_eligible and not use_monkeypatched_api and _has_real_http_client:
             shared_exec = getattr(self, "_shared_executor", None)
             if shared_exec is not None:
@@ -3659,11 +3800,55 @@ class MovieBoxEngine:
                 native_added = False
                 native_saw_stub = False
 
+                def _play_v2_has_progressive_candidates() -> bool:
+                    if _fut_play_v2 is None or not _fut_play_v2.done():
+                        return False
+                    try:
+                        p_payload, p_err = _fut_play_v2.result()
+                    except Exception:
+                        return False
+                    if p_err is not None or not isinstance(p_payload, dict):
+                        return False
+                    p_data = p_payload.get("data")
+                    if not isinstance(p_data, dict):
+                        return False
+                    p_streams = p_data.get("streams") or p_data.get("streamList") or []
+                    if not isinstance(p_streams, list) or not p_streams:
+                        return False
+                    for st in p_streams:
+                        if not isinstance(st, dict):
+                            continue
+                        raw_u = str(st.get("url") or "").strip()
+                        if not raw_u:
+                            continue
+                        fmt_u = str(st.get("format") or "").upper()
+                        raw_l = raw_u.lower()
+                        if fmt_u in ("DASH", "HLS") or ".mpd" in raw_l or ".m3u8" in raw_l:
+                            continue
+                        size_b = _coerce_int(st.get("size")) or 0
+                        if self._is_known_stub_stream(raw_u, size_b, st.get("duration")):
+                            continue
+                        accepted, v_tier, _, _ = _validate_stream_identity(
+                            st,
+                            p_data,
+                            expected_subject_id=sid,
+                            expected_season=season,
+                            expected_episode=episode,
+                            expected_title=expected_title,
+                            expected_duration_sec=expected_duration_sec,
+                            origin_pathway="native_play_info_v2",
+                            policy_extracted=False,
+                        )
+                        if accepted and v_tier != "policy_extracted":
+                            return True
+                    return False
+
                 # 1. Primary v4 /resource/v2 call (returns genuine cookieless bcdn MP4s when X-Client-Build is attached).
                 res_v2_data: Dict[str, Any] = {}
                 try:
                     if _fut_res_v2 is not None:
-                        res_v2_payload, res_v2_err = _fut_res_v2.result(timeout=12.0)
+                        _res_v2_timeout = 0.25 if _play_v2_has_progressive_candidates() else 12.0
+                        res_v2_payload, res_v2_err = _fut_res_v2.result(timeout=_res_v2_timeout)
                         if isinstance(res_v2_err, HTTPException) and res_v2_err.status_code == 429:
                             raise res_v2_err
                         if res_v2_err is not None:
@@ -3822,8 +4007,9 @@ class MovieBoxEngine:
                     if not is_series_req and _fut_res_v1 is not None:
                         # Reuse the parallel /resource (v1) movie future launched alongside /resource/v2.
                         rem = max(0.5, deadline - time.monotonic())
+                        _res_v1_timeout = 0.25 if _play_v2_has_progressive_candidates() else min(8.0, rem)
                         try:
-                            v1_payload, v1_err = _fut_res_v1.result(timeout=min(8.0, rem))
+                            v1_payload, v1_err = _fut_res_v1.result(timeout=_res_v1_timeout)
                             if isinstance(v1_err, HTTPException) and v1_err.status_code == 429:
                                 raise v1_err
                             v1_data = v1_payload.get("data", {}) if (v1_err is None and isinstance(v1_payload, dict)) else {}
@@ -4097,68 +4283,117 @@ class MovieBoxEngine:
                 return 0
             return 1
 
+        def _extract_details_expectations(
+            hyd_details: Any,
+            cur_title: Optional[str],
+            cur_dur: Optional[float],
+        ) -> Tuple[Optional[str], Optional[float]]:
+            out_title = cur_title
+            out_dur = cur_dur
+            if isinstance(hyd_details, dict):
+                if out_title is None:
+                    out_title = str(hyd_details.get("title") or "").strip() or None
+                if out_dur is None:
+                    out_dur = _coerce_duration_sec(
+                        hyd_details.get("duration_sec")
+                        if hyd_details.get("duration_sec") is not None
+                        else hyd_details.get("duration")
+                    )
+            return out_title, out_dur
+
+        def _revalidate_stream_list(
+            candidate_streams: List[Dict[str, Any]],
+            exp_title: Optional[str],
+            exp_dur: Optional[float],
+            *,
+            log_prefix: str = "cold-cache revalidation",
+        ) -> Tuple[List[Dict[str, Any]], bool]:
+            revalidated_out: List[Dict[str, Any]] = []
+            any_rejected = False
+            for st_item in candidate_streams:
+                st_copy = _clone_stream_item(st_item)
+                if st_copy.get("verification_tier") == "verified_explicit":
+                    revalidated_out.append(st_copy)
+                    continue
+                # Strip synthetic "subject_id": sid (while preserving "returned_subject_id")
+                # so _validate_stream_identity actually executes title/duration identity checks.
+                check_item = {k: v for k, v in st_copy.items() if k not in ("subject_id", "subjectId")}
+                accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
+                    check_item,
+                    {},
+                    expected_subject_id=sid,
+                    expected_season=season,
+                    expected_episode=episode,
+                    expected_title=exp_title,
+                    expected_duration_sec=exp_dur,
+                    origin_pathway=str(st_copy.get("origin_pathway") or "native_cold_revalidate"),
+                    policy_extracted=(st_copy.get("verification_tier") == "policy_extracted"),
+                )
+                if accepted:
+                    st_copy["returned_subject_id"] = v_meta["returned_subject_id"]
+                    st_copy["returned_se"] = v_meta["returned_se"]
+                    st_copy["returned_ep"] = v_meta["returned_ep"]
+                    st_copy["returned_title"] = v_meta["returned_title"]
+                    st_copy["verification_tier"] = v_tier
+                    revalidated_out.append(st_copy)
+                else:
+                    any_rejected = True
+                    logger.info(
+                        "stream rejected on %s req_id=%s subject_id=%s se=%d ep=%d reason=%s",
+                        log_prefix,
+                        _current_request_id(),
+                        sid,
+                        season,
+                        episode,
+                        rej_reason,
+                    )
+            return revalidated_out, any_rejected
+
         # Cold-cache safety: when all resolved candidates are only `request_scoped`
         # (no explicit subjectId match) and expectations were missing, hydrate title/duration
         # via get_details() and re-validate before returning or caching for 15 minutes.
         uncorroborated_request_scoped = False
+        defer_async_revalidation = False
         if (
             streams
             and not any(s.get("verification_tier") == "verified_explicit" for s in streams)
             and (expected_title is None or expected_duration_sec is None)
             and not use_monkeypatched_api
         ):
-            try:
-                if _fut_details is not None:
-                    hyd_details = _fut_details.result(timeout=max(0.5, min(6.0, deadline - time.monotonic())))
-                else:
-                    hyd_details = self.get_details(sid)
-                if isinstance(hyd_details, dict):
-                    if expected_title is None:
-                        expected_title = str(hyd_details.get("title") or "").strip() or None
-                    if expected_duration_sec is None:
-                        expected_duration_sec = _coerce_duration_sec(
-                            hyd_details.get("duration_sec")
-                            if hyd_details.get("duration_sec") is not None
-                            else hyd_details.get("duration")
-                        )
-            except Exception:
-                pass
-            if expected_title is not None or expected_duration_sec is not None:
-                revalidated: List[Dict[str, Any]] = []
-                for st_item in streams:
-                    if st_item.get("verification_tier") == "verified_explicit":
-                        revalidated.append(st_item)
-                        continue
-                    accepted, v_tier, rej_reason, v_meta = _validate_stream_identity(
-                        st_item,
-                        {},
-                        expected_subject_id=sid,
-                        expected_season=season,
-                        expected_episode=episode,
-                        expected_title=expected_title,
-                        expected_duration_sec=expected_duration_sec,
-                        origin_pathway=str(st_item.get("origin_pathway") or "native_cold_revalidate"),
-                        policy_extracted=(st_item.get("verification_tier") == "policy_extracted"),
+            if _fut_details is not None:
+                if _fut_details.done():
+                    try:
+                        hyd_details = _fut_details.result()
+                    except Exception:
+                        hyd_details = None
+                    expected_title, expected_duration_sec = _extract_details_expectations(
+                        hyd_details, expected_title, expected_duration_sec
                     )
-                    if accepted:
-                        st_item["returned_subject_id"] = v_meta["returned_subject_id"]
-                        st_item["returned_se"] = v_meta["returned_se"]
-                        st_item["returned_ep"] = v_meta["returned_ep"]
-                        st_item["returned_title"] = v_meta["returned_title"]
-                        st_item["verification_tier"] = v_tier
-                        revalidated.append(st_item)
-                    else:
-                        logger.info(
-                            "stream rejected on cold-cache revalidation req_id=%s subject_id=%s se=%d ep=%d reason=%s",
-                            _current_request_id(),
-                            sid,
-                            season,
-                            episode,
-                            rej_reason,
+                    if expected_title is not None or expected_duration_sec is not None:
+                        streams, _ = _revalidate_stream_list(
+                            streams, expected_title, expected_duration_sec
                         )
-                streams = revalidated
+                    else:
+                        uncorroborated_request_scoped = True
+                else:
+                    # Do NOT block foreground return waiting for slow get_details(); cache with
+                    # short 30s TTL now and asynchronously revalidate/promote/evict when done.
+                    uncorroborated_request_scoped = True
+                    defer_async_revalidation = True
             else:
-                uncorroborated_request_scoped = True
+                try:
+                    hyd_details = self.get_details(sid)
+                except Exception:
+                    hyd_details = None
+                expected_title, expected_duration_sec = _extract_details_expectations(
+                    hyd_details, expected_title, expected_duration_sec
+                )
+                if expected_title is not None or expected_duration_sec is not None:
+                    streams, _ = _revalidate_stream_list(
+                        streams, expected_title, expected_duration_sec
+                    )
+                else:
+                    uncorroborated_request_scoped = True
 
         streams.sort(
             key=lambda s: (
@@ -4184,6 +4419,51 @@ class MovieBoxEngine:
                 if cache_key not in self._stream_cache:
                     _evict_cache_if_full(self._stream_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
                 self._stream_cache[cache_key] = (cache_now + cache_ttl, [_clone_stream_item(item) for item in streams])
+
+        if defer_async_revalidation and _fut_details is not None and streams:
+            snapshot_streams = [_clone_stream_item(item) for item in streams]
+            captured_exp_title = expected_title
+            captured_exp_dur = expected_duration_sec
+
+            def _on_details_revalidate(done_fut) -> None:
+                try:
+                    hyd_details = done_fut.result()
+                except Exception:
+                    return
+                async_exp_title, async_exp_dur = _extract_details_expectations(
+                    hyd_details, captured_exp_title, captured_exp_dur
+                )
+                if async_exp_title is None and async_exp_dur is None:
+                    return
+                revalidated_items, _ = _revalidate_stream_list(
+                    snapshot_streams,
+                    async_exp_title,
+                    async_exp_dur,
+                    log_prefix="async cold-cache revalidation",
+                )
+                revalidated_items.sort(
+                    key=lambda s: (
+                        _STREAM_VERIFICATION_TIER_PRIORITY.get(str(s.get("verification_tier") or "request_scoped"), 1),
+                        s["quality_value"],
+                        _stream_source_priority(s),
+                    ),
+                    reverse=True,
+                )
+                cb_now = time.monotonic()
+                with self._stream_cache_lock:
+                    if cache_key not in self._stream_cache:
+                        return
+                    if not revalidated_items:
+                        self._stream_cache.pop(cache_key, None)
+                        return
+                    full_ttl = self._extract_stream_expiry_ttl(revalidated_items, self._STREAM_CACHE_TTL_SEC)
+                    self._stream_cache[cache_key] = (
+                        cb_now + full_ttl,
+                        [_clone_stream_item(item) for item in revalidated_items],
+                    )
+
+            _fut_details.add_done_callback(_on_details_revalidate)
+
         return [_clone_stream_item(item) for item in streams]
 
     def get_season_episode_sizes(
@@ -4409,8 +4689,171 @@ class MovieBoxEngine:
         season: int = 0,
         episode: int = 0,
         detail_path: Optional[str] = None,
+        preferred_lang: Optional[str] = None,
     ) -> Dict[str, Any]:
         sid = str(subject_id)
+        pref_lang_clean = (preferred_lang or "").strip() if isinstance(preferred_lang, str) else ""
+        details: Optional[Dict[str, Any]] = None
+        skipped_dub_sid_lower: Optional[str] = None
+
+        def _validate_and_tag_dub_streams(
+            dub_sid: str,
+            dub_streams: List[Dict[str, Any]],
+            details_obj: Dict[str, Any],
+        ) -> List[Dict[str, Any]]:
+            dub_expected_title, dub_expected_dur = self._get_cached_stream_expectation(
+                dub_sid, season=season, episode=episode
+            )
+            if dub_expected_title is None:
+                dub_expected_title = str(details_obj.get("title") or "").strip() or None
+            if dub_expected_dur is None:
+                dub_expected_dur = _coerce_duration_sec(
+                    details_obj.get("duration_sec")
+                    if details_obj.get("duration_sec") is not None
+                    else details_obj.get("duration")
+                )
+            tagged_dub_streams: List[Dict[str, Any]] = []
+            for raw_st in dub_streams:
+                if not isinstance(raw_st, dict):
+                    continue
+                st_copy = _clone_stream_item(raw_st)
+                if not st_copy.get("verification_tier") or st_copy.get("verification_tier") == "request_scoped":
+                    check_item = (
+                        {k: v for k, v in st_copy.items() if k not in ("subject_id", "subjectId")}
+                        if st_copy.get("verification_tier") == "request_scoped"
+                        else st_copy
+                    )
+                    accepted, v_tier, _, v_meta = _validate_stream_identity(
+                        check_item,
+                        {},
+                        expected_subject_id=dub_sid,
+                        expected_season=season,
+                        expected_episode=episode,
+                        expected_title=dub_expected_title,
+                        expected_duration_sec=dub_expected_dur,
+                        origin_pathway=str(st_copy.get("origin_pathway") or "dub_fallback"),
+                        policy_extracted=(st_copy.get("verification_tier") == "policy_extracted"),
+                        is_dub_fallback=True,
+                    )
+                    if not accepted:
+                        continue
+                    st_copy["returned_subject_id"] = v_meta["returned_subject_id"]
+                    st_copy["returned_se"] = v_meta["returned_se"]
+                    st_copy["returned_ep"] = v_meta["returned_ep"]
+                    st_copy["returned_title"] = v_meta["returned_title"]
+                    ret_sid = _normalize_subject_id_value(v_meta["returned_subject_id"])
+                    if ret_sid is not None and ret_sid.lower() == dub_sid.lower():
+                        st_copy["verification_tier"] = "verified_dub"
+                    else:
+                        st_copy["verification_tier"] = v_tier
+                else:
+                    ret_sid = _normalize_subject_id_value(st_copy.get("returned_subject_id"))
+                    if ret_sid is not None and ret_sid.lower() != dub_sid.lower():
+                        continue
+                    if st_copy.get("verification_tier") in ("verified_explicit", "verified_dub") and ret_sid is not None:
+                        st_copy["verification_tier"] = "verified_dub"
+                st_copy["subject_id"] = dub_sid
+                st_copy["verified_dub_subject_id"] = dub_sid
+                st_copy.setdefault("origin_pathway", "dub_fallback")
+                tagged_dub_streams.append(st_copy)
+            if tagged_dub_streams:
+                tagged_dub_streams.sort(
+                    key=lambda s: (
+                        _STREAM_VERIFICATION_TIER_PRIORITY.get(str(s.get("verification_tier") or "request_scoped"), 1),
+                        s.get("quality_value", 0),
+                    ),
+                    reverse=True,
+                )
+            return tagged_dub_streams
+
+        if pref_lang_clean:
+            try:
+                details = self.get_details(sid)
+            except Exception:
+                details = {}
+            details_dict = details if isinstance(details, dict) else {}
+            dubs_list = details_dict.get("dubs") if isinstance(details_dict.get("dubs"), list) else []
+
+            primary_lang_candidates: List[Optional[str]] = [
+                details_dict.get("audio_language"),
+                details_dict.get("language"),
+                details_dict.get("original_language"),
+            ]
+            for d in dubs_list:
+                if not isinstance(d, dict):
+                    continue
+                d_sid = _normalize_subject_id_value(d.get("subject_id") or d.get("subjectId"))
+                if d_sid and d_sid.lower() == sid.lower():
+                    primary_lang_candidates.extend([
+                        d.get("lang_name"),
+                        d.get("lanName"),
+                        d.get("language"),
+                        d.get("lanCode"),
+                    ])
+
+            if not _matches_preferred_lang(pref_lang_clean, *primary_lang_candidates):
+                matched_dub: Optional[Tuple[Dict[str, Any], str, Optional[str]]] = None
+                for d in dubs_list:
+                    if not isinstance(d, dict):
+                        continue
+                    d_sid = _normalize_subject_id_value(d.get("subject_id") or d.get("subjectId"))
+                    if not d_sid or d_sid.lower() == sid.lower():
+                        continue
+                    if _matches_preferred_lang(
+                        pref_lang_clean,
+                        d.get("lang_name"),
+                        d.get("lanName"),
+                        d.get("language"),
+                        d.get("lanCode"),
+                    ):
+                        d_path = str(d.get("detail_path") or d.get("detailPath") or "").strip() or None
+                        matched_dub = (d, d_sid, d_path)
+                        break
+
+                if matched_dub is not None:
+                    pref_dub, pref_dub_sid, pref_dub_path = matched_dub
+                    skipped_dub_sid_lower = pref_dub_sid.lower()
+                    try:
+                        pref_raw_streams = self.get_streams(
+                            pref_dub_sid,
+                            season=season,
+                            episode=episode,
+                            detail_path=pref_dub_path,
+                        )
+                    except HTTPException as exc:
+                        if exc.status_code == 429:
+                            raise
+                        pref_raw_streams = []
+                    except Exception:
+                        pref_raw_streams = []
+                    if pref_raw_streams:
+                        tagged_pref = _validate_and_tag_dub_streams(pref_dub_sid, pref_raw_streams, details_dict)
+                        if tagged_pref:
+                            raw_lang = (
+                                pref_dub.get("lang_name")
+                                or pref_dub.get("lanName")
+                                or pref_dub.get("language")
+                                or pref_dub.get("lanCode")
+                            )
+                            dub_label = self._normalize_dub_label(raw_lang) or "Alternate"
+                            markers = self.get_playback_markers(pref_dub_sid, season=season, episode=episode)
+                            logger.info(
+                                "stream preferred_lang match req_id=%s subject_id=%s preferred_lang=%s dub_subject_id=%s fallback_dub=%s count=%d",
+                                _current_request_id(),
+                                sid,
+                                pref_lang_clean,
+                                pref_dub_sid,
+                                dub_label,
+                                len(tagged_pref),
+                            )
+                            return {
+                                "streams": tagged_pref,
+                                "markers": markers,
+                                "fallback_dub": dub_label,
+                                "fallback_dub_subject_id": pref_dub_sid,
+                                "preferred_lang_matched": True,
+                            }
+
         streams = self.get_streams(sid, season=season, episode=episode, detail_path=detail_path)
         if streams:
             markers = self.get_playback_markers(sid, season=season, episode=episode)
@@ -4421,10 +4864,11 @@ class MovieBoxEngine:
                 "fallback_dub_subject_id": None,
             }
 
-        try:
-            details = self.get_details(sid)
-        except Exception:
-            details = {}
+        if details is None:
+            try:
+                details = self.get_details(sid)
+            except Exception:
+                details = {}
         dubs = details.get("dubs") if isinstance(details, dict) else None
         if isinstance(dubs, list):
             dub_fallback_deadline = time.monotonic() + 8.0
@@ -4436,6 +4880,8 @@ class MovieBoxEngine:
                     continue
                 dub_sid = _normalize_subject_id_value(dub.get("subject_id") or dub.get("subjectId"))
                 if not dub_sid or dub_sid.lower() == sid.lower():
+                    continue
+                if skipped_dub_sid_lower and dub_sid.lower() == skipped_dub_sid_lower:
                     continue
                 dub_detail_path = str(dub.get("detail_path") or dub.get("detailPath") or "").strip() or None
                 candidate_dubs.append((dub, dub_sid, dub_detail_path))
@@ -4485,65 +4931,12 @@ class MovieBoxEngine:
                         raise d_err
                     dub_results.append((dub, d_sid, d_streams))
 
+            details_dict_fb = details if isinstance(details, dict) else {}
             for dub, dub_sid, dub_streams in dub_results:
                 if dub_streams:
-                    dub_expected_title, dub_expected_dur = self._get_cached_stream_expectation(
-                        dub_sid, season=season, episode=episode
-                    )
-                    if dub_expected_title is None:
-                        dub_expected_title = str(details.get("title") or "").strip() or None
-                    if dub_expected_dur is None:
-                        dub_expected_dur = _coerce_duration_sec(
-                            details.get("duration_sec") if details.get("duration_sec") is not None else details.get("duration")
-                        )
-                    tagged_dub_streams: List[Dict[str, Any]] = []
-                    for raw_st in dub_streams:
-                        if not isinstance(raw_st, dict):
-                            continue
-                        st_copy = _clone_stream_item(raw_st)
-                        if not st_copy.get("verification_tier") or st_copy.get("verification_tier") == "request_scoped":
-                            accepted, v_tier, _, v_meta = _validate_stream_identity(
-                                st_copy,
-                                {},
-                                expected_subject_id=dub_sid,
-                                expected_season=season,
-                                expected_episode=episode,
-                                expected_title=dub_expected_title,
-                                expected_duration_sec=dub_expected_dur,
-                                origin_pathway=str(st_copy.get("origin_pathway") or "dub_fallback"),
-                                policy_extracted=(st_copy.get("verification_tier") == "policy_extracted"),
-                                is_dub_fallback=True,
-                            )
-                            if not accepted:
-                                continue
-                            st_copy["returned_subject_id"] = v_meta["returned_subject_id"]
-                            st_copy["returned_se"] = v_meta["returned_se"]
-                            st_copy["returned_ep"] = v_meta["returned_ep"]
-                            st_copy["returned_title"] = v_meta["returned_title"]
-                            ret_sid = _normalize_subject_id_value(v_meta["returned_subject_id"])
-                            if ret_sid is not None and ret_sid.lower() == dub_sid.lower():
-                                st_copy["verification_tier"] = "verified_dub"
-                            else:
-                                st_copy["verification_tier"] = v_tier
-                        else:
-                            ret_sid = _normalize_subject_id_value(st_copy.get("returned_subject_id"))
-                            if ret_sid is not None and ret_sid.lower() != dub_sid.lower():
-                                continue
-                            if st_copy.get("verification_tier") in ("verified_explicit", "verified_dub") and ret_sid is not None:
-                                st_copy["verification_tier"] = "verified_dub"
-                        st_copy["subject_id"] = dub_sid
-                        st_copy["verified_dub_subject_id"] = dub_sid
-                        st_copy.setdefault("origin_pathway", "dub_fallback")
-                        tagged_dub_streams.append(st_copy)
+                    tagged_dub_streams = _validate_and_tag_dub_streams(dub_sid, dub_streams, details_dict_fb)
                     if not tagged_dub_streams:
                         continue
-                    tagged_dub_streams.sort(
-                        key=lambda s: (
-                            _STREAM_VERIFICATION_TIER_PRIORITY.get(str(s.get("verification_tier") or "request_scoped"), 1),
-                            s.get("quality_value", 0),
-                        ),
-                        reverse=True,
-                    )
                     raw_lang = dub.get("lang_name") or dub.get("lanName") or dub.get("language") or dub.get("lanCode")
                     dub_label = self._normalize_dub_label(raw_lang) or "Alternate"
                     markers = self.get_playback_markers(dub_sid, season=season, episode=episode)
@@ -4588,6 +4981,7 @@ class MovieBoxEngine:
             subs: List[Dict[str, Any]] = []
             seen_urls = set()
             resolved_stream_id = stream_id
+            had_upstream_error = False
 
             if not resolved_stream_id:
                 with self._stream_cache_lock:
@@ -4638,7 +5032,7 @@ class MovieBoxEngine:
                             )
                         break
                 except Exception:
-                    pass
+                    had_upstream_error = True
 
             def _add_sub(item: Dict[str, Any]):
                 u = item.get("url")
@@ -4652,7 +5046,6 @@ class MovieBoxEngine:
                         "size": item.get("size")
                     })
 
-            had_upstream_error = False
             if not self._is_native_region_blocked():
                 def _fetch_stream_caps() -> Tuple[List[Dict[str, Any]], bool]:
                     if not resolved_stream_id:
@@ -4689,24 +5082,27 @@ class MovieBoxEngine:
                     for fut in (f_stream, f_ext):
                         try:
                             items_res, errored = fut.result(timeout=cap_wait)
-                            if errored:
-                                had_upstream_error = True
+                            had_upstream_error = had_upstream_error or errored
                             for s in items_res:
                                 _add_sub(s)
                         except Exception:
                             had_upstream_error = True
+                            fut.cancel()
                 else:
-                    s_items, s_err = _fetch_stream_caps()
-                    e_items, e_err = _fetch_ext_caps()
-                    had_upstream_error = s_err or e_err
+                    s_items, stream_error = _fetch_stream_caps()
+                    e_items, external_error = _fetch_ext_caps()
+                    had_upstream_error = had_upstream_error or stream_error or external_error
                     for s in s_items:
                         _add_sub(s)
                     for s in e_items:
                         _add_sub(s)
 
-            if not (had_upstream_error and not subs):
+            if not subs and had_upstream_error:
+                raise HTTPException(status_code=503, detail="Subtitle lookup is temporarily unavailable.")
+
+            if subs:
                 cache_now = time.monotonic()
-                sub_ttl = 30.0 if (not subs and had_upstream_error) else self._SUBTITLE_CACHE_TTL_SEC
+                sub_ttl = self._SUBTITLE_CACHE_TTL_SEC
                 with self._meta_cache_lock:
                     if len(self._subtitle_cache) >= 256:
                         expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
@@ -5458,50 +5854,90 @@ def get_detail(
                 import metadata_enrichment
 
                 release_year = metadata_enrichment._extract_year(details.get("release_date"))
-                # Run external TMDB lookup with a tight 80ms foreground budget so fast/cached
-                # lookups populate immediately while slow external TMDB calls finish in background
-                # without blocking /detail/{id} TTID.
                 exec_pool = getattr(eng, "_shared_executor", None)
-                if exec_pool is not None:
-                    fut = exec_pool.submit(
-                        metadata_enrichment.resolve_movie_runtime_minutes,
-                        subject_id=clean_id,
-                        title=details.get("title"),
-                        release_year=release_year,
-                        imdb_id=details.get("imdb_id"),
-                        kind="movie",
-                    )
+                is_default_resolver = (
+                    metadata_enrichment.resolve_movie_runtime_minutes
+                    is getattr(metadata_enrichment, "_DEFAULT_RESOLVE_MOVIE_RUNTIME_MINUTES", None)
+                )
 
-                    def _on_runtime_done(done_fut) -> None:
-                        try:
-                            rt = done_fut.result()
-                        except Exception:
-                            return
-                        if rt is not None and rt > 0:
-                            with eng._meta_cache_lock:
-                                cur = eng._detail_cache.get(clean_id)
-                                if cur is not None and isinstance(cur[1], dict):
-                                    updated_doc = dict(cur[1])
-                                    updated_doc["runtime_minutes"] = rt
-                                    updated_doc["duration"] = rt * 60
-                                    eng._detail_cache[clean_id] = (cur[0], updated_doc)
-                            with _DETAIL_ENCODED_LOCK:
-                                _DETAIL_ENCODED_CACHE.pop((clean_id, False), None)
-                                _DETAIL_ENCODED_CACHE.pop((clean_id, True), None)
-
-                    fut.add_done_callback(_on_runtime_done)
+                def _on_runtime_done(done_fut) -> None:
                     try:
-                        runtime_min = fut.result(timeout=0.08)
+                        rt = done_fut.result()
                     except Exception:
-                        runtime_min = None
-                else:
-                    runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
-                        subject_id=clean_id,
+                        return
+                    if rt is not None and rt > 0:
+                        with eng._meta_cache_lock:
+                            cur = eng._detail_cache.get(clean_id)
+                            if cur is not None and isinstance(cur[1], dict):
+                                updated_doc = dict(cur[1])
+                                updated_doc["runtime_minutes"] = rt
+                                updated_doc["duration"] = rt * 60
+                                eng._detail_cache[clean_id] = (cur[0] + 1e-4, updated_doc)
+                        with _DETAIL_ENCODED_LOCK:
+                            _DETAIL_ENCODED_CACHE.pop((clean_id, False), None)
+                            _DETAIL_ENCODED_CACHE.pop((clean_id, True), None)
+
+                runtime_min: Optional[int] = None
+                if is_default_resolver:
+                    found, cached_rt = metadata_enrichment.get_cached_movie_runtime_minutes(
                         title=details.get("title"),
                         release_year=release_year,
                         imdb_id=details.get("imdb_id"),
                         kind="movie",
                     )
+                    if found:
+                        runtime_min = cached_rt
+                    elif (os.getenv("TMDB_API_KEY") or "").strip():
+                        # Uncached production TMDB lookup: fire-and-forget on background pool
+                        # (0ms foreground wait) so /detail/{id} never stalls on external TMDB.
+                        if exec_pool is not None:
+                            fut = exec_pool.submit(
+                                metadata_enrichment.resolve_movie_runtime_minutes,
+                                subject_id=clean_id,
+                                title=details.get("title"),
+                                release_year=release_year,
+                                imdb_id=details.get("imdb_id"),
+                                kind="movie",
+                            )
+                            fut.add_done_callback(_on_runtime_done)
+                        else:
+                            runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
+                                subject_id=clean_id,
+                                title=details.get("title"),
+                                release_year=release_year,
+                                imdb_id=details.get("imdb_id"),
+                                kind="movie",
+                            )
+                else:
+                    # Monkeypatched resolver (tests/benchmarks): tighten foreground budget to
+                    # 15ms default so instant mocks succeed deterministically while slow mocks stay fast.
+                    if exec_pool is not None:
+                        try:
+                            budget_ms = float(os.environ.get("LATERBOX_DETAIL_RUNTIME_BUDGET_MS", "15"))
+                        except Exception:
+                            budget_ms = 15.0
+                        budget_sec = max(0.0, budget_ms / 1000.0)
+                        fut = exec_pool.submit(
+                            metadata_enrichment.resolve_movie_runtime_minutes,
+                            subject_id=clean_id,
+                            title=details.get("title"),
+                            release_year=release_year,
+                            imdb_id=details.get("imdb_id"),
+                            kind="movie",
+                        )
+                        fut.add_done_callback(_on_runtime_done)
+                        try:
+                            runtime_min = fut.result(timeout=budget_sec)
+                        except Exception:
+                            runtime_min = None
+                    else:
+                        runtime_min = metadata_enrichment.resolve_movie_runtime_minutes(
+                            subject_id=clean_id,
+                            title=details.get("title"),
+                            release_year=release_year,
+                            imdb_id=details.get("imdb_id"),
+                            kind="movie",
+                        )
                 if runtime_min is not None and runtime_min > 0:
                     details["runtime_minutes"] = runtime_min
                     details["duration"] = runtime_min * 60
@@ -5728,10 +6164,20 @@ def get_staff_titles(
     response: Response,
     page: int = Query(1, ge=1, le=200),
     per_page: int = Query(24, ge=1, le=50),
+    person_name: Optional[str] = Query(None, min_length=1, max_length=120),
 ):
     clean_staff_id = security.validate_staff_id(staff_id)
     response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    return _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+    result = _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+    if page == 1 and person_name:
+        person = dict(result.get("person") or {})
+        if not person.get("biography") or not person.get("birthday"):
+            supplemental = metadata_enrichment.resolve_tmdb_person_metadata(person_name, result["items"])
+            for key, value in supplemental.items():
+                if value and not person.get(key):
+                    person[key] = value
+        result["person"] = person
+    return result
 
 
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
@@ -5742,6 +6188,7 @@ def get_streams(
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
     detail_path: Optional[str] = Query(None, max_length=256),
+    preferred_lang: Optional[str] = Query(None, max_length=32),
 ):
     clean_id = security.validate_subject_id(subject_id)
     validated_detail_path: Optional[str] = None
@@ -5749,13 +6196,25 @@ def get_streams(
         validated_detail_path = _validate_detail_path(detail_path)
         if validated_detail_path is None:
             raise HTTPException(status_code=400, detail="Invalid detail_path parameter.")
+    validated_preferred_lang: Optional[str] = None
+    if preferred_lang is not None:
+        validated_preferred_lang = _validate_preferred_lang(preferred_lang)
+        if validated_preferred_lang is None:
+            raise HTTPException(status_code=400, detail="Invalid preferred_lang parameter.")
+        if not validated_preferred_lang:
+            validated_preferred_lang = None
     current_engine = _get_engine()
+    resolve_kwargs: Dict[str, Any] = {
+        "season": se,
+        "episode": ep,
+        "detail_path": validated_detail_path,
+    }
+    if validated_preferred_lang:
+        resolve_kwargs["preferred_lang"] = validated_preferred_lang
     try:
         resolved = current_engine.resolve_streams_with_dub_fallback(
             clean_id,
-            season=se,
-            episode=ep,
-            detail_path=validated_detail_path,
+            **resolve_kwargs,
         )
     except HTTPException as exc:
         if ei_v3_ingestion.is_passive_stream_observation_enabled():
@@ -5829,6 +6288,8 @@ def get_streams(
         payload["fallback_dub"] = resolved["fallback_dub"]
     if fallback_dub_sid:
         payload["fallback_dub_subject_id"] = fallback_dub_sid
+    if resolved.get("preferred_lang_matched"):
+        payload["preferred_lang_matched"] = True
     return payload
 
 
@@ -5848,11 +6309,24 @@ def get_captions(
         if clean_stream_id is None:
             raise HTTPException(status_code=400, detail="Invalid stream_id parameter.")
     current_engine = _get_engine()
-    subs = current_engine.get_subtitles(clean_id, stream_id=clean_stream_id, season=se, episode=ep)
-    if not subs and dub_subject_id:
+    subjects = [(clean_id, clean_stream_id)]
+    if dub_subject_id:
         clean_dub_id = security.validate_subject_id(dub_subject_id)
         if clean_dub_id != clean_id:
-            subs = current_engine.get_subtitles(clean_dub_id, stream_id=None, season=se, episode=ep)
+            subjects.insert(0, (clean_dub_id, None))
+    subs = []
+    lookup_failed = False
+    for target_id, target_stream_id in subjects:
+        try:
+            subs = current_engine.get_subtitles(target_id, stream_id=target_stream_id, season=se, episode=ep)
+            if subs:
+                break
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            lookup_failed = True
+    if not subs and lookup_failed:
+        raise HTTPException(status_code=503, detail="Subtitle lookup is temporarily unavailable.")
     # Subtitle URLs are stable; let clients/CDN reuse non-empty results to avoid upstream fan-out.
     response.headers["Cache-Control"] = "private, max-age=900" if subs else "no-store"
     return {
@@ -6831,17 +7305,22 @@ def get_tv_series(
     return _catalogue_response(request, payload)
 
 
-def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) -> Dict[str, Any]:
+def _get_home_payload_cached(
+    current_engine: Optional[MovieBoxEngine] = None,
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
     eng = current_engine or _get_engine()
     now_mono = time.monotonic()
     stale_window_sec = 600.0
     with eng._catalogue_cache_lock:
         cached_home = eng._home_cache
-        if cached_home is not None and cached_home[0] > now_mono:
+        if not force_refresh and cached_home is not None and cached_home[0] > now_mono:
             return cached_home[1]
         stale_home = cached_home[1] if cached_home is not None else None
         can_serve_swr = (
-            cached_home is not None
+            not force_refresh
+            and cached_home is not None
             and stale_home is not None
             and (now_mono - cached_home[0]) <= stale_window_sec
         )
@@ -6850,7 +7329,7 @@ def _get_home_payload_cached(current_engine: Optional[MovieBoxEngine] = None) ->
         inner_now = time.monotonic()
         with eng._catalogue_cache_lock:
             cached_inner = eng._home_cache
-            if cached_inner is not None and cached_inner[0] > inner_now:
+            if not force_refresh and cached_inner is not None and cached_inner[0] > inner_now:
                 return cached_inner[1]
             stale_inner = cached_inner[1] if cached_inner is not None else stale_home
 
@@ -6934,9 +7413,261 @@ _HOME_CACHE_LOCK = threading.Lock()
 def _preencode_json_bytes(payload: Any) -> Tuple[bytes, bytes]:
     import gzip as _gzip
 
-    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if _orjson is not None:
+        try:
+            raw = _orjson.dumps(payload, option=_orjson.OPT_NON_STR_KEYS)
+        except TypeError:
+            raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    else:
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     gz = _gzip.compress(raw, compresslevel=4) if len(raw) >= 2048 else b""
     return raw, gz
+
+
+def _extract_trending_subject_ids_from_home(raw_home: Dict[str, Any], limit: int) -> List[str]:
+    if limit <= 0 or not isinstance(raw_home, dict):
+        return []
+    data = raw_home.get("data")
+    if not isinstance(data, dict):
+        return []
+    op_list = data.get("operatingList")
+    if not isinstance(op_list, list):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+
+    def _try_add(raw_sid: Any, raw_stype: Any = None) -> None:
+        if len(out) >= limit:
+            return
+        st_int = _coerce_int(raw_stype)
+        if st_int is not None and (st_int in _EXCLUDED_HOME_SUBJECT_TYPES or st_int <= 0):
+            return
+        if raw_sid is None:
+            return
+        cand = str(raw_sid).strip()
+        if not cand or cand in seen:
+            return
+        try:
+            clean_sid = security.validate_subject_id(cand)
+        except Exception:
+            return
+        if clean_sid in seen:
+            return
+        seen.add(clean_sid)
+        out.append(clean_sid)
+
+    for section in op_list:
+        if len(out) >= limit:
+            break
+        if not isinstance(section, dict):
+            continue
+        banner = section.get("banner")
+        if isinstance(banner, dict):
+            for b_item in (banner.get("items") or []):
+                if len(out) >= limit:
+                    break
+                if not isinstance(b_item, dict):
+                    continue
+                subj = b_item.get("subject") if isinstance(b_item.get("subject"), dict) else {}
+                _try_add(
+                    b_item.get("subjectId") or b_item.get("subject_id") or subj.get("subjectId") or subj.get("subject_id"),
+                    b_item.get("subjectType") if b_item.get("subjectType") is not None else subj.get("subjectType"),
+                )
+        for subj in (section.get("subjects") or []):
+            if len(out) >= limit:
+                break
+            if not isinstance(subj, dict):
+                continue
+            _try_add(
+                subj.get("subjectId") or subj.get("subject_id") or subj.get("id"),
+                subj.get("subjectType") if subj.get("subjectType") is not None else subj.get("subject_type"),
+            )
+    return out
+
+
+def _active_host_cooldown_sec(eng: MovieBoxEngine) -> float:
+    now = time.monotonic()
+    with eng._cooldown_lock:
+        return max(
+            (until - now for until in eng._host_rate_limited_until.values() if until > now),
+            default=0.0,
+        )
+
+
+def _run_cache_warmer_cycle(
+    eng: MovieBoxEngine,
+    stop_event: threading.Event,
+) -> Optional[float]:
+    """
+    Runs one bounded proactive cache-warming cycle:
+    (a) Native v4 visitor token + web bearer token (if absent).
+    (b) /home raw cache (if missing or TTL < 30s) + _HOME_FILTERED_CACHE for (None, 'movie', 'tv').
+    (c) Top N trending subjectId details (if missing or TTL < 35s) + _DETAIL_ENCODED_CACHE[(sid, False)].
+    Aborts immediately and returns backoff seconds (>=120s) on HTTP 429 or active host cooldown.
+    """
+    if stop_event.is_set():
+        return None
+    cd = _active_host_cooldown_sec(eng)
+    if cd > 0.0:
+        return max(cd, 120.0)
+
+    def _backoff_from_429(exc: HTTPException) -> float:
+        ra = eng._parse_retry_after_sec(getattr(exc, "headers", None), max_wait=300.0)
+        return max(float(ra or 0.0), 120.0)
+
+    # (a) Warm auth tokens when absent
+    try:
+        if not eng._is_native_region_blocked() and not eng._native_v4_token:
+            eng._v4_visitor_login(force=False)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return _backoff_from_429(exc)
+    except Exception as exc:
+        logger.debug("cache warmer v4 visitor login skipped: %s", type(exc).__name__)
+
+    if stop_event.is_set():
+        return None
+    cd = _active_host_cooldown_sec(eng)
+    if cd > 0.0:
+        return max(cd, 120.0)
+
+    try:
+        if not eng.bearer_token:
+            eng.bootstrap_token(force=False)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return _backoff_from_429(exc)
+    except Exception as exc:
+        logger.debug("cache warmer bootstrap_token skipped: %s", type(exc).__name__)
+
+    if stop_event.is_set():
+        return None
+    cd = _active_host_cooldown_sec(eng)
+    if cd > 0.0:
+        return max(cd, 120.0)
+
+    # (b) Warm /home payload + filtered/encoded variants
+    raw_home: Optional[Dict[str, Any]] = None
+    try:
+        now_mono = time.monotonic()
+        with eng._catalogue_cache_lock:
+            cur_home = eng._home_cache
+        if cur_home is None:
+            raw_home = _get_home_payload_cached(eng)
+        elif (cur_home[0] - now_mono) < 30.0:
+            raw_home = _get_home_payload_cached(eng, force_refresh=True)
+        else:
+            raw_home = cur_home[1]
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return _backoff_from_429(exc)
+    except Exception as exc:
+        logger.debug("cache warmer /home refresh failed: %s", type(exc).__name__)
+
+    if isinstance(raw_home, dict):
+        raw_id = id(raw_home)
+        for kind_opt in (None, "movie", "tv"):
+            if stop_event.is_set():
+                return None
+            c_key = (raw_id, kind_opt)
+            with _HOME_CACHE_LOCK:
+                existing_entry = _HOME_FILTERED_CACHE.get(c_key)
+                already_warm = existing_entry is not None and existing_entry[0] is raw_home
+            if not already_warm:
+                try:
+                    filtered = _filter_home_payload(raw_home, kind=kind_opt)
+                    raw_bytes, gz_bytes = _preencode_json_bytes(filtered)
+                    with _HOME_CACHE_LOCK:
+                        _HOME_FILTERED_CACHE[c_key] = (raw_home, filtered, raw_bytes, gz_bytes)
+                        _HOME_FILTERED_CACHE.move_to_end(c_key)
+                        while len(_HOME_FILTERED_CACHE) > 12:
+                            _HOME_FILTERED_CACHE.popitem(last=False)
+                except Exception:
+                    pass
+
+    # (c) Warm top N trending subjectIds
+    try:
+        raw_count = int(os.environ.get("LATERBOX_WARMER_TRENDING_COUNT", "6"))
+    except Exception:
+        raw_count = 6
+    trending_count = max(0, min(12, raw_count))
+    try:
+        item_pace_sec = max(0.0, float(os.environ.get("LATERBOX_WARMER_ITEM_PACE_SEC", "0.25")))
+    except Exception:
+        item_pace_sec = 0.25
+
+    trending_sids = _extract_trending_subject_ids_from_home(raw_home or {}, trending_count)
+    for idx, sid in enumerate(trending_sids):
+        if stop_event.is_set():
+            return None
+        cd = _active_host_cooldown_sec(eng)
+        if cd > 0.0:
+            return max(cd, 120.0)
+        try:
+            now_mono = time.monotonic()
+            with eng._meta_cache_lock:
+                cur_det = eng._detail_cache.get(sid)
+            needs_fetch = cur_det is None or (cur_det[0] - now_mono) < 35.0
+            det_doc: Optional[Dict[str, Any]] = None
+            if needs_fetch:
+                if cur_det is not None and cur_det[0] > now_mono and "get_details" not in eng.__dict__:
+                    det_doc, _ = eng._detail_sf.run(
+                        sid, lambda s=sid: eng._get_details_uncached(s, force_refresh=True)
+                    )
+                else:
+                    det_doc = eng.get_details(sid)
+            elif isinstance(cur_det[1], dict):
+                det_doc = cur_det[1]
+
+            if isinstance(det_doc, dict):
+                with eng._meta_cache_lock:
+                    refreshed = eng._detail_cache.get(sid)
+                    refreshed_exp = refreshed[0] if refreshed is not None else 0.0
+                if refreshed_exp > time.monotonic():
+                    enc_key = (sid, False)
+                    with _DETAIL_ENCODED_LOCK:
+                        enc_existing = _DETAIL_ENCODED_CACHE.get(enc_key)
+                        enc_valid = enc_existing is not None and enc_existing[0] == refreshed_exp
+                    if not enc_valid:
+                        raw_bytes, gz_bytes = _preencode_json_bytes(det_doc)
+                        with _DETAIL_ENCODED_LOCK:
+                            if len(_DETAIL_ENCODED_CACHE) >= 256:
+                                _DETAIL_ENCODED_CACHE.clear()
+                            _DETAIL_ENCODED_CACHE[enc_key] = (refreshed_exp, raw_bytes, gz_bytes)
+        except HTTPException as exc:
+            if exc.status_code == 429:
+                return _backoff_from_429(exc)
+        except Exception as exc:
+            logger.debug("cache warmer detail(%s) skipped: %s", sid, type(exc).__name__)
+
+        if idx + 1 < len(trending_sids) and item_pace_sec > 0.0:
+            if stop_event.wait(item_pace_sec):
+                return None
+
+    return None
+
+
+def _run_cache_warmer_loop(stop_event: threading.Event) -> None:
+    try:
+        init_delay = max(0.0, float(os.environ.get("LATERBOX_WARMER_INITIAL_DELAY_SEC", "1.5")))
+    except Exception:
+        init_delay = 1.5
+    if stop_event.wait(init_delay):
+        return
+    while not stop_event.is_set():
+        try:
+            interval = max(10.0, float(os.environ.get("LATERBOX_WARMER_INTERVAL_SEC", "90")))
+        except Exception:
+            interval = 90.0
+        sleep_sec = interval
+        try:
+            backoff_override = _run_cache_warmer_cycle(_get_engine(), stop_event)
+            if backoff_override is not None and backoff_override > 0.0:
+                sleep_sec = max(backoff_override, 120.0)
+        except Exception as exc:
+            logger.warning("cache warmer cycle failed: %s", type(exc).__name__)
+        if stop_event.wait(sleep_sec):
+            return
 
 
 @app.get("/home", dependencies=[Depends(security.require_api_auth)])

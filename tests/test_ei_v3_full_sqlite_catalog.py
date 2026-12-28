@@ -360,3 +360,26 @@ def test_every_catalog_sweep_slice_passes_api_filter_validation_and_400_skips_cl
     assert res.ok is True
     assert res.pagesProcessed == 1
     assert repo.resolve_catalog_record("moviebox:recovered_1") is not None
+
+
+def test_shortlist_prefix_broadens_without_discarding_eligible_origins(monkeypatch, tmp_path):
+    db, _, _ = _setup_sqlite_env(monkeypatch, tmp_path)
+    try:
+        records = [
+            _make_rec(str(i), f"High demand title {i}", country="CN", orig_lang="zh",
+                      popularity=85.0, playable=True)
+            for i in range(12)
+        ] + [
+            _make_rec(str(i + 100), f"Other eligible title {i}", country="GB", orig_lang="en",
+                      popularity=25.0, playable=True)
+            for i in range(8)
+        ]
+        shortlist, _ = asyncio.run(v3_catalog.retrieve_candidates_for_user(
+            None, records=records, limit=14, use_semantic_embeddings=False,
+        ))
+        assert len(shortlist) == 14
+        assert sum(item.originalLanguageCode == "zh" for item in shortlist[:8]) <= 4
+        assert any(item.originalLanguageCode == "zh" for item in shortlist[8:])
+        assert len({item.canonicalId for item in shortlist}) == 14
+    finally:
+        db.close()

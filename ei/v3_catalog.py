@@ -21,7 +21,11 @@ from ei.v3_models import (
     SeasonSummaryV3,
     UserUnderstandingProfileV3,
 )
-from ei.v3_regional import extract_regional_and_track_metadata
+from ei.v3_regional import (
+    extract_regional_and_track_metadata,
+    recommendation_origin_bucket,
+    recommendation_origin_preference,
+)
 from ei.v3_repository import get_ei_v3_repository
 from gateway import GatewayRequestOptions, get_model_gateway
 
@@ -1363,11 +1367,6 @@ async def retrieve_candidates_for_user(
                 except Exception as exc:
                     logger.debug("Query semantic embedding fallback to lexical: %s", type(exc).__name__)
 
-    positive_country_count = (
-        sum(1 for e in profile.productionCountryPreferences.values() if e.weight > 0.2)
-        if profile is not None
-        else 0
-    )
     has_regional_signals = bool(
         profile is not None
         and (
@@ -1382,7 +1381,6 @@ async def retrieve_candidates_for_user(
         or bool(q_vec)
         or bool(merged_searches)
     )
-    has_multi_country_or_general = (not is_personalized) or positive_country_count != 1
 
     today_iso = datetime.now(timezone.utc).date().isoformat()
     now_ms = int(time.time() * 1000)
@@ -1424,14 +1422,20 @@ async def retrieve_candidates_for_user(
                     regional_bonus += min(3.2, orig_entry.weight * max(0.45, orig_entry.confidence) * 0.9)
                 elif orig_entry and orig_entry.weight < 0:
                     negative_penalty += abs(orig_entry.weight) * 0.35
-            for pc in rec.productionCountries:
-                pc_entry = profile.productionCountryPreferences.get(pc)
-                if pc_entry and pc_entry.weight > 0:
-                    regional_bonus += min(1.8, pc_entry.weight * 0.4)
-            for cl in rec.cinemaIndustryClusters:
-                cl_entry = profile.cinemaIndustryPreferences.get(cl)
-                if cl_entry and cl_entry.weight > 0:
-                    regional_bonus += min(2.4, cl_entry.weight * 0.65)
+            # Co-production metadata can list several correlated countries and industries.
+            # Use the strongest evidence on each dimension so richer metadata doesn't inflate affinity.
+            country_affinity = max(
+                (entry.weight for pc in rec.productionCountries
+                 if (entry := profile.productionCountryPreferences.get(pc)) is not None),
+                default=0.0,
+            )
+            industry_affinity = max(
+                (entry.weight for cl in rec.cinemaIndustryClusters
+                 if (entry := profile.cinemaIndustryPreferences.get(cl)) is not None),
+                default=0.0,
+            )
+            regional_bonus += min(1.8, max(0.0, country_affinity) * 0.4)
+            regional_bonus += min(2.4, max(0.0, industry_affinity) * 0.65)
             # Subtle tiebreaker only for audio track preference (never alters originalLanguage dominance)
             if rec.audioLanguages and profile.audioTrackPreferences:
                 for al in rec.audioLanguages:
@@ -1442,9 +1446,9 @@ async def retrieve_candidates_for_user(
         if soft_lang_boosts and rec.originalLanguageCode in soft_lang_boosts:
             regional_bonus += soft_lang_boosts[rec.originalLanguageCode] * 0.65
         if soft_cluster_boosts:
-            for cl in rec.cinemaIndustryClusters:
-                if cl in soft_cluster_boosts:
-                    regional_bonus += soft_cluster_boosts[cl] * 0.55
+            regional_bonus += max(
+                (soft_cluster_boosts.get(cl, 0.0) for cl in rec.cinemaIndustryClusters), default=0.0,
+            ) * 0.55
 
         rec_unit = rec.embeddingUnit
         if q_unit is not None and rec_unit is not None and len(rec_unit) == q_unit_len:
@@ -1513,19 +1517,22 @@ async def retrieve_candidates_for_user(
         return (nt, rec.contentType or rec.format or "movie", str(rec.releaseYear or ""))
 
     distinct_genres = {r.primaryGenre for _, _, r in scored if r.primaryGenre}
-    distinct_countries = {r.primaryCountry for _, _, r in scored if r.primaryCountry}
     genre_cap = max(2, int(limit * 0.35)) if len(distinct_genres) > 1 else limit
-    country_cap = (
-        max(2, int(limit * 0.50))
-        if has_multi_country_or_general and len(distinct_countries) > 1
-        else limit
-    )
+    mixed_countries = len({r.primaryCountry for _, _, r in scored if r.primaryCountry not in {"", "UNKNOWN", "ZZ"}}) > 1
+    origin_by_key = {
+        rec.canonicalId: recommendation_origin_bucket(rec.originalLanguageCode, rec.productionCountries, rec.cinemaIndustryClusters)
+        for _, _, rec in scored
+    }
+    mixed_origins = len(set(origin_by_key.values()) - {""}) > 1
+    origin_cap = max(2, limit // 2)
+    prefers_origin = recommendation_origin_preference(profile, merged_searches)
 
     selected_entries: List[CatalogIndexEntry] = []
     seen_versions: Set[Tuple[str, str, str]] = set()
     franchise_counts: Dict[str, int] = {}
     genre_counts: Dict[str, int] = {}
     country_counts: Dict[str, int] = {}
+    origin_counts: Dict[str, int] = {}
     deferred: List[CatalogIndexEntry] = []
 
     for _, _, rec in scored:
@@ -1535,12 +1542,16 @@ async def retrieve_candidates_for_user(
         fstem = rec.franchiseStem.strip().lower()
         pg = rec.primaryGenre
         pc = rec.primaryCountry
+        origin = origin_by_key[rec.canonicalId]
         capped = False
         if fstem and franchise_counts.get(fstem, 0) >= 2:
             capped = True
         elif pg and genre_counts.get(pg, 0) >= genre_cap:
             capped = True
-        elif pc and country_counts.get(pc, 0) >= country_cap:
+        elif (
+            (mixed_countries and pc and country_counts.get(pc, 0) >= origin_cap)
+            or (mixed_origins and origin and origin_counts.get(origin, 0) >= origin_cap)
+        ) and not prefers_origin(rec.originalLanguageCode, rec.productionCountries, rec.cinemaIndustryClusters):
             capped = True
         if capped:
             deferred.append(rec)
@@ -1553,6 +1564,8 @@ async def retrieve_candidates_for_user(
             genre_counts[pg] = genre_counts.get(pg, 0) + 1
         if pc:
             country_counts[pc] = country_counts.get(pc, 0) + 1
+        if origin:
+            origin_counts[origin] = origin_counts.get(origin, 0) + 1
         selected_entries.append(rec)
         if len(selected_entries) >= limit:
             break
@@ -1570,6 +1583,27 @@ async def retrieve_candidates_for_user(
 
     if not selected_entries:
         return [], used_embeddings
+
+    # Broaden the portion of the shortlist that a rail will consume first.
+    if mixed_origins and len(selected_entries) > 4:
+        prefix_size = min(12, len(selected_entries))
+        prefix_origin_cap = max(2, prefix_size // 3)
+        prefix: List[CatalogIndexEntry] = []
+        remainder: List[CatalogIndexEntry] = []
+        prefix_origins: Dict[str, int] = {}
+        for rec in selected_entries:
+            origin = origin_by_key[rec.canonicalId]
+            if len(prefix) >= prefix_size or (
+                origin
+                and prefix_origins.get(origin, 0) >= prefix_origin_cap
+                and not prefers_origin(rec.originalLanguageCode, rec.productionCountries, rec.cinemaIndustryClusters)
+            ):
+                remainder.append(rec)
+                continue
+            prefix.append(rec)
+            if origin:
+                prefix_origins[origin] = prefix_origins.get(origin, 0) + 1
+        selected_entries = prefix + remainder
 
     if records_by_cid:
         hydrated = [records_by_cid[e.canonicalId] for e in selected_entries if e.canonicalId in records_by_cid]

@@ -847,7 +847,7 @@ def test_lifecycle_host_disconnect_and_duration_calibration(wp_env):
 def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.MonkeyPatch):
     client = wp_env["client"]
 
-    # Confirm all 12 mobile routes are in GUEST_ALLOWED_ROUTES
+    # Confirm Watch Party mobile routes retain the Firebase guest auth path
     expected_guest_routes = {
         ("POST", "/watch-party/v1/rooms"): "watch_party_create",
         ("GET", "/watch-party/v1/rooms/my-active"): "watch_party_poll",
@@ -859,6 +859,8 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
         ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
         ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
+        ("PUT", "/watch-party/v1/rooms/{invite_token}/queue"): "watch_party_join",
+        ("POST", "/watch-party/v1/rooms/{invite_token}/queue/advance"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
         ("GET", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
         ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
@@ -927,6 +929,25 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
     assert client.get("/watch-party/v1/rooms/bad", headers={"X-Firebase-Auth": "good_guest"}).status_code == 404
     assert client.get("/watch-party/v1/rooms/bad", headers={"X-Firebase-Auth": "good_guest"}).json()["detail"]["code"] == "room_not_found"
     assert client.get("/watch-party/v1/rooms/AAAAAAAAAAAAAAAAAAAA", headers={"X-Firebase-Auth": "good_guest"}).status_code == 404
+
+    # A Firebase-authenticated guest can host, but room mutations still require host membership.
+    guest_headers = {"X-Firebase-Auth": "good_guest"}
+    guest_room = client.post("/watch-party/v1/rooms", json=_create_payload(), headers=guest_headers)
+    assert guest_room.status_code == 201
+    guest_room_json = guest_room.json()
+    queue_path = f"/watch-party/v1/rooms/{guest_room_json['invite_token']}/queue"
+    guest_session = guest_room_json["my_participant"]["session_id"]
+    updated = client.put(
+        queue_path, json={"expected_revision": 0, "queue": [], "session_id": guest_session},
+        headers=guest_headers,
+    )
+    assert updated.status_code == 200
+    advance = client.post(
+        f"{queue_path}/advance", json={"expected_revision": 1, "session_id": guest_session},
+        headers=guest_headers,
+    )
+    assert advance.status_code == 409
+    assert advance.json()["detail"]["code"] == "no_next_item"
 
     # Website share metadata endpoint requires X-Laterbox-Share-Key
     assert client.get(f"/share/v1/watch-party/{token}").status_code == 401
@@ -1217,3 +1238,87 @@ def test_create_start_now_samples_fresh_clock_after_slow_runtime_lookup(wp_env, 
     assert live["state"] == "LIVE"
     assert live["playback_started_at_ms"] == room["scheduled_start_at_ms"]
     assert live["target_position_ms"] == 0
+
+
+def test_queue_sync_host_permissions_and_authoritative_timing(wp_env):
+    client, clock = wp_env["client"], wp_env["clock"]
+    host, guest = _headers("inst_queue_host"), _headers("inst_queue_guest")
+
+    def movie(subject_id: str) -> Dict[str, Any]:
+        return {
+            "content_type": "movie",
+            "provider_id": "moviebox",
+            "subject_id": subject_id,
+            "content_title": f"Movie {subject_id}",
+            "canonical_duration_ms": 3_600_000,
+        }
+
+    second, third, fourth = (movie(subject) for subject in ("998878", "998879", "998880"))
+    creation = client.post(
+        "/watch-party/v1/rooms",
+        json=_create_payload(queue=[second, third], canonical_duration_ms=3_600_000),
+        headers=host,
+    )
+    assert creation.status_code == 201, creation.text
+    initial = creation.json()
+    path = f"/watch-party/v1/rooms/{initial['invite_token']}"
+    host_session = initial["my_participant"]["session_id"]
+    joined = client.post(f"{path}/join", headers=guest, json={"alias": "Guest"})
+    assert joined.status_code == 200
+    assert [item["subject_id"] for item in joined.json()["queue"]] == ["998878", "998879"]
+
+    clock.advance(60_000)
+    assert client.put(f"{path}/queue", headers=guest, json={"expected_revision": 0, "queue": []}).status_code == 403
+    assert client.post(f"{path}/queue/advance", headers=guest, json={"expected_revision": 0}).status_code == 403
+
+    edited = client.put(
+        f"{path}/queue", headers=host, json={"expected_revision": 0, "session_id": host_session, "queue": [third, second, fourth]},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["queue_revision"] == 1
+    assert edited.json()["subject_id"] == initial["subject_id"]
+    assert client.post(f"{path}/queue/advance", headers=host, json={"expected_revision": 0, "session_id": host_session}).status_code == 409
+
+    onward = client.post(f"{path}/queue/advance", headers=host, json={"expected_revision": 1, "session_id": host_session})
+    assert onward.status_code == 200, onward.text
+    advanced = onward.json()
+    assert advanced["subject_id"] == third["subject_id"]
+    assert advanced["queue_position"] == 1
+    assert advanced["queue_revision"] == 2
+    assert advanced["target_position_ms"] == 0
+    assert advanced["invite_token"] == initial["invite_token"]
+    assert len(advanced["queue"]) == 2
+
+    rejoined = client.post(f"{path}/join", headers=host, json={}).json()
+    new_session = rejoined["my_participant"]["session_id"]
+    obsolete = client.put(
+        f"{path}/queue", headers=host, json={"expected_revision": 2, "session_id": host_session, "queue": []},
+    )
+    assert obsolete.status_code == 409
+    assert obsolete.json()["detail"]["code"] == "session_superseded"
+    client.post(f"{path}/leave", headers=host, json={"session_id": new_session})
+    departed = client.post(
+        f"{path}/queue/advance", headers=host, json={"expected_revision": 2, "session_id": new_session},
+    )
+    assert departed.status_code == 403
+    assert departed.json()["detail"]["code"] == "not_member"
+
+    clock.advance(advanced["duration_ms"] + 2_500)
+    guest_state = client.post(
+        f"{path}/heartbeat", headers=guest,
+        json={"queue_position": 1, "reported_duration_ms": 7_200_000},
+    )
+    assert guest_state.status_code == 200, guest_state.text
+    state = guest_state.json()
+    assert state["state"] == "LIVE"
+    assert state["subject_id"] == second["subject_id"]
+    assert state["queue_position"] == 2
+    assert state["queue_revision"] == 3
+    assert state["target_position_ms"] == 2_500
+    assert state["duration_ms"] == second["canonical_duration_ms"]
+
+    clock.advance(state["duration_ms"] * 2)
+    finished = client.get(f"{path}/state", headers=guest).json()
+    assert finished["state"] == "COMPLETED"
+    assert finished["subject_id"] == fourth["subject_id"]
+    assert finished["queue"] == []
