@@ -847,7 +847,7 @@ def test_lifecycle_host_disconnect_and_duration_calibration(wp_env):
 def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.MonkeyPatch):
     client = wp_env["client"]
 
-    # Confirm all 12 mobile routes are in GUEST_ALLOWED_ROUTES
+    # Confirm Watch Party mobile routes retain the Firebase guest auth path
     expected_guest_routes = {
         ("POST", "/watch-party/v1/rooms"): "watch_party_create",
         ("GET", "/watch-party/v1/rooms/my-active"): "watch_party_poll",
@@ -859,6 +859,8 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
         ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
         ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
+        ("PUT", "/watch-party/v1/rooms/{invite_token}/queue"): "watch_party_join",
+        ("POST", "/watch-party/v1/rooms/{invite_token}/queue/advance"): "watch_party_join",
         ("POST", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
         ("GET", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
         ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
@@ -927,6 +929,25 @@ def test_auth_paths_and_website_share_metadata(wp_env, monkeypatch: pytest.Monke
     assert client.get("/watch-party/v1/rooms/bad", headers={"X-Firebase-Auth": "good_guest"}).status_code == 404
     assert client.get("/watch-party/v1/rooms/bad", headers={"X-Firebase-Auth": "good_guest"}).json()["detail"]["code"] == "room_not_found"
     assert client.get("/watch-party/v1/rooms/AAAAAAAAAAAAAAAAAAAA", headers={"X-Firebase-Auth": "good_guest"}).status_code == 404
+
+    # A Firebase-authenticated guest can host, but room mutations still require host membership.
+    guest_headers = {"X-Firebase-Auth": "good_guest"}
+    guest_room = client.post("/watch-party/v1/rooms", json=_create_payload(), headers=guest_headers)
+    assert guest_room.status_code == 201
+    guest_room_json = guest_room.json()
+    queue_path = f"/watch-party/v1/rooms/{guest_room_json['invite_token']}/queue"
+    guest_session = guest_room_json["my_participant"]["session_id"]
+    updated = client.put(
+        queue_path, json={"expected_revision": 0, "queue": [], "session_id": guest_session},
+        headers=guest_headers,
+    )
+    assert updated.status_code == 200
+    advance = client.post(
+        f"{queue_path}/advance", json={"expected_revision": 1, "session_id": guest_session},
+        headers=guest_headers,
+    )
+    assert advance.status_code == 409
+    assert advance.json()["detail"]["code"] == "no_next_item"
 
     # Website share metadata endpoint requires X-Laterbox-Share-Key
     assert client.get(f"/share/v1/watch-party/{token}").status_code == 401

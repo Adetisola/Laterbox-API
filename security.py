@@ -137,6 +137,8 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/watch-party/v1/rooms/{invite_token}/heartbeat"): "watch_party_poll",
     ("POST", "/watch-party/v1/rooms/{invite_token}/leave"): "watch_party_join",
     ("POST", "/watch-party/v1/rooms/{invite_token}/cancel"): "watch_party_join",
+    ("PUT", "/watch-party/v1/rooms/{invite_token}/queue"): "watch_party_join",
+    ("POST", "/watch-party/v1/rooms/{invite_token}/queue/advance"): "watch_party_join",
     ("POST", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
     ("GET", "/watch-party/v1/rooms/{invite_token}/reactions"): "watch_party_react",
     ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
