@@ -5839,10 +5839,12 @@ def get_detail(
         if enc_hit is not None and enc_hit[0] == detail_expires_at:
             _, raw_bytes, gz_bytes = enc_hit
             accept_enc = request.headers.get("accept-encoding", "")
-            headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+            headers = {
+                "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
+                "Vary": "Accept-Encoding",
+            }
             if gz_bytes and "gzip" in accept_enc.lower():
                 headers["Content-Encoding"] = "gzip"
-                headers["Vary"] = "Accept-Encoding"
                 return Response(content=gz_bytes, media_type="application/json", headers=headers)
             return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
@@ -5956,10 +5958,12 @@ def get_detail(
                     _DETAIL_ENCODED_CACHE.clear()
                 _DETAIL_ENCODED_CACHE[enc_key] = (refreshed_exp, raw_bytes, gz_bytes)
         accept_enc = request.headers.get("accept-encoding", "")
-        headers = {"Cache-Control": "private, max-age=120, stale-while-revalidate=300"}
+        headers = {
+            "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
+            "Vary": "Accept-Encoding",
+        }
         if gz_bytes and "gzip" in accept_enc.lower():
             headers["Content-Encoding"] = "gzip"
-            headers["Vary"] = "Accept-Encoding"
             return Response(content=gz_bytes, media_type="application/json", headers=headers)
         return Response(content=raw_bytes, media_type="application/json", headers=headers)
 

@@ -172,6 +172,22 @@ class AuditApiFixesTests(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_catalogue_response_emits_vary_accept_encoding_without_gzip(self) -> None:
+        from starlette.requests import Request
+
+        payload = {"items": [{"id": "1", "title": "A" * 2500}]}
+        req_plain = Request({"type": "http", "method": "GET", "path": "/movies", "headers": []})
+        resp_plain = api._catalogue_response(req_plain, payload)
+        self.assertEqual(resp_plain.headers.get("vary"), "Accept-Encoding")
+        self.assertIsNone(resp_plain.headers.get("content-encoding"))
+
+        req_gzip = Request(
+            {"type": "http", "method": "GET", "path": "/movies", "headers": [(b"accept-encoding", b"gzip")]}
+        )
+        resp_gzip = api._catalogue_response(req_gzip, payload)
+        self.assertEqual(resp_gzip.headers.get("vary"), "Accept-Encoding")
+        self.assertEqual(resp_gzip.headers.get("content-encoding"), "gzip")
+
 
 if __name__ == "__main__":
     unittest.main()

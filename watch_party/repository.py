@@ -1552,6 +1552,7 @@ class WatchPartyRepository:
             passcode_hash = room["passcode_hash"]
             already_has_row = any(p["identity_key"] == caller_identity_key for p in participants)
 
+        self._sync_terminal_room_state(room)
         if state == "EXPIRED":
             raise WatchPartyError("room_expired", "This watch party has expired.", 410)
         if state == "CANCELLED":
