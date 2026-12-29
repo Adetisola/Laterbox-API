@@ -1009,19 +1009,14 @@ class FirestoreNotificationsRepository:
                     if is_non_positive_action:
                         h_entry["nonPositiveActions"] = int(h_entry.get("nonPositiveActions", 0) or 0) + 1
 
-                if ev.notificationInstanceId and len(day_acc["instances"]) < MAX_DAILY_INLINE_INSTANCES:
+                if ev.notificationInstanceId:
                     inst = day_acc["instances"].setdefault(ev.notificationInstanceId, {})
                     _apply_instance_event(inst, ev, dk, is_negative_action, is_positive_action)
 
             if per_day:
                 has_sqlite_instances = _ensure_notif_instances_table(db)
-                batch = db.batch()
-                if use_atomic_batch:
-                    for _, _, dedup_ref in new_candidates:
-                        if hasattr(batch, "create"):
-                            batch.create(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
-                        else:
-                            batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                payloads = {}
+                markers = [(ref, {"createdAtMs": current_ms, "expireAt": expire_dt}) for _, _, ref in new_candidates]
                 for dk, acc in per_day.items():
                     doc_payload: Dict[str, Any] = {
                         "date": dk,
@@ -1066,26 +1061,54 @@ class FirestoreNotificationsRepository:
                             hr: {k: increment(v) for k, v in stats.items()}
                             for hr, stats in acc["hours"].items()
                         }
-                    # When SQLite lb_notif_instances is active, store per-instance attribution strictly in
-                    # lb_notif_instances (avoiding unbounded inline `instances` map growth in notification_daily).
-                    if acc["instances"] and not has_sqlite_instances:
-                        # Enforce MAX_DAILY_INLINE_INSTANCES per day across batches on Firestore.
-                        existing_inline_count = 0
-                        try:
-                            existing_snap = daily_col.document(dk).get()
-                            if getattr(existing_snap, "exists", False):
-                                existing_data = existing_snap.to_dict() or {}
-                                existing_inline_count = len(existing_data.get("instances") or {})
-                        except Exception:
-                            existing_inline_count = 0
-                        remaining_slots = max(0, MAX_DAILY_INLINE_INSTANCES - existing_inline_count)
-                        if remaining_slots > 0:
-                            doc_payload["instances"] = dict(list(acc["instances"].items())[:remaining_slots])
-                    batch.set(daily_col.document(dk), doc_payload, merge=True)
+                    payloads[dk] = doc_payload
+
+                def write_documents(writer: Any, inline_by_day: Dict[str, Dict[str, Any]]) -> None:
+                    if use_atomic_batch:
+                        for ref, marker in markers:
+                            if hasattr(writer, "create"):
+                                writer.create(ref, marker)
+                            else:
+                                writer.set(ref, marker)
+                    for day, payload in payloads.items():
+                        inline = inline_by_day.get(day)
+                        if inline:
+                            payload = {**payload, "instances": inline}
+                        writer.set(daily_col.document(day), payload, merge=True)
+
+                def write_firestore_instances(transaction: Any) -> None:
+                    inline_by_day = {}
+                    for day, acc in per_day.items():
+                        if not acc["instances"]:
+                            continue
+                        snap = daily_col.document(day).get(transaction=transaction)
+                        existing = (snap.to_dict() or {}).get("instances") or {} if snap.exists else {}
+                        remaining = max(0, MAX_DAILY_INLINE_INSTANCES - len(existing))
+                        kept = {}
+                        for instance_id, patch in acc["instances"].items():
+                            if instance_id in existing:
+                                kept[instance_id] = patch
+                            elif remaining:
+                                kept[instance_id] = patch
+                                remaining -= 1
+                        inline_by_day[day] = kept
+                    write_documents(transaction, inline_by_day)
+
                 try:
-                    batch.commit()
                     if has_sqlite_instances:
-                        self._upsert_sqlite_instances(db, new_candidates, current_ms)
+                        with db.transaction() as transaction:
+                            write_documents(transaction, {})
+                            self._upsert_sqlite_instances(db.get_connection(), new_candidates, current_ms)
+                    elif any(acc["instances"] for acc in per_day.values()):
+                        transaction = db.transaction()
+                        if hasattr(transaction, "run"):
+                            transaction.run(write_firestore_instances)
+                        else:
+                            fb_firestore.transactional(write_firestore_instances)(transaction)
+                    else:
+                        batch = db.batch()
+                        write_documents(batch, {})
+                        batch.commit()
                     written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
                     self._fs_writes += written_docs
                     record_firestore_op(
@@ -1125,92 +1148,76 @@ class FirestoreNotificationsRepository:
 
     @staticmethod
     def _upsert_sqlite_instances(
-        db: Any,
+        conn: Any,
         candidates: List[Tuple[NotificationEventInput, int, Any]],
         current_ms: int,
     ) -> None:
-        conn = getattr(db, "_conn", None)
-        lock = getattr(db, "_lock", None)
-        if conn is None or lock is None:
-            return
         inst_events = [(ev, ts) for ev, ts, _ in candidates if ev.notificationInstanceId]
-        if not inst_events:
-            return
-        with lock:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for ev, ts in inst_events:
-                    dk = ev.localDay or _day_key(ts)
-                    outcome_col = ev.outcome
-                    action_clean = (ev.actionType or "").strip().lower()
-                    is_neg_act = 1 if (ev.outcome == "actioned" and action_clean == "not_interested") else 0
-                    is_pos_act = 1 if (ev.outcome == "actioned" and action_clean not in NON_POSITIVE_ACTION_TYPES) else 0
-                    conn.execute(
-                        """
-                        INSERT INTO lb_notif_instances(
-                            instance_id, local_day, category, domain,
-                            policy_version, experiment_id, experiment_arm,
-                            evaluated, eligible, suppressed, deferred, scheduled,
-                            posted, opened, actioned, dismissed,
-                            playback_started, qualified_watch, return_watch,
-                            suppression_reason, positive_action, negative_action, updated_at_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(instance_id) DO UPDATE SET
-                            category = COALESCE(NULLIF(excluded.category, ''), lb_notif_instances.category),
-                            domain = COALESCE(NULLIF(excluded.domain, ''), lb_notif_instances.domain),
-                            policy_version = COALESCE(NULLIF(excluded.policy_version, ''), lb_notif_instances.policy_version),
-                            experiment_id = COALESCE(NULLIF(excluded.experiment_id, ''), lb_notif_instances.experiment_id),
-                            experiment_arm = COALESCE(NULLIF(excluded.experiment_arm, ''), lb_notif_instances.experiment_arm),
-                            evaluated = MAX(lb_notif_instances.evaluated, excluded.evaluated),
-                            eligible = MAX(lb_notif_instances.eligible, excluded.eligible),
-                            suppressed = MAX(lb_notif_instances.suppressed, excluded.suppressed),
-                            deferred = MAX(lb_notif_instances.deferred, excluded.deferred),
-                            scheduled = MAX(lb_notif_instances.scheduled, excluded.scheduled),
-                            posted = MAX(lb_notif_instances.posted, excluded.posted),
-                            opened = MAX(lb_notif_instances.opened, excluded.opened),
-                            actioned = MAX(lb_notif_instances.actioned, excluded.actioned),
-                            dismissed = MAX(lb_notif_instances.dismissed, excluded.dismissed),
-                            playback_started = MAX(lb_notif_instances.playback_started, excluded.playback_started),
-                            qualified_watch = MAX(lb_notif_instances.qualified_watch, excluded.qualified_watch),
-                            return_watch = MAX(lb_notif_instances.return_watch, excluded.return_watch),
-                            suppression_reason = COALESCE(NULLIF(excluded.suppression_reason, ''), lb_notif_instances.suppression_reason),
-                            positive_action = MAX(lb_notif_instances.positive_action, excluded.positive_action),
-                            negative_action = MAX(lb_notif_instances.negative_action, excluded.negative_action),
-                            updated_at_ms = excluded.updated_at_ms
-                        """,
-                        (
-                            ev.notificationInstanceId,
-                            dk,
-                            ev.category,
-                            ev.domain,
-                            ev.policyVersion or "",
-                            ev.experimentId or "",
-                            ev.experimentArm or "",
-                            1 if outcome_col == "evaluated" else 0,
-                            1 if outcome_col == "eligible" else 0,
-                            1 if outcome_col == "suppressed" else 0,
-                            1 if outcome_col == "deferred" else 0,
-                            1 if outcome_col == "scheduled" else 0,
-                            1 if outcome_col == "posted" else 0,
-                            1 if outcome_col == "opened" else 0,
-                            1 if outcome_col == "actioned" else 0,
-                            1 if outcome_col == "dismissed" else 0,
-                            1 if outcome_col == "resulting_playback" else 0,
-                            1 if outcome_col == "resulting_qualified_watch" else 0,
-                            1 if outcome_col == "return_watch" else 0,
-                            ev.suppressionReason or None,
-                            is_pos_act,
-                            is_neg_act,
-                            current_ms,
-                        ),
-                    )
-                conn.execute("COMMIT")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
+        for ev, ts in inst_events:
+            dk = ev.localDay or _day_key(ts)
+            outcome_col = ev.outcome
+            action_clean = (ev.actionType or "").strip().lower()
+            is_neg_act = 1 if (ev.outcome == "actioned" and action_clean == "not_interested") else 0
+            is_pos_act = 1 if (ev.outcome == "actioned" and action_clean not in NON_POSITIVE_ACTION_TYPES) else 0
+            conn.execute(
+                """
+                INSERT INTO lb_notif_instances(
+                    instance_id, local_day, category, domain,
+                    policy_version, experiment_id, experiment_arm,
+                    evaluated, eligible, suppressed, deferred, scheduled,
+                    posted, opened, actioned, dismissed,
+                    playback_started, qualified_watch, return_watch,
+                    suppression_reason, positive_action, negative_action, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(instance_id) DO UPDATE SET
+                    category = COALESCE(NULLIF(excluded.category, ''), lb_notif_instances.category),
+                    domain = COALESCE(NULLIF(excluded.domain, ''), lb_notif_instances.domain),
+                    policy_version = COALESCE(NULLIF(excluded.policy_version, ''), lb_notif_instances.policy_version),
+                    experiment_id = COALESCE(NULLIF(excluded.experiment_id, ''), lb_notif_instances.experiment_id),
+                    experiment_arm = COALESCE(NULLIF(excluded.experiment_arm, ''), lb_notif_instances.experiment_arm),
+                    evaluated = MAX(lb_notif_instances.evaluated, excluded.evaluated),
+                    eligible = MAX(lb_notif_instances.eligible, excluded.eligible),
+                    suppressed = MAX(lb_notif_instances.suppressed, excluded.suppressed),
+                    deferred = MAX(lb_notif_instances.deferred, excluded.deferred),
+                    scheduled = MAX(lb_notif_instances.scheduled, excluded.scheduled),
+                    posted = MAX(lb_notif_instances.posted, excluded.posted),
+                    opened = MAX(lb_notif_instances.opened, excluded.opened),
+                    actioned = MAX(lb_notif_instances.actioned, excluded.actioned),
+                    dismissed = MAX(lb_notif_instances.dismissed, excluded.dismissed),
+                    playback_started = MAX(lb_notif_instances.playback_started, excluded.playback_started),
+                    qualified_watch = MAX(lb_notif_instances.qualified_watch, excluded.qualified_watch),
+                    return_watch = MAX(lb_notif_instances.return_watch, excluded.return_watch),
+                    suppression_reason = COALESCE(NULLIF(excluded.suppression_reason, ''), lb_notif_instances.suppression_reason),
+                    positive_action = MAX(lb_notif_instances.positive_action, excluded.positive_action),
+                    negative_action = MAX(lb_notif_instances.negative_action, excluded.negative_action),
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    ev.notificationInstanceId,
+                    dk,
+                    ev.category,
+                    ev.domain,
+                    ev.policyVersion or "",
+                    ev.experimentId or "",
+                    ev.experimentArm or "",
+                    1 if outcome_col == "evaluated" else 0,
+                    1 if outcome_col == "eligible" else 0,
+                    1 if outcome_col == "suppressed" else 0,
+                    1 if outcome_col == "deferred" else 0,
+                    1 if outcome_col == "scheduled" else 0,
+                    1 if outcome_col == "posted" else 0,
+                    1 if outcome_col == "opened" else 0,
+                    1 if outcome_col == "actioned" else 0,
+                    1 if outcome_col == "dismissed" else 0,
+                    1 if outcome_col == "resulting_playback" else 0,
+                    1 if outcome_col == "resulting_qualified_watch" else 0,
+                    1 if outcome_col == "return_watch" else 0,
+                    ev.suppressionReason or None,
+                    is_pos_act,
+                    is_neg_act,
+                    current_ms,
+                ),
+            )
 
     @staticmethod
     def _load_sqlite_instances(db: Any, day_keys: List[str]) -> List[Dict[str, Any]]:

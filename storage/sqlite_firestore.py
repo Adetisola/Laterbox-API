@@ -564,7 +564,13 @@ class _SqliteCountAggregation:
         self._alias = alias
 
     def get(self, *args: Any, **kwargs: Any) -> List[List[_SqliteAggregateValue]]:
-        if not self._query._filters and not self._query._is_group:
+        if (
+            not self._query._filters
+            and not self._query._is_group
+            and self._query._limit_n is None
+            and not self._query._orderings
+            and self._query._selected_fields is None
+        ):
             conn, needs_lock = self._query._client._get_reader_conn()
             if needs_lock:
                 with self._query._client._lock:

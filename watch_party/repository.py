@@ -251,7 +251,6 @@ class WatchPartyRepository:
         self._reaction_waiters: Dict[str, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         # In-memory bounded ring buffer of pre-serialized SSE frames per room for zero-DB fanout.
         self._reaction_ring: Dict[str, deque] = {}
-        self._reaction_ring_evicted: Set[str] = set()
         self._room_ended_state: Dict[str, str] = {}
         self._room_session_versions: Dict[Tuple[str, str], Optional[str]] = {}
 
@@ -305,11 +304,8 @@ class WatchPartyRepository:
                 if len(self._reaction_ring) >= 512:
                     evicted_room_id = next(iter(self._reaction_ring))
                     self._reaction_ring.pop(evicted_room_id, None)
-                    self._reaction_ring_evicted.discard(evicted_room_id)
                 ring = deque(maxlen=MAX_REACTIONS_PER_ROOM)
                 self._reaction_ring[room_id] = ring
-            if len(ring) >= MAX_REACTIONS_PER_ROOM:
-                self._reaction_ring_evicted.add(room_id)
             ring.append((ev_obj.event_id, frame, expires_at_ms))
 
     def _mark_room_ended(self, room_id: str, state: str) -> None:
@@ -357,17 +353,18 @@ class WatchPartyRepository:
             ring = self._reaction_ring.get(room_id)
             if not ring:
                 return None, None
-            # Only fall back to SQLite replay if this room's ring has actually evicted older events
-            # and the caller's cursor predates what remains in memory. Because SQLite event_id is
-            # table-wide AUTOINCREMENT, a non-evicted room's first event_id can legitimately be > 1.
-            oldest_ev_id = ring[0][0]
-            if room_id in self._reaction_ring_evicted and after_id >= 0 and after_id < oldest_ev_id - 1:
-                return None, None
-            frames = [
-                (ev_id, frame)
-                for ev_id, frame, exp_ms in ring
-                if ev_id > after_id and exp_ms > current_ms
-            ]
+            # Global event IDs can have gaps from other rooms or workers.
+            # Only a contiguous sequence proves that advancing this cursor is safe.
+            frames = []
+            next_id = max(0, after_id) + 1
+            for ev_id, frame, exp_ms in sorted(ring):
+                if ev_id <= after_id:
+                    continue
+                if ev_id != next_id:
+                    return None, None
+                next_id += 1
+                if exp_ms > current_ms:
+                    frames.append((ev_id, frame))
             return frames, None
 
     def _notify_reaction_waiters(self, room_id: str) -> None:

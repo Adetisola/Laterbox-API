@@ -246,7 +246,7 @@ def test_sqlite_query_desc_ordering_keeps_missing_last_and_supports_doc_id(tmp_p
 def test_notifications_sqlite_avoids_inline_instances_bloat_and_refreshes_effective_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
     db = SqliteFirestoreClient(str(tmp_path / "notif.db"))
-    repo = FirestoreNotificationsRepository(client=db, prefix="test_")
+    repo = FirestoreNotificationsRepository(client=db, prefix="test")
 
     now_dt = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)
     now_ms = int(now_dt.timestamp() * 1000)
@@ -516,7 +516,15 @@ def test_watch_party_change_queue_commits_auto_advance_and_ring_handles_global_e
         after_id=0,
     )
     assert ended is None
-    assert frames is not None and len(frames) == 1 and frames[0][0] == ev2.event_id
+    assert frames is None
+    replay = repo.list_reactions(
+        invite_token=r2.invite_token,
+        caller_identity_key="account:host2",
+        session_id=r2_sid,
+        after_id=0,
+        include_from_zero=True,
+    )
+    assert [event.event_id for event in replay.events] == [ev2.event_id]
 
     # Advance clock past Movie 2's 600s duration so auto-advance fires during change_queue
     clock[0] += 605_000
@@ -774,3 +782,154 @@ def test_ei_v3_understanding_backs_off_after_gateway_quota_exhausted(monkeypatch
     assert gw_calls["count"] == 1
     assert len(saved_profiles) == 2
     v3_understanding.reset_cloud_synthesis_backoff_for_testing()
+
+
+def _notification_event(event_id, instance_id, now_ms, outcome="posted"):
+    return NotificationEventInput(
+        eventId=event_id,
+        installId="inst-notif-0001",
+        notificationInstanceId=instance_id,
+        domain="movies_tv",
+        category="continue_watching_nudge",
+        tier=3,
+        outcome=outcome,
+        localDay="2026-12-29",
+        timestampMs=now_ms,
+    )
+
+
+def test_sqlite_notification_attribution_failure_rolls_back_daily_and_dedup(tmp_path, monkeypatch):
+    db = SqliteFirestoreClient(str(tmp_path / "notification-retry.db"))
+    repo = FirestoreNotificationsRepository(client=db, prefix="test")
+    now_ms = int(datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp() * 1000)
+    ev = _notification_event("notif-retry-1", "instance-retry-1", now_ms)
+    write_attribution = repo._upsert_sqlite_instances
+
+    def fail_after_attribution(*args):
+        write_attribution(*args)
+        raise RuntimeError("interrupt commit")
+
+    monkeypatch.setattr(repo, "_upsert_sqlite_instances", fail_after_attribution)
+    with pytest.raises(RuntimeError, match="interrupt commit"):
+        repo.ingest_events([ev], now_ms=now_ms)
+    daily = db.collection("test_notification_daily").document(ev.localDay)
+    dedup = db.collection("test_notification_events_dedup").document(ev.eventId)
+    assert not daily.get().exists
+    assert not dedup.get().exists
+    assert not db.execute_sql("SELECT instance_id FROM lb_notif_instances")
+
+    monkeypatch.setattr(repo, "_upsert_sqlite_instances", write_attribution)
+    assert repo.ingest_events([ev], now_ms=now_ms)["acceptedCount"] == 1
+    assert daily.get().to_dict()["eventsCount"] == 1
+    assert dedup.get().exists
+    assert db.execute_sql("SELECT posted FROM lb_notif_instances") == [(1,)]
+
+
+def test_inline_notification_cap_preserves_existing_ids_with_concurrent_batches(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from notifications_intel import repository as notifications_repo
+
+    # Exercise the Firestore inline branch with two independent transaction clients.
+    monkeypatch.setattr(notifications_repo, "_ensure_notif_instances_table", lambda _: False)
+    path = str(tmp_path / "inline-attribution.db")
+    clients = [SqliteFirestoreClient(path), SqliteFirestoreClient(path)]
+    repos = [FirestoreNotificationsRepository(client=db, prefix="test") for db in clients]
+    now_ms = int(datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp() * 1000)
+    daily = clients[0].collection("test_notification_daily").document("2026-12-29")
+    daily.set({"instances": {f"tracked-{i}": {"posted": 1} for i in range(499)}})
+    barrier = Barrier(2)
+
+    def ingest(index):
+        barrier.wait(timeout=3)
+        return repos[index].ingest_events([
+            _notification_event(f"new-event-{index}", f"new-instance-{index}", now_ms),
+            _notification_event(f"open-event-{index}", f"tracked-{index}", now_ms, "opened"),
+        ], now_ms=now_ms)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert [out["acceptedCount"] for out in pool.map(ingest, [0, 1])] == [2, 2]
+
+    data = daily.get().to_dict()
+    assert data["eventsCount"] == 4
+    assert len(data["instances"]) == 500
+    assert all(data["instances"][f"tracked-{i}"]["opened"] == 1 for i in range(2))
+    assert all(data["instances"][f"tracked-{i}"]["posted"] == 1 for i in range(2))
+    repos[0].ingest_events([_notification_event("full-cap-open", "tracked-2", now_ms, "opened")], now_ms=now_ms)
+    assert daily.get().to_dict()["instances"]["tracked-2"]["opened"] == 1
+
+
+@pytest.mark.parametrize("view", ["history", "overview"])
+def test_lifetime_install_seed_recounts_when_counter_advances_during_count(tmp_path, monkeypatch, view):
+    from analytics.repository import FirestoreAnalyticsRepository
+    from storage.sqlite_firestore import SqliteCollectionRef
+
+    db = SqliteFirestoreClient(str(tmp_path / "lifetime-race.db"))
+    repo = FirestoreAnalyticsRepository(prefix="test")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+    installs = db.collection("test_analytics_installs")
+    meta = db.collection("test_analytics_meta").document("lifetime_counters")
+    now_ms = int(time.time() * 1000)
+    installs.document("old-install").set({"installId": "old-install", "lastSeenAtMs": now_ms})
+    meta.set({"totalInstalls": 0})
+    count = SqliteCollectionRef.count
+    reads = []
+
+    def racing_count(collection, *args, **kwargs):
+        aggregation = count(collection, *args, **kwargs)
+        original_get = aggregation.get
+
+        def get():
+            result = original_get()
+            if collection.id == "test_analytics_installs":
+                reads.append(result[0][0].value)
+                if len(reads) == 1:
+                    with db.transaction() as txn:
+                        txn.set(installs.document("new-install"), {"installId": "new-install", "lastSeenAtMs": now_ms})
+                        txn.set(meta, {"totalInstalls": 1}, merge=True)
+            return result
+
+        aggregation.get = get
+        return aggregation
+
+    monkeypatch.setattr(SqliteCollectionRef, "count", racing_count)
+    if view == "history":
+        repo.get_installs_history("7d", now_ms=now_ms)
+    else:
+        repo.get_overview("7d", now_ms=now_ms)
+    assert reads == [1, 2]
+    assert meta.get().to_dict()["totalInstalls"] == 2
+
+
+def test_sqlite_aggregation_respects_query_limit_and_filters(tmp_path):
+    col = SqliteFirestoreClient(str(tmp_path / "aggregation.db")).collection("docs")
+    for value in range(7):
+        col.document(str(value)).set({"value": value})
+    assert col.count().get()[0][0].value == 7
+    assert col.limit(2).count().get()[0][0].value == 2
+    assert col.where("value", ">=", 2).order_by("value").limit(3).count().get()[0][0].value == 3
+
+
+def test_reaction_ring_requires_a_contiguous_sequence_from_the_cursor(tmp_path):
+    from watch_party.models import WatchPartyReactionEvent
+
+    db = SqliteFirestoreClient(str(tmp_path / "reaction-gap.db"))
+    repo = WatchPartyRepository(db)
+    expires = repo.now_ms() + 60_000
+    for event_id in (5, 6, 8):
+        repo._publish_reaction_frame("room", WatchPartyReactionEvent(
+            event_id=event_id, participant_id="member", reaction_id="clap", created_at_ms=repo.now_ms(),
+        ), expires)
+
+    def read(after_id):
+        return repo.try_read_reaction_frames_fast(
+            room_id="room", caller_identity_key="account:host", session_id=None, after_id=after_id,
+        )
+
+    assert read(2) == (None, None)
+    assert read(4) == (None, None)
+    assert read(6) == (None, None)
+    frames, ended = read(7)
+    assert ended is None
+    assert [event_id for event_id, _ in frames] == [8]

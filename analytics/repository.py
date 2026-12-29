@@ -2617,6 +2617,7 @@ class FirestoreAnalyticsRepository:
         self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
         self._installs_snapshot_cache: Optional[tuple[List[Dict[str, Any]], int, float]] = None
         self._windows_snapshot_cache: Optional[tuple[int, List[Dict[str, Any]], int, float]] = None
+        self._snapshot_generation = 0
         from config.service import _SingleFlight
 
         self._overview_flight = _SingleFlight()
@@ -2896,6 +2897,42 @@ class FirestoreAnalyticsRepository:
             "day": ingest_day,
             "hourly": {ingest_hr: {"geo": geo_entry}},
         }
+
+    def _refresh_analytics_snapshots(
+        self,
+        installs: Dict[str, Dict[str, Any]],
+        windows: Dict[str, Dict[str, Any]],
+        current_ms: int,
+    ) -> None:
+        now_dt = datetime.fromtimestamp(current_ms / 1000, tz=timezone.utc)
+
+        def patch(docs, updates, key, order, minimum):
+            updated = [doc for doc in docs if doc.get(key) not in updates]
+            updated.extend(
+                doc for doc in updates.values()
+                if int(doc.get(order, 0) or 0) >= minimum and not _is_doc_expired(doc, now_dt)
+            )
+            updated.sort(key=lambda doc: int(doc.get(order, 0) or 0), reverse=True)
+            return updated[:2000]
+
+        with self._overview_lock:
+            self._overview_cache.clear()
+            if installs or windows:
+                self._snapshot_generation += 1
+            if installs and self._installs_snapshot_cache is not None:
+                docs, count, expires = self._installs_snapshot_cache
+                if count >= 2000:
+                    self._installs_snapshot_cache = None
+                else:
+                    updated = patch(docs, installs, "installId", "lastSeenAtMs", current_ms - RETENTION_WINDOW_MS)
+                    self._installs_snapshot_cache = (updated, max(count, len(updated)), expires)
+            if windows and self._windows_snapshot_cache is not None:
+                earliest, docs, count, expires = self._windows_snapshot_cache
+                if count >= 2000:
+                    self._windows_snapshot_cache = None
+                else:
+                    updated = patch(docs, windows, "sessionId", "endMs", earliest)
+                    self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
 
     def ingest_events(
         self,
@@ -3250,13 +3287,16 @@ class FirestoreAnalyticsRepository:
                     has_non_heartbeat = True
             self._persist_watch_retention_rollups(db, activity_candidates, current_ms)
             if has_non_heartbeat:
-                with self._overview_lock:
-                    self._overview_cache.clear()
-                    self._installs_snapshot_cache = None
-                    self._windows_snapshot_cache = None
+                self._refresh_analytics_snapshots(
+                    {iid: existing_inst_by_id[iid] for iid in inst_dirty_ids},
+                    {sid: existing_win_by_sid[sid] for sid in win_dirty_sids},
+                    current_ms,
+                )
             return {"acceptedCount": accepted, "skippedDuplicates": duplicates, "liveUpdated": live_updated}
 
         non_heartbeat_accepted = 0
+        install_changes: Dict[str, Dict[str, Any]] = {}
+        window_changes: Dict[str, Dict[str, Any]] = {}
         accepted_events: List[Tuple[AnalyticsEventInput, int]] = []
         for ev, effective_ts in candidate_events:
 
@@ -3274,14 +3314,14 @@ class FirestoreAnalyticsRepository:
             win_ref = windows_col.document(ev.sessionId) if ev.eventType in SESSION_WINDOW_EVENT_TYPES else None
             is_activity = ev.eventType in ACTIVITY_EVENT_TYPES
 
-            def _apply_event_txn(transaction: Any) -> tuple[bool, bool]:
+            def _apply_event_txn(transaction: Any) -> tuple[bool, bool, Dict[str, Any], Dict[str, Any]]:
                 ev_snap = ev_ref.get(transaction=transaction)
                 if getattr(ev_snap, "exists", False):
                     ev_data = ev_snap.to_dict() or {}
                     state = ev_data.get("state")
                     # Legacy claim docs (no state) or already-applied docs must not be counted twice.
                     if state is None or state == "applied":
-                        return (False, False)
+                        return (False, False, {}, {})
 
                 inst_snap = inst_ref.get(transaction=transaction)
                 sess_snap = sess_ref.get(transaction=transaction) if sess_ref is not None else None
@@ -3312,8 +3352,9 @@ class FirestoreAnalyticsRepository:
                 candidate_activity = effective_ts if is_activity else 0
                 new_last_activity = max(prev_last_activity, candidate_activity)
                 should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
+                inst_payload: Dict[str, Any] = {}
                 if should_advance_seen or new_last_activity > prev_last_activity:
-                    inst_payload: Dict[str, Any] = {
+                    inst_payload = {
                         "installId": ev.installId,
                         "lastActivityAtMs": new_last_activity,
                     }
@@ -3349,6 +3390,7 @@ class FirestoreAnalyticsRepository:
                         merge=True,
                     )
 
+                win_payload: Dict[str, Any] = {}
                 if win_ref is not None:
                     existing_win = win_snap.to_dict() if getattr(win_snap, "exists", False) else {}
                     win_payload = _compute_session_window_state(
@@ -3418,15 +3460,19 @@ class FirestoreAnalyticsRepository:
                                 merge=True,
                             )
 
-                return (True, event_live_updated)
+                return (True, event_live_updated, {**existing_inst, **inst_payload} if inst_payload else {}, win_payload)
 
-            was_accepted, did_live_update = self._run_transaction(db, _apply_event_txn)
+            was_accepted, did_live_update, inst_patch, win_patch = self._run_transaction(db, _apply_event_txn)
             self._record_event_id_committed_local(ev.eventId)
             if not was_accepted:
                 duplicates += 1
                 continue
             accepted += 1
             accepted_events.append((ev, effective_ts))
+            if inst_patch:
+                install_changes[ev.installId] = inst_patch
+            if win_patch:
+                window_changes[ev.sessionId] = win_patch
             if ev.eventType not in HEARTBEAT_ONLY_EVENT_TYPES:
                 non_heartbeat_accepted += 1
             if did_live_update:
@@ -3434,10 +3480,7 @@ class FirestoreAnalyticsRepository:
 
         if non_heartbeat_accepted > 0:
             self._persist_watch_retention_rollups(db, accepted_events, current_ms)
-            with self._overview_lock:
-                self._overview_cache.clear()
-                self._installs_snapshot_cache = None
-                self._windows_snapshot_cache = None
+            self._refresh_analytics_snapshots(install_changes, window_changes, current_ms)
 
         return {
             "acceptedCount": accepted,
@@ -4130,6 +4173,8 @@ class FirestoreAnalyticsRepository:
                     snap_entry = self._installs_snapshot_cache
                     if snap_entry is not None and inner_now < snap_entry[2]:
                         return list(snap_entry[0]), snap_entry[1]
+            with self._overview_lock:
+                generation = self._snapshot_generation
             docs: List[Dict[str, Any]] = []
             read_cnt = 0
             for snap in self._bounded_stream(
@@ -4153,7 +4198,8 @@ class FirestoreAnalyticsRepository:
             if now_ms is None:
                 ttl = min(cache_ttl, 300.0)
                 with self._overview_lock:
-                    self._installs_snapshot_cache = (list(docs), read_cnt, time.monotonic() + ttl)
+                    if generation == self._snapshot_generation:
+                        self._installs_snapshot_cache = (list(docs), read_cnt, time.monotonic() + ttl)
             return docs, read_cnt
 
         if use_cache:
@@ -4190,6 +4236,8 @@ class FirestoreAnalyticsRepository:
                     ]
                     return filtered, win_entry[2]
 
+        with self._overview_lock:
+            generation = self._snapshot_generation
         docs: List[Dict[str, Any]] = []
         read_cnt = 0
         for snap in self._bounded_stream(
@@ -4214,9 +4262,53 @@ class FirestoreAnalyticsRepository:
             ttl = min(cache_ttl, 300.0)
             with self._overview_lock:
                 existing = self._windows_snapshot_cache
-                if existing is None or time.monotonic() >= existing[3] or earliest_start_ms <= existing[0]:
+                if generation == self._snapshot_generation and (
+                    existing is None or time.monotonic() >= existing[3] or earliest_start_ms <= existing[0]
+                ):
                     self._windows_snapshot_cache = (earliest_start_ms, list(docs), read_cnt, time.monotonic() + ttl)
         return docs, read_cnt
+
+    def _seed_lifetime_install_counter(
+        self, db: Any, meta_ref: Any, installs_col: Any, baseline: Dict[str, Any], known_count: int, current_ms: int
+    ) -> Optional[int]:
+        from firestore_telemetry import record_firestore_op
+
+        for _ in range(3):
+            agg_res = installs_col.count().get()
+            if not isinstance(agg_res, (list, tuple)) or not agg_res:
+                return None
+            first = agg_res[0]
+            if isinstance(first, (list, tuple)):
+                first = first[0] if first else None
+            if not hasattr(first, "value"):
+                return None
+            aggregate_count = int(first.value)
+
+            def seed(transaction: Any) -> tuple[Optional[int], Dict[str, Any], bool]:
+                snap = meta_ref.get(transaction=transaction)
+                fresh = (snap.to_dict() or {}) if snap.exists else {}
+                fresh_count = int(fresh.get("totalInstalls", 0) or 0)
+                if fresh.get("seededAtMs") is not None:
+                    return max(fresh_count, known_count), fresh, False
+                if fresh_count != int(baseline.get("totalInstalls", 0) or 0):
+                    # An install committed during the count. Retry the aggregation
+                    # against the new baseline to avoid losing or double-counting it.
+                    return None, fresh, False
+                total = max(aggregate_count, known_count, fresh_count)
+                transaction.set(
+                    meta_ref,
+                    {"totalInstalls": total, "seededAtMs": current_ms, "updatedAtMs": current_ms},
+                    merge=True,
+                )
+                return total, fresh, True
+
+            total, baseline, wrote = self._run_transaction(db, seed)
+            if wrote:
+                self._fs_writes += 1
+                record_firestore_op(repository="analytics", collection="analytics_meta", op_type="write", count=1)
+            if total is not None:
+                return total
+        return None
 
     def _load_overview_uncached(
         self,
@@ -4350,28 +4442,10 @@ class FirestoreAnalyticsRepository:
                     lifetime_installs_exact = True
                     lifetime_installs_source = "lifetime_counter"
                 elif hasattr(installs_col, "count"):
-                    # Server-side Firestore aggregation query (no document downloads)
-                    agg_res = installs_col.count().get()
-                    agg_count: Optional[int] = None
-                    if isinstance(agg_res, (list, tuple)) and agg_res:
-                        first_row = agg_res[0]
-                        if isinstance(first_row, (list, tuple)) and first_row:
-                            agg_count = int(getattr(first_row[0], "value", 0))
-                        elif hasattr(first_row, "value"):
-                            agg_count = int(getattr(first_row, "value", 0))
-                    if agg_count is not None:
-                        seeded_total = max(agg_count, known_installs_count)
-                        meta_ref.set(
-                            {
-                                "totalInstalls": seeded_total,
-                                "seededAtMs": current_ms,
-                                "updatedAtMs": current_ms,
-                            },
-                            merge=True,
-                        )
-                        self._fs_writes += 1
-                        record_firestore_op(repository="analytics", collection="analytics_meta", op_type="write", count=1)
-                        lifetime_installs_val = seeded_total
+                    lifetime_installs_val = self._seed_lifetime_install_counter(
+                        db, meta_ref, installs_col, meta_doc or {}, known_installs_count, current_ms
+                    )
+                    if lifetime_installs_val is not None:
                         lifetime_installs_exact = True
                         lifetime_installs_source = "lifetime_counter"
             except Exception as meta_exc:
@@ -4832,33 +4906,10 @@ class FirestoreAnalyticsRepository:
                     lifetime_installs = max(int(meta_dict.get("totalInstalls", 0) or 0), tracked_sum)
                     lifetime_exact = True
                 elif hasattr(installs_col, "count"):
-                    agg_res = installs_col.count().get()
-                    agg_count: Optional[int] = None
-                    if isinstance(agg_res, (list, tuple)) and agg_res:
-                        first_row = agg_res[0]
-                        if isinstance(first_row, (list, tuple)) and first_row:
-                            agg_count = int(getattr(first_row[0], "value", 0))
-                        elif hasattr(first_row, "value"):
-                            agg_count = int(getattr(first_row, "value", 0))
-                    if agg_count is not None:
-                        seeded_total = max(agg_count, tracked_sum, int((meta_dict or {}).get("totalInstalls", 0) or 0))
-                        meta_ref.set(
-                            {
-                                "totalInstalls": seeded_total,
-                                "seededAtMs": current_ms,
-                                "updatedAtMs": current_ms,
-                            },
-                            merge=True,
-                        )
-                        self._fs_writes += 1
-                        record_firestore_op(
-                            repository="analytics",
-                            collection="analytics_meta",
-                            op_type="write",
-                            count=1,
-                        )
-                        lifetime_installs = seeded_total
-                        lifetime_exact = True
+                    lifetime_installs = self._seed_lifetime_install_counter(
+                        db, meta_ref, installs_col, meta_dict or {}, tracked_sum, current_ms
+                    )
+                    lifetime_exact = lifetime_installs is not None
             except Exception as exc:
                 logger.debug("lifetime_counters read failed in get_installs_history: %s", type(exc).__name__)
 
