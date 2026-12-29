@@ -25,6 +25,7 @@ def _subject(sid, title, *, rating="8.5", votes=35_000, **fields):
 
 def _api_client(monkeypatch, eng):
     monkeypatch.setattr(api, "_get_engine", lambda: eng)
+    monkeypatch.setattr(v3_catalog, "_TOP_RATED_PROVIDER_POOLS", {})
     monkeypatch.setitem(api.app.dependency_overrides, api.security.require_api_auth, lambda: None)
     return TestClient(api.app)
 
@@ -239,3 +240,25 @@ def test_health_exposes_packaged_deploy_revision(monkeypatch):
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert response.headers["x-laterbox-revision"] == sha
+
+
+def test_ei_degraded_top_rated_reuses_warm_browse_pool_until_index_is_refreshed(monkeypatch):
+    eng = api.MovieBoxEngine()
+    client = _api_client(monkeypatch, eng)
+    monkeypatch.setattr(v3_catalog, "index_upstream_payload_safely", lambda _: None)
+    monkeypatch.setattr(eng, "_http_post", lambda url, **kwargs: httpx.Response(200, json={"data": {"items": [
+        _subject(314, "Established Browse Title"),
+        _subject(315, "Five-vote Browse Title", rating="10.0", votes=5),
+    ]}}))
+    assert client.get("/api/movies", params={"sort": "Rating"}).status_code == 200
+    repo, _, _ = _setup(monkeypatch)
+    original = v3_catalog.normalize_subject_to_catalog_record(_subject(314, "Established Browse Title", votes=None))
+    repo.upsert_catalog_records([original])
+    assert repo.resolve_catalog_record(original.mediaKey).imdbRatingCount is None
+
+    pool = v3_catalog.get_top_rated_catalog_records(repo, None, set())
+    assert [item.title for item in pool] == ["Established Browse Title"]
+    assert pool[0].imdbRatingCount == 35_000
+    assert v3_catalog.get_top_rated_catalog_records(repo, None, {original.canonicalId}) == []
+    repo.record_provider_stream_outcome("moviebox", "314", playable=False, transient=False)
+    assert v3_catalog.get_top_rated_catalog_records(repo, None, set()) == []

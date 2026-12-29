@@ -1207,23 +1207,51 @@ def rank_top_rated(records: Iterable[_RatedRecord]) -> List[_RatedRecord]:
     )
 
 
+_TOP_RATED_PROVIDER_POOLS: Dict[int, Tuple[float, Tuple[CatalogRecordV3, ...]]] = {}
+_TOP_RATED_PROVIDER_LOCK = threading.Lock()
+_TOP_RATED_PROVIDER_TTL_SEC = 600.0
+
+
+def cache_top_rated_records(channel_id: int, records: Sequence[CatalogRecordV3]) -> None:
+    if records:
+        with _TOP_RATED_PROVIDER_LOCK:
+            _TOP_RATED_PROVIDER_POOLS[channel_id] = (
+                time.monotonic() + _TOP_RATED_PROVIDER_TTL_SEC, tuple(records)
+            )
+
+
 def get_top_rated_catalog_records(
     repo: Any, fallback_records: Optional[Sequence[CatalogRecordV3]], excluded_keys: Set[str], *, limit: int = 64
 ) -> List[CatalogRecordV3]:
-    entries = repo.get_catalog_scoring_index() if hasattr(repo, "get_catalog_scoring_index") else None
+    entries = repo.get_catalog_scoring_index(include_unavailable=True) if hasattr(repo, "get_catalog_scoring_index") else None
+    blocked_keys: Set[str] = set()
     if entries:
+        for entry in entries:
+            if not entry.available or not (entry.hasPlayable or entry.hasUnknown):
+                blocked_keys.update((entry.canonicalId, entry.mediaKey, *entry.providerMediaKeys))
         ranked = rank_top_rated(
             entry for entry in entries
             if entry.canonicalId not in excluded_keys and entry.mediaKey not in excluded_keys
             and not excluded_keys.intersection(entry.providerMediaKeys)
         )[:limit]
         found = repo.get_catalog_records_by_ids([entry.canonicalId for entry in ranked])
-        return [found[entry.canonicalId] for entry in ranked if entry.canonicalId in found]
-    if fallback_records is None:
-        fallback_records = repo.get_catalog_serving_pool()
+        indexed = [found[entry.canonicalId] for entry in ranked if entry.canonicalId in found]
+    else:
+        indexed = list(fallback_records if fallback_records is not None else repo.get_catalog_serving_pool())
+        for record in indexed:
+            if not record.available:
+                blocked_keys.update((record.canonicalId, record.mediaKey))
+
+    now = time.monotonic()
+    with _TOP_RATED_PROVIDER_LOCK:
+        observed = [
+            record for expires_at, records in _TOP_RATED_PROVIDER_POOLS.values() if now < expires_at
+            for record in records
+        ]
+    rejected = excluded_keys | blocked_keys
     return rank_top_rated(
-        record for record in fallback_records
-        if record.canonicalId not in excluded_keys and record.mediaKey not in excluded_keys
+        record for record in (*indexed, *observed)
+        if record.canonicalId not in rejected and record.mediaKey not in rejected
     )[:limit]
 
 

@@ -7311,7 +7311,10 @@ def _fetch_filter_catalogue(
                 records.append(record)
         if last_error is not None and (not successful or not records):
             raise last_error
-        return [raw_by_record[id(rec)] for rec in ei_v3_catalog.rank_top_rated(records)]
+        ranked = ei_v3_catalog.rank_top_rated(records)
+        if not (validated_genre or validated_country or validated_year or validated_classify):
+            ei_v3_catalog.cache_top_rated_records(channel_id, ranked)
+        return [raw_by_record[id(rec)] for rec in ranked]
 
     def _compute_catalogue() -> Dict[str, Any]:
         now_inner = time.monotonic()
