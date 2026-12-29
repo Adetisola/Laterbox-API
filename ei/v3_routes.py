@@ -42,7 +42,7 @@ router = APIRouter(prefix="/ei/v3", tags=["experience-intelligence-v3"])
 
 
 @contextmanager
-def _translate_v3_persistence_errors() -> Iterator[None]:
+def _translate_v3_persistence_errors(*, allow_cached_reads: bool = False) -> Iterator[None]:
     from firestore_telemetry import (
         get_firestore_quota_retry_after,
         is_firestore_quota_error,
@@ -51,7 +51,7 @@ def _translate_v3_persistence_errors() -> Iterator[None]:
 
     from storage.sqlite_firestore import is_sqlite_backend_enabled
 
-    if not is_sqlite_backend_enabled():
+    if not allow_cached_reads and not is_sqlite_backend_enabled():
         retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
         if retry_after > 0:
             raise HTTPException(
@@ -379,8 +379,10 @@ def get_admin_catalog_status_v3(
     from storage.sqlite_firestore import is_sqlite_backend_enabled
 
     repo = get_ei_v3_repository()
-    sync_state = repo.get_catalog_sync_state()
-    index_stats = repo.get_catalog_index_stats(sync_state=sync_state)
+    with _translate_v3_persistence_errors(allow_cached_reads=True):
+        sync_state = repo.get_catalog_sync_state()
+        retry_after = 0 if is_sqlite_backend_enabled() else get_firestore_quota_retry_after()
+        index_stats = repo.get_catalog_index_stats(sync_state=sync_state, cached_only=retry_after > 0)
     payload: Dict[str, Any] = {
         "status": sync_state.model_dump(mode="json"),
         "indexStats": index_stats.model_dump(mode="json"),

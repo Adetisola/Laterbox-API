@@ -21,7 +21,7 @@ from status_monitoring.alerts import (
 )
 from status_monitoring.checker import run_status_check
 from status_monitoring.models import StatusRange
-from status_monitoring.repository import get_status_repository
+from status_monitoring.repository import StatusStorageThrottled, get_status_repository
 
 logger = logging.getLogger("laterbox_status_routes")
 
@@ -206,8 +206,11 @@ def get_admin_status_overview(
     except HTTPException:
         raise
     except Exception as exc:
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="status", collection="system_status")
+        if isinstance(exc, StatusStorageThrottled) or is_firestore_quota_error(exc):
+            backoff = (
+                exc.retry_after if isinstance(exc, StatusStorageThrottled)
+                else trip_firestore_quota_breaker(repository="status", collection="system_status")
+            )
             raise HTTPException(
                 status_code=429,
                 detail={

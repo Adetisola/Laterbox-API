@@ -46,6 +46,12 @@ logger = logging.getLogger("laterbox_status_repo")
 MAX_STORED_INCIDENTS = 40
 
 
+class StatusStorageThrottled(RuntimeError):
+    def __init__(self, retry_after: int):
+        super().__init__("System status storage is temporarily throttled.")
+        self.retry_after = retry_after
+
+
 def _utc_now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -919,13 +925,14 @@ class FirestoreStatusRepository:
                 if stale_entry is not None and now_mono < stale_entry[1]:
                     stale_fallback = stale_entry[0]
 
-            if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after() > 0:
-                if stale_fallback is not None:
-                    return {**stale_fallback, "isStale": True, "degraded": True}
-
         cur = now_ms if now_ms is not None else _utc_now_ms()
         try:
             db = self._db()
+            retry_after = 0 if is_sqlite_backend_enabled() else get_firestore_quota_retry_after(record_short_circuit=True)
+            if retry_after > 0:
+                if stale_fallback is not None:
+                    return {**stale_fallback, "isStale": True, "degraded": True}
+                raise StatusStorageThrottled(retry_after)
             meta = self._read_meta()
 
             latest_run: Optional[StatusCheckRun] = None
