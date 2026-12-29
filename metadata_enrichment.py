@@ -820,7 +820,7 @@ def resolve_imdb_id_for_title(
             if rec and rec.imdbId:
                 cat_imdb = normalize_imdb_id(rec.imdbId)
                 if cat_imdb:
-                    _cache_set(_imdb_title_resolve_cache, sid_cache_key, cat_imdb, _IMDB_TTL_SECONDS)
+                    _cache_set(_imdb_title_resolve_cache, sid_cache_key, cat_imdb, _CACHE_HIT_TTL_SEC)
                     return cat_imdb
         except Exception:
             pass
@@ -875,12 +875,10 @@ def resolve_imdb_id_for_title(
         except Exception:
             resolved_imdb = None
 
-    _cache_set(
-        _imdb_title_resolve_cache,
-        cache_key,
-        resolved_imdb or "",
-        _CACHE_HIT_TTL_SEC if resolved_imdb else _CACHE_MISS_TTL_SEC,
-    )
+    ttl = _CACHE_HIT_TTL_SEC if resolved_imdb else _CACHE_MISS_TTL_SEC
+    _cache_set(_imdb_title_resolve_cache, cache_key, resolved_imdb or "", ttl)
+    if sid_cache_key:
+        _cache_set(_imdb_title_resolve_cache, sid_cache_key, resolved_imdb or "", ttl)
     return resolved_imdb
 
 

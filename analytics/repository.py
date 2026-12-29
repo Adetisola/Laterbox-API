@@ -239,6 +239,7 @@ def _ensure_watch_rollup_tables(db: Any) -> bool:
                 position_bucket TEXT NOT NULL,
                 impressions INTEGER NOT NULL DEFAULT 0,
                 opens INTEGER NOT NULL DEFAULT 0,
+                selected INTEGER NOT NULL DEFAULT 0,
                 playback_starts INTEGER NOT NULL DEFAULT 0,
                 first_frames INTEGER NOT NULL DEFAULT 0,
                 meaningful_watches INTEGER NOT NULL DEFAULT 0,
@@ -253,6 +254,12 @@ def _ensure_watch_rollup_tables(db: Any) -> bool:
             );
             """
         )
+        ei_q_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(lb_ei_quality_daily);").fetchall()
+        }
+        if "selected" not in ei_q_cols:
+            conn.execute("ALTER TABLE lb_ei_quality_daily ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS lb_ei_reaction_daily (
@@ -389,7 +396,15 @@ def _compute_cohort_summary(
     return_days_field: str,
     as_of_date: Any,
     min_cohort: int = MIN_COHORT_SIZE,
+    min_return_day: Optional[str] = None,
 ) -> Dict[str, Any]:
+    min_return_date = None
+    if min_return_day:
+        try:
+            min_return_date = datetime.strptime(str(min_return_day), "%Y-%m-%d").date()
+        except ValueError:
+            min_return_date = None
+
     horizons: Dict[str, Any] = {}
     for h in _COHORT_HORIZONS:
         eligible = 0
@@ -404,8 +419,13 @@ def _compute_cohort_summary(
                 continue
             if (as_of_date - anchor_dt).days < h:
                 continue
+            target_dt = anchor_dt + timedelta(days=h)
+            # Do not count historical cohorts whose return date predates the loaded return-day window,
+            # otherwise older cohorts are forced to 0% retention and drag aggregate rates toward 0.
+            if min_return_date is not None and target_dt < min_return_date:
+                continue
             eligible += 1
-            target_day = (anchor_dt + timedelta(days=h)).strftime("%Y-%m-%d")
+            target_day = target_dt.strftime("%Y-%m-%d")
             ret_days = row.get(return_days_field) or ()
             if target_day in ret_days:
                 retained += 1
@@ -467,7 +487,11 @@ def _compute_cohort_summary(
             if (as_of_date - anchor_dt).days < h:
                 entry[f"d{h}"] = {"suppressed": True, "minCohortSize": min_cohort, "rate": None, "mature": False}
                 continue
-            target_day = (anchor_dt + timedelta(days=h)).strftime("%Y-%m-%d")
+            target_dt = anchor_dt + timedelta(days=h)
+            if min_return_date is not None and target_dt < min_return_date:
+                entry[f"d{h}"] = {"suppressed": True, "minCohortSize": min_cohort, "rate": None, "mature": False}
+                continue
+            target_day = target_dt.strftime("%Y-%m-%d")
             ret_cnt = sum(1 for m in members if target_day in (m.get(return_days_field) or ()))
             entry[f"d{h}"] = {
                 "suppressed": False,
@@ -498,7 +522,8 @@ def _compute_experiments_section(
     observed_ids: set[str] = set()
     end_date = now_dt.date()
     start_7d = (end_date - timedelta(days=6)).strftime("%Y-%m-%d")
-    end_str = end_date.strftime("%Y-%m-%d")
+    # Include utc_today + 1 so live events from UTC+ timezones (e.g., Nigeria WAT 23:00-23:59 UTC) are not dropped.
+    end_str = (end_date + timedelta(days=1)).strftime("%Y-%m-%d")
 
     arm_installs: Dict[Tuple[str, str], set[str]] = {}
     for row in cohort_rows:
@@ -617,13 +642,15 @@ def _build_watch_retention_response(
     stale: bool = False,
     retention_cfg: Any = None,
     experiments_cfg: Any = None,
+    min_qualified_return_day: Optional[str] = None,
 ) -> Dict[str, Any]:
     now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
     as_of_date = now_dt.date()
     min_cohort = MIN_COHORT_SIZE
     ret_pol = retention_cfg if retention_cfg is not None else _get_retention_policy_safe()
     day_window = [(as_of_date - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(days - 1, -1, -1)]
-    day_set = set(day_window)
+    tomorrow_utc = (as_of_date + timedelta(days=1)).strftime("%Y-%m-%d")
+    day_set = set(day_window) | {tomorrow_utc}
 
     # Deduplicated (install_hash, local_day) sets
     qualified_days_by_install: Dict[str, set[str]] = {}
@@ -631,14 +658,15 @@ def _build_watch_retention_response(
         if ih and lday:
             qualified_days_by_install.setdefault(str(ih), set()).add(str(lday))
 
-    # 1. North Star: Weekly Qualified Return Watchers (rolling 7d ending today UTC)
+    # 1. North Star: Weekly Qualified Return Watchers (rolling 7d ending today UTC; includes utc_today+1 for UTC+ users)
     def _north_star_for_end(end_d: Any) -> Dict[str, Any]:
         w_start = (end_d - timedelta(days=6)).strftime("%Y-%m-%d")
         w_end = end_d.strftime("%Y-%m-%d")
+        w_end_inclusive = tomorrow_utc if end_d == as_of_date else w_end
         eligible_set: set[str] = set()
         return_set: set[str] = set()
         for ih, dset in qualified_days_by_install.items():
-            in_win = [d for d in dset if w_start <= d <= w_end]
+            in_win = [d for d in dset if w_start <= d <= w_end_inclusive]
             if in_win:
                 eligible_set.add(ih)
                 if len(in_win) >= 2:
@@ -649,7 +677,7 @@ def _build_watch_retention_response(
             if not ih:
                 continue
             act_days = row.get("activeDays") or ()
-            if any(w_start <= d <= w_end for d in act_days):
+            if any(w_start <= d <= w_end_inclusive for d in act_days):
                 eligible_set.add(ih)
         elig_n = len(eligible_set)
         ret_n = len(return_set)
@@ -702,6 +730,7 @@ def _build_watch_retention_response(
             return_days_field="qualifiedDays",
             as_of_date=as_of_date,
             min_cohort=min_cohort,
+            min_return_day=min_qualified_return_day,
         ),
     }
 
@@ -741,6 +770,11 @@ def _build_watch_retention_response(
         if stage in ep_entry:
             ep_entry[stage] += cnt
 
+    windowed_qualified_installs = sum(
+        1
+        for dset in qualified_days_by_install.values()
+        if any(d in day_set for d in dset)
+    )
     return_day_watchers = sum(
         1
         for dset in qualified_days_by_install.values()
@@ -748,8 +782,8 @@ def _build_watch_retention_response(
     )
     watch_funnel = {
         **stage_totals,
-        "returnDay": return_day_watchers if len(qualified_days_by_install) >= min_cohort else None,
-        "returnDaySuppressed": len(qualified_days_by_install) < min_cohort,
+        "returnDay": return_day_watchers if windowed_qualified_installs >= min_cohort else None,
+        "returnDaySuppressed": windowed_qualified_installs < min_cohort,
         "byEntryPoint": [
             {"entryPoint": ep, **counts}
             for ep, counts in sorted(by_entry_point.items(), key=lambda kv: (-kv[1]["playbackStart"], kv[0]))
@@ -810,7 +844,8 @@ def _build_watch_retention_response(
                 for bk, bv in buckets.items():
                     warm_buckets[str(bk)] = warm_buckets.get(str(bk), 0) + int(bv or 0)
 
-        if api_lvl > 0:
+        is_playback_attempt_row = bool(fcat) or m_name == "player_first_frame_ms"
+        if api_lvl > 0 and is_playback_attempt_row:
             al = api_level_stats.setdefault(api_lvl, {"count": 0, "failures": 0, "buckets": {}})
             al["count"] += cnt
             if fcat:
@@ -818,7 +853,7 @@ def _build_watch_retention_response(
             if m_name == "player_first_frame_ms":
                 for bk, bv in buckets.items():
                     al["buckets"][str(bk)] = al["buckets"].get(str(bk), 0) + int(bv or 0)
-        if v_code > 0:
+        if v_code > 0 and is_playback_attempt_row:
             av = app_ver_stats.setdefault(v_code, {"count": 0, "failures": 0, "buckets": {}})
             av["count"] += cnt
             if fcat:
@@ -883,6 +918,12 @@ def _build_watch_retention_response(
                 }
             )
 
+    early_exit_rate = (
+        round(min(1.0, stage_totals["abandoned"] / total_starts), 4)
+        if total_starts >= min_cohort
+        else None
+    )
+
     playback_quality = {
         "streamResolve": _latency_summary("stream_resolve_ms"),
         "playerPrepare": _latency_summary("player_prepare_ms"),
@@ -891,11 +932,13 @@ def _build_watch_retention_response(
         "rebufferCount": int((metric_agg.get("playback_rebuffer_count") or {}).get("count", 0)),
         "successRate": success_rate,
         "successRateSuppressed": success_denom < min_cohort,
+        "totalAttempts": success_denom,
         "failureCategories": [
             {"category": k, "count": v}
             for k, v in sorted(failure_categories.items(), key=lambda kv: (-kv[1], kv[0]))
         ],
         "earlyExitCount": stage_totals["abandoned"],
+        "earlyExitRate": early_exit_rate,
         "fallbackAttempts": fallback_attempts,
         "fallbackSuccesses": fallback_successes,
         "failedResumeCount": failed_resume_count,
@@ -1424,7 +1467,7 @@ class InMemoryAnalyticsRepository:
         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
-            bkt = perf_histogram_bucket_key(dur)
+            bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
             q_key = (local_day, ev.metricName, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
             q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
             q_entry["count"] += 1
@@ -1616,7 +1659,7 @@ class InMemoryAnalyticsRepository:
                     h_bucket["errors"][ev.errorCategory] = h_bucket["errors"].get(ev.errorCategory, 0) + 1
                 elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
                     dur = int(ev.durationMs)
-                    bkt_key = perf_histogram_bucket_key(dur)
+                    bkt_key = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
                     for bkt in (d_bucket, h_bucket):
                         p_entry = bkt["perf"].setdefault(
                             ev.metricName,
@@ -2574,6 +2617,7 @@ class FirestoreAnalyticsRepository:
         self._stale_overview_cache: Dict[str, Dict[str, Any]] = {}
         self._installs_snapshot_cache: Optional[tuple[List[Dict[str, Any]], int, float]] = None
         self._windows_snapshot_cache: Optional[tuple[int, List[Dict[str, Any]], int, float]] = None
+        self._snapshot_generation = 0
         from config.service import _SingleFlight
 
         self._overview_flight = _SingleFlight()
@@ -2793,7 +2837,7 @@ class FirestoreAnalyticsRepository:
             hourly_entry["errors"] = {ev.errorCategory: inc(1)}
         elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
-            bkt_key = perf_histogram_bucket_key(dur)
+            bkt_key = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
             payload["perf"] = {
                 ev.metricName: {
                     "sumMs": inc(dur),
@@ -2853,6 +2897,42 @@ class FirestoreAnalyticsRepository:
             "day": ingest_day,
             "hourly": {ingest_hr: {"geo": geo_entry}},
         }
+
+    def _refresh_analytics_snapshots(
+        self,
+        installs: Dict[str, Dict[str, Any]],
+        windows: Dict[str, Dict[str, Any]],
+        current_ms: int,
+    ) -> None:
+        now_dt = datetime.fromtimestamp(current_ms / 1000, tz=timezone.utc)
+
+        def patch(docs, updates, key, order, minimum):
+            updated = [doc for doc in docs if doc.get(key) not in updates]
+            updated.extend(
+                doc for doc in updates.values()
+                if int(doc.get(order, 0) or 0) >= minimum and not _is_doc_expired(doc, now_dt)
+            )
+            updated.sort(key=lambda doc: int(doc.get(order, 0) or 0), reverse=True)
+            return updated[:2000]
+
+        with self._overview_lock:
+            self._overview_cache.clear()
+            if installs or windows:
+                self._snapshot_generation += 1
+            if installs and self._installs_snapshot_cache is not None:
+                docs, count, expires = self._installs_snapshot_cache
+                if count >= 2000:
+                    self._installs_snapshot_cache = None
+                else:
+                    updated = patch(docs, installs, "installId", "lastSeenAtMs", current_ms - RETENTION_WINDOW_MS)
+                    self._installs_snapshot_cache = (updated, max(count, len(updated)), expires)
+            if windows and self._windows_snapshot_cache is not None:
+                earliest, docs, count, expires = self._windows_snapshot_cache
+                if count >= 2000:
+                    self._windows_snapshot_cache = None
+                else:
+                    updated = patch(docs, windows, "sessionId", "endMs", earliest)
+                    self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
 
     def ingest_events(
         self,
@@ -3207,11 +3287,17 @@ class FirestoreAnalyticsRepository:
                     has_non_heartbeat = True
             self._persist_watch_retention_rollups(db, activity_candidates, current_ms)
             if has_non_heartbeat:
-                with self._overview_lock:
-                    self._overview_cache.clear()
+                self._refresh_analytics_snapshots(
+                    {iid: existing_inst_by_id[iid] for iid in inst_dirty_ids},
+                    {sid: existing_win_by_sid[sid] for sid in win_dirty_sids},
+                    current_ms,
+                )
             return {"acceptedCount": accepted, "skippedDuplicates": duplicates, "liveUpdated": live_updated}
 
         non_heartbeat_accepted = 0
+        install_changes: Dict[str, Dict[str, Any]] = {}
+        window_changes: Dict[str, Dict[str, Any]] = {}
+        accepted_events: List[Tuple[AnalyticsEventInput, int]] = []
         for ev, effective_ts in candidate_events:
 
             day = _day_key(effective_ts)
@@ -3228,14 +3314,14 @@ class FirestoreAnalyticsRepository:
             win_ref = windows_col.document(ev.sessionId) if ev.eventType in SESSION_WINDOW_EVENT_TYPES else None
             is_activity = ev.eventType in ACTIVITY_EVENT_TYPES
 
-            def _apply_event_txn(transaction: Any) -> tuple[bool, bool]:
+            def _apply_event_txn(transaction: Any) -> tuple[bool, bool, Dict[str, Any], Dict[str, Any]]:
                 ev_snap = ev_ref.get(transaction=transaction)
                 if getattr(ev_snap, "exists", False):
                     ev_data = ev_snap.to_dict() or {}
                     state = ev_data.get("state")
                     # Legacy claim docs (no state) or already-applied docs must not be counted twice.
                     if state is None or state == "applied":
-                        return (False, False)
+                        return (False, False, {}, {})
 
                 inst_snap = inst_ref.get(transaction=transaction)
                 sess_snap = sess_ref.get(transaction=transaction) if sess_ref is not None else None
@@ -3266,8 +3352,9 @@ class FirestoreAnalyticsRepository:
                 candidate_activity = effective_ts if is_activity else 0
                 new_last_activity = max(prev_last_activity, candidate_activity)
                 should_advance_seen = not existing_inst or prev_last_seen <= effective_ts
+                inst_payload: Dict[str, Any] = {}
                 if should_advance_seen or new_last_activity > prev_last_activity:
-                    inst_payload: Dict[str, Any] = {
+                    inst_payload = {
                         "installId": ev.installId,
                         "lastActivityAtMs": new_last_activity,
                     }
@@ -3303,6 +3390,7 @@ class FirestoreAnalyticsRepository:
                         merge=True,
                     )
 
+                win_payload: Dict[str, Any] = {}
                 if win_ref is not None:
                     existing_win = win_snap.to_dict() if getattr(win_snap, "exists", False) else {}
                     win_payload = _compute_session_window_state(
@@ -3372,23 +3460,27 @@ class FirestoreAnalyticsRepository:
                                 merge=True,
                             )
 
-                return (True, event_live_updated)
+                return (True, event_live_updated, {**existing_inst, **inst_payload} if inst_payload else {}, win_payload)
 
-            was_accepted, did_live_update = self._run_transaction(db, _apply_event_txn)
+            was_accepted, did_live_update, inst_patch, win_patch = self._run_transaction(db, _apply_event_txn)
             self._record_event_id_committed_local(ev.eventId)
             if not was_accepted:
                 duplicates += 1
                 continue
             accepted += 1
+            accepted_events.append((ev, effective_ts))
+            if inst_patch:
+                install_changes[ev.installId] = inst_patch
+            if win_patch:
+                window_changes[ev.sessionId] = win_patch
             if ev.eventType not in HEARTBEAT_ONLY_EVENT_TYPES:
                 non_heartbeat_accepted += 1
             if did_live_update:
                 live_updated += 1
 
         if non_heartbeat_accepted > 0:
-            self._persist_watch_retention_rollups(db, candidate_events, current_ms)
-            with self._overview_lock:
-                self._overview_cache.clear()
+            self._persist_watch_retention_rollups(db, accepted_events, current_ms)
+            self._refresh_analytics_snapshots(install_changes, window_changes, current_ms)
 
         return {
             "acceptedCount": accepted,
@@ -3515,7 +3607,7 @@ class FirestoreAnalyticsRepository:
                         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
                         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
                             dur = int(ev.durationMs)
-                            bkt = perf_histogram_bucket_key(dur)
+                            bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
                             dim_key = _encode_qos_dimension_key(
                                 media_kind=media_kind,
                                 resolve_source=ev.resolveSource or "",
@@ -3567,30 +3659,32 @@ class FirestoreAnalyticsRepository:
                             )
 
                         # EI quality table & reaction/library counters
-                        ei_col = None
+                        ei_cols: List[str] = []
                         if ev.eventType == "recommendation_impression":
-                            ei_col = "repeat_exposures" if ev.action == "repeat_exposure" else "impressions"
-                        elif ev.eventType in ("recommendation_opened", "recommendation_selected"):
-                            ei_col = "opens"
+                            ei_cols.append("repeat_exposures" if ev.action == "repeat_exposure" else "impressions")
+                        elif ev.eventType == "recommendation_opened":
+                            ei_cols.append("opens")
+                        elif ev.eventType == "recommendation_selected":
+                            ei_cols.append("selected")
                         elif ev.eventType == "recommendation_dismissed":
-                            ei_col = "dismissals"
+                            ei_cols.append("dismissals")
                         elif ev.eventType == "watch_session_started":
-                            ei_col = "playback_starts"
+                            ei_cols.append("playback_starts")
                         elif ev.eventType == "first_frame_rendered":
-                            ei_col = "first_frames"
+                            ei_cols.append("first_frames")
                         elif ev.eventType == "meaningful_playback":
-                            ei_col = "meaningful_watches"
+                            ei_cols.append("meaningful_watches")
                         elif ev.eventType in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
-                            ei_col = "qualified_watches"
+                            ei_cols.append("qualified_watches")
                         elif ev.eventType == "playback_completed":
-                            ei_col = "completions"
+                            ei_cols.append("completions")
                         elif ev.eventType == "watchlist_changed" and ev.action == "add":
-                            ei_col = "watchlist_adds"
-                        elif ev.action == "like":
-                            ei_col = "likes"
+                            ei_cols.append("watchlist_adds")
+                        if ev.action == "like":
+                            ei_cols.append("likes")
                         elif ev.action == "dislike":
-                            ei_col = "dislikes"
-                        if ei_col:
+                            ei_cols.append("dislikes")
+                        for ei_col in ei_cols:
                             conn.execute(
                                 f"INSERT INTO lb_ei_quality_daily("
                                 f"local_day, strategy, rail, position_bucket, {ei_col}"
@@ -3703,7 +3797,7 @@ class FirestoreAnalyticsRepository:
 
         backend = "sqlite" if is_sqlite_backend_enabled() else "firestore"
         now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
-        cutoff_day = (now_dt.date() - timedelta(days=max(days, 35))).strftime("%Y-%m-%d")
+        cutoff_day = (now_dt.date() - timedelta(days=max(days + 30, 65))).strftime("%Y-%m-%d")
 
         if _ensure_watch_rollup_tables(db):
             conn = getattr(db, "_conn", None)
@@ -3790,7 +3884,7 @@ class FirestoreAnalyticsRepository:
                     ei_rows = []
                     for r in conn.execute(
                         "SELECT local_day, strategy, rail, position_bucket, "
-                        "impressions, opens, dismissals, likes, dislikes, repeat_exposures "
+                        "impressions, opens, selected, dismissals, likes, dislikes, repeat_exposures "
                         "FROM lb_ei_quality_daily WHERE local_day >= ?",
                         (cutoff_day,),
                     ).fetchall():
@@ -3800,13 +3894,15 @@ class FirestoreAnalyticsRepository:
                         if r[5]:
                             ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_opened", "actionKey": "", "count": int(r[5])})
                         if r[6]:
-                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_dismissed", "actionKey": "", "count": int(r[6])})
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_selected", "actionKey": "", "count": int(r[6])})
                         if r[7]:
-                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "like", "count": int(r[7])})
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_dismissed", "actionKey": "", "count": int(r[7])})
                         if r[8]:
-                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "dislike", "count": int(r[8])})
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "like", "count": int(r[8])})
                         if r[9]:
-                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_impression", "actionKey": "repeat_exposure", "count": int(r[9])})
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_feedback", "actionKey": "dislike", "count": int(r[9])})
+                        if r[10]:
+                            ei_rows.append({"localDay": ld, "strategy": strat, "rail": rail, "positionBucket": pb, "eventType": "recommendation_impression", "actionKey": "repeat_exposure", "count": int(r[10])})
                     for r in conn.execute(
                         "SELECT local_day, reaction_type, count FROM lb_ei_reaction_daily WHERE local_day >= ?",
                         (cutoff_day,),
@@ -3838,6 +3934,7 @@ class FirestoreAnalyticsRepository:
                     "qos_rows": qos_rows,
                     "ei_rows": ei_rows,
                     "last_pruned": last_pruned,
+                    "min_qualified_return_day": cutoff_day,
                 }
 
         # Firestore fallback read
@@ -3900,12 +3997,18 @@ class FirestoreAnalyticsRepository:
             ei_rows=loaded["ei_rows"],
             last_pruned_at_ms=loaded["last_pruned"],
             ttl_policy_confirmed=(loaded["backend"] == "sqlite"),
+            min_qualified_return_day=loaded.get("min_qualified_return_day"),
         )
 
     def get_experiments_overview(self, days: int = 30, *, now_ms: Optional[int] = None) -> Dict[str, Any]:
         safe_days = max(1, min(90, int(days)))
         current_ms = now_ms if now_ms is not None else _utc_now_ms()
         now_dt = datetime.fromtimestamp(current_ms / 1000.0, tz=timezone.utc)
+        as_of_date = now_dt.date()
+        day_set = {
+            (as_of_date - timedelta(days=offset)).strftime("%Y-%m-%d")
+            for offset in range(safe_days)
+        } | {(as_of_date + timedelta(days=1)).strftime("%Y-%m-%d")}
         db = self._db()
         loaded = self._load_watch_retention_data(db, safe_days, current_ms)
         q_by_inst: Dict[str, set[str]] = {}
@@ -3914,7 +4017,7 @@ class FirestoreAnalyticsRepository:
         return _compute_experiments_section(
             cohort_rows=loaded["coh_rows"],
             qualified_days_by_install=q_by_inst,
-            funnel_rows=loaded["funnel_rows"],
+            funnel_rows=[fr for fr in loaded["funnel_rows"] if fr.get("localDay") in day_set],
             days=safe_days,
             now_dt=now_dt,
         )
@@ -4070,6 +4173,8 @@ class FirestoreAnalyticsRepository:
                     snap_entry = self._installs_snapshot_cache
                     if snap_entry is not None and inner_now < snap_entry[2]:
                         return list(snap_entry[0]), snap_entry[1]
+            with self._overview_lock:
+                generation = self._snapshot_generation
             docs: List[Dict[str, Any]] = []
             read_cnt = 0
             for snap in self._bounded_stream(
@@ -4093,7 +4198,8 @@ class FirestoreAnalyticsRepository:
             if now_ms is None:
                 ttl = min(cache_ttl, 300.0)
                 with self._overview_lock:
-                    self._installs_snapshot_cache = (list(docs), read_cnt, time.monotonic() + ttl)
+                    if generation == self._snapshot_generation:
+                        self._installs_snapshot_cache = (list(docs), read_cnt, time.monotonic() + ttl)
             return docs, read_cnt
 
         if use_cache:
@@ -4130,6 +4236,8 @@ class FirestoreAnalyticsRepository:
                     ]
                     return filtered, win_entry[2]
 
+        with self._overview_lock:
+            generation = self._snapshot_generation
         docs: List[Dict[str, Any]] = []
         read_cnt = 0
         for snap in self._bounded_stream(
@@ -4154,9 +4262,53 @@ class FirestoreAnalyticsRepository:
             ttl = min(cache_ttl, 300.0)
             with self._overview_lock:
                 existing = self._windows_snapshot_cache
-                if existing is None or time.monotonic() >= existing[3] or earliest_start_ms <= existing[0]:
+                if generation == self._snapshot_generation and (
+                    existing is None or time.monotonic() >= existing[3] or earliest_start_ms <= existing[0]
+                ):
                     self._windows_snapshot_cache = (earliest_start_ms, list(docs), read_cnt, time.monotonic() + ttl)
         return docs, read_cnt
+
+    def _seed_lifetime_install_counter(
+        self, db: Any, meta_ref: Any, installs_col: Any, baseline: Dict[str, Any], known_count: int, current_ms: int
+    ) -> Optional[int]:
+        from firestore_telemetry import record_firestore_op
+
+        for _ in range(3):
+            agg_res = installs_col.count().get()
+            if not isinstance(agg_res, (list, tuple)) or not agg_res:
+                return None
+            first = agg_res[0]
+            if isinstance(first, (list, tuple)):
+                first = first[0] if first else None
+            if not hasattr(first, "value"):
+                return None
+            aggregate_count = int(first.value)
+
+            def seed(transaction: Any) -> tuple[Optional[int], Dict[str, Any], bool]:
+                snap = meta_ref.get(transaction=transaction)
+                fresh = (snap.to_dict() or {}) if snap.exists else {}
+                fresh_count = int(fresh.get("totalInstalls", 0) or 0)
+                if fresh.get("seededAtMs") is not None:
+                    return max(fresh_count, known_count), fresh, False
+                if fresh_count != int(baseline.get("totalInstalls", 0) or 0):
+                    # An install committed during the count. Retry the aggregation
+                    # against the new baseline to avoid losing or double-counting it.
+                    return None, fresh, False
+                total = max(aggregate_count, known_count, fresh_count)
+                transaction.set(
+                    meta_ref,
+                    {"totalInstalls": total, "seededAtMs": current_ms, "updatedAtMs": current_ms},
+                    merge=True,
+                )
+                return total, fresh, True
+
+            total, baseline, wrote = self._run_transaction(db, seed)
+            if wrote:
+                self._fs_writes += 1
+                record_firestore_op(repository="analytics", collection="analytics_meta", op_type="write", count=1)
+            if total is not None:
+                return total
+        return None
 
     def _load_overview_uncached(
         self,
@@ -4290,28 +4442,10 @@ class FirestoreAnalyticsRepository:
                     lifetime_installs_exact = True
                     lifetime_installs_source = "lifetime_counter"
                 elif hasattr(installs_col, "count"):
-                    # Server-side Firestore aggregation query (no document downloads)
-                    agg_res = installs_col.count().get()
-                    agg_count: Optional[int] = None
-                    if isinstance(agg_res, (list, tuple)) and agg_res:
-                        first_row = agg_res[0]
-                        if isinstance(first_row, (list, tuple)) and first_row:
-                            agg_count = int(getattr(first_row[0], "value", 0))
-                        elif hasattr(first_row, "value"):
-                            agg_count = int(getattr(first_row, "value", 0))
-                    if agg_count is not None:
-                        seeded_total = max(agg_count, known_installs_count)
-                        meta_ref.set(
-                            {
-                                "totalInstalls": seeded_total,
-                                "seededAtMs": current_ms,
-                                "updatedAtMs": current_ms,
-                            },
-                            merge=True,
-                        )
-                        self._fs_writes += 1
-                        record_firestore_op(repository="analytics", collection="analytics_meta", op_type="write", count=1)
-                        lifetime_installs_val = seeded_total
+                    lifetime_installs_val = self._seed_lifetime_install_counter(
+                        db, meta_ref, installs_col, meta_doc or {}, known_installs_count, current_ms
+                    )
+                    if lifetime_installs_val is not None:
                         lifetime_installs_exact = True
                         lifetime_installs_source = "lifetime_counter"
             except Exception as meta_exc:
@@ -4654,6 +4788,7 @@ class FirestoreAnalyticsRepository:
                     cache_ttl=cache_ttl,
                     cache_key=cache_key,
                     now_ms=None,
+                    force_refresh=force_refresh,
                 )
 
             return dict(self._overview_flight.do(cache_key, _coalesced_installs))
@@ -4663,6 +4798,7 @@ class FirestoreAnalyticsRepository:
             cache_ttl=cache_ttl,
             cache_key=cache_key,
             now_ms=now_ms,
+            force_refresh=force_refresh,
         )
 
     def _load_installs_history_uncached(
@@ -4672,6 +4808,7 @@ class FirestoreAnalyticsRepository:
         cache_ttl: float,
         cache_key: str,
         now_ms: Optional[int],
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         from firestore_telemetry import record_firestore_op
 
@@ -4737,7 +4874,7 @@ class FirestoreAnalyticsRepository:
                 now_dt=now_dt,
                 cache_ttl=cache_ttl,
                 now_ms=now_ms,
-                force_refresh=False,
+                force_refresh=force_refresh,
             )
             for doc in install_docs:
                 raw_fs = doc.get("firstSeenAtMs")
@@ -4763,12 +4900,16 @@ class FirestoreAnalyticsRepository:
                     count=1,
                 )
                 meta_snap = self._fs_get_with_timeout(meta_ref)
-                if getattr(meta_snap, "exists", False):
-                    meta_dict = meta_snap.to_dict() or {}
-                    if meta_dict.get("seededAtMs") is not None:
-                        tracked_sum = sum(max(0, int(c or 0)) for c in counts_by_day.values())
-                        lifetime_installs = max(int(meta_dict.get("totalInstalls", 0) or 0), tracked_sum)
-                        lifetime_exact = True
+                meta_dict = meta_snap.to_dict() if getattr(meta_snap, "exists", False) else {}
+                tracked_sum = sum(max(0, int(c or 0)) for c in counts_by_day.values())
+                if isinstance(meta_dict, dict) and meta_dict.get("seededAtMs") is not None:
+                    lifetime_installs = max(int(meta_dict.get("totalInstalls", 0) or 0), tracked_sum)
+                    lifetime_exact = True
+                elif hasattr(installs_col, "count"):
+                    lifetime_installs = self._seed_lifetime_install_counter(
+                        db, meta_ref, installs_col, meta_dict or {}, tracked_sum, current_ms
+                    )
+                    lifetime_exact = lifetime_installs is not None
             except Exception as exc:
                 logger.debug("lifetime_counters read failed in get_installs_history: %s", type(exc).__name__)
 

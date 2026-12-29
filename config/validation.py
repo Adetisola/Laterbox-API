@@ -755,13 +755,14 @@ def filter_config_for_client(
             cleaned_maint.pop(ts_key, None)
     data["maintenance"] = cleaned_maint
 
-    if client_capabilities is not None:
+    if client_capabilities is not None or vcode is not None:
         data["features"] = {
             k: v
             for k, v in data["features"].items()
             if k in ALLOWLISTED_FEATURE_SPECS
             and (
-                not client_capabilities
+                client_capabilities is None
+                or not client_capabilities
                 or f"feature:{k}" in client_capabilities
                 or k in client_capabilities
             )
@@ -785,9 +786,9 @@ def filter_config_for_client(
             now_dt=current_dt,
         ):
             continue
+        if not ann.get("enabled", True):
+            continue
         if vcode is not None:
-            if not ann.get("enabled", True):
-                continue
             if ann.get("minVersionCode", 0) > 0 and vcode < ann["minVersionCode"]:
                 continue
             if ann.get("maxVersionCode", 0) > 0 and vcode > ann["maxVersionCode"]:
@@ -819,8 +820,8 @@ def filter_config_for_client(
                 continue
             if comp.get("maxVersionCode", 0) > 0 and vcode > comp["maxVersionCode"]:
                 continue
-            if client_capabilities and f"ui:{comp['type']}" not in client_capabilities and comp["type"] not in client_capabilities:
-                continue
+        if client_capabilities and f"ui:{comp['type']}" not in client_capabilities and comp["type"] not in client_capabilities:
+            continue
         if comp.get("type") == "hero_carousel":
             comp["slides"] = sorted(
                 [slide for slide in comp.get("slides", []) if slide.get("enabled", True)],

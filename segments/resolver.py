@@ -212,8 +212,11 @@ def _validate_and_normalize_marker(
         else:
             if end_ms > stream_duration_ms + DURATION_END_REJECT_TOLERANCE_MS:
                 return None
-            if end_ms > stream_duration_ms and end_ms <= stream_duration_ms + DURATION_END_CLAMP_TOLERANCE_MS:
-                end_ms = stream_duration_ms
+            if end_ms > stream_duration_ms:
+                if end_ms <= stream_duration_ms + DURATION_END_CLAMP_TOLERANCE_MS:
+                    end_ms = stream_duration_ms
+                else:
+                    return None
 
         if marker.segmentType in (SegmentType.INTRO, SegmentType.RECAP):
             if start_ms > int(stream_duration_ms * 0.70):

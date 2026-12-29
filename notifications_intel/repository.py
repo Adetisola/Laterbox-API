@@ -196,10 +196,20 @@ def _ensure_notif_instances_table(db: Any) -> bool:
                 qualified_watch INTEGER NOT NULL DEFAULT 0,
                 return_watch INTEGER NOT NULL DEFAULT 0,
                 suppression_reason TEXT,
+                positive_action INTEGER NOT NULL DEFAULT 0,
+                negative_action INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
             );
             """
         )
+        notif_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(lb_notif_instances);").fetchall()
+        }
+        if "positive_action" not in notif_cols:
+            conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN positive_action INTEGER NOT NULL DEFAULT 0;")
+        if "negative_action" not in notif_cols:
+            conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN negative_action INTEGER NOT NULL DEFAULT 0;")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
         )
@@ -245,6 +255,34 @@ def _new_day_bucket() -> Dict[str, Any]:
     for key in ALL_OUTCOME_KEYS:
         bucket[key] = 0
     return bucket
+
+
+def _build_effective_policy_dict(policy_cfg: Optional[Any]) -> Dict[str, Any]:
+    daily_tier3_cap = int(getattr(policy_cfg, "dailyTier3Cap", 4) if policy_cfg is not None else 4)
+    daily_movies_cap = int(getattr(policy_cfg, "dailyMoviesTvCap", 3) if policy_cfg is not None else 3)
+    daily_inbox_cap = int(getattr(policy_cfg, "dailyInboxCap", 2) if policy_cfg is not None else 2)
+    min_movies_spacing = int(getattr(policy_cfg, "minMoviesTvSpacingSeconds", 14400) if policy_cfg is not None else 14400)
+    min_inbox_spacing = int(getattr(policy_cfg, "minInboxSpacingSeconds", 21600) if policy_cfg is not None else 21600)
+    global_anti_burst = int(getattr(policy_cfg, "globalAntiBurstSpacingSeconds", 7200) if policy_cfg is not None else 7200)
+    same_title_cd = int(getattr(policy_cfg, "moviesNudgeCooldownSeconds", 64800) if policy_cfg is not None else 64800)
+    min_rel_thr = float(getattr(policy_cfg, "minRelevanceThreshold", 0.45) if policy_cfg is not None else 0.45)
+    fatigue_mult = float(getattr(policy_cfg, "fatigueCooldownMultiplier", 1.5) if policy_cfg is not None else 1.5)
+    return {
+        "independentCategoryBudgets": True,
+        "dailyTier3Cap": daily_tier3_cap,
+        "dailyMoviesTvCap": daily_movies_cap,
+        "dailyInboxCap": daily_inbox_cap,
+        "minMoviesTvSpacingSeconds": min_movies_spacing,
+        "minInboxSpacingSeconds": min_inbox_spacing,
+        "globalAntiBurstSpacingSeconds": global_anti_burst,
+        "globalAntiBurstSeconds": global_anti_burst,
+        "moviesSpacingSeconds": min_movies_spacing,
+        "inboxSpacingSeconds": min_inbox_spacing,
+        "sameTitleCooldownSeconds": same_title_cd,
+        "moviesNudgeCooldownSeconds": same_title_cd,
+        "minRelevanceThreshold": min_rel_thr,
+        "fatigueCooldownMultiplier": fatigue_mult,
+    }
 
 
 def _safe_rate(num: int, den: int) -> float:
@@ -553,15 +591,7 @@ def _build_overview_from_daily_docs(
     avg_fatigue = round((fatigue_sum_scaled / 1000.0) / fatigue_count, 3) if fatigue_count > 0 else None
     domain_suppressed_sum = sum(int(d.get("suppressed", 0) or 0) for d in by_domain)
 
-    daily_tier3_cap = int(getattr(policy_cfg, "dailyTier3Cap", 4) if policy_cfg is not None else 4)
-    daily_movies_cap = int(getattr(policy_cfg, "dailyMoviesTvCap", 3) if policy_cfg is not None else 3)
-    daily_inbox_cap = int(getattr(policy_cfg, "dailyInboxCap", 2) if policy_cfg is not None else 2)
-    min_movies_spacing = int(getattr(policy_cfg, "minMoviesTvSpacingSeconds", 14400) if policy_cfg is not None else 14400)
-    min_inbox_spacing = int(getattr(policy_cfg, "minInboxSpacingSeconds", 21600) if policy_cfg is not None else 21600)
-    global_anti_burst = int(getattr(policy_cfg, "globalAntiBurstSpacingSeconds", 7200) if policy_cfg is not None else 7200)
-    same_title_cd = int(getattr(policy_cfg, "moviesNudgeCooldownSeconds", 64800) if policy_cfg is not None else 64800)
-    min_rel_thr = float(getattr(policy_cfg, "minRelevanceThreshold", 0.45) if policy_cfg is not None else 0.45)
-    fatigue_mult = float(getattr(policy_cfg, "fatigueCooldownMultiplier", 1.5) if policy_cfg is not None else 1.5)
+    effective_policy = _build_effective_policy_dict(policy_cfg)
 
     window_start_iso = f"{day_keys[0]}T00:00:00Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     window_end_iso = f"{day_keys[-1]}T23:59:59Z" if day_keys else now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -614,22 +644,7 @@ def _build_overview_from_daily_docs(
             "domainSuppressedSum": domain_suppressed_sum,
             "reconciled": totals["suppressed"] == domain_suppressed_sum,
         },
-        "effectivePolicy": {
-            "independentCategoryBudgets": True,
-            "dailyTier3Cap": daily_tier3_cap,
-            "dailyMoviesTvCap": daily_movies_cap,
-            "dailyInboxCap": daily_inbox_cap,
-            "minMoviesTvSpacingSeconds": min_movies_spacing,
-            "minInboxSpacingSeconds": min_inbox_spacing,
-            "globalAntiBurstSpacingSeconds": global_anti_burst,
-            "globalAntiBurstSeconds": global_anti_burst,
-            "moviesSpacingSeconds": min_movies_spacing,
-            "inboxSpacingSeconds": min_inbox_spacing,
-            "sameTitleCooldownSeconds": same_title_cd,
-            "moviesNudgeCooldownSeconds": same_title_cd,
-            "minRelevanceThreshold": min_rel_thr,
-            "fatigueCooldownMultiplier": fatigue_mult,
-        },
+        "effectivePolicy": effective_policy,
         "telemetryCapabilities": {
             "deliveryMechanism": "local_android_only",
             "pushProviderConfigured": False,
@@ -773,16 +788,22 @@ class InMemoryNotificationsRepository:
             (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in range(days_count - 1, -1, -1)
         ]
-        day_set = set(day_keys)
+        tomorrow_utc = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
         with self._lock:
-            docs_copy = {dk: copy.deepcopy(self._daily_docs.get(dk) or {}) for dk in day_keys}
+            has_tomorrow = (
+                bool(self._daily_docs.get(tomorrow_utc))
+                or any(inst.get("localDay") == tomorrow_utc for inst in self._instances.values())
+            )
+            effective_days = [*day_keys, tomorrow_utc] if has_tomorrow else day_keys
+            day_set = set(effective_days)
+            docs_copy = {dk: copy.deepcopy(self._daily_docs.get(dk) or {}) for dk in effective_days}
             inst_copy = [
                 copy.deepcopy(inst)
                 for inst in self._instances.values()
                 if inst.get("localDay") in day_set
             ]
         return _build_overview_from_daily_docs(
-            range_key, day_keys, docs_copy, now_dt, policy_cfg=policy_cfg, instances=inst_copy
+            range_key, effective_days, docs_copy, now_dt, policy_cfg=policy_cfg, instances=inst_copy
         )
 
 
@@ -988,19 +1009,14 @@ class FirestoreNotificationsRepository:
                     if is_non_positive_action:
                         h_entry["nonPositiveActions"] = int(h_entry.get("nonPositiveActions", 0) or 0) + 1
 
-                if ev.notificationInstanceId and len(day_acc["instances"]) < MAX_DAILY_INLINE_INSTANCES:
+                if ev.notificationInstanceId:
                     inst = day_acc["instances"].setdefault(ev.notificationInstanceId, {})
                     _apply_instance_event(inst, ev, dk, is_negative_action, is_positive_action)
 
             if per_day:
                 has_sqlite_instances = _ensure_notif_instances_table(db)
-                batch = db.batch()
-                if use_atomic_batch:
-                    for _, _, dedup_ref in new_candidates:
-                        if hasattr(batch, "create"):
-                            batch.create(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
-                        else:
-                            batch.set(dedup_ref, {"createdAtMs": current_ms, "expireAt": expire_dt})
+                payloads = {}
+                markers = [(ref, {"createdAtMs": current_ms, "expireAt": expire_dt}) for _, _, ref in new_candidates]
                 for dk, acc in per_day.items():
                     doc_payload: Dict[str, Any] = {
                         "date": dk,
@@ -1045,14 +1061,54 @@ class FirestoreNotificationsRepository:
                             hr: {k: increment(v) for k, v in stats.items()}
                             for hr, stats in acc["hours"].items()
                         }
-                    # Persist compact per-day instance flags inline (also carries positive/negative action flags for SQLite)
-                    if acc["instances"]:
-                        doc_payload["instances"] = acc["instances"]
-                    batch.set(daily_col.document(dk), doc_payload, merge=True)
+                    payloads[dk] = doc_payload
+
+                def write_documents(writer: Any, inline_by_day: Dict[str, Dict[str, Any]]) -> None:
+                    if use_atomic_batch:
+                        for ref, marker in markers:
+                            if hasattr(writer, "create"):
+                                writer.create(ref, marker)
+                            else:
+                                writer.set(ref, marker)
+                    for day, payload in payloads.items():
+                        inline = inline_by_day.get(day)
+                        if inline:
+                            payload = {**payload, "instances": inline}
+                        writer.set(daily_col.document(day), payload, merge=True)
+
+                def write_firestore_instances(transaction: Any) -> None:
+                    inline_by_day = {}
+                    for day, acc in per_day.items():
+                        if not acc["instances"]:
+                            continue
+                        snap = daily_col.document(day).get(transaction=transaction)
+                        existing = (snap.to_dict() or {}).get("instances") or {} if snap.exists else {}
+                        remaining = max(0, MAX_DAILY_INLINE_INSTANCES - len(existing))
+                        kept = {}
+                        for instance_id, patch in acc["instances"].items():
+                            if instance_id in existing:
+                                kept[instance_id] = patch
+                            elif remaining:
+                                kept[instance_id] = patch
+                                remaining -= 1
+                        inline_by_day[day] = kept
+                    write_documents(transaction, inline_by_day)
+
                 try:
-                    batch.commit()
                     if has_sqlite_instances:
-                        self._upsert_sqlite_instances(db, new_candidates, current_ms)
+                        with db.transaction() as transaction:
+                            write_documents(transaction, {})
+                            self._upsert_sqlite_instances(db.get_connection(), new_candidates, current_ms)
+                    elif any(acc["instances"] for acc in per_day.values()):
+                        transaction = db.transaction()
+                        if hasattr(transaction, "run"):
+                            transaction.run(write_firestore_instances)
+                        else:
+                            fb_firestore.transactional(write_firestore_instances)(transaction)
+                    else:
+                        batch = db.batch()
+                        write_documents(batch, {})
+                        batch.commit()
                     written_docs = (len(new_candidates) if use_atomic_batch else 0) + len(per_day)
                     self._fs_writes += written_docs
                     record_firestore_op(
@@ -1092,85 +1148,76 @@ class FirestoreNotificationsRepository:
 
     @staticmethod
     def _upsert_sqlite_instances(
-        db: Any,
+        conn: Any,
         candidates: List[Tuple[NotificationEventInput, int, Any]],
         current_ms: int,
     ) -> None:
-        conn = getattr(db, "_conn", None)
-        lock = getattr(db, "_lock", None)
-        if conn is None or lock is None:
-            return
         inst_events = [(ev, ts) for ev, ts, _ in candidates if ev.notificationInstanceId]
-        if not inst_events:
-            return
-        with lock:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for ev, ts in inst_events:
-                    dk = ev.localDay or _day_key(ts)
-                    outcome_col = ev.outcome
-                    conn.execute(
-                        """
-                        INSERT INTO lb_notif_instances(
-                            instance_id, local_day, category, domain,
-                            policy_version, experiment_id, experiment_arm,
-                            evaluated, eligible, suppressed, deferred, scheduled,
-                            posted, opened, actioned, dismissed,
-                            playback_started, qualified_watch, return_watch,
-                            suppression_reason, updated_at_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(instance_id) DO UPDATE SET
-                            category = COALESCE(NULLIF(excluded.category, ''), lb_notif_instances.category),
-                            domain = COALESCE(NULLIF(excluded.domain, ''), lb_notif_instances.domain),
-                            policy_version = COALESCE(NULLIF(excluded.policy_version, ''), lb_notif_instances.policy_version),
-                            experiment_id = COALESCE(NULLIF(excluded.experiment_id, ''), lb_notif_instances.experiment_id),
-                            experiment_arm = COALESCE(NULLIF(excluded.experiment_arm, ''), lb_notif_instances.experiment_arm),
-                            evaluated = MAX(lb_notif_instances.evaluated, excluded.evaluated),
-                            eligible = MAX(lb_notif_instances.eligible, excluded.eligible),
-                            suppressed = MAX(lb_notif_instances.suppressed, excluded.suppressed),
-                            deferred = MAX(lb_notif_instances.deferred, excluded.deferred),
-                            scheduled = MAX(lb_notif_instances.scheduled, excluded.scheduled),
-                            posted = MAX(lb_notif_instances.posted, excluded.posted),
-                            opened = MAX(lb_notif_instances.opened, excluded.opened),
-                            actioned = MAX(lb_notif_instances.actioned, excluded.actioned),
-                            dismissed = MAX(lb_notif_instances.dismissed, excluded.dismissed),
-                            playback_started = MAX(lb_notif_instances.playback_started, excluded.playback_started),
-                            qualified_watch = MAX(lb_notif_instances.qualified_watch, excluded.qualified_watch),
-                            return_watch = MAX(lb_notif_instances.return_watch, excluded.return_watch),
-                            suppression_reason = COALESCE(NULLIF(excluded.suppression_reason, ''), lb_notif_instances.suppression_reason),
-                            updated_at_ms = excluded.updated_at_ms
-                        """,
-                        (
-                            ev.notificationInstanceId,
-                            dk,
-                            ev.category,
-                            ev.domain,
-                            ev.policyVersion or "",
-                            ev.experimentId or "",
-                            ev.experimentArm or "",
-                            1 if outcome_col == "evaluated" else 0,
-                            1 if outcome_col == "eligible" else 0,
-                            1 if outcome_col == "suppressed" else 0,
-                            1 if outcome_col == "deferred" else 0,
-                            1 if outcome_col == "scheduled" else 0,
-                            1 if outcome_col == "posted" else 0,
-                            1 if outcome_col == "opened" else 0,
-                            1 if outcome_col == "actioned" else 0,
-                            1 if outcome_col == "dismissed" else 0,
-                            1 if outcome_col == "resulting_playback" else 0,
-                            1 if outcome_col == "resulting_qualified_watch" else 0,
-                            1 if outcome_col == "return_watch" else 0,
-                            ev.suppressionReason or None,
-                            current_ms,
-                        ),
-                    )
-                conn.execute("COMMIT")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                raise
+        for ev, ts in inst_events:
+            dk = ev.localDay or _day_key(ts)
+            outcome_col = ev.outcome
+            action_clean = (ev.actionType or "").strip().lower()
+            is_neg_act = 1 if (ev.outcome == "actioned" and action_clean == "not_interested") else 0
+            is_pos_act = 1 if (ev.outcome == "actioned" and action_clean not in NON_POSITIVE_ACTION_TYPES) else 0
+            conn.execute(
+                """
+                INSERT INTO lb_notif_instances(
+                    instance_id, local_day, category, domain,
+                    policy_version, experiment_id, experiment_arm,
+                    evaluated, eligible, suppressed, deferred, scheduled,
+                    posted, opened, actioned, dismissed,
+                    playback_started, qualified_watch, return_watch,
+                    suppression_reason, positive_action, negative_action, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(instance_id) DO UPDATE SET
+                    category = COALESCE(NULLIF(excluded.category, ''), lb_notif_instances.category),
+                    domain = COALESCE(NULLIF(excluded.domain, ''), lb_notif_instances.domain),
+                    policy_version = COALESCE(NULLIF(excluded.policy_version, ''), lb_notif_instances.policy_version),
+                    experiment_id = COALESCE(NULLIF(excluded.experiment_id, ''), lb_notif_instances.experiment_id),
+                    experiment_arm = COALESCE(NULLIF(excluded.experiment_arm, ''), lb_notif_instances.experiment_arm),
+                    evaluated = MAX(lb_notif_instances.evaluated, excluded.evaluated),
+                    eligible = MAX(lb_notif_instances.eligible, excluded.eligible),
+                    suppressed = MAX(lb_notif_instances.suppressed, excluded.suppressed),
+                    deferred = MAX(lb_notif_instances.deferred, excluded.deferred),
+                    scheduled = MAX(lb_notif_instances.scheduled, excluded.scheduled),
+                    posted = MAX(lb_notif_instances.posted, excluded.posted),
+                    opened = MAX(lb_notif_instances.opened, excluded.opened),
+                    actioned = MAX(lb_notif_instances.actioned, excluded.actioned),
+                    dismissed = MAX(lb_notif_instances.dismissed, excluded.dismissed),
+                    playback_started = MAX(lb_notif_instances.playback_started, excluded.playback_started),
+                    qualified_watch = MAX(lb_notif_instances.qualified_watch, excluded.qualified_watch),
+                    return_watch = MAX(lb_notif_instances.return_watch, excluded.return_watch),
+                    suppression_reason = COALESCE(NULLIF(excluded.suppression_reason, ''), lb_notif_instances.suppression_reason),
+                    positive_action = MAX(lb_notif_instances.positive_action, excluded.positive_action),
+                    negative_action = MAX(lb_notif_instances.negative_action, excluded.negative_action),
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    ev.notificationInstanceId,
+                    dk,
+                    ev.category,
+                    ev.domain,
+                    ev.policyVersion or "",
+                    ev.experimentId or "",
+                    ev.experimentArm or "",
+                    1 if outcome_col == "evaluated" else 0,
+                    1 if outcome_col == "eligible" else 0,
+                    1 if outcome_col == "suppressed" else 0,
+                    1 if outcome_col == "deferred" else 0,
+                    1 if outcome_col == "scheduled" else 0,
+                    1 if outcome_col == "posted" else 0,
+                    1 if outcome_col == "opened" else 0,
+                    1 if outcome_col == "actioned" else 0,
+                    1 if outcome_col == "dismissed" else 0,
+                    1 if outcome_col == "resulting_playback" else 0,
+                    1 if outcome_col == "resulting_qualified_watch" else 0,
+                    1 if outcome_col == "return_watch" else 0,
+                    ev.suppressionReason or None,
+                    is_pos_act,
+                    is_neg_act,
+                    current_ms,
+                ),
+            )
 
     @staticmethod
     def _load_sqlite_instances(db: Any, day_keys: List[str]) -> List[Dict[str, Any]]:
@@ -1189,7 +1236,7 @@ class FirestoreNotificationsRepository:
                        evaluated, eligible, suppressed, deferred, scheduled,
                        posted, opened, actioned, dismissed,
                        playback_started, qualified_watch, return_watch,
-                       suppression_reason
+                       suppression_reason, positive_action, negative_action
                 FROM lb_notif_instances
                 WHERE local_day IN ({placeholders})
                 """,
@@ -1219,6 +1266,8 @@ class FirestoreNotificationsRepository:
                     "resulting_qualified_watch": r[17],
                     "return_watch": r[18],
                     "suppressionReason": r[19],
+                    "positive_actioned": r[20],
+                    "negative_actioned": r[21],
                 }
             )
         return out
@@ -1235,7 +1284,10 @@ class FirestoreNotificationsRepository:
             with self._overview_lock:
                 cached = self._overview_cache.get(str(range_key))
                 if cached and cached[1] > time.monotonic():
-                    return copy.deepcopy(cached[0])
+                    out = copy.deepcopy(cached[0])
+                    if policy_cfg is not None:
+                        out["effectivePolicy"] = _build_effective_policy_dict(policy_cfg)
+                    return out
 
         with self._overview_lock:
             load_generation = self._cache_generation
@@ -1247,11 +1299,13 @@ class FirestoreNotificationsRepository:
             (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in range(days_count - 1, -1, -1)
         ]
+        tomorrow_utc = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        fetch_day_keys = [*day_keys, tomorrow_utc]
 
         try:
             db = self._get_client()
             daily_col = db.collection(f"{self._col_prefix}notification_daily")
-            refs = [daily_col.document(dk) for dk in day_keys]
+            refs = [daily_col.document(dk) for dk in fetch_day_keys]
             docs_by_day: Dict[str, Dict[str, Any]] = {}
             if refs:
                 self._fs_reads += len(refs)
@@ -1266,10 +1320,14 @@ class FirestoreNotificationsRepository:
                     data = snap.to_dict() or {}
                     docs_by_day[snap.id] = data
 
-            sqlite_instances = self._load_sqlite_instances(db, day_keys)
+            sqlite_instances = self._load_sqlite_instances(db, fetch_day_keys)
+            has_tomorrow = bool(docs_by_day.get(tomorrow_utc)) or any(
+                inst.get("localDay") == tomorrow_utc for inst in sqlite_instances
+            )
+            effective_days = fetch_day_keys if has_tomorrow else day_keys
             result = _build_overview_from_daily_docs(
                 range_key,
-                day_keys,
+                effective_days,
                 docs_by_day,
                 now_dt,
                 policy_cfg=policy_cfg,

@@ -48,13 +48,13 @@ class JoinWatchPartyRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     alias: Optional[str] = None
-    passcode: Optional[str] = None
+    passcode: Optional[str] = Field(default=None, max_length=128)
 
 
 class VerifyPasscodeRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    passcode: Optional[str] = None
+    passcode: Optional[str] = Field(default=None, max_length=128)
 
 
 class HeartbeatRequest(BaseModel):

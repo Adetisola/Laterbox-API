@@ -765,6 +765,14 @@ def apply_feedback_events_to_profile_v3(
     return updated, titles_to_prune, titles_unhidden
 
 
+_CLOUD_SYNTH_BACKOFF_UNTIL: Dict[str, float] = {}
+_CLOUD_SYNTH_BACKOFF_MAX_ENTRIES = 4096
+
+
+def reset_cloud_synthesis_backoff_for_testing() -> None:
+    _CLOUD_SYNTH_BACKOFF_UNTIL.clear()
+
+
 async def synthesize_user_understanding_v3(
     scope_key: str,
     *,
@@ -808,6 +816,12 @@ async def synthesize_user_understanding_v3(
         return saved, False
 
     now_ms = int(time.time() * 1000)
+    now_mono = time.monotonic()
+    backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
+    if not force_cloud and backoff_until > now_mono:
+        saved = repo.save_profile(scope_key, updated)
+        return saved, False
+
     age_sec = (now_ms - updated.lastSynthesizedAtMs) / 1000.0 if updated.lastSynthesizedAtMs > 0 else 1e9
     should_call_gemini = force_cloud or (
         len(recent_events) >= 2
@@ -999,10 +1013,20 @@ async def synthesize_user_understanding_v3(
             updated.profileVersion += 1
             updated.lastSynthesizedAtMs = now_ms
             updated.updatedAtMs = now_ms
+            _CLOUD_SYNTH_BACKOFF_UNTIL.pop(scope_key, None)
             saved = repo.save_profile(scope_key, updated)
             return saved, True
     except GatewayError as exc:
-        logger.debug("Cloud v3 user understanding skipped (%s): %s", scope_key, exc.kind.value)
+        if exc.kind.value in ("QUOTA_EXHAUSTED", "BUDGET_EXCEEDED", "GATEWAY_PAUSED"):
+            cooldown = 300.0
+        elif exc.kind.value in ("CIRCUIT_OPEN", "RATE_LIMITED"):
+            cooldown = 60.0
+        else:
+            cooldown = 30.0
+        if len(_CLOUD_SYNTH_BACKOFF_UNTIL) >= _CLOUD_SYNTH_BACKOFF_MAX_ENTRIES:
+            _CLOUD_SYNTH_BACKOFF_UNTIL.pop(next(iter(_CLOUD_SYNTH_BACKOFF_UNTIL)), None)
+        _CLOUD_SYNTH_BACKOFF_UNTIL[scope_key] = time.monotonic() + cooldown
+        logger.debug("Cloud v3 user understanding skipped (%s): %s (backoff %.0fs)", scope_key, exc.kind.value, cooldown)
     except Exception as exc:
         logger.debug("Cloud v3 user understanding fallback (%s): %s", scope_key, type(exc).__name__)
 
