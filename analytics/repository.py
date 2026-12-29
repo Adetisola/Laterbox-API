@@ -918,6 +918,12 @@ def _build_watch_retention_response(
                 }
             )
 
+    early_exit_rate = (
+        round(min(1.0, stage_totals["abandoned"] / total_starts), 4)
+        if total_starts >= min_cohort
+        else None
+    )
+
     playback_quality = {
         "streamResolve": _latency_summary("stream_resolve_ms"),
         "playerPrepare": _latency_summary("player_prepare_ms"),
@@ -926,11 +932,13 @@ def _build_watch_retention_response(
         "rebufferCount": int((metric_agg.get("playback_rebuffer_count") or {}).get("count", 0)),
         "successRate": success_rate,
         "successRateSuppressed": success_denom < min_cohort,
+        "totalAttempts": success_denom,
         "failureCategories": [
             {"category": k, "count": v}
             for k, v in sorted(failure_categories.items(), key=lambda kv: (-kv[1], kv[0]))
         ],
         "earlyExitCount": stage_totals["abandoned"],
+        "earlyExitRate": early_exit_rate,
         "fallbackAttempts": fallback_attempts,
         "fallbackSuccesses": fallback_successes,
         "failedResumeCount": failed_resume_count,
@@ -1459,7 +1467,7 @@ class InMemoryAnalyticsRepository:
         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
-            bkt = perf_histogram_bucket_key(dur)
+            bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
             q_key = (local_day, ev.metricName, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
             q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
             q_entry["count"] += 1
@@ -1651,7 +1659,7 @@ class InMemoryAnalyticsRepository:
                     h_bucket["errors"][ev.errorCategory] = h_bucket["errors"].get(ev.errorCategory, 0) + 1
                 elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
                     dur = int(ev.durationMs)
-                    bkt_key = perf_histogram_bucket_key(dur)
+                    bkt_key = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
                     for bkt in (d_bucket, h_bucket):
                         p_entry = bkt["perf"].setdefault(
                             ev.metricName,
@@ -2828,7 +2836,7 @@ class FirestoreAnalyticsRepository:
             hourly_entry["errors"] = {ev.errorCategory: inc(1)}
         elif ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
-            bkt_key = perf_histogram_bucket_key(dur)
+            bkt_key = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
             payload["perf"] = {
                 ev.metricName: {
                     "sumMs": inc(dur),
@@ -3556,7 +3564,7 @@ class FirestoreAnalyticsRepository:
                         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
                         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
                             dur = int(ev.durationMs)
-                            bkt = perf_histogram_bucket_key(dur)
+                            bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
                             dim_key = _encode_qos_dimension_key(
                                 media_kind=media_kind,
                                 resolve_source=ev.resolveSource or "",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
@@ -536,3 +537,240 @@ def test_watch_party_change_queue_commits_auto_advance_and_ring_handles_global_e
     )[0]
     assert row[0] == "m3"
     assert row[1] == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Live Control Centre audit findings: probe retries, SSE remote poll TTL,
+#     count histograms, playbackQuality totalAttempts/earlyExitRate, EI backoff
+# ---------------------------------------------------------------------------
+
+
+def test_catalogue_and_search_probes_retry_once_on_remote_protocol_error(monkeypatch):
+    import types
+    from status_monitoring import checker
+
+    class RemoteProtocolError(Exception):
+        pass
+
+    class _FakeResp:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {"data": {"operatingList": [{"subjects": [{"subjectId": "s1", "subjectType": 1}]}]}}
+
+        def json(self):
+            return self._payload
+
+    class _FakeEngine:
+        def __init__(self):
+            self.get_calls = 0
+            self.post_calls = 0
+            self.resets = 0
+
+        def _h5_bff_candidate_urls(self, _path):
+            return ["https://primary.example/home", "https://backup.example/home"]
+
+        def _host_cooldown_remaining(self, _url):
+            return 0.0
+
+        def reset_http_session(self):
+            self.resets += 1
+
+        def _http_get(self, url, **_kwargs):
+            self.get_calls += 1
+            if self.get_calls == 1:
+                raise RemoteProtocolError("Server disconnected without sending a response.")
+            return _FakeResp(200)
+
+        def _http_post(self, url, **_kwargs):
+            self.post_calls += 1
+            if self.post_calls == 1:
+                raise RemoteProtocolError("peer closed connection")
+            return _FakeResp(200)
+
+    eng = _FakeEngine()
+    fake_api = types.SimpleNamespace(
+        _get_engine=lambda: eng,
+        WEB_USER_AGENT="LaterboxTest/1.0",
+        API_BASE="https://primary.example/api",
+    )
+    monkeypatch.setitem(sys.modules, "api", fake_api)
+
+    cat_ok, _lat, cat_msg, cat_err, sample_sid = checker._default_catalogue_probe()
+    assert cat_ok is True
+    assert cat_err is None
+    assert sample_sid == "s1"
+    assert eng.get_calls == 2
+    assert eng.resets == 1
+
+    srch_ok, _slat, _smsg, srch_err = checker._default_search_probe()
+    assert srch_ok is True
+    assert srch_err is None
+    assert eng.post_calls == 2
+    assert eng.resets == 2
+
+
+def test_stream_remote_poll_interval_uses_60s_on_ec2_and_public_ttl_on_serverless(monkeypatch):
+    from config import service as config_service
+    import runtime_env
+
+    monkeypatch.delenv("LATERBOX_CONFIG_STREAM_REMOTE_POLL_SEC", raising=False)
+    monkeypatch.setenv("LATERBOX_PUBLIC_CONFIG_CACHE_TTL_SEC", "10")
+    monkeypatch.setattr(runtime_env, "is_serverless_runtime", lambda: False)
+    assert config_service.get_stream_remote_poll_interval_sec() == 60.0
+
+    monkeypatch.setattr(runtime_env, "is_serverless_runtime", lambda: True)
+    assert config_service.get_stream_remote_poll_interval_sec() == 10.0
+
+
+def test_count_metric_histogram_buckets_and_playback_quality_attempts_and_early_exit(tmp_path, monkeypatch):
+    from analytics.models import estimate_histogram_p95_ms, perf_histogram_bucket_key
+
+    # Count metrics must NOT collapse into le_25
+    assert perf_histogram_bucket_key(1, metric_name="playback_rebuffer_count") == "le_1"
+    assert perf_histogram_bucket_key(0, metric_name="playback_rebuffer_count") == "le_0"
+    assert perf_histogram_bucket_key(1, metric_name="player_first_frame_ms") == "le_25"
+    assert estimate_histogram_p95_ms({"le_1": 96, "le_2": 4}) == 1
+    # Legacy ms buckets remain supported
+    assert estimate_histogram_p95_ms({"le_25": 90, "le_500": 10}) == 500
+
+    monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
+    db = SqliteFirestoreClient(str(tmp_path / "analytics_pq.db"))
+    repo = FirestoreAnalyticsRepository(prefix="test")
+    repo._cached_db = db
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now_ms = int(time.time() * 1000)
+    events = []
+    for i in range(12):
+        install_id = f"inst_pq_{i:02d}_1234"
+        sess_id = f"sess_pq_{i:02d}_1234"
+        events.append(
+            AnalyticsEventInput(
+                eventId=f"ev_start_{i:02d}_1234",
+                eventType="watch_session_started",
+                installId=install_id,
+                sessionId=sess_id,
+                versionCode=236,
+                versionName="1.1.0",
+                timestampMs=now_ms,
+                localDay=day,
+            )
+        )
+        events.append(
+            AnalyticsEventInput(
+                eventId=f"ev_ff_{i:02d}_1234",
+                eventType="first_frame_rendered",
+                installId=install_id,
+                sessionId=sess_id,
+                versionCode=236,
+                versionName="1.1.0",
+                timestampMs=now_ms + 50,
+                localDay=day,
+            )
+        )
+        if i < 3:
+            events.append(
+                AnalyticsEventInput(
+                    eventId=f"ev_ab_{i:02d}_1234",
+                    eventType="playback_abandoned",
+                    installId=install_id,
+                    sessionId=sess_id,
+                    versionCode=236,
+                    versionName="1.1.0",
+                    timestampMs=now_ms + 100,
+                    localDay=day,
+                )
+            )
+        events.append(
+            AnalyticsEventInput(
+                eventId=f"ev_rebuf_{i:02d}_1234",
+                eventType="performance_metric",
+                installId=install_id,
+                sessionId=sess_id,
+                versionCode=236,
+                versionName="1.1.0",
+                timestampMs=now_ms + 150,
+                metricName="playback_rebuffer_count",
+                durationMs=1,
+                localDay=day,
+            )
+        )
+
+    repo.ingest_events(events)
+    wr = repo.get_watch_retention_overview(days=7)
+    pq = wr["playbackQuality"]
+    assert pq["totalAttempts"] == 12
+    assert pq["earlyExitCount"] == 3
+    assert pq["earlyExitRate"] == 0.25
+
+    ov = repo.get_overview(range_key="24h")
+    rebuf_perf = next(p for p in ov["performanceSummary"] if p["id"] == "playback_rebuffer_count")
+    assert rebuf_perf["p95Ms"] == 1
+
+
+def test_ei_v3_understanding_backs_off_after_gateway_quota_exhausted(monkeypatch):
+    from ei import v3_understanding
+    from ei.v3_models import EiV3Event, UserUnderstandingProfileV3
+    from gateway.models import GatewayError, GatewayErrorKind
+    import types
+
+    v3_understanding.reset_cloud_synthesis_backoff_for_testing()
+    gw_calls = {"count": 0}
+    saved_profiles = []
+
+    class _FakeRepo:
+        def get_consent(self, scope_key):
+            return types.SimpleNamespace(scopeKey=scope_key, cloudPersonalizationConsent=True)
+
+        def get_profile(self, scope_key):
+            return UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True, dirty=True, dirtySignalCount=5)
+
+        def list_recent_events(self, scope_key, limit=120):
+            now_ms = _now_ms()
+            return [
+                EiV3Event(
+                    eventId=f"ev_{i}",
+                    scopeKey=scope_key,
+                    signalType="DETAIL_OPEN",
+                    targetKey=f"t{i}",
+                    createdAtMs=now_ms + i,
+                )
+                for i in range(3)
+            ]
+
+        def resolve_catalog_records_batch(self, keys, metadata_by_key=None):
+            return {}
+
+        def get_evaluation_metrics(self, scope_key):
+            return types.SimpleNamespace(opens=0, dismissals=0, completions=0, openRate=0.0)
+
+        def save_profile(self, scope_key, profile):
+            saved_profiles.append(profile)
+            return profile
+
+    class _FakeGw:
+        def get_policy(self):
+            return types.SimpleNamespace(
+                globalPaused=False,
+                eiV3Enabled=True,
+                userUnderstandingMinSignalsForRefresh=2,
+                userUnderstandingRefreshIntervalSec=1800,
+            )
+
+        def make_cache_key(self, prefix, payload):
+            return f"{prefix}:key"
+
+        async def generate_structured(self, **_kwargs):
+            gw_calls["count"] += 1
+            raise GatewayError(GatewayErrorKind.QUOTA_EXHAUSTED, "quota hit", status_code=429)
+
+    monkeypatch.setattr(v3_understanding, "get_ei_v3_repository", lambda: _FakeRepo())
+    monkeypatch.setattr(v3_understanding, "get_model_gateway", lambda: _FakeGw())
+
+    _p1, cloud1 = asyncio.run(v3_understanding.synthesize_user_understanding_v3("scope_backoff"))
+    _p2, cloud2 = asyncio.run(v3_understanding.synthesize_user_understanding_v3("scope_backoff"))
+    assert cloud1 is False
+    assert cloud2 is False
+    # Second non-forced refresh must respect backoff instead of re-hammering exhausted gateway
+    assert gw_calls["count"] == 1
+    assert len(saved_profiles) == 2
+    v3_understanding.reset_cloud_synthesis_backoff_for_testing()

@@ -80,9 +80,28 @@ def _extract_probe_subject_from_home(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _is_transient_connection_error(exc: BaseException) -> bool:
+    """Identifies stale keep-alive / pooled socket drops that merit one clean retry."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    name = type(exc).__name__
+    return name in (
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "ConnectError",
+        "LocalProtocolError",
+        "ProtocolError",
+        "PoolTimeout",
+        "ChunkedEncodingError",
+    )
+
+
 def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str], Optional[str]]:
     """Bounded read-only probe of upstream MovieBox home catalogue endpoint.
     Returns (ok, latency_ms, diagnostic, failure_category, sample_movie_subject_id).
+    Retries once on transient pooled keep-alive connection drops (e.g. RemoteProtocolError)
+    after resetting the HTTP session, and falls through to backup candidate hosts.
     """
     t0 = time.perf_counter()
     try:
@@ -92,25 +111,75 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
         urls = eng._h5_bff_candidate_urls("/home?host=moviebox.ph")
         if not urls:
             return (False, None, "No upstream catalogue host configured.", "config_missing", None)
-        url = urls[0]
-        if eng._host_cooldown_remaining(url) > 0:
-            return (False, int((time.perf_counter() - t0) * 1000), "Upstream catalogue host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit", None)
-        resp = eng._http_get(
-            url,
-            headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-            timeout=PROBE_TIMEOUT_SEC,
-        )
-        lat_ms = int((time.perf_counter() - t0) * 1000)
-        code = int(getattr(resp, "status_code", 0) or 0)
-        if code == 200:
-            data = resp.json()
-            if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                sample_sid = _extract_probe_subject_from_home(data)
-                return (True, lat_ms, f"Upstream catalogue responded HTTP 200 ({lat_ms}ms).", None, sample_sid)
-            return (False, lat_ms, "Upstream catalogue returned malformed payload.", "malformed_payload", None)
-        if code == 429:
-            return (False, lat_ms, "Upstream catalogue rate-limited (HTTP 429).", "upstream_rate_limit", None)
-        return (False, lat_ms, f"Upstream catalogue returned HTTP {code}.", f"http_{code}", None)
+        headers = {"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+        last_failure: Optional[Tuple[bool, Optional[int], str, Optional[str], Optional[str]]] = None
+        any_non_cooled = False
+        for url in urls:
+            if eng._host_cooldown_remaining(url) > 0:
+                if last_failure is None:
+                    last_failure = (
+                        False,
+                        int((time.perf_counter() - t0) * 1000),
+                        "Upstream catalogue host in rate-limit cooldown (HTTP 429).",
+                        "upstream_rate_limit",
+                        None,
+                    )
+                continue
+            any_non_cooled = True
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = eng._http_get(
+                        url,
+                        headers=headers,
+                        timeout=PROBE_TIMEOUT_SEC,
+                    )
+                    break
+                except Exception as exc:
+                    if attempt == 0 and _is_transient_connection_error(exc):
+                        reset_fn = getattr(eng, "reset_http_session", None)
+                        if callable(reset_fn):
+                            try:
+                                reset_fn()
+                            except Exception:
+                                pass
+                        continue
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    last_failure = (
+                        False,
+                        lat_ms,
+                        f"Catalogue probe error ({type(exc).__name__}).",
+                        "probe_exception",
+                        None,
+                    )
+                    resp = None
+                    break
+            if resp is None:
+                continue
+            lat_ms = int((time.perf_counter() - t0) * 1000)
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                    sample_sid = _extract_probe_subject_from_home(data)
+                    return (True, lat_ms, f"Upstream catalogue responded HTTP 200 ({lat_ms}ms).", None, sample_sid)
+                last_failure = (False, lat_ms, "Upstream catalogue returned malformed payload.", "malformed_payload", None)
+                continue
+            if code == 429:
+                last_failure = (False, lat_ms, "Upstream catalogue rate-limited (HTTP 429).", "upstream_rate_limit", None)
+                continue
+            last_failure = (False, lat_ms, f"Upstream catalogue returned HTTP {code}.", f"http_{code}", None)
+        if last_failure is not None:
+            return last_failure
+        if not any_non_cooled:
+            return (
+                False,
+                int((time.perf_counter() - t0) * 1000),
+                "Upstream catalogue host in rate-limit cooldown (HTTP 429).",
+                "upstream_rate_limit",
+                None,
+            )
+        return (False, int((time.perf_counter() - t0) * 1000), "Upstream catalogue probe failed.", "probe_exception", None)
     except Exception as exc:
         lat_ms = int((time.perf_counter() - t0) * 1000)
         return (False, lat_ms, f"Catalogue probe error ({type(exc).__name__}).", "probe_exception", None)
@@ -237,12 +306,26 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
         url = f"{_api.API_BASE}/subject/search-suggest"
         if eng._host_cooldown_remaining(url) > 0:
             return (False, int((time.perf_counter() - t0) * 1000), "Upstream search host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit")
-        resp = eng._http_post(
-            url,
-            headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-            json={"keyword": "dune", "perPage": 3},
-            timeout=PROBE_TIMEOUT_SEC,
-        )
+        resp = None
+        for attempt in range(2):
+            try:
+                resp = eng._http_post(
+                    url,
+                    headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+                    json={"keyword": "dune", "perPage": 3},
+                    timeout=PROBE_TIMEOUT_SEC,
+                )
+                break
+            except Exception as exc:
+                if attempt == 0 and _is_transient_connection_error(exc):
+                    reset_fn = getattr(eng, "reset_http_session", None)
+                    if callable(reset_fn):
+                        try:
+                            reset_fn()
+                        except Exception:
+                            pass
+                    continue
+                raise
         lat_ms = int((time.perf_counter() - t0) * 1000)
         code = int(getattr(resp, "status_code", 0) or 0)
         if code == 200:

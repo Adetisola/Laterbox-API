@@ -150,9 +150,18 @@ PERF_HISTOGRAM_BOUNDS_MS = (
 )
 
 
-def perf_histogram_bucket_key(duration_ms: int) -> str:
+COUNT_PERFORMANCE_METRICS = {
+    "playback_rebuffer_count",
+    "stream_fallback_switch_count",
+}
+
+COUNT_HISTOGRAM_BOUNDS = (0, 1, 2, 3, 5, 10, 20, 50, 100)
+
+
+def perf_histogram_bucket_key(duration_ms: int, metric_name: Optional[str] = None) -> str:
     clamped = max(0, min(MAX_PERFORMANCE_DURATION_MS, int(duration_ms)))
-    for bound in PERF_HISTOGRAM_BOUNDS_MS:
+    bounds = COUNT_HISTOGRAM_BOUNDS if metric_name in COUNT_PERFORMANCE_METRICS else PERF_HISTOGRAM_BOUNDS_MS
+    for bound in bounds:
         if clamped <= bound:
             return f"le_{bound}"
     return f"le_{MAX_PERFORMANCE_DURATION_MS}"
@@ -160,21 +169,28 @@ def perf_histogram_bucket_key(duration_ms: int) -> str:
 
 def estimate_histogram_percentile_ms(buckets: Dict[str, int], percentile: float) -> Optional[int]:
     """
-    Estimates a percentile latency (ms) from fixed histogram bucket counts.
-    Returns the upper bound of the bucket containing the target rank, or None
-    when no valid bucket samples exist (never fabricates a percentile).
+    Estimates a percentile value from fixed histogram bucket counts.
+    Supports both millisecond latency bounds (le_25..le_600000) and unitless count bounds
+    (le_0..le_100) by sorting valid `le_<N>` keys numerically. Returns the upper bound of
+    the bucket containing the target rank, or None when no valid bucket samples exist.
     """
     if not buckets:
         return None
     counts_by_bound: List[tuple[int, int]] = []
     total = 0
-    for bound in PERF_HISTOGRAM_BOUNDS_MS:
-        cnt = int(buckets.get(f"le_{bound}", 0) or 0)
+    for key, raw_cnt in buckets.items():
+        if not isinstance(key, str) or not key.startswith("le_"):
+            continue
+        suffix = key[3:]
+        if not suffix.isdigit():
+            continue
+        cnt = int(raw_cnt or 0)
         if cnt > 0:
-            counts_by_bound.append((bound, cnt))
+            counts_by_bound.append((int(suffix), cnt))
             total += cnt
     if total <= 0:
         return None
+    counts_by_bound.sort(key=lambda item: item[0])
     pct = max(0.0, min(100.0, float(percentile)))
     target_rank = max(1, int((pct * total + 99) // 100))
     cumulative = 0
