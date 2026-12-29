@@ -21,7 +21,7 @@ from status_monitoring.alerts import (
 )
 from status_monitoring.checker import run_status_check
 from status_monitoring.models import StatusRange
-from status_monitoring.repository import get_status_repository
+from status_monitoring.repository import StatusStorageThrottled, get_status_repository
 
 logger = logging.getLogger("laterbox_status_routes")
 
@@ -198,12 +198,28 @@ def get_admin_status_overview(
     range: StatusRange = Query(default="24h"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
+    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
+
     repo = get_status_repository()
     try:
         return repo.get_overview(range_key=range)
     except HTTPException:
         raise
     except Exception as exc:
+        if isinstance(exc, StatusStorageThrottled) or is_firestore_quota_error(exc):
+            backoff = (
+                exc.retry_after if isinstance(exc, StatusStorageThrottled)
+                else trip_firestore_quota_breaker(repository="status", collection="system_status")
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "System status store is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
         logger.warning("Failed loading system status overview: %s", type(exc).__name__)
         raise HTTPException(
             status_code=503,

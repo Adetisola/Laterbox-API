@@ -324,7 +324,7 @@ def require_admin_auth(request: Request) -> AdminPrincipal:
 
     check_rate_limit(
         f"admin:{'w' if is_write else 'r'}:uid:{principal.uid}",
-        max_requests=30 if is_write else 120,
+        max_requests=30 if is_write else 300,
         window_seconds=60.0,
     )
     return principal

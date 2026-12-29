@@ -2859,6 +2859,14 @@ class MovieBoxEngine:
             "recap_end_ms": recap_e,
         }
 
+    def _clear_stream_lookups_locked(self, key: Tuple[str, int, int]) -> None:
+        self._marker_cache.pop(key, None)
+        self._stream_id_cache.pop(key, None)
+        with self._meta_cache_lock:
+            for subtitle_key in list(self._subtitle_cache):
+                if subtitle_key[:3] == key:
+                    del self._subtitle_cache[subtitle_key]
+
     def get_playback_markers(
         self,
         subject_id: str,
@@ -3330,6 +3338,7 @@ class MovieBoxEngine:
                         quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
                         size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
                         streams.append({
+                            "id": str(st["id"]) if st.get("id") else None,
                             "source": f"Web CDN ({domain})",
                             "format": st.get("format", "MP4"),
                             "quality": f"{quality_val}p" if quality_val else res_str,
@@ -4354,6 +4363,7 @@ class MovieBoxEngine:
         # via get_details() and re-validate before returning or caching for 15 minutes.
         uncorroborated_request_scoped = False
         defer_async_revalidation = False
+        rejected_candidates = False
         if (
             streams
             and not any(s.get("verification_tier") == "verified_explicit" for s in streams)
@@ -4370,7 +4380,7 @@ class MovieBoxEngine:
                         hyd_details, expected_title, expected_duration_sec
                     )
                     if expected_title is not None or expected_duration_sec is not None:
-                        streams, _ = _revalidate_stream_list(
+                        streams, rejected_candidates = _revalidate_stream_list(
                             streams, expected_title, expected_duration_sec
                         )
                     else:
@@ -4389,7 +4399,7 @@ class MovieBoxEngine:
                     hyd_details, expected_title, expected_duration_sec
                 )
                 if expected_title is not None or expected_duration_sec is not None:
-                    streams, _ = _revalidate_stream_list(
+                    streams, rejected_candidates = _revalidate_stream_list(
                         streams, expected_title, expected_duration_sec
                     )
                 else:
@@ -4407,18 +4417,24 @@ class MovieBoxEngine:
         cache_ttl = self._extract_stream_expiry_ttl(streams, self._STREAM_CACHE_TTL_SEC)
         if uncorroborated_request_scoped:
             cache_ttl = min(cache_ttl, 30.0)
+        stored_exp = cache_now + cache_ttl
         with self._stream_cache_lock:
-            if cache_key not in self._marker_cache:
-                _evict_cache_if_full(self._marker_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-            self._marker_cache[cache_key] = (cache_now + cache_ttl, dict(markers))
+            if rejected_candidates:
+                self._clear_stream_lookups_locked(cache_key)
+                self._stream_cache.pop(cache_key, None)
+                first_stream_id = next((st["id"] for st in streams if st.get("id")), None)
+            else:
+                if cache_key not in self._marker_cache:
+                    _evict_cache_if_full(self._marker_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
+                self._marker_cache[cache_key] = (stored_exp, dict(markers))
             if first_stream_id:
                 if cache_key not in self._stream_id_cache:
                     _evict_cache_if_full(self._stream_id_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-                self._stream_id_cache[cache_key] = (cache_now + cache_ttl, first_stream_id)
+                self._stream_id_cache[cache_key] = (stored_exp, first_stream_id)
             if streams:
                 if cache_key not in self._stream_cache:
                     _evict_cache_if_full(self._stream_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-                self._stream_cache[cache_key] = (cache_now + cache_ttl, [_clone_stream_item(item) for item in streams])
+                self._stream_cache[cache_key] = (stored_exp, [_clone_stream_item(item) for item in streams])
 
         if defer_async_revalidation and _fut_details is not None and streams:
             snapshot_streams = [_clone_stream_item(item) for item in streams]
@@ -4435,7 +4451,7 @@ class MovieBoxEngine:
                 )
                 if async_exp_title is None and async_exp_dur is None:
                     return
-                revalidated_items, _ = _revalidate_stream_list(
+                revalidated_items, rejected = _revalidate_stream_list(
                     snapshot_streams,
                     async_exp_title,
                     async_exp_dur,
@@ -4451,16 +4467,32 @@ class MovieBoxEngine:
                 )
                 cb_now = time.monotonic()
                 with self._stream_cache_lock:
-                    if cache_key not in self._stream_cache:
+                    cur_entry = self._stream_cache.get(cache_key)
+                    if cur_entry is None or cur_entry[0] != stored_exp:
                         return
+                    if rejected:
+                        self._clear_stream_lookups_locked(cache_key)
                     if not revalidated_items:
                         self._stream_cache.pop(cache_key, None)
                         return
                     full_ttl = self._extract_stream_expiry_ttl(revalidated_items, self._STREAM_CACHE_TTL_SEC)
+                    promoted_exp = cb_now + full_ttl
                     self._stream_cache[cache_key] = (
-                        cb_now + full_ttl,
+                        promoted_exp,
                         [_clone_stream_item(item) for item in revalidated_items],
                     )
+                    if rejected:
+                        survivor_id = next((st["id"] for st in revalidated_items if st.get("id")), None)
+                        if survivor_id:
+                            _evict_cache_if_full(self._stream_id_cache, cb_now, self._STREAM_CACHE_MAX_ENTRIES)
+                            self._stream_id_cache[cache_key] = (promoted_exp, survivor_id)
+                        return
+                    cur_marker = self._marker_cache.get(cache_key)
+                    if cur_marker is not None and cur_marker[0] == stored_exp:
+                        self._marker_cache[cache_key] = (promoted_exp, cur_marker[1])
+                    cur_sid = self._stream_id_cache.get(cache_key)
+                    if cur_sid is not None and cur_sid[0] == stored_exp:
+                        self._stream_id_cache[cache_key] = (promoted_exp, cur_sid[1])
 
             _fut_details.add_done_callback(_on_details_revalidate)
 
@@ -4964,7 +4996,8 @@ class MovieBoxEngine:
         }
 
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
-        cache_key = (str(subject_id), int(season), int(episode), str(stream_id or ""))
+        stream_key = (str(subject_id), int(season), int(episode))
+        cache_key = (*stream_key, str(stream_id or ""))
         now = time.monotonic()
         with self._meta_cache_lock:
             cached = self._subtitle_cache.get(cache_key)
@@ -4983,11 +5016,11 @@ class MovieBoxEngine:
             resolved_stream_id = stream_id
             had_upstream_error = False
 
-            if not resolved_stream_id:
-                with self._stream_cache_lock:
-                    cached_sid = self._stream_id_cache.get((str(subject_id), int(season), int(episode)))
-                    if cached_sid is not None and cached_sid[0] > now_inner:
-                        resolved_stream_id = cached_sid[1]
+            with self._stream_cache_lock:
+                stream_snapshot = self._stream_cache.get(stream_key)
+                cached_sid = self._stream_id_cache.get(stream_key)
+                if not resolved_stream_id and cached_sid is not None and cached_sid[0] > now_inner:
+                    resolved_stream_id = cached_sid[1]
 
             if not resolved_stream_id and not self._is_native_region_blocked():
                 try:
@@ -5022,14 +5055,14 @@ class MovieBoxEngine:
                         if not safe_candidate_id:
                             continue
                         resolved_stream_id = safe_candidate_id
-                        sid_cache_key = (str(subject_id).strip(), int(season), int(episode))
                         with self._stream_cache_lock:
-                            if sid_cache_key not in self._stream_id_cache:
-                                _evict_cache_if_full(self._stream_id_cache, now_inner, self._STREAM_CACHE_MAX_ENTRIES)
-                            self._stream_id_cache[sid_cache_key] = (
-                                now_inner + self._SUBTITLE_CACHE_TTL_SEC,
-                                resolved_stream_id,
-                            )
+                            if self._stream_cache.get(stream_key) is stream_snapshot:
+                                if stream_key not in self._stream_id_cache:
+                                    _evict_cache_if_full(self._stream_id_cache, now_inner, self._STREAM_CACHE_MAX_ENTRIES)
+                                self._stream_id_cache[stream_key] = (
+                                    now_inner + self._SUBTITLE_CACHE_TTL_SEC,
+                                    resolved_stream_id,
+                                )
                         break
                 except Exception:
                     had_upstream_error = True
@@ -5103,15 +5136,10 @@ class MovieBoxEngine:
             if subs:
                 cache_now = time.monotonic()
                 sub_ttl = self._SUBTITLE_CACHE_TTL_SEC
-                with self._meta_cache_lock:
-                    if len(self._subtitle_cache) >= 256:
-                        expired = [k for k, v in self._subtitle_cache.items() if v[0] <= cache_now]
-                        for k in expired:
-                            self._subtitle_cache.pop(k, None)
-                        if len(self._subtitle_cache) >= 256:
-                            oldest = min(self._subtitle_cache.items(), key=lambda kv: kv[1][0])[0]
-                            self._subtitle_cache.pop(oldest, None)
-                    self._subtitle_cache[cache_key] = (cache_now + sub_ttl, [dict(item) for item in subs])
+                with self._stream_cache_lock, self._meta_cache_lock:
+                    if self._stream_cache.get(stream_key) is stream_snapshot:
+                        _evict_cache_if_full(self._subtitle_cache, cache_now, 256)
+                        self._subtitle_cache[cache_key] = (cache_now + sub_ttl, [dict(item) for item in subs])
             return subs
 
         res, _ = self._subtitle_sf.run(cache_key, _fetch_subs)
@@ -5811,8 +5839,34 @@ class MovieRuntimeBatchRequest(BaseModel):
     items: List[MovieRuntimeLookupItem] = Field(min_length=1, max_length=20)
 
 
-_DETAIL_ENCODED_CACHE: Dict[Tuple[str, bool], Tuple[float, bytes, bytes]] = {}
+_DETAIL_ENCODED_CACHE: Dict[Tuple[str, bool], Tuple[Tuple[float, Dict[str, Any]], bytes, bytes]] = {}
 _DETAIL_ENCODED_LOCK = threading.Lock()
+
+
+def _detail_snapshot_for(eng: MovieBoxEngine, sid: str, details: Dict[str, Any]):
+    with eng._meta_cache_lock:
+        entry = eng._detail_cache.get(sid)
+        return entry if entry is not None and entry[1] == details else None
+
+
+def _apply_detail_runtime(eng: MovieBoxEngine, sid: str, snapshot, minutes: int):
+    with eng._meta_cache_lock:
+        if snapshot is None or eng._detail_cache.get(sid) is not snapshot:
+            return None
+        updated_doc = {**snapshot[1], "runtime_minutes": minutes, "duration": minutes * 60}
+        updated = (snapshot[0], updated_doc)
+        eng._detail_cache[sid] = updated
+        return updated
+
+
+def _cache_encoded_detail(eng: MovieBoxEngine, key: Tuple[str, bool], snapshot, raw: bytes, gz: bytes) -> None:
+    with eng._meta_cache_lock:
+        if snapshot is None or eng._detail_cache.get(key[0]) is not snapshot or snapshot[0] <= time.monotonic():
+            return
+        with _DETAIL_ENCODED_LOCK:
+            if len(_DETAIL_ENCODED_CACHE) >= 256:
+                _DETAIL_ENCODED_CACHE.clear()
+            _DETAIL_ENCODED_CACHE[key] = (snapshot, raw, gz)
 
 
 @app.get("/detail/{subject_id}", dependencies=[Depends(security.require_api_auth)])
@@ -5832,23 +5886,23 @@ def get_detail(
     # return pre-gzipped/raw JSON directly without re-copying dicts, running jsonable_encoder, or re-gzipping.
     with eng._meta_cache_lock:
         raw_cached = eng._detail_cache.get(clean_id)
-        detail_expires_at = raw_cached[0] if raw_cached is not None else 0.0
-    if detail_expires_at > now_mono:
         with _DETAIL_ENCODED_LOCK:
             enc_hit = _DETAIL_ENCODED_CACHE.get(enc_key)
-        if enc_hit is not None and enc_hit[0] == detail_expires_at:
-            _, raw_bytes, gz_bytes = enc_hit
-            accept_enc = request.headers.get("accept-encoding", "")
-            headers = {
-                "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
-                "Vary": "Accept-Encoding",
-            }
-            if gz_bytes and "gzip" in accept_enc.lower():
-                headers["Content-Encoding"] = "gzip"
-                return Response(content=gz_bytes, media_type="application/json", headers=headers)
-            return Response(content=raw_bytes, media_type="application/json", headers=headers)
+    if raw_cached is not None and raw_cached[0] > now_mono and enc_hit is not None and enc_hit[0] is raw_cached:
+        _, raw_bytes, gz_bytes = enc_hit
+        accept_enc = request.headers.get("accept-encoding", "")
+        headers = {
+            "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
+            "Vary": "Accept-Encoding",
+        }
+        if gz_bytes and "gzip" in accept_enc.lower():
+            headers["Content-Encoding"] = "gzip"
+            return Response(content=gz_bytes, media_type="application/json", headers=headers)
+        return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
     details = eng.get_details(clean_id)
+    snapshot = _detail_snapshot_for(eng, clean_id, details)
+    runtime_snapshot = None
     if not fast and isinstance(details, dict) and details.get("subject_type") == 1:
         raw_dur = _coerce_int(details.get("duration"))
         if raw_dur is None or raw_dur <= 0:
@@ -5862,22 +5916,14 @@ def get_detail(
                     is getattr(metadata_enrichment, "_DEFAULT_RESOLVE_MOVIE_RUNTIME_MINUTES", None)
                 )
 
-                def _on_runtime_done(done_fut) -> None:
+                def _on_runtime_done(done_fut, source_snapshot=snapshot) -> None:
+                    nonlocal runtime_snapshot
                     try:
                         rt = done_fut.result()
                     except Exception:
                         return
                     if rt is not None and rt > 0:
-                        with eng._meta_cache_lock:
-                            cur = eng._detail_cache.get(clean_id)
-                            if cur is not None and isinstance(cur[1], dict):
-                                updated_doc = dict(cur[1])
-                                updated_doc["runtime_minutes"] = rt
-                                updated_doc["duration"] = rt * 60
-                                eng._detail_cache[clean_id] = (cur[0] + 1e-4, updated_doc)
-                        with _DETAIL_ENCODED_LOCK:
-                            _DETAIL_ENCODED_CACHE.pop((clean_id, False), None)
-                            _DETAIL_ENCODED_CACHE.pop((clean_id, True), None)
+                        runtime_snapshot = _apply_detail_runtime(eng, clean_id, source_snapshot, rt)
 
                 runtime_min: Optional[int] = None
                 if is_default_resolver:
@@ -5941,22 +5987,19 @@ def get_detail(
                             kind="movie",
                         )
                 if runtime_min is not None and runtime_min > 0:
-                    details["runtime_minutes"] = runtime_min
-                    details["duration"] = runtime_min * 60
+                    details = {**details, "runtime_minutes": runtime_min, "duration": runtime_min * 60}
+                    snapshot = _apply_detail_runtime(eng, clean_id, snapshot, runtime_min)
             except Exception:
                 pass
 
     if isinstance(details, dict):
+        enriched_snapshot = runtime_snapshot
+        if enriched_snapshot is not None:
+            snapshot = enriched_snapshot
+            details = snapshot[1]
         background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, details)
         raw_bytes, gz_bytes = _preencode_json_bytes(details)
-        with eng._meta_cache_lock:
-            refreshed = eng._detail_cache.get(clean_id)
-            refreshed_exp = refreshed[0] if refreshed is not None else 0.0
-        if refreshed_exp > time.monotonic():
-            with _DETAIL_ENCODED_LOCK:
-                if len(_DETAIL_ENCODED_CACHE) >= 256:
-                    _DETAIL_ENCODED_CACHE.clear()
-                _DETAIL_ENCODED_CACHE[enc_key] = (refreshed_exp, raw_bytes, gz_bytes)
+        _cache_encoded_detail(eng, enc_key, snapshot, raw_bytes, gz_bytes)
         accept_enc = request.headers.get("accept-encoding", "")
         headers = {
             "Cache-Control": "private, max-age=120, stale-while-revalidate=300",
@@ -7624,20 +7667,59 @@ def _run_cache_warmer_cycle(
                 det_doc = cur_det[1]
 
             if isinstance(det_doc, dict):
-                with eng._meta_cache_lock:
-                    refreshed = eng._detail_cache.get(sid)
-                    refreshed_exp = refreshed[0] if refreshed is not None else 0.0
-                if refreshed_exp > time.monotonic():
-                    enc_key = (sid, False)
+                snapshot = _detail_snapshot_for(eng, sid, det_doc)
+                can_cache_full = True
+                if det_doc.get("subject_type") == 1:
+                    raw_dur = _coerce_int(det_doc.get("duration"))
+                    if raw_dur is None or raw_dur <= 0:
+                        try:
+                            import metadata_enrichment
+
+                            release_year = metadata_enrichment._extract_year(det_doc.get("release_date"))
+                            found, cached_rt = metadata_enrichment.get_cached_movie_runtime_minutes(
+                                title=det_doc.get("title"),
+                                release_year=release_year,
+                                imdb_id=det_doc.get("imdb_id"),
+                                kind="movie",
+                            )
+                            if found and cached_rt is not None and cached_rt > 0:
+                                det_doc = {**det_doc, "runtime_minutes": cached_rt, "duration": cached_rt * 60}
+                                snapshot = _apply_detail_runtime(eng, sid, snapshot, cached_rt)
+                            elif (os.getenv("TMDB_API_KEY") or "").strip():
+                                can_cache_full = False
+                                exec_pool = getattr(eng, "_shared_executor", None)
+                                if exec_pool is not None:
+                                    def _on_warmer_runtime_done(done_fut, _sid=sid, _snapshot=snapshot) -> None:
+                                        try:
+                                            rt = done_fut.result()
+                                        except Exception:
+                                            return
+                                        if rt is not None and rt > 0:
+                                            _apply_detail_runtime(eng, _sid, _snapshot, rt)
+
+                                    fut = exec_pool.submit(
+                                        metadata_enrichment.resolve_movie_runtime_minutes,
+                                        subject_id=sid,
+                                        title=det_doc.get("title"),
+                                        release_year=release_year,
+                                        imdb_id=det_doc.get("imdb_id"),
+                                        kind="movie",
+                                    )
+                                    fut.add_done_callback(_on_warmer_runtime_done)
+                        except Exception:
+                            pass
+                if needs_fetch:
+                    try:
+                        ei_v3_catalog.index_upstream_payload_safely(det_doc)
+                    except Exception:
+                        pass
+                if snapshot is not None and snapshot[0] > time.monotonic():
+                    enc_key = (sid, not can_cache_full)
                     with _DETAIL_ENCODED_LOCK:
                         enc_existing = _DETAIL_ENCODED_CACHE.get(enc_key)
-                        enc_valid = enc_existing is not None and enc_existing[0] == refreshed_exp
-                    if not enc_valid:
+                    if enc_existing is None or enc_existing[0] is not snapshot:
                         raw_bytes, gz_bytes = _preencode_json_bytes(det_doc)
-                        with _DETAIL_ENCODED_LOCK:
-                            if len(_DETAIL_ENCODED_CACHE) >= 256:
-                                _DETAIL_ENCODED_CACHE.clear()
-                            _DETAIL_ENCODED_CACHE[enc_key] = (refreshed_exp, raw_bytes, gz_bytes)
+                        _cache_encoded_detail(eng, enc_key, snapshot, raw_bytes, gz_bytes)
         except HTTPException as exc:
             if exc.status_code == 429:
                 return _backoff_from_429(exc)

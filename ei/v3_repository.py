@@ -18,7 +18,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from firestore_telemetry import record_firestore_op
 from ei.repository import (
@@ -498,6 +498,7 @@ class EiV3Repository:
         self._ext_id_to_canonical: Dict[str, str] = {}
         self._title_year_to_canonical: Dict[str, str] = {}
         self._catalog_sync_status: CatalogIngestionStatusV3 = CatalogIngestionStatusV3()
+        self._catalog_sync_status_exp: float = 0.0
         self._deletion_records: Dict[str, AccountDataDeletionStatusV3] = {}
         self._refresh_timestamps_by_scope: Dict[str, List[int]] = {}
         self._daily_stats_by_day: Dict[str, Dict[str, Any]] = {}
@@ -3375,121 +3376,120 @@ class EiV3Repository:
     # Catalog Sync State & Concurrency Lock
     # ------------------------------------------------------------------
 
-    def get_catalog_sync_state(self) -> CatalogIngestionStatusV3:
+    def get_catalog_sync_state(self, *, force_refresh: bool = False) -> CatalogIngestionStatusV3:
+        now_mono = time.monotonic()
+        if not force_refresh:
+            with self._lock:
+                if now_mono < self._catalog_sync_status_exp:
+                    self._cache_hits += 1
+                    return self._catalog_sync_status.model_copy(deep=True)
         db = self._require_db()
         if db is not None:
+            from firestore_telemetry import (
+                get_firestore_quota_retry_after,
+                is_firestore_quota_error,
+                trip_firestore_quota_breaker,
+            )
+            from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+            if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after() > 0:
+                with self._lock:
+                    return self._catalog_sync_status.model_copy(deep=True)
             try:
                 snap = self._catalog_col(db).document("sync_state").get()
                 with self._lock:
                     self._fs_reads += 1
                     if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
                         self._catalog_sync_status = CatalogIngestionStatusV3.model_validate(snap.to_dict())
+                    self._catalog_sync_status_exp = time.monotonic() + 15.0
             except Exception as exc:
+                if is_firestore_quota_error(exc):
+                    trip_firestore_quota_breaker(repository="ei_v3", collection="catalog_sync_state")
                 logger.warning("Failed reading catalog sync_state: %s", type(exc).__name__)
         with self._lock:
             return self._catalog_sync_status.model_copy(deep=True)
 
     def save_catalog_sync_state(self, state: CatalogIngestionStatusV3) -> CatalogIngestionStatusV3:
-        stored = state.model_copy(deep=True)
-        db = self._require_db()
-        if db is not None:
-            try:
-                self._catalog_col(db).document("sync_state").set(stored.model_dump(mode="json"), merge=False)
-                with self._lock:
-                    self._fs_writes += 1
-            except Exception as exc:
-                raise EiPersistenceError(f"Firestore save_catalog_sync_state failed ({type(exc).__name__})") from exc
-        with self._lock:
-            self._catalog_sync_status = stored
-            return stored.model_copy(deep=True)
+        def save_progress(cur: CatalogIngestionStatusV3) -> Tuple[bool, CatalogIngestionStatusV3]:
+            if cur.lockOwner != state.lockOwner or not cur.lockOwner:
+                return False, cur
+            return True, state.model_copy(update={"lockExpiresAtMs": cur.lockExpiresAtMs}, deep=True)
+
+        updated, current = self._update_catalog_sync_lease(self._require_db(), _get_fb_firestore(), save_progress)
+        if not updated:
+            raise EiPersistenceError("Catalog sync lease was superseded before saving progress.")
+        return current
 
     def try_acquire_catalog_sync_lock(self, owner_id: str, ttl_sec: float = 55.0) -> Tuple[bool, CatalogIngestionStatusV3]:
         now_ms = _utc_now_ms()
         db = self._require_db()
         fb_fs = _get_fb_firestore()
 
-        if db is not None and hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
-            sync_ref = self._catalog_col(db).document("sync_state")
+        def acquire(cur: CatalogIngestionStatusV3) -> Tuple[bool, CatalogIngestionStatusV3]:
+            if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
+                return False, cur
+            cur.lockOwner = owner_id
+            cur.lockExpiresAtMs = now_ms + int(ttl_sec * 1000)
+            cur.status = "RUNNING"
+            cur.lastAttemptAtMs = now_ms
+            return True, cur
 
-            @fb_fs.transactional
-            def _txn_sync_lock(transaction: Any) -> Tuple[bool, CatalogIngestionStatusV3]:
-                snap = sync_ref.get(transaction=transaction)
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    cur = CatalogIngestionStatusV3.model_validate(snap.to_dict())
-                else:
-                    cur = CatalogIngestionStatusV3()
-                if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
-                    return False, cur
-                cur.lockOwner = owner_id
-                cur.lockExpiresAtMs = now_ms + int(ttl_sec * 1000)
-                cur.status = "RUNNING"
-                cur.lastAttemptAtMs = now_ms
-                transaction.set(sync_ref, cur.model_dump(mode="json"), merge=False)
-                return True, cur
-
-            try:
-                ok, result_state = _txn_sync_lock(db.transaction())
-                with self._lock:
-                    self._fs_reads += 1
-                    if ok:
-                        self._fs_writes += 1
-                    self._catalog_sync_status = result_state.model_copy(deep=True)
-                return ok, result_state.model_copy(deep=True)
-            except Exception as exc:
-                logger.warning("Transactional catalog sync lock fallback: %s", type(exc).__name__)
-
-        cur = self.get_catalog_sync_state()
-        if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
-            return False, cur
-        cur.lockOwner = owner_id
-        cur.lockExpiresAtMs = now_ms + int(ttl_sec * 1000)
-        cur.status = "RUNNING"
-        cur.lastAttemptAtMs = now_ms
-        saved = self.save_catalog_sync_state(cur)
-        return True, saved
+        return self._update_catalog_sync_lease(db, fb_fs, acquire)
 
     def release_catalog_sync_lock(self, owner_id: str, final_state: Optional[CatalogIngestionStatusV3] = None) -> CatalogIngestionStatusV3:
-        now_ms = _utc_now_ms()
-        state = (final_state or self.get_catalog_sync_state()).model_copy(deep=True)
-        db = self._require_db()
-        fb_fs = _get_fb_firestore()
+        def release(cur: CatalogIngestionStatusV3) -> Tuple[bool, CatalogIngestionStatusV3]:
+            if cur.lockOwner != owner_id:
+                return False, cur
+            state = (final_state or cur).model_copy(deep=True)
+            state.lockOwner = ""
+            state.lockExpiresAtMs = 0
+            return True, state
 
-        if db is not None and hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
-            sync_ref = self._catalog_col(db).document("sync_state")
+        _, state = self._update_catalog_sync_lease(self._require_db(), _get_fb_firestore(), release)
+        return state
 
-            @fb_fs.transactional
-            def _txn_release_lock(transaction: Any) -> Tuple[bool, CatalogIngestionStatusV3]:
-                snap = sync_ref.get(transaction=transaction)
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    cur = CatalogIngestionStatusV3.model_validate(snap.to_dict())
-                    # Do not clobber another worker's active lock if ours expired.
-                    if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
-                        return False, cur
-                to_save = state.model_copy(deep=True)
-                to_save.lockOwner = ""
-                to_save.lockExpiresAtMs = 0
-                transaction.set(sync_ref, to_save.model_dump(mode="json"), merge=False)
-                return True, to_save
+    def _update_catalog_sync_lease(
+        self,
+        db: Any,
+        fb_fs: Any,
+        update: Callable[[CatalogIngestionStatusV3], Tuple[bool, CatalogIngestionStatusV3]],
+    ) -> Tuple[bool, CatalogIngestionStatusV3]:
+        if db is None:
+            with self._lock:
+                changed, state = update(self._catalog_sync_status.model_copy(deep=True))
+                if changed:
+                    self._catalog_sync_status = state.model_copy(deep=True)
+                    self._catalog_sync_status_exp = time.monotonic() + 15.0
+                return changed, state
 
-            try:
-                released, result_state = _txn_release_lock(db.transaction())
-                with self._lock:
-                    self._fs_reads += 1
-                    if released:
-                        self._fs_writes += 1
-                    self._catalog_sync_status = result_state.model_copy(deep=True)
-                return result_state.model_copy(deep=True)
-            except Exception as exc:
-                logger.warning("Transactional catalog sync unlock fallback: %s", type(exc).__name__)
+        if not hasattr(db, "transaction") or not hasattr(fb_fs, "transactional"):
+            raise EiPersistenceError("Persistent catalog sync leases require transactional storage.")
+        sync_ref = self._catalog_col(db).document("sync_state")
 
-        cur = self.get_catalog_sync_state()
-        if cur.lockOwner and cur.lockOwner != owner_id and cur.lockExpiresAtMs > now_ms:
-            return cur
-        state.lockOwner = ""
-        state.lockExpiresAtMs = 0
-        return self.save_catalog_sync_state(state)
+        @fb_fs.transactional
+        def apply(transaction: Any) -> Tuple[bool, CatalogIngestionStatusV3]:
+            snap = sync_ref.get(transaction=transaction)
+            cur = CatalogIngestionStatusV3.model_validate(snap.to_dict()) if snap.exists else CatalogIngestionStatusV3()
+            changed, state = update(cur)
+            if changed:
+                transaction.set(sync_ref, state.model_dump(mode="json"), merge=False)
+            return changed, state
 
-    def get_catalog_index_stats(self) -> CatalogIndexStatsV3:
+        try:
+            changed, state = apply(db.transaction())
+        except Exception as exc:
+            raise EiPersistenceError(f"Catalog sync lease transaction failed ({type(exc).__name__})") from exc
+        with self._lock:
+            self._fs_reads += 1
+            if changed:
+                self._fs_writes += 1
+            self._catalog_sync_status = state.model_copy(deep=True)
+            self._catalog_sync_status_exp = time.monotonic() + 15.0
+        return changed, state
+
+    def get_catalog_index_stats(
+        self, *, sync_state: Optional[CatalogIngestionStatusV3] = None, cached_only: bool = False
+    ) -> CatalogIndexStatsV3:
         with self._lock:
             warm_shards = dict(self._catalog_shards)
         if warm_shards:
@@ -3510,18 +3510,22 @@ class EiV3Repository:
             hyd_failures = sum(1 for r in all_recs if bool(r.lastHydrationError))
             emb_failures = sum(1 for r in all_recs if r.enrichmentStatus == "FAILED")
         else:
-            shards = self._load_catalog_manifests_only()
-            sync_state = self.get_catalog_sync_state()
+            if cached_only:
+                with self._lock:
+                    shards = dict(self._manifest_shards)
+            else:
+                shards = self._load_catalog_manifests_only()
+            effective_sync_state = sync_state if sync_state is not None else self.get_catalog_sync_state()
             total_records = sum(max(s.recordCount, len(s.canonicalIds), len(s.records)) for s in shards.values())
             total_prov = sum(max(len(s.lookupIndex), s.recordCount) for s in shards.values())
             hydrated = 0
-            enriched = int(getattr(sync_state, "enrichedCompletedCount", 0) or 0)
-            embedded = int(getattr(sync_state, "embeddedCount", 0) or 0)
+            enriched = int(getattr(effective_sync_state, "enrichedCompletedCount", 0) or 0)
+            embedded = int(getattr(effective_sync_state, "embeddedCount", 0) or 0)
             playable = 0
             unavail = 0
             unknown_stream = 0
             hyd_failures = 0
-            emb_failures = int(getattr(sync_state, "enrichedFailedCount", 0) or 0)
+            emb_failures = int(getattr(effective_sync_state, "enrichedFailedCount", 0) or 0)
         migrated_cnt = sum(1 for s in shards.values() if s.migratedToPerRecordDocs)
         with self._lock:
             return CatalogIndexStatsV3(
