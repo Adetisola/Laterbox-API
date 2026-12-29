@@ -1072,6 +1072,18 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
 
                     advance_to_next_model = False
                     while True:
+                        # Reset per-attempt buffers before each model/retry attempt so fallback models
+                        # never inherit partial [ACTIONS] flags, pending bracket tails, or stale usage.
+                        if sent_display_len == 0:
+                            accumulated_raw.clear()
+                            pending_tail = ""
+                            actions_tag_seen = False
+                            grounding_sources.clear()
+                            seen_urls.clear()
+                            finish_reason = None
+                            stream_usage_in = 0
+                            stream_usage_out = 0
+                            stream_usage_cached = 0
                         attempt_started_at = _time.monotonic()
                         payload = _build_gemini_payload(
                             request,
@@ -1268,6 +1280,10 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                 backoff_index += 1
                                 advance_to_next_model = True
                                 break
+                            if sent_display_len == 0 and pass_idx + 1 < len(search_passes):
+                                logger.warning("Gemini grounded stream (%s) timed out; falling back to ungrounded pass", model)
+                                yield ": keepalive\n\n"
+                                break
                             raise
                         except hx.HTTPError as http_exc:
                             logger.warning("Gemini stream (%s) transport error: %s", model, http_exc)
@@ -1282,6 +1298,10 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                 await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
                                 backoff_index += 1
                                 advance_to_next_model = True
+                                break
+                            if sent_display_len == 0 and pass_idx + 1 < len(search_passes):
+                                logger.warning("Gemini grounded stream (%s) transport error; falling back to ungrounded pass", model)
+                                yield ": keepalive\n\n"
                                 break
                             yield _format_sse_event(
                                 "response_error",

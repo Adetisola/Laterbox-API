@@ -425,6 +425,8 @@ async def upload_hero_asset(
             body_json = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON asset payload.") from exc
+        if not isinstance(body_json, dict):
+            raise HTTPException(status_code=400, detail="JSON asset payload must be an object.")
         b64_raw = str(body_json.get("dataBase64") or "").strip()
         if b64_raw.startswith("data:") and "," in b64_raw:
             b64_raw = b64_raw.split(",", 1)[1]

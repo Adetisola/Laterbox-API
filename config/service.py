@@ -852,19 +852,47 @@ def upload_hero_asset(
     return get_config_repository().save_hero_asset(validated, actor)
 
 
+_hero_asset_miss_cache: Dict[str, float] = {}
+_HERO_ASSET_MISS_TTL_SEC = 60.0
+_HERO_ASSET_MISS_MAX_ENTRIES = 512
+
+
 def get_hero_asset_payload(asset_id: str) -> Dict[str, Any]:
+    now = time.monotonic()
     with _state_lock:
         cached = _hero_asset_cache.get(asset_id)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            return cached
+        miss_until = _hero_asset_miss_cache.get(asset_id)
+        if miss_until is not None:
+            if now < miss_until:
+                raise HTTPException(status_code=404, detail="Hero asset not found.")
+            _hero_asset_miss_cache.pop(asset_id, None)
     asset = get_config_repository().get_hero_asset(asset_id)
     if asset is None:
+        with _state_lock:
+            if len(_hero_asset_miss_cache) >= _HERO_ASSET_MISS_MAX_ENTRIES:
+                _hero_asset_miss_cache.pop(next(iter(_hero_asset_miss_cache)), None)
+            _hero_asset_miss_cache[asset_id] = time.monotonic() + _HERO_ASSET_MISS_TTL_SEC
         raise HTTPException(status_code=404, detail="Hero asset not found.")
     with _state_lock:
+        _hero_asset_miss_cache.pop(asset_id, None)
         if len(_hero_asset_cache) >= 32:
             _hero_asset_cache.pop(next(iter(_hero_asset_cache)), None)
         _hero_asset_cache[asset_id] = asset
     return asset
+
+
+def get_stream_remote_poll_interval_sec() -> float:
+    """Periodic remote Firestore re-check interval for SSE config streams.
+    On serverless runtimes (no shared local stamp file), falls back to public config cache TTL (default 10s).
+    On long-lived single-host workers (EC2), cross-worker stamp files propagate local publishes in <500ms,
+    so a 60s periodic remote check avoids hundreds of redundant Firestore point reads while still converging
+    external publishes."""
+    from runtime_env import is_serverless_runtime
+
+    default_poll = get_public_config_cache_ttl_sec() if is_serverless_runtime() else 60.0
+    return _float_env("LATERBOX_CONFIG_STREAM_REMOTE_POLL_SEC", default_poll, 5.0, 600.0)
 
 
 async def stream_published_config_events(
@@ -881,6 +909,7 @@ async def stream_published_config_events(
     duration_cap = max_duration_sec if max_duration_sec is not None else _float_env(
         "LATERBOX_CONFIG_STREAM_MAX_SEC", default_max, 5.0, 600.0
     )
+    remote_poll_sec = get_stream_remote_poll_interval_sec()
     started = time.monotonic()
     last_keepalive = started
     last_remote_check = started
@@ -888,7 +917,7 @@ async def stream_published_config_events(
     def _current_meta(force: bool = False) -> Tuple[int, str, str]:
         rec, _ = get_published_cached(
             force_refresh=force,
-            ttl_override_sec=get_public_config_cache_ttl_sec(),
+            ttl_override_sec=remote_poll_sec,
         )
         return int(rec.revision), str(rec.publishedAt or ""), str(rec.etag or "")
 
@@ -908,7 +937,7 @@ async def stream_published_config_events(
             stamp_bumped = _sync_cross_worker_stamp_locked(allow_with_override=False)
             cached_rev = int(_published_cache["record"].revision) if _published_cache is not None else None
         needs_remote_check = stamp_bumped or (cached_rev is not None and cached_rev != last_emitted_rev) or (
-            (now - last_remote_check) >= get_public_config_cache_ttl_sec()
+            (now - last_remote_check) >= remote_poll_sec
         )
         if needs_remote_check:
             last_remote_check = now

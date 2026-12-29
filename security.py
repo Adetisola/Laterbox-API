@@ -443,8 +443,10 @@ def _verify_web_service_request(
 
     # Replay protection: atomically record the nonce ONLY after all
     # verification checks have passed. An invalid signature must not
-    # consume a nonce.
-    if not nonce_store.record_if_absent(nonce, WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS):
+    # consume a nonce. TTL must span the full [-skew, +skew] acceptance
+    # window so a valid timestamp cannot be replayed after early eviction.
+    nonce_ttl_seconds = (WEBSITE_SERVICE_MAX_CLOCK_SKEW_SECONDS * 2) + 1
+    if not nonce_store.record_if_absent(nonce, nonce_ttl_seconds):
         return False
 
     return True
@@ -1370,9 +1372,10 @@ def _enforce_or_exempt_website(
                 from config import service as config_service
 
                 policy = config_service.get_enforcement_version_policy_if_configured()
-                mode = (getattr(policy, "enforcementMode", "") or "").strip().lower()
+                raw_mode = (getattr(policy, "enforcementMode", "") or "").strip().lower()
                 enabled = bool(getattr(policy, "enforcementEnabled", False))
-                if enabled and mode == "monitor":
+                effective_mode = "enforce" if enabled else raw_mode
+                if effective_mode in ("monitor", "enforce"):
                     analytics_enabled = bool(
                         config_service.get_analytics_control_if_configured().collectionEnabled
                     )

@@ -502,18 +502,30 @@ class SqliteQuery:
                     break
 
         for field_path, desc in reversed(self._orderings):
-            def _sort_key(item: Tuple[str, str, Dict[str, Any]]):
+            def _extract_sort_val(item: Tuple[str, str, Dict[str, Any]]) -> Tuple[bool, Any]:
+                if field_path == "__name__":
+                    return True, item[1]
                 exists, v = _get_field_path(item[2], field_path)
                 if not exists or v is None:
-                    return (1, "")
+                    return False, None
                 if isinstance(v, datetime):
                     dt = v if v.tzinfo is not None else v.replace(tzinfo=timezone.utc)
-                    return (0, dt.timestamp())
-                return (0, v)
+                    return True, dt.timestamp()
+                return True, v
+
+            present: List[Tuple[Any, Tuple[str, str, Dict[str, Any]]]] = []
+            missing: List[Tuple[str, str, Dict[str, Any]]] = []
+            for item in matched:
+                has_val, sort_v = _extract_sort_val(item)
+                if has_val:
+                    present.append((sort_v, item))
+                else:
+                    missing.append(item)
             try:
-                matched.sort(key=_sort_key, reverse=desc)
+                present.sort(key=lambda pair: pair[0], reverse=desc)
             except TypeError:
-                matched.sort(key=lambda item: str(_get_field_path(item[2], field_path)[1]), reverse=desc)
+                present.sort(key=lambda pair: str(pair[0]), reverse=desc)
+            matched = [item for _, item in present] + missing
 
         if self._limit_n is not None:
             matched = matched[: self._limit_n]
@@ -535,6 +547,46 @@ class SqliteQuery:
 
     def get(self, *args: Any, **kwargs: Any) -> List[SqliteDocumentSnapshot]:
         return self.stream(*args, **kwargs)
+
+    def count(self, alias: Optional[str] = None) -> "_SqliteCountAggregation":
+        return _SqliteCountAggregation(self, alias=alias)
+
+
+class _SqliteAggregateValue:
+    def __init__(self, value: int, alias: Optional[str] = None) -> None:
+        self.value = int(value)
+        self.alias = alias or "field_1"
+
+
+class _SqliteCountAggregation:
+    def __init__(self, query: SqliteQuery, alias: Optional[str] = None) -> None:
+        self._query = query
+        self._alias = alias
+
+    def get(self, *args: Any, **kwargs: Any) -> List[List[_SqliteAggregateValue]]:
+        if (
+            not self._query._filters
+            and not self._query._is_group
+            and self._query._limit_n is None
+            and not self._query._orderings
+            and self._query._selected_fields is None
+        ):
+            conn, needs_lock = self._query._client._get_reader_conn()
+            if needs_lock:
+                with self._query._client._lock:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM lb_docs WHERE collection = ?",
+                        (self._query._collection_path,),
+                    ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM lb_docs WHERE collection = ?",
+                    (self._query._collection_path,),
+                ).fetchone()
+            cnt = int(row[0] if row and row[0] is not None else 0)
+        else:
+            cnt = len(self._query.stream())
+        return [[_SqliteAggregateValue(cnt, alias=self._alias)]]
 
 
 class SqliteCollectionRef(SqliteQuery):
@@ -928,6 +980,7 @@ class SqliteFirestoreClient:
                     position_bucket TEXT NOT NULL,
                     impressions INTEGER NOT NULL DEFAULT 0,
                     opens INTEGER NOT NULL DEFAULT 0,
+                    selected INTEGER NOT NULL DEFAULT 0,
                     playback_starts INTEGER NOT NULL DEFAULT 0,
                     first_frames INTEGER NOT NULL DEFAULT 0,
                     meaningful_watches INTEGER NOT NULL DEFAULT 0,
@@ -942,6 +995,12 @@ class SqliteFirestoreClient:
                 );
                 """
             )
+            ei_q_cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(lb_ei_quality_daily);").fetchall()
+            }
+            if "selected" not in ei_q_cols:
+                self._conn.execute("ALTER TABLE lb_ei_quality_daily ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;")
 
             self._conn.execute(
                 """
@@ -966,10 +1025,20 @@ class SqliteFirestoreClient:
                     qualified_watch INTEGER NOT NULL DEFAULT 0,
                     return_watch INTEGER NOT NULL DEFAULT 0,
                     suppression_reason TEXT,
+                    positive_action INTEGER NOT NULL DEFAULT 0,
+                    negative_action INTEGER NOT NULL DEFAULT 0,
                     updated_at_ms INTEGER NOT NULL
                 );
                 """
             )
+            notif_cols = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(lb_notif_instances);").fetchall()
+            }
+            if "positive_action" not in notif_cols:
+                self._conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN positive_action INTEGER NOT NULL DEFAULT 0;")
+            if "negative_action" not in notif_cols:
+                self._conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN negative_action INTEGER NOT NULL DEFAULT 0;")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
             )

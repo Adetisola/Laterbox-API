@@ -64,6 +64,8 @@ ALLOWED_SCREEN_IDS = {
     "profile": "Profile",
     "weekly_recap": "Weekly Recap",
     "release_radar": "Release Radar",
+    "home": "Home",
+    "watch_party": "Watch Party",
 }
 
 ALLOWED_FEATURE_IDS = {
@@ -85,6 +87,8 @@ ALLOWED_FEATURE_IDS = {
     "watch_week_open": "Watch Week Open",
     "watch_week_share": "Watch Week Share",
     "watchlist_play": "Watchlist Play",
+    "watch_party_deep_link_open": "Watch Party Deep Link",
+    "custom_smart_reminder": "Custom Smart Reminder",
 }
 
 ALLOWED_ERROR_CATEGORIES = {
@@ -146,9 +150,18 @@ PERF_HISTOGRAM_BOUNDS_MS = (
 )
 
 
-def perf_histogram_bucket_key(duration_ms: int) -> str:
+COUNT_PERFORMANCE_METRICS = {
+    "playback_rebuffer_count",
+    "stream_fallback_switch_count",
+}
+
+COUNT_HISTOGRAM_BOUNDS = (0, 1, 2, 3, 5, 10, 20, 50, 100)
+
+
+def perf_histogram_bucket_key(duration_ms: int, metric_name: Optional[str] = None) -> str:
     clamped = max(0, min(MAX_PERFORMANCE_DURATION_MS, int(duration_ms)))
-    for bound in PERF_HISTOGRAM_BOUNDS_MS:
+    bounds = COUNT_HISTOGRAM_BOUNDS if metric_name in COUNT_PERFORMANCE_METRICS else PERF_HISTOGRAM_BOUNDS_MS
+    for bound in bounds:
         if clamped <= bound:
             return f"le_{bound}"
     return f"le_{MAX_PERFORMANCE_DURATION_MS}"
@@ -156,21 +169,28 @@ def perf_histogram_bucket_key(duration_ms: int) -> str:
 
 def estimate_histogram_percentile_ms(buckets: Dict[str, int], percentile: float) -> Optional[int]:
     """
-    Estimates a percentile latency (ms) from fixed histogram bucket counts.
-    Returns the upper bound of the bucket containing the target rank, or None
-    when no valid bucket samples exist (never fabricates a percentile).
+    Estimates a percentile value from fixed histogram bucket counts.
+    Supports both millisecond latency bounds (le_25..le_600000) and unitless count bounds
+    (le_0..le_100) by sorting valid `le_<N>` keys numerically. Returns the upper bound of
+    the bucket containing the target rank, or None when no valid bucket samples exist.
     """
     if not buckets:
         return None
     counts_by_bound: List[tuple[int, int]] = []
     total = 0
-    for bound in PERF_HISTOGRAM_BOUNDS_MS:
-        cnt = int(buckets.get(f"le_{bound}", 0) or 0)
+    for key, raw_cnt in buckets.items():
+        if not isinstance(key, str) or not key.startswith("le_"):
+            continue
+        suffix = key[3:]
+        if not suffix.isdigit():
+            continue
+        cnt = int(raw_cnt or 0)
         if cnt > 0:
-            counts_by_bound.append((bound, cnt))
+            counts_by_bound.append((int(suffix), cnt))
             total += cnt
     if total <= 0:
         return None
+    counts_by_bound.sort(key=lambda item: item[0])
     pct = max(0.0, min(100.0, float(percentile)))
     target_rank = max(1, int((pct * total + 99) // 100))
     cumulative = 0
@@ -251,7 +271,9 @@ class AnalyticsEventInput(BaseModel):
     actualWatchMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
     runtimeMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
     qualifiedWatch: Optional[bool] = None
-    mediaKind: Optional[Literal["movie", "series", "episode", "video", "other"]] = None
+    mediaKind: Optional[
+        Literal["movie", "series", "tv_series", "short_drama", "episode", "video", "other"]
+    ] = None
     resolveSource: Optional[str] = Field(default=None, max_length=48)
     failureCategory: Optional[str] = Field(default=None, max_length=48)
     apiLevel: Optional[int] = Field(default=None, ge=19, le=50)
@@ -371,13 +393,13 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError("errorCategory is required when eventType is app_error_observed.")
         if self.httpStatus is not None and self.eventType != "app_error_observed":
             raise ValueError("httpStatus is only supported when eventType is app_error_observed.")
-        if self.coldStart is not None and self.eventType not in (
-            "app_session_started",
-            "watch_session_started",
-            "playback_prepared",
+        if self.coldStart is not None and not (
+            self.eventType in ("app_session_started", "watch_session_started", "playback_prepared")
+            or (self.eventType == "performance_metric" and self.metricName == "player_first_frame_ms")
         ):
             raise ValueError(
-                "coldStart is only supported for app_session_started, watch_session_started, or playback_prepared."
+                "coldStart is only supported for app_session_started, watch_session_started, "
+                "playback_prepared, or player_first_frame_ms performance_metric."
             )
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")
