@@ -118,7 +118,7 @@ def test_firestore_lifetime_install_counter_seeds_via_count_and_avoids_fabricati
             self._col = col
             self.id = doc_id
 
-        def get(self):
+        def get(self, transaction=None):
             return _Snap(self.id, self._col.docs.get(self.id))
 
         def set(self, data: Dict[str, Any], merge: bool = False):
@@ -150,7 +150,17 @@ def test_firestore_lifetime_install_counter_seeds_via_count_and_avoids_fabricati
                 raise AttributeError("no count")
             return _CountQuery(len(self.docs))
 
+    class _Transaction:
+        def run(self, fn):
+            return fn(self)
+
+        def set(self, ref, data, merge=False):
+            ref.set(data, merge=merge)
+
     class _Db:
+        def transaction(self):
+            return _Transaction()
+
         def __init__(self, with_count: bool) -> None:
             self.cols: Dict[str, _Col] = {}
             self._with_count = with_count
