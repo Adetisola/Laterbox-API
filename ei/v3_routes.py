@@ -207,7 +207,19 @@ async def refresh_understanding_v3(
 async def post_compose_v3(request: Request, body: ComposeRequestV3) -> ComposeResponseV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
-        return await v3_composer.compose_homepage_v3(identity.scope_key, body)
+        result = await v3_composer.compose_homepage_v3(identity.scope_key, body)
+    comp = result.composition
+    strategy_counts: Dict[str, int] = {}
+    item_counts: Dict[str, int] = {}
+    for rail in comp.rails:
+        strategy_counts[rail.strategy] = strategy_counts.get(rail.strategy, 0) + 1
+        item_counts[rail.strategy] = item_counts.get(rail.strategy, 0) + len(rail.items)
+    logger.info(
+        "EI v3 compose status=%s personalized=%s cached=%s model=%s rail_counts=%s item_counts=%s",
+        comp.refreshStatus, comp.personalized, result.servedFromCache, comp.usedCloudModel, strategy_counts, item_counts,
+        extra={"compose_status": comp.refreshStatus, "rail_strategy_counts": strategy_counts, "rail_item_counts": item_counts},
+    )
+    return result
 
 
 @router.post("/catalog/resolve", dependencies=[Depends(security.require_api_auth)])

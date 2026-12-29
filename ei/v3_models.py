@@ -425,6 +425,7 @@ class CatalogRecordV3(BaseModel):
     backdropHeight: Optional[int] = Field(default=None, ge=1, le=20000)
     artworkRefs: Dict[str, str] = Field(default_factory=dict)
     imdbRating: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    imdbRatingCount: Optional[int] = Field(default=None, ge=0)
     popularityScore: float = Field(default=0.0, ge=0.0)
 
     providers: Dict[str, ProviderPresenceV3] = Field(default_factory=dict)
@@ -631,6 +632,7 @@ class HomepageRailItemV3(BaseModel):
     productionCountries: List[str] = Field(default_factory=list, max_length=8)
     cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=6)
     imdbRating: Optional[float] = None
+    imdbRatingCount: Optional[int] = Field(default=None, ge=0)
     confidence: float = Field(default=0.6, ge=0.0, le=1.0)
     recommendationId: str = Field(default="", max_length=128)
     reason: str = Field(default="", max_length=240)

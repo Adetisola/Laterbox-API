@@ -300,6 +300,7 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
                         "id": "overfull_rail",
                         "title": "Because You Watched",
                         "strategy": "because_you_enjoyed",
+                        "anchorMediaKey": "moviebox:item_14",
                         "reasoning": "Follow-up stories.",
                         "mediaKeys": [f"moviebox:item_{i}" for i in range(15, 29)],
                     },
@@ -353,12 +354,14 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
             scope2,
             ComposeRequestV3(
                 refresh=True,
-                watchHistoryKeys=["moviebox:item_10"],
+                watchHistoryKeys=["moviebox:item_10", "moviebox:item_14"],
+                completedKeys=["moviebox:item_14"],
             ),
         )
         rails = res.composition.rails
-        assert len(rails) == 2
-        rail1, rail2 = rails[0], rails[1]
+        rail1 = next(rail for rail in rails if rail.strategy == "picked_for_you")
+        rail2 = next(rail for rail in rails if rail.strategy == "because_you_enjoyed")
+        assert rail2.anchorMediaKey == "moviebox:item_14"
         # Rail 1 backfilled to 8; item_1 rejected by D1; item_9 unplayable; item_10 in watchHistoryKeys
         assert 8 <= len(rail1.items) <= 10
         assert rail1.maxItems == 10
@@ -385,7 +388,7 @@ def test_compose_enforces_rail_bounds_backfill_dedup_dimensions_and_ei_hero_pick
         # eiHeroPicks: up to 2, distinct from rails & watch history, strictly landscape (>= 1.4)
         hero_picks = res.composition.eiHeroPicks
         assert 1 <= len(hero_picks) <= 2
-        all_rail_keys = set(rail1_keys) | set(rail2_keys)
+        all_rail_keys = {item.mediaKey for rail in rails for item in rail.items}
         for hp in hero_picks:
             assert hp.mediaKey not in all_rail_keys
             assert hp.mediaKey != "moviebox:item_10"

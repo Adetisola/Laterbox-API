@@ -18,12 +18,15 @@ import math
 import time
 import uuid
 from collections import Counter
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ei.v3_catalog import (
+    get_top_rated_catalog_records,
     is_cam_or_low_quality_title,
+    is_record_eligible_for_recommendation,
+    rank_top_rated,
     retrieve_candidates_for_user,
     retrieve_exploration_candidates_for_user,
     retrieve_similar_candidates_for_anchor,
@@ -78,7 +81,7 @@ _ORIGIN_DIVERSITY_STRATEGIES = {
 _MAX_UNSUPPORTED_ORIGIN_PER_RAIL = 4
 
 
-_POLICY_VERSION = "v3.3-candidate-coverage"
+_POLICY_VERSION = "v3.4-rail-coverage"
 _EXPERIMENT_ID = "ei_v3_nbw_t3"
 
 _BACKGROUND_SWR_TASKS: Set[asyncio.Task[Any]] = set()
@@ -701,6 +704,7 @@ def _to_rail_item(
         productionCountries=rec.productionCountries[:8],
         cinemaIndustryClusters=rec.cinemaIndustryClusters[:6],
         imdbRating=rec.imdbRating,
+        imdbRatingCount=rec.imdbRatingCount,
         confidence=round(max(0.0, min(1.0, confidence)), 3),
         recommendationId=recommendation_id,
         reason=reason[:240],
@@ -726,6 +730,7 @@ def _build_non_personalized_composition(
     profile_version: int = 0,
     now_ms: Optional[int] = None,
     include_tonights_three: bool = False,
+    top_rated_records: Optional[List[CatalogRecordV3]] = None,
 ) -> HomepageCompositionV3:
     cur_ms = now_ms or int(time.time() * 1000)
     eligible = [
@@ -734,7 +739,7 @@ def _build_non_personalized_composition(
     ]
     by_popular = sorted(eligible, key=lambda r: (r.popularityScore, r.imdbRating or 0.0), reverse=True)
     by_recent = sorted(eligible, key=lambda r: (r.releaseDate, r.updatedAtMs), reverse=True)
-    by_top = sorted(eligible, key=lambda r: (r.imdbRating or 0.0, r.popularityScore), reverse=True)
+    by_top = top_rated_records if top_rated_records is not None else rank_top_rated(eligible)
 
     used_keys: Set[str] = set()
     used_canonicals: Set[str] = set()
@@ -772,6 +777,7 @@ def _build_non_personalized_composition(
         return picked
 
     rails: List[HomepageRailV3] = []
+    top_items = _take_unique(by_top, 10)
     pop_items = _take_unique(by_popular, 10, balance_origins=True)
     if pop_items:
         rid = f"rec_np_pop_{uuid.uuid4().hex[:8]}"
@@ -802,7 +808,6 @@ def _build_non_personalized_composition(
                 items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in recent_items],
             )
         )
-    top_items = _take_unique(by_top, 10)
     if top_items:
         rid = f"rec_np_top_{uuid.uuid4().hex[:8]}"
         rails.append(
@@ -900,6 +905,7 @@ def _get_or_build_non_personalized_cached(
         status=status,
         now_ms=now_ms,
         include_tonights_three=include_tonights_three,
+        top_rated_records=get_top_rated_catalog_records(repo, all_catalog, excluded_keys),
     )
     if not excluded_keys:
         if len(_NON_PERS_CACHE) >= 16:
@@ -994,6 +1000,7 @@ async def compose_homepage_v3(
             status="PENDING",
             profile_version=prof_ver,
             now_ms=now_ms,
+            top_rated_records=get_top_rated_catalog_records(repo, all_catalog, excluded_keys),
         )
         return ComposeResponseV3(
             composition=fallback_np,
@@ -1060,6 +1067,7 @@ async def compose_homepage_v3(
             limit=64,
             use_semantic_embeddings=policy.semanticRetrievalEnabled,
         )
+        relevance_candidates = list(candidates)
         anchor_candidates_by_key: Dict[str, List[CatalogRecordV3]] = {}
         anchor_titles_by_key: Dict[str, str] = {}
         anchor_relation_by_key: Dict[str, str] = {}
@@ -1126,7 +1134,6 @@ async def compose_homepage_v3(
             and policy.streamVerificationMaxChecksPerCompose > 0
         ):
             try:
-                from ei.v3_catalog import is_record_eligible_for_recommendation
                 from ei.v3_ingestion import spot_verify_catalog_streams
 
                 sv_res = await spot_verify_catalog_streams(
@@ -1461,6 +1468,7 @@ async def compose_homepage_v3(
                     resolved_anchor_key: Optional[str] = None
                     final_rail_title = rplan.title[:120]
                     if is_byw_rail:
+                        strat = "because_you_enjoyed"
                         eligible_completed_base = [ck for ck in completed_keys if ck not in excluded_keys]
                         eligible_completed: Set[str] = set(eligible_completed_base)
                         if eligible_completed_base:
@@ -1490,7 +1498,14 @@ async def compose_homepage_v3(
                             resolved_anchor_key = raw_anchor
                             if matches_active and not matches_completed and arec is not None and arec.title:
                                 final_rail_title = f"Because You're Watching {arec.title}"[:120]
-                        elif req.completedKeys is not None and not (eligible_completed or eligible_active):
+                        elif anchor_titles_by_key:
+                            resolved_anchor_key = next(iter(anchor_titles_by_key))
+                            anchor_title = anchor_titles_by_key[resolved_anchor_key]
+                            if anchor_relation_by_key[resolved_anchor_key] == "active_series":
+                                final_rail_title = f"Because You're Watching {anchor_title}"[:120]
+                            else:
+                                final_rail_title = f"Because You Enjoyed {anchor_title}"[:120]
+                        else:
                             continue
                     else:
                         resolved_anchor_key = rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None
@@ -1610,84 +1625,153 @@ async def compose_homepage_v3(
                 if cand_rec is not None and cand_rec.canonicalId:
                     used_canonicals.add(cand_rec.canonicalId)
 
-        # Ensure at least one active >=3-episode series anchor rail surfaces when Gemini didn't include one
-        if validated_rails and active_series_anchor_keys and len(validated_rails) < 6:
-            existing_anchor_keys = {r.anchorMediaKey for r in validated_rails if r.anchorMediaKey}
-            for ak in active_series_anchor_keys:
-                arec = repo.resolve_catalog_record(ak)
-                if arec is None or not arec.title:
+        # Seed missing strategies before filling existing rails to their display size.
+        # Only commit a new rail when it can supply four distinct, eligible titles.
+        if gemini_plan is not None:
+            strategy_names = {
+                "picked_for_you": "Picked for You",
+                "because_you_enjoyed": "Because You Enjoyed",
+                "discover_something_new": "Discover Something New",
+                "trending_in_interests": "Trending in Your Interests",
+            }
+            existing_strategies = {rail.strategy for rail in validated_rails}
+            missing = set(strategy_names) - existing_strategies
+            if len(validated_rails) + len(missing) > 6:
+                optional_slots = max(0, 6 - len(strategy_names))
+                prioritized = []
+                for rail in validated_rails:
+                    if rail.strategy in strategy_names:
+                        prioritized.append(rail)
+                    elif optional_slots > 0:
+                        prioritized.append(rail)
+                        optional_slots -= 1
+                validated_rails = prioritized[:6]
+                used_item_keys = {item.mediaKey for rail in validated_rails for item in rail.items}
+                used_titles = {_norm_title_key(item.title) for rail in validated_rails for item in rail.items}
+                used_canonicals = {
+                    rec.canonicalId for key in used_item_keys
+                    if (rec := candidates_by_key.get(key)) is not None and rec.canonicalId
+                }
+
+            eligible = {
+                rec.mediaKey: rec for rec in candidates
+                if rec.mediaKey not in d1_rejected
+                and rec.mediaKey not in watch_avoid and rec.canonicalId not in watch_avoid
+                and rec.mediaKey not in excluded_keys and rec.canonicalId not in excluded_keys
+                and is_record_eligible_for_recommendation(
+                    rec, exclude_cam=True,
+                    allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                )[0]
+            }
+            # Retain enough candidates to bring the model's sparse rails up to display size.
+            needed = sum(max(0, 8 - len(rail.items)) for rail in validated_rails)
+            spare = len({
+                _norm_title_key(rec.title) for rec in eligible.values()
+                if rec.mediaKey not in used_item_keys and rec.canonicalId not in used_canonicals
+                and _norm_title_key(rec.title) not in used_titles
+            }) - needed
+
+            # Keep eligible cards from underrepresented origins available to
+            # sparse model rails that already hit their unsupported-origin cap.
+            reserved_for_model: Set[str] = set()
+            for rail in validated_rails:
+                if rail.strategy not in _ORIGIN_DIVERSITY_STRATEGIES or len(rail.items) >= 8:
                     continue
-                akey = arec.mediaKey or ak
-                if akey in existing_anchor_keys or ak in existing_anchor_keys:
-                    continue
-                am_pool = anchor_candidates_by_key.get(akey) or anchor_candidates_by_key.get(ak) or []
-                picked_anchor_items: List[HomepageRailItemV3] = []
-                pending_keys: List[str] = []
-                pending_canonicals: List[str] = []
-                pending_titles: List[str] = []
-                rec_id = f"rec_byw_active_{uuid.uuid4().hex[:8]}"
-                for am in am_pool:
-                    if len(picked_anchor_items) >= 8:
+                count_by_origin = Counter(unsupported_origin(item) for item in rail.items)
+                slots = 8 - len(rail.items)
+                for rec in relevance_candidates:
+                    if rec.mediaKey not in eligible or rec.mediaKey in used_item_keys or rec.mediaKey in reserved_for_model:
+                        continue
+                    origin = unsupported_origin(rec)
+                    if origin and count_by_origin[origin] >= _MAX_UNSUPPORTED_ORIGIN_PER_RAIL:
+                        continue
+                    reserved_for_model.add(rec.mediaKey)
+                    count_by_origin[origin] += 1
+                    slots -= 1
+                    if slots == 0:
                         break
-                    am_nt = _norm_title_key(am.title)
+
+            def seed_rail(strategy: str, pool: List[CatalogRecordV3], anchor_key: Optional[str] = None) -> None:
+                nonlocal spare
+                if strategy not in missing or spare < 4 or len(validated_rails) >= 6:
+                    return
+                anchor_title = anchor_titles_by_key.get(anchor_key or "")
+                active_anchor = anchor_relation_by_key.get(anchor_key or "") == "active_series"
+                title = strategy_names[strategy]
+                if anchor_title:
+                    prefix = "Because You're Watching" if active_anchor else title
+                    title = f"{prefix} {anchor_title}"
+                rid = f"rec_{strategy}_{uuid.uuid4().hex[:8]}"
+                selected = []
+                keys: Set[str] = set()
+                canonicals: Set[str] = set()
+                titles: Set[str] = set()
+                origins: Counter[str] = Counter()
+                for candidate in pool:
+                    rec = eligible.get(candidate.mediaKey)
+                    if rec is None:
+                        continue
+                    nt = _norm_title_key(rec.title)
                     if (
-                        am.mediaKey in excluded_keys
-                        or am.mediaKey in d1_rejected
-                        or am.mediaKey in used_item_keys
-                        or am.mediaKey in pending_keys
-                        or am.mediaKey in watch_avoid
-                        or (
-                            am.canonicalId
-                            and (
-                                am.canonicalId in used_canonicals
-                                or am.canonicalId in pending_canonicals
-                                or am.canonicalId in watch_avoid
-                            )
-                        )
-                        or (am_nt and (am_nt in used_titles or am_nt in pending_titles))
+                        rec.mediaKey in used_item_keys or rec.mediaKey in keys
+                        or (not anchor_key and rec.mediaKey in reserved_for_model)
+                        or (rec.canonicalId and (rec.canonicalId in used_canonicals or rec.canonicalId in canonicals))
+                        or nt in used_titles or nt in titles
                     ):
                         continue
-                    picked_anchor_items.append(
-                        _to_rail_item(
-                            am,
-                            recommendation_id=rec_id,
-                            confidence=0.80,
-                            reason=f"Similar to {arec.title[:60]}.",
-                            matched_dimensions=_matched_dimensions_for_record(am, profile),
-                        )
+                    origin = unsupported_origin(rec) if strategy in _ORIGIN_DIVERSITY_STRATEGIES else ""
+                    if origin and origins[origin] >= _MAX_UNSUPPORTED_ORIGIN_PER_RAIL:
+                        continue
+                    if origin:
+                        origins[origin] += 1
+                    reason, _ = _deterministic_evidence_reason(
+                        rec, profile=profile, personalized=True,
+                        watchlist_keys=watchlist_keys_set, has_new_episode=rec.mediaKey in verified_ep_keys,
                     )
-                    pending_keys.append(am.mediaKey)
-                    if am.canonicalId:
-                        pending_canonicals.append(am.canonicalId)
-                    if am_nt:
-                        pending_titles.append(am_nt)
-                if len(picked_anchor_items) >= 4:
-                    used_item_keys.update(pending_keys)
-                    used_canonicals.update(pending_canonicals)
-                    used_titles.update(pending_titles)
-                    validated_rails.append(
-                        HomepageRailV3(
-                            id=f"byw_watching_{_sanitize_id(arec.title)[:32] or 'series'}",
-                            title=f"Because You're Watching {arec.title}"[:120],
-                            strategy="because_you_enjoyed",
-                            priority=(len(validated_rails) + 1) * 10,
-                            maxItems=10,
-                            recommendationId=rec_id,
-                            reasoning=f"Picked for you based on {arec.title[:80]}.",
-                            anchorMediaKey=akey,
-                            items=picked_anchor_items,
-                        )
-                    )
-                    break
+                    selected.append(_to_rail_item(
+                        rec, recommendation_id=rid, confidence=0.72,
+                        reason=f"Similar to {anchor_title[:60]}." if anchor_title else reason,
+                        matched_dimensions=_matched_dimensions_for_record(rec, profile),
+                    ))
+                    keys.add(rec.mediaKey)
+                    if rec.canonicalId:
+                        canonicals.add(rec.canonicalId)
+                    titles.add(nt)
+                    if len(selected) == 4:
+                        break
+                if len(selected) < 4:
+                    return
+                used_item_keys.update(keys)
+                used_canonicals.update(canonicals)
+                used_titles.update(titles)
+                missing.remove(strategy)
+                spare -= len(selected)
+                validated_rails.append(HomepageRailV3(
+                    id=strategy, title=title[:120], strategy=strategy,
+                    priority=(len(validated_rails) + 1) * 10, maxItems=10,
+                    recommendationId=rid, anchorMediaKey=anchor_key, items=selected,
+                ))
+
+            for anchor_key in anchor_titles_by_key:
+                seed_rail("because_you_enjoyed", anchor_candidates_by_key[anchor_key], anchor_key)
+            seed_rail("picked_for_you", relevance_candidates)
+            if profile_has_signals and "trending_in_interests" in missing:
+                trending = [
+                    rec for rec in relevance_candidates
+                    if _matched_dimensions_for_record(rec, profile)
+                ]
+                trending.sort(key=lambda rec: (rec.popularityScore, rec.mediaKey), reverse=True)
+                seed_rail("trending_in_interests", trending)
+            seed_rail("discover_something_new", exploration_candidates + relevance_candidates)
 
         if validated_rails:
-            from ei.v3_catalog import is_record_eligible_for_recommendation
-
             fallback_catalog: Optional[List[CatalogRecordV3]] = None
             strict_unwatched_strategies = {
                 "picked_for_you",
                 "discover_something_new",
                 "explore_different_genre",
+                "because_you_enjoyed",
+                "trending_in_interests",
             }
             exploration_strategies = {
                 "discover_something_new",
@@ -1760,11 +1844,15 @@ async def compose_homepage_v3(
                             break
                         mk = cand.mediaKey
                         nt = _norm_title_key(cand.title)
-                        if disallow_cam and is_cam_or_low_quality_title(cand.title):
+                        if not is_record_eligible_for_recommendation(
+                            cand, exclude_cam=disallow_cam,
+                            allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                        )[0]:
                             continue
                         if (
                             not mk
                             or mk in excluded_keys
+                            or (cand.canonicalId and cand.canonicalId in excluded_keys)
                             or mk in d1_rejected
                             or mk in rail_seen_keys
                             or mk in used_item_keys
@@ -1939,6 +2027,7 @@ async def compose_homepage_v3(
                 status="DEGRADED",
                 profile_version=profile.profileVersion,
                 now_ms=now_ms,
+                top_rated_records=get_top_rated_catalog_records(repo, None, excluded_keys),
             )
             return ComposeResponseV3(composition=np_comp, servedFromCache=False, refreshTriggered=False)
 

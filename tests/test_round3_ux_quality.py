@@ -38,6 +38,7 @@ def test_non_personalized_rails_include_concise_reasoning():
             format="MOVIE",
             popularityScore=float(100 - i),
             imdbRating=8.2,
+            imdbRatingCount=4_000,
             releaseDate="2025-05-01",
         )
         for i in range(1, 25)
@@ -122,14 +123,16 @@ def test_inbox_resolver_spotify_non_track_and_instagram_5xx():
     try:
         app_client = TestClient(api.app)
 
-        fake_head_resp = SimpleNamespace(url="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
+        fake_head_resp = SimpleNamespace(status_code=200, url="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
         fake_client = MagicMock()
         fake_client.__enter__.return_value = fake_client
         fake_client.__exit__.return_value = False
         fake_client.head.return_value = fake_head_resp
         fake_hx = SimpleNamespace(Client=lambda **kwargs: fake_client, TimeoutException=TimeoutError)
 
-        with patch.object(inbox_resolver, "_get_httpx", return_value=fake_hx):
+        with patch.object(inbox_resolver, "_get_httpx", return_value=fake_hx), patch.object(
+            inbox_resolver, "_is_public_global_host", return_value=True,
+        ):
             resp = app_client.post(
                 "/api/inbox/resolve/spotify",
                 json={"url": "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"},

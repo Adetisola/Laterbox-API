@@ -506,8 +506,7 @@ def test_compose_backfill_skips_zero_affinity_and_sanitizes_ungrounded_reasons_a
         )
     )
     comp = resp.composition
-    assert len(comp.rails) == 1
-    rail = comp.rails[0]
+    rail = next(r for r in comp.rails if r.strategy == "picked_for_you")
     rail_keys = [it.mediaKey for it in rail.items]
     # Unrelated zero-affinity horror items MUST NOT be used to pad the Sci-Fi rail
     assert not any(k.startswith("moviebox:unrel") for k in rail_keys)

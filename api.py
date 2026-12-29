@@ -20,6 +20,7 @@ import uuid
 from collections import OrderedDict as _OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _wait_futures
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 
@@ -2087,6 +2088,7 @@ class MovieBoxEngine:
                 "release_date": sub.get("releaseDate"),
                 "duration": sub.get("duration"),
                 "imdb_rating": sub.get("imdbRatingValue"),
+                "imdb_rating_count": ei_v3_catalog.catalog_rating_count(sub),
                 "genre": sub.get("genre"),
                 "country": sub.get("countryName"),
                 "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
@@ -2504,6 +2506,7 @@ class MovieBoxEngine:
                 "cover_height": rel_cover["height"] if rel_cover else None,
                 "stills": rel_stills,
                 "imdb_rating": item.get("imdbRatingValue"),
+                "imdb_rating_count": ei_v3_catalog.catalog_rating_count(item),
                 "release_date": item.get("releaseDate"),
                 "genre": item.get("genre"),
                 "country": item.get("countryName"),
@@ -2546,6 +2549,7 @@ class MovieBoxEngine:
             "duration": data.get("duration"),
             "duration_sec": duration_sec,
             "imdb_rating": data.get("imdbRatingValue"),
+            "imdb_rating_count": ei_v3_catalog.catalog_rating_count(data) or ei_v3_catalog.catalog_rating_count(h5_subject),
             "imdb_id": data.get("imdbId") or data.get("imdb_id"),
             "genre": data.get("genre"),
             "country": data.get("countryName"),
@@ -2723,29 +2727,61 @@ class MovieBoxEngine:
                 if cached_inner is not None and cached_inner[0] > now_inner:
                     return dict(cached_inner[1])
 
-            url = f"{API_BASE}/staff/subject-list?staffId={staff_id}&page={page}&perPage={per_page}"
-            headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
-            try:
-                resp = self._http_get(url, headers=headers, timeout=_upstream_timeout())
-                if resp.status_code != 200:
-                    raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
-                data = resp.json().get("data", {})
-            except HTTPException:
-                raise
-            except Exception as exc:
-                logger.warning("staff_titles upstream error (%s): %s", staff_id, type(exc).__name__)
-                raise HTTPException(status_code=502, detail="Failed to fetch staff filmography from upstream")
+            def fetch_page(upstream_page: int, upstream_size: int) -> Dict[str, Any]:
+                query = urlencode({"staffId": staff_id, "page": upstream_page, "perPage": upstream_size})
+                headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+                try:
+                    resp = self._http_get(f"{API_BASE}/staff/subject-list?{query}", headers=headers, timeout=_upstream_timeout())
+                    if resp.status_code != 200:
+                        raise HTTPException(status_code=502, detail=f"Upstream staff titles returned HTTP {resp.status_code}")
+                    data = resp.json().get("data")
+                    if not isinstance(data, dict):
+                        raise ValueError("Invalid staff filmography response")
+                    return data
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    logger.warning("staff_titles upstream error (%s): %s", staff_id, type(exc).__name__)
+                    raise HTTPException(status_code=502, detail="Failed to fetch staff filmography from upstream") from exc
 
-            raw_items = data.get("items") or data.get("subjectList") or []
+            upstream_size = min(per_page, 24)
+            offset = (page - 1) * per_page
+            start_page = offset // upstream_size
+            end_page = (offset + per_page - 1) // upstream_size
+            raw_items: List[Dict[str, Any]] = []
+            raw_person: Dict[str, Any] = {}
+            total: Optional[int] = None
+            for upstream_page in range(start_page, end_page + 1):
+                data = fetch_page(upstream_page + 1, upstream_size)
+                batch = data.get("items") or data.get("subjectList") or []
+                # Slice each upstream page at its nominal offset. A short batch can still
+                # have a successor, and must not shift the boundaries of later API pages.
+                batch_offset = upstream_page * upstream_size
+                raw_items.extend(batch[max(0, offset - batch_offset):offset + per_page - batch_offset])
+                person_payload = data.get("staff") or data.get("person")
+                if isinstance(person_payload, dict):
+                    raw_person = {**person_payload, **raw_person}
+                pager = data.get("pager")
+                has_more = None
+                if isinstance(pager, dict):
+                    total = _coerce_int(pager.get("totalCount"))
+                    has_more = pager.get("hasMore")
+                if has_more is False or (has_more is None and (
+                    (total is not None and batch_offset + upstream_size >= total)
+                    or (total is None and len(batch) < upstream_size)
+                )):
+                    break
             items = []
+            seen_ids = set()
             for entry in raw_items:
                 if not isinstance(entry, dict):
                     continue
                 sub = entry.get("subject") if isinstance(entry.get("subject"), dict) else entry
                 sid = str(sub.get("subjectId") or sub.get("subject_id") or "").strip()
                 stype = _coerce_int(sub.get("subjectType"))
-                if not sid or sid == "0" or stype not in _VALID_SUBJECT_TYPES:
+                if not sid or sid == "0" or sid in seen_ids or stype not in _VALID_SUBJECT_TYPES:
                     continue
+                seen_ids.add(sid)
                 cover_meta = self._normalize_image_meta(sub.get("cover"))
                 stills_meta = self._normalize_image_meta(sub.get("stills"))
                 items.append({
@@ -2759,6 +2795,7 @@ class MovieBoxEngine:
                     "cover_height": cover_meta["height"] if cover_meta else None,
                     "stills": stills_meta,
                     "rating": sub.get("imdbRatingValue"),
+                    "rating_count": ei_v3_catalog.catalog_rating_count(sub),
                     "popularity": sub.get("popularity") or sub.get("heat"),
                     "imdb_id": sub.get("imdbId") or sub.get("imdb_id"),
                     "original_title": sub.get("originalTitle"),
@@ -2770,8 +2807,6 @@ class MovieBoxEngine:
                     "genre": sub.get("genre"),
                     "country": sub.get("countryName"),
                 })
-            raw_person = data.get("staff") or data.get("person")
-            raw_person = raw_person if isinstance(raw_person, dict) else {}
             height = _coerce_int(raw_person.get("heightCm") or raw_person.get("height_cm"))
             person = {
                 "biography": str(raw_person.get("biography") or "").strip()[:6000] or None,
@@ -2780,12 +2815,15 @@ class MovieBoxEngine:
                 "place_of_birth": raw_person.get("placeOfBirth"),
                 "height_cm": height if height is not None and 50 <= height <= 260 else None,
             }
-            pager = data.get("pager") if isinstance(data.get("pager"), dict) else {}
+            if any(person.values()):
+                person["source"] = "MovieBox"
+            if raw_person.get("name"):
+                person["name"] = raw_person["name"]
             result = {
                 "staff_id": staff_id,
                 "page": page,
                 "per_page": per_page,
-                "total": pager.get("totalCount") or len(items),
+                "total": total if total is not None else offset + len(items),
                 "items": items,
                 "person": person,
             }
@@ -5683,8 +5721,22 @@ async def dashboard():
     docs_button = "" if _DISABLE_DOCS else '<a class="btn-ghost" href="/docs" target="_blank">Swagger Docs</a>'
     return HTMLResponse(content=html_content.replace("__DOCS_BUTTON__", docs_button))
 
+def _read_release_revision() -> str:
+    try:
+        revision = Path(__file__).with_name("LATERBOX_RELEASE_SHA").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+    return revision if re.fullmatch(r"[a-f0-9]{40}", revision) else ""
+
+
+_RELEASE_REVISION = _read_release_revision()
+
+
 @app.get("/health")
-def health():
+def health(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if _RELEASE_REVISION:
+        response.headers["X-Laterbox-Revision"] = _RELEASE_REVISION
     return {"status": "ok"}
 
 
@@ -6212,18 +6264,76 @@ def get_staff_titles(
     page: int = Query(1, ge=1, le=200),
     per_page: int = Query(24, ge=1, le=50),
     person_name: Optional[str] = Query(None, min_length=1, max_length=120),
+    title_id: Optional[str] = Query(None, min_length=1, max_length=120),
+    title_name: Optional[str] = Query(None, min_length=1, max_length=300),
+    title_year: Optional[int] = Query(None, ge=1888, le=2100),
+    media_type: Optional[str] = Query(None, max_length=32),
 ):
+    import metadata_enrichment
+
     clean_staff_id = security.validate_staff_id(staff_id)
-    response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
-    result = _get_engine().get_staff_titles(clean_staff_id, page=page, per_page=per_page)
-    if page == 1 and person_name:
-        person = dict(result.get("person") or {})
-        if not person.get("biography") or not person.get("birthday"):
-            supplemental = metadata_enrichment.resolve_tmdb_person_metadata(person_name, result["items"])
-            for key, value in supplemental.items():
-                if value and not person.get(key):
-                    person[key] = value
-        result["person"] = person
+    clean_title_id = security.validate_subject_id(title_id) if title_id else None
+    eng = _get_engine()
+    upstream_error: Optional[HTTPException] = None
+    try:
+        result = eng.get_staff_titles(clean_staff_id, page=page, per_page=per_page)
+    except HTTPException as exc:
+        if exc.status_code < 500 or page != 1:
+            raise
+        upstream_error = exc
+        result = {"staff_id": clean_staff_id, "page": page, "per_page": per_page, "total": 0, "items": []}
+
+    person = dict(result.get("person") or {})
+    if page == 1 and any(not person.get(key) for key in ("biography", "birthday", "height_cm", "place_of_birth")):
+        credits = list(result["items"])
+        verified_name = person.get("name")
+        title_hint = {"title": title_name, "year": title_year, "type": media_type} if title_name and title_year else None
+        with eng._meta_cache_lock:
+            cached_details = [
+                entry[1] for _, entry in sorted(eng._detail_cache.items(), key=lambda item: item[1][0], reverse=True)
+            ]
+            if upstream_error:
+                for key, entry in eng._staff_cache.items():
+                    if key[0] == clean_staff_id:
+                        credits.extend(entry[1]["items"])
+        if clean_title_id and not any(doc.get("subject_id") == clean_title_id for doc in cached_details):
+            if not credits or not person_name:
+                try:
+                    cached_details.insert(0, eng.get_details(clean_title_id))
+                except HTTPException:
+                    pass
+        for detail in cached_details:
+            star = next((star for star in detail.get("stars") or [] if star.get("staff_id") == clean_staff_id), None)
+            if star is None:
+                continue
+            verified_name = verified_name or star.get("name")
+            credits.append({
+                "title": detail.get("title"),
+                "year": metadata_enrichment._extract_year(detail.get("release_date")),
+                "type": "Movie" if detail.get("subject_type") == 1 else "Series",
+            })
+        name = verified_name or person_name
+        if name:
+            supplemental = metadata_enrichment.resolve_person_metadata(name, credits, tmdb_title_hint=title_hint)
+            fields = ("biography", "birthday", "deathday", "place_of_birth", "height_cm")
+            additions = {key: supplemental[key] for key in fields if supplemental.get(key) and not person.get(key)}
+            if additions:
+                source = supplemental["source"]
+                person["source"] = f"{person['source']} and {source}" if person.get("source") else source
+                if "biography" in additions:
+                    for key in ("source_url", "biography_license_url"):
+                        if supplemental.get(key):
+                            person[key] = supplemental[key]
+                person.update(additions)
+
+    if upstream_error:
+        if not person.get("source"):
+            raise upstream_error
+        result["credits_error"] = "filmography_unavailable"
+        response.headers["Cache-Control"] = "private, no-store"
+    else:
+        response.headers["Cache-Control"] = "private, max-age=120, stale-while-revalidate=300"
+    result["person"] = person
     return result
 
 
@@ -6903,6 +7013,9 @@ def _project_home_subject(sub: Dict[str, Any], include_image_dimensions: bool = 
     for key in _HOME_SUBJECT_SCALAR_KEYS:
         if key in sub and sub[key] is not None:
             out[key] = sub[key]
+    vote_count = ei_v3_catalog.catalog_rating_count(sub)
+    if vote_count is not None:
+        out["rating_count"] = vote_count
     for img_key in ("cover", "stills", "image"):
         if img_key in sub and sub[img_key] is not None:
             proj = _project_home_image(
@@ -6923,6 +7036,9 @@ def _project_home_banner_entry(entry: Dict[str, Any], sub: Optional[Dict[str, An
     for key in _HOME_BANNER_SCALAR_KEYS:
         if key in entry and entry[key] is not None:
             out[key] = entry[key]
+    vote_count = ei_v3_catalog.catalog_rating_count(entry)
+    if vote_count is not None:
+        out["rating_count"] = vote_count
     for img_key in ("image", "stills", "cover"):
         if img_key in entry and entry[img_key] is not None:
             proj = _project_home_image(entry[img_key], include_dimensions=True)
@@ -7082,6 +7198,7 @@ def _fetch_filter_catalogue(
     classify: Optional[str] = None,
 ) -> Dict[str, Any]:
     validated_sort = _validate_sort(sort)
+    top_rated = validated_sort == "Rating"
     validated_genre = _validate_genre(genre)
     validated_country = _validate_country(country)
     validated_year = _validate_year(year)
@@ -7095,7 +7212,6 @@ def _fetch_filter_catalogue(
     if channel_id == 1 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
         upstream_genre = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
 
-    url = f"{API_BASE}/subject/filter"
     payload: Dict[str, Any] = {
         "channelId": channel_id,
         "sort": validated_sort,
@@ -7114,14 +7230,20 @@ def _fetch_filter_catalogue(
     current_engine = _get_engine()
     cache_key = (
         int(channel_id),
-        int(page),
-        int(per_page),
+        0 if top_rated else int(page),
+        0 if top_rated else int(per_page),
         validated_sort,
         upstream_genre or "",
         validated_country or "",
         validated_year or "",
         validated_classify or "",
     )
+    def page_result(result: Dict[str, Any]) -> Dict[str, Any]:
+        if not top_rated:
+            return result
+        offset = (page - 1) * per_page
+        return {**result, "page": page, "per_page": per_page, "items": result["items"][offset:offset + per_page]}
+
     now_mono = time.monotonic()
     stale_fallback: Optional[Dict[str, Any]] = None
     can_serve_cat_swr = False
@@ -7129,7 +7251,7 @@ def _fetch_filter_catalogue(
         cached_cat = current_engine._catalogue_cache.get(cache_key)
         if cached_cat is not None:
             if cached_cat[0] > now_mono:
-                return cached_cat[1]
+                return page_result(cached_cat[1])
             stale_fallback = cached_cat[1]
             if (now_mono - cached_cat[0]) <= 600.0:
                 can_serve_cat_swr = True
@@ -7162,6 +7284,57 @@ def _fetch_filter_catalogue(
             raise HTTPException(status_code=502, detail=f"Upstream filter returned HTTP {last_status}")
         raise HTTPException(status_code=502, detail="Failed to fetch catalogue from upstream")
 
+    def _fetch_top_rated_pool() -> List[Dict[str, Any]]:
+        # Sample popular/relevant and rating-sorted pages so small-vote titles
+        # at the front of the upstream rating sort cannot crowd out established titles.
+        source = "ForYou" if validated_country or upstream_genre == "Western" else "Hottest"
+        samples = [(source, p) for p in range(1, 5)] + [("Rating", p) for p in range(1, 3)]
+        requests = [
+            {**payload, "sort": order, "page": sample_page, "perPage": 24}
+            for order, sample_page in samples
+        ]
+        if channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
+            def fetch(req_payload: Dict[str, Any]) -> Dict[str, Any]:
+                data = _post_filter(req_payload)
+                if data.get("items") or data.get("subjects"):
+                    return data
+                return _post_filter({**req_payload, "genre": _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]})
+        else:
+            fetch = _post_filter
+
+        futures = [current_engine._meta_executor.submit(fetch, req_payload) for req_payload in requests]
+        raw_by_record = {}
+        records = []
+        last_error: Optional[HTTPException] = None
+        successful = False
+        for future in futures:
+            try:
+                data = future.result()
+            except HTTPException as exc:
+                last_error = exc
+                continue
+            successful = True
+            for item in data.get("items") or data.get("subjects") or []:
+                if (
+                    not isinstance(item, dict) or item.get("available") is False
+                    or (not validated_classify and (item.get("isDub") is True or item.get("isDubbed") is True))
+                ):
+                    continue
+                count = ei_v3_catalog.catalog_rating_count(item)
+                if count is None or count < ei_v3_catalog.TOP_RATED_MIN_VOTES:
+                    continue
+                record = ei_v3_catalog.normalize_subject_to_catalog_record(item)
+                if record is None or record.titleId == "0":
+                    continue
+                raw_by_record[id(record)] = item
+                records.append(record)
+        if last_error is not None and (not successful or not records):
+            raise last_error
+        ranked = ei_v3_catalog.rank_top_rated(records)
+        if not (validated_genre or validated_country or validated_year or validated_classify):
+            ei_v3_catalog.cache_top_rated_records(channel_id, ranked)
+        return [raw_by_record[id(rec)] for rec in ranked]
+
     def _compute_catalogue() -> Dict[str, Any]:
         now_inner = time.monotonic()
         with current_engine._catalogue_cache_lock:
@@ -7170,23 +7343,24 @@ def _fetch_filter_catalogue(
                 return dict(cached_inner[1])
 
         try:
-            data = _post_filter(payload)
+            if top_rated:
+                data = {}
+                raw = _fetch_top_rated_pool()
+            else:
+                data = _post_filter(payload)
+                raw = data.get("items") or data.get("subjects") or []
+                if not raw and channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
+                    try:
+                        fallback_data = _post_filter({**payload, "genre": _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]})
+                        fallback_items = fallback_data.get("items") or fallback_data.get("subjects") or []
+                        if fallback_items:
+                            data, raw = fallback_data, fallback_items
+                    except HTTPException:
+                        pass
         except HTTPException:
             if stale_fallback is not None:
                 return dict(stale_fallback)
             raise
-
-        raw = data.get("items") or data.get("subjects") or []
-        if not raw and channel_id == 2 and upstream_genre in _MOVIES_CHANNEL_GENRE_FALLBACK:
-            fallback_payload = dict(payload)
-            fallback_payload["genre"] = _MOVIES_CHANNEL_GENRE_FALLBACK[upstream_genre]
-            try:
-                fallback_data = _post_filter(fallback_payload)
-                if fallback_data.get("items") or fallback_data.get("subjects"):
-                    data = fallback_data
-                    raw = data.get("items") or data.get("subjects") or []
-            except Exception:
-                pass
         deduped_items = []
         seen_ids = set()
         for s in raw:
@@ -7206,7 +7380,9 @@ def _fetch_filter_catalogue(
                 "detail_path": s.get("detailPath"),
                 "cover": cover_url,
                 "stills": MovieBoxEngine._normalize_image_meta(s.get("stills"), include_dimensions=False),
-                "rating": s.get("imdbRatingValue"),
+                "rating": s.get("imdbRatingValue") or s.get("rating"),
+                "rating_count": ei_v3_catalog.catalog_rating_count(s),
+                "popularity": s.get("popularity") or s.get("heat") or s.get("hotScore"),
                 "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
                 "release_date": s.get("releaseDate"),
                 "duration": s.get("duration"),
@@ -7236,7 +7412,7 @@ def _fetch_filter_catalogue(
             },
             "items": deduped_items,
         }
-        if deduped_items:
+        if deduped_items or top_rated:
             cache_now = time.monotonic()
             with current_engine._catalogue_cache_lock:
                 if len(current_engine._catalogue_cache) >= 200:
@@ -7246,7 +7422,7 @@ def _fetch_filter_catalogue(
                     if len(current_engine._catalogue_cache) >= 200:
                         oldest = min(current_engine._catalogue_cache.items(), key=lambda kv: kv[1][0])[0]
                         current_engine._catalogue_cache.pop(oldest, None)
-                current_engine._catalogue_cache[cache_key] = (cache_now + 120.0, response_body)
+                current_engine._catalogue_cache[cache_key] = (cache_now + (120.0 if deduped_items else 20.0), response_body)
         return response_body
 
     if can_serve_cat_swr and stale_fallback is not None:
@@ -7261,10 +7437,10 @@ def _fetch_filter_catalogue(
                 exec_pool.submit(_bg_cat_refresh)
             except Exception:
                 pass
-        return stale_fallback
+        return page_result(stale_fallback)
 
     res, _ = current_engine._catalogue_sf.run(cache_key, _compute_catalogue)
-    return res
+    return page_result(res)
 
 
 _CATALOGUE_ENCODED_CACHE: "_OrderedDict[int, Tuple[Dict[str, Any], bytes, bytes]]" = _OrderedDict()
@@ -7298,6 +7474,7 @@ def _catalogue_response(request: Request, payload: Dict[str, Any]) -> Response:
     return Response(content=raw_bytes, media_type="application/json", headers=headers)
 
 
+@app.get("/api/movies", dependencies=[Depends(security.require_api_auth)])
 @app.get("/movies", dependencies=[Depends(security.require_api_auth)])
 def get_movies(
     request: Request,
@@ -7325,6 +7502,7 @@ def get_movies(
     return _catalogue_response(request, payload)
 
 
+@app.get("/api/tv-series", dependencies=[Depends(security.require_api_auth)])
 @app.get("/tv-series", dependencies=[Depends(security.require_api_auth)])
 def get_tv_series(
     request: Request,
@@ -7347,6 +7525,28 @@ def get_tv_series(
         country=country,
         year=year,
         classify=classify,
+    )
+    background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
+    return _catalogue_response(request, payload)
+
+
+@app.get("/api/browse", dependencies=[Depends(security.require_api_auth)])
+@app.get("/api/catalogue", dependencies=[Depends(security.require_api_auth)])
+def get_catalogue(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    channel_id: int = Query(1, ge=1, le=2),
+    page: int = Query(1, ge=1, le=500),
+    per_page: int = Query(24, ge=1, le=50),
+    sort: str = Query("ForYou", max_length=32),
+    genre: Optional[str] = Query(None, max_length=64),
+    country: Optional[str] = Query(None, max_length=64),
+    year: Optional[str] = Query(None, max_length=16),
+    classify: Optional[str] = Query(None, max_length=32),
+):
+    payload = _fetch_filter_catalogue(
+        channel_id=channel_id, page=page, per_page=per_page, sort=sort,
+        genre=genre, country=country, year=year, classify=classify,
     )
     background_tasks.add_task(ei_v3_catalog.index_upstream_payload_safely, payload)
     return _catalogue_response(request, payload)

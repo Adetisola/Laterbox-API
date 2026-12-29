@@ -18,6 +18,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 _IMDB_RE = re.compile(r"^tt\d{5,12}$", re.IGNORECASE)
 
@@ -883,11 +884,36 @@ def resolve_imdb_id_for_title(
 
 
 _person_metadata_cache: Dict[str, tuple[float, Any]] = {}
+_WIKIPEDIA_SUMMARY_BASE = "https://en.wikipedia.org/api/rest_v1/page/summary"
+_WIKIDATA_ITEMS_BASE = "https://www.wikidata.org/w/rest.php/wikibase/v1/entities/items"
+_WIKIMEDIA_HEADERS = {"User-Agent": "LaterboxAPI/1.0 (https://laterbox.xyz)", "Accept": "application/json"}
+_WIKIPEDIA_DATED_CREDIT_RE = re.compile(r"<i>([^<>]+)</i>(?:</span>)*\s*\(((?:18|19|20)\d{2})\)")
+_SCREEN_OCCUPATION_RE = re.compile(r"\b(?:act(?:or|ress)|director|producer|screenwriter|filmmaker)\b", re.I)
+_WIKIDATA_ID_RE = re.compile(r"Q[1-9]\d{0,14}")
 
 
 def _person_credit_match_key(value: Any) -> str:
     normalized = unicodedata.normalize("NFKD", str(value or "")).casefold()
     return "".join(char for char in normalized if char.isalnum())
+
+
+def _person_credit_type(value: Any) -> str:
+    value = str(value or "").strip().lower()
+    if value in ("movie", "film", "1"):
+        return "movie"
+    if value in ("series", "tv", "tv_series", "show", "2"):
+        return "tv"
+    return ""
+
+
+def _dated_person_credits(titles: List[Dict[str, Any]]) -> set[Tuple[str, int, str]]:
+    return {
+        (title, year, _person_credit_type(credit.get("type")))
+        for credit in titles
+        if (year := _extract_year(str(credit.get("year") or ""))) is not None
+        for field in ("title", "original_title")
+        if (title := _person_credit_match_key(_strip_title_suffixes(credit.get(field))))
+    }
 
 
 def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -897,13 +923,19 @@ def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dic
     if not api_key or not normalized_name:
         return {}
 
-    credits = {
-        (_person_credit_match_key(credit.get("title")), str(credit["year"]), credit.get("type"))
-        for credit in titles if credit.get("title") and credit.get("year")
-    }
+    credits = _dated_person_credits(titles)
     if not credits:
         return {}
-    cache_key = repr((normalized_name, sorted(credits)))
+
+    def matches_credit(credit: Dict[str, Any]) -> bool:
+        media_type = _person_credit_type(credit.get("media_type"))
+        if not media_type:
+            return False
+        title = _person_credit_match_key(_strip_title_suffixes(credit.get("title") or credit.get("name")))
+        year = _extract_year(credit.get("release_date") or credit.get("first_air_date"))
+        return bool(title and year and ((title, year, media_type) in credits or (title, year, "") in credits))
+
+    cache_key = repr(("tmdb", normalized_name, sorted(credits)))
     cached = _cache_get(_person_metadata_cache, cache_key)
     if cached is not None:
         return cached
@@ -918,34 +950,193 @@ def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dic
             params={**params, "query": name.strip(), "include_adult": "false"},
         )
         search.raise_for_status()
+        namesakes = {
+            candidate["id"]: candidate
+            for candidate in search.json().get("results") or []
+            if isinstance(candidate.get("id"), int) and _person_credit_match_key(candidate.get("name")) == normalized_name
+        }
+        if len(namesakes) > 5:
+            return {}
         matched = []
-        for candidate in search.json().get("results") or []:
-            if _person_credit_match_key(candidate.get("name")) != normalized_name:
-                continue
-            for known in candidate.get("known_for") or []:
-                media_type = known.get("media_type")
-                if media_type not in {"movie", "tv"}:
-                    continue
-                credit_key = (
-                    _person_credit_match_key(known.get("title") or known.get("name")),
-                    str(known.get("release_date") or known.get("first_air_date") or "")[:4],
-                    "Movie" if media_type == "movie" else "Series",
+        for person_id, candidate in namesakes.items():
+            if any(matches_credit(credit) for credit in candidate.get("known_for") or []):
+                matched.append(person_id)
+            else:
+                combined = client.get(
+                    f"{_TMDB_API_BASE}/person/{person_id}/combined_credits", headers=headers, params=params,
                 )
-                if credit_key in credits:
-                    matched.append(candidate.get("id"))
-                    break
+                combined.raise_for_status()
+                filmography = combined.json()
+                if any(matches_credit(credit) for role in ("cast", "crew") for credit in filmography.get(role) or []):
+                    matched.append(person_id)
         if len(matched) == 1 and isinstance(matched[0], int):
             response = client.get(f"{_TMDB_API_BASE}/person/{matched[0]}", headers=headers, params=params)
             response.raise_for_status()
             person = response.json()
+            height = person.get("height_cm") or person.get("height")
+            try:
+                height_cm = int(str(height).lower().removesuffix("cm").strip())
+            except ValueError:
+                height_cm = 0
             result = {
                 "biography": str(person.get("biography") or "").strip()[:6000] or None,
                 "birthday": person.get("birthday"),
                 "deathday": person.get("deathday"),
                 "place_of_birth": person.get("place_of_birth"),
+                "height_cm": height_cm if 50 <= height_cm <= 260 else None,
                 "source": "TMDB",
             }
     except Exception:
         return {}
     _cache_set(_person_metadata_cache, cache_key, result, _CACHE_HIT_TTL_SEC if result else _CACHE_MISS_TTL_SEC)
     return result
+
+
+def _wikimedia_json(client: Any, url: str) -> Any:
+    response = client.get(url, headers=_WIKIMEDIA_HEADERS, timeout=3.0)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
+
+
+def _wikidata_claim(claims: Dict[str, Any], property_id: str) -> Any:
+    for rank in ("preferred", "normal"):
+        values = [
+            claim["value"]["content"] for claim in claims.get(property_id, [])
+            if claim.get("rank") == rank and claim.get("value", {}).get("type") == "value"
+        ]
+        if values:
+            return values[0] if all(value == values[0] for value in values) else None
+    return None
+
+
+def _wikidata_date(claim: Any) -> Optional[str]:
+    if not isinstance(claim, dict) or claim.get("precision") != 11:
+        return None
+    match = re.fullmatch(r"\+(\d{4}-\d{2}-\d{2})T00:00:00Z", claim.get("time") or "")
+    return match[1] if match else None
+
+
+def _tvmaze_confirms_person(
+    client: Any, name: str, birthday: Optional[str], credits: set[Tuple[str, int, str]],
+) -> bool:
+    tv_credits = {(title, year) for title, year, kind in credits if kind == "tv"}
+    if not birthday or not tv_credits:
+        return False
+    response = client.get(f"{_TVMAZE_API_BASE}/search/people", params={"q": name}, timeout=3.0)
+    response.raise_for_status()
+    people = [
+        person for entry in response.json()
+        if (person := entry.get("person")) and isinstance(person.get("id"), int)
+        and _person_credit_match_key(person.get("name")) == _person_credit_match_key(name)
+    ]
+    if not 0 < len(people) <= 5:
+        return False
+
+    matched = []
+    for person in people:
+        response = client.get(
+            f"{_TVMAZE_API_BASE}/people/{person['id']}/castcredits", params={"embed": "show"}, timeout=3.0,
+        )
+        response.raise_for_status()
+        shows = [entry.get("_embedded", {}).get("show") or {} for entry in response.json()]
+        if any(
+            (_person_credit_match_key(show.get("name")), _extract_year(show.get("premiered"))) in tv_credits
+            for show in shows
+        ):
+            matched.append(person)
+    return len(matched) == 1 and matched[0].get("birthday") == birthday
+
+
+def _wikimedia_person_metadata(name: str, credits: set[Tuple[str, int, str]]) -> Dict[str, Any]:
+    client = _get_shared_enrichment_client()
+    article = quote("_".join(name.split()), safe="")
+    summary = _wikimedia_json(client, f"{_WIKIPEDIA_SUMMARY_BASE}/{article}")
+    if not isinstance(summary, dict) or summary.get("type") != "standard":
+        return {}
+    if _person_credit_match_key(summary.get("title")) != _person_credit_match_key(name):
+        return {}
+    biography = str(summary.get("extract") or "").strip()
+    if not biography or not _SCREEN_OCCUPATION_RE.search(summary.get("description") or ""):
+        return {}
+
+    # Two distinct dated works in the article lead can establish a film actor's identity.
+    # For television, a unique cast-credit match with the same full birth date also works.
+    article_credits = {
+        (_person_credit_match_key(html.unescape(title)), int(year))
+        for title, year in _WIKIPEDIA_DATED_CREDIT_RE.findall(summary.get("extract_html") or "")
+    }
+    verified = len({title for title, year, _ in credits if (title, year) in article_credits}) >= 2
+    item_id = summary.get("wikibase_item") or ""
+    item_url = f"{_WIKIDATA_ITEMS_BASE}/{item_id}" if _WIKIDATA_ID_RE.fullmatch(item_id) else None
+    http_error = _get_httpx().HTTPError
+    claims = {}
+    if item_url:
+        try:
+            claims = _wikimedia_json(client, f"{item_url}/statements") or {}
+        except (http_error, ValueError):
+            pass
+    birthday = _wikidata_date(_wikidata_claim(claims, "P569"))
+    if not verified and not _tvmaze_confirms_person(client, name, birthday, credits):
+        return {}
+
+    place_of_birth = None
+    birth_place_id = _wikidata_claim(claims, "P19")
+    if isinstance(birth_place_id, str) and _WIKIDATA_ID_RE.fullmatch(birth_place_id):
+        try:
+            label = _wikimedia_json(client, f"{_WIKIDATA_ITEMS_BASE}/{birth_place_id}/labels/en")
+            if isinstance(label, str):
+                place_of_birth = label
+        except (http_error, ValueError):
+            pass
+
+    height_cm = None
+    height = _wikidata_claim(claims, "P2048")
+    if isinstance(height, dict):
+        unit = str(height.get("unit") or "").rsplit("/", 1)[-1]
+        multiplier = {"Q11573": 100, "Q174728": 1}.get(unit)
+        if multiplier is not None:
+            try:
+                value = float(height.get("amount")) * multiplier
+                if 50 <= value <= 260:
+                    height_cm = round(value)
+            except (TypeError, ValueError):
+                pass
+
+    deathday = _wikidata_date(_wikidata_claim(claims, "P570"))
+    return {
+        "biography": biography[:6000],
+        "birthday": birthday,
+        "deathday": deathday,
+        "place_of_birth": place_of_birth,
+        "height_cm": height_cm,
+        "source": "Wikipedia and Wikidata" if any((birthday, deathday, place_of_birth, height_cm)) else "Wikipedia",
+        "source_url": f"https://en.wikipedia.org/wiki/{article}",
+        "biography_license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    }
+
+
+def resolve_person_metadata(
+    name: str, titles: List[Dict[str, Any]], *, tmdb_title_hint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Use a verified TMDB profile or a credit-verified Wikimedia biography."""
+    normalized_name = _person_credit_match_key(name)
+    credits = _dated_person_credits(titles)
+    if not normalized_name:
+        return {}
+
+    tmdb_titles = titles if credits or not tmdb_title_hint else [tmdb_title_hint]
+    tmdb = resolve_tmdb_person_metadata(name, tmdb_titles)
+    if tmdb.get("biography") or not credits:
+        return tmdb
+
+    cache_key = repr(("wikimedia", normalized_name, sorted(credits)))
+    cached = _cache_get(_person_metadata_cache, cache_key)
+    if cached is None:
+        try:
+            cached = _wikimedia_person_metadata(name, credits)
+        except (_get_httpx().HTTPError, AttributeError, KeyError, TypeError, ValueError):
+            return tmdb
+        _cache_set(_person_metadata_cache, cache_key, cached, _CACHE_HIT_TTL_SEC if cached else _CACHE_MISS_TTL_SEC)
+    return cached or tmdb

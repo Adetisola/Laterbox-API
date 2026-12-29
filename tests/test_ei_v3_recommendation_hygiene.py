@@ -410,7 +410,7 @@ def test_picked_for_you_balances_unfamiliar_origin_in_model_picks_and_backfill(m
     repo.save_snapshot(scope, snapshot.model_copy(update={"policyVersion": "v3.1-retention"}))
     updated = asyncio.run(v3_composer.compose_homepage_v3(scope, ComposeRequestV3()))
     assert not updated.servedFromCache
-    assert updated.composition.policyVersion == "v3.3-candidate-coverage"
+    assert updated.composition.policyVersion == "v3.4-rail-coverage"
 
     scope = "user:thriller_sparse"
     repo.save_profile(scope, UserUnderstandingProfileV3(

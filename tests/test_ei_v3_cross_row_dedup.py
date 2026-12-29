@@ -14,6 +14,7 @@ def _make_record(idx: int, *, title: str = None, canonical: str = None) -> Catal
         format="MOVIE",
         popularityScore=float(100 - idx),
         imdbRating=round(9.0 - idx * 0.05, 2),
+        imdbRatingCount=2_000,
         releaseDate=f"2025-0{(idx % 9) + 1}-01",
     )
 

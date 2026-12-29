@@ -86,6 +86,7 @@ class CatalogIndexEntry:
         "hydrationStatus",
         "popularityScore",
         "imdbRating",
+        "imdbRatingCount",
         "metadataConfidence",
         "franchiseStem",
         "genres",
@@ -125,6 +126,7 @@ class CatalogIndexEntry:
         hydration_status: str,
         popularity_score: float,
         imdb_rating: Optional[float],
+        imdb_rating_count: Optional[int] = None,
         metadata_confidence: float,
         franchise_stem: str,
         genres: Tuple[str, ...],
@@ -155,6 +157,7 @@ class CatalogIndexEntry:
         self.hydrationStatus = hydration_status
         self.popularityScore = popularity_score
         self.imdbRating = imdb_rating
+        self.imdbRatingCount = imdb_rating_count
         self.metadataConfidence = metadata_confidence
         self.franchiseStem = franchise_stem
         self.genres = genres
@@ -290,6 +293,7 @@ class CatalogIndexEntry:
             hydration_status=rec.hydrationStatus or "BASIC",
             popularity_score=float(rec.popularityScore or 0.0),
             imdb_rating=float(rec.imdbRating) if rec.imdbRating is not None else None,
+            imdb_rating_count=rec.imdbRatingCount,
             metadata_confidence=float(rec.metadataConfidence or 0.0),
             franchise_stem=rec.franchiseStem or "",
             genres=tuple(g for g in rec.genres if g),
@@ -307,6 +311,7 @@ class CatalogIndexEntry:
     @classmethod
     def from_raw_dict(cls, raw: Dict[str, Any]) -> Optional["CatalogIndexEntry"]:
         from ei.v3_catalog import (
+            catalog_rating_count,
             UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS,
             _RETRYABLE_EMPTY_FAILURE_CATEGORIES,
             is_cam_or_low_quality_title,
@@ -428,6 +433,7 @@ class CatalogIndexEntry:
             hydration_status=str(raw.get("hydrationStatus") or "BASIC"),
             popularity_score=float(raw.get("popularityScore") or 0.0),
             imdb_rating=imdb_rating,
+            imdb_rating_count=catalog_rating_count(raw),
             metadata_confidence=float(raw.get("metadataConfidence") or 0.0),
             franchise_stem=fstem,
             genres=genres,
@@ -2461,7 +2467,14 @@ class EiV3Repository:
         merged.posterUrl = existing.posterUrl or incoming.posterUrl
         merged.backdropUrl = existing.backdropUrl or incoming.backdropUrl
         merged.artworkRefs = {**existing.artworkRefs, **incoming.artworkRefs}
-        merged.imdbRating = incoming.imdbRating if incoming.imdbRating is not None else existing.imdbRating
+        if incoming.imdbRatingCount and incoming.imdbRatingCount >= (existing.imdbRatingCount or 0):
+            merged.imdbRatingCount = incoming.imdbRatingCount
+            merged.imdbRating = incoming.imdbRating if incoming.imdbRating is not None else existing.imdbRating
+        else:
+            merged.imdbRatingCount = existing.imdbRatingCount
+            merged.imdbRating = existing.imdbRating
+            if not existing.imdbRatingCount and incoming.imdbRating is not None:
+                merged.imdbRating = incoming.imdbRating
         merged.popularityScore = max(existing.popularityScore, incoming.popularityScore)
 
         merged_providers: Dict[str, ProviderPresenceV3] = {
@@ -2650,6 +2663,8 @@ class EiV3Repository:
                 if (
                     existing is not None
                     and existing.metadataVersion == merged.metadataVersion
+                    and existing.imdbRating == merged.imdbRating
+                    and existing.imdbRatingCount == merged.imdbRatingCount
                     and existing.originalLanguageCode == merged.originalLanguageCode
                     and existing.productionCountries == merged.productionCountries
                     and existing.cinemaIndustryClusters == merged.cinemaIndustryClusters
