@@ -440,14 +440,14 @@ def test_persisted_catalog_lease_does_not_write_after_transaction_failure(monkey
     monkeypatch.setattr(v3_repository, "_get_fb_firestore", lambda: MagicMock())
     stale_read = MagicMock(return_value=CatalogIngestionStatusV3(lockOwner="ours"))
     monkeypatch.setattr(repo, "get_catalog_sync_state", stale_read)
-    monkeypatch.setattr(repo, "save_catalog_sync_state", MagicMock())
 
     with pytest.raises(EiPersistenceError, match="transaction failed"):
         repo.try_acquire_catalog_sync_lock("ours")
     with pytest.raises(EiPersistenceError, match="transaction failed"):
         repo.release_catalog_sync_lock("ours")
+    with pytest.raises(EiPersistenceError, match="transaction failed"):
+        repo.save_catalog_sync_state(CatalogIngestionStatusV3(lockOwner="ours"))
     stale_read.assert_not_called()
-    repo.save_catalog_sync_state.assert_not_called()
     db.collection().document().set.assert_not_called()
 
 
@@ -515,3 +515,19 @@ def test_detail_encoder_cannot_publish_older_document_under_new_snapshot(monkeyp
         assert client.get(f"/detail/{sid}").json() == new
     finally:
         api.app.dependency_overrides.pop(api.security.require_api_auth, None)
+
+
+def test_expired_catalog_worker_cannot_checkpoint_over_a_new_owner(tmp_path, monkeypatch):
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "catalog-sync.db"))
+    repo = EiV3Repository()
+    monkeypatch.setattr(repo, "_require_db", lambda: db)
+    acquired, earlier = repo.try_acquire_catalog_sync_lock("earlier", ttl_sec=-1)
+    assert acquired
+    acquired, later = repo.try_acquire_catalog_sync_lock("later", ttl_sec=60)
+    assert acquired
+    with pytest.raises(EiPersistenceError, match="superseded"):
+        repo.save_catalog_sync_state(earlier)
+    assert repo.release_catalog_sync_lock("earlier", earlier) == later
+    assert repo.get_catalog_sync_state(force_refresh=True).lockOwner == "later"
