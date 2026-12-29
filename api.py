@@ -2746,24 +2746,31 @@ class MovieBoxEngine:
 
             upstream_size = min(per_page, 24)
             offset = (page - 1) * per_page
-            start_page, skip = divmod(offset, upstream_size)
+            start_page = offset // upstream_size
+            end_page = (offset + per_page - 1) // upstream_size
             raw_items: List[Dict[str, Any]] = []
             raw_person: Dict[str, Any] = {}
             total: Optional[int] = None
-            needed_pages = (skip + per_page + upstream_size - 1) // upstream_size
-            for upstream_page in range(start_page + 1, start_page + needed_pages + 1):
-                data = fetch_page(upstream_page, upstream_size)
+            for upstream_page in range(start_page, end_page + 1):
+                data = fetch_page(upstream_page + 1, upstream_size)
                 batch = data.get("items") or data.get("subjectList") or []
-                raw_items.extend(batch)
+                # Slice each upstream page at its nominal offset. A short batch can still
+                # have a successor, and must not shift the boundaries of later API pages.
+                batch_offset = upstream_page * upstream_size
+                raw_items.extend(batch[max(0, offset - batch_offset):offset + per_page - batch_offset])
                 person_payload = data.get("staff") or data.get("person")
                 if isinstance(person_payload, dict):
                     raw_person = {**person_payload, **raw_person}
                 pager = data.get("pager")
+                has_more = None
                 if isinstance(pager, dict):
                     total = _coerce_int(pager.get("totalCount"))
-                if len(batch) < upstream_size or (total is not None and upstream_page * upstream_size >= total):
+                    has_more = pager.get("hasMore")
+                if has_more is False or (has_more is None and (
+                    (total is not None and batch_offset + upstream_size >= total)
+                    or (total is None and len(batch) < upstream_size)
+                )):
                     break
-            raw_items = raw_items[skip:skip + per_page]
             items = []
             seen_ids = set()
             for entry in raw_items:
@@ -2808,6 +2815,10 @@ class MovieBoxEngine:
                 "place_of_birth": raw_person.get("placeOfBirth"),
                 "height_cm": height if height is not None and 50 <= height <= 260 else None,
             }
+            if any(person.values()):
+                person["source"] = "MovieBox"
+            if raw_person.get("name"):
+                person["name"] = raw_person["name"]
             result = {
                 "staff_id": staff_id,
                 "page": page,
@@ -6275,8 +6286,8 @@ def get_staff_titles(
     person = dict(result.get("person") or {})
     if page == 1 and any(not person.get(key) for key in ("biography", "birthday", "height_cm", "place_of_birth")):
         credits = list(result["items"])
-        if title_name and title_year:
-            credits.append({"title": title_name, "year": title_year, "type": media_type})
+        verified_name = person.get("name")
+        title_hint = {"title": title_name, "year": title_year, "type": media_type} if title_name and title_year else None
         with eng._meta_cache_lock:
             cached_details = [
                 entry[1] for _, entry in sorted(eng._detail_cache.items(), key=lambda item: item[1][0], reverse=True)
@@ -6286,7 +6297,7 @@ def get_staff_titles(
                     if key[0] == clean_staff_id:
                         credits.extend(entry[1]["items"])
         if clean_title_id and not any(doc.get("subject_id") == clean_title_id for doc in cached_details):
-            if not title_name or not title_year or not person_name:
+            if not credits or not person_name:
                 try:
                     cached_details.insert(0, eng.get_details(clean_title_id))
                 except HTTPException:
@@ -6295,20 +6306,28 @@ def get_staff_titles(
             star = next((star for star in detail.get("stars") or [] if star.get("staff_id") == clean_staff_id), None)
             if star is None:
                 continue
-            person_name = person_name or star.get("name")
+            verified_name = verified_name or star.get("name")
             credits.append({
                 "title": detail.get("title"),
                 "year": metadata_enrichment._extract_year(detail.get("release_date")),
                 "type": "Movie" if detail.get("subject_type") == 1 else "Series",
             })
-        if person_name:
-            supplemental = metadata_enrichment.resolve_tmdb_person_metadata(person_name, credits)
-            for key, value in supplemental.items():
-                if value and not person.get(key):
-                    person[key] = value
+        name = verified_name or person_name
+        if name:
+            supplemental = metadata_enrichment.resolve_person_metadata(name, credits, tmdb_title_hint=title_hint)
+            fields = ("biography", "birthday", "deathday", "place_of_birth", "height_cm")
+            additions = {key: supplemental[key] for key in fields if supplemental.get(key) and not person.get(key)}
+            if additions:
+                source = supplemental["source"]
+                person["source"] = f"{person['source']} and {source}" if person.get("source") else source
+                if "biography" in additions:
+                    for key in ("source_url", "biography_license_url"):
+                        if supplemental.get(key):
+                            person[key] = supplemental[key]
+                person.update(additions)
 
     if upstream_error:
-        if person.get("source") != "TMDB":
+        if not person.get("source"):
             raise upstream_error
         result["credits_error"] = "filmography_unavailable"
         response.headers["Cache-Control"] = "private, no-store"

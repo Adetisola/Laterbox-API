@@ -140,7 +140,9 @@ def test_home_gzip_and_v1_0_80_additive_safe_slimming(monkeypatch) -> None:
     assert sub0["subjectId"] == "1001"
     assert sub0["cover"] == {"url": "https://cdn.example/c1.jpg", "blurHash": "L00"}
     assert sub0["stills"] == {"url": "https://cdn.example/s1.jpg", "blurHash": "L01", "width": 1280, "height": 720}
-    assert sub0["trailer"] == {"videoAddress": {"url": "https://cdn.example/t.mp4"}}
+    assert sub0["trailer"] == {
+        "url": "https://cdn.example/t.mp4", "videoAddress": {"url": "https://cdn.example/t.mp4"},
+    }
     assert sub0["imdbRatingValue"] == "8.1"
     assert sub0["hasResource"] is True
     # Dead upstream fields dropped

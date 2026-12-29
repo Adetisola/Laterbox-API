@@ -114,6 +114,129 @@ def test_staff_about_survives_filmography_outage_with_verified_combined_credits(
     assert paths == ["/search/person", "/person/15/combined_credits", "/person/16/combined_credits", "/person/15"]
 
 
+def _wikimedia_profile(*, extract_html):
+    return {
+        "type": "standard", "title": "Lily Collins", "description": "English and American actress",
+        "wikibase_item": "Q229184", "extract": "Lily Collins is an actress from Guildford.",
+        "extract_html": extract_html,
+    }
+
+
+def _wikidata_claim(value):
+    return [{"rank": "normal", "value": {"type": "value", "content": value}}]
+
+
+@pytest.mark.parametrize("tmdb_key", [None, "rejected-test-key"])
+def test_staff_titles_include_verified_wikimedia_bio_on_short_credit_pages(monkeypatch, tmdb_key):
+    if tmdb_key:
+        monkeypatch.setenv("TMDB_API_KEY", tmdb_key)
+    else:
+        monkeypatch.delenv("TMDB_API_KEY", raising=False)
+    monkeypatch.setattr(metadata_enrichment, "_person_metadata_cache", {})
+    eng = api.MovieBoxEngine()
+    client = _api_client(monkeypatch, eng)
+
+    def fetch(url, **kwargs):
+        page = int(parse_qs(urlsplit(url).query)["page"][0])
+        start = (page - 1) * 24 + 1
+        items = [_subject(i, f"Credit {i}") for i in range(start, start + 24)]
+        if page == 1:
+            items[0] = _subject(1, "Abduction", releaseDate="2011-09-23")
+            items[1] = _subject(2, "Mirror Mirror", releaseDate="2012-03-30")
+            items.pop()
+        return httpx.Response(200, json={"data": {
+            "items": items, "pager": {"hasMore": True, "totalCount": 206},
+        }})
+
+    def metadata(request):
+        if request.url.host == "api.themoviedb.org":
+            return httpx.Response(401)
+        profiles = {
+            "/api/rest_v1/page/summary/Lily_Collins": _wikimedia_profile(
+                extract_html="<p>She appeared in <i>Abduction</i> (2011) and <i>Mirror Mirror</i> (2012).</p>",
+            ),
+            "/w/rest.php/wikibase/v1/entities/items/Q229184/statements": {
+                "P569": _wikidata_claim({"precision": 11, "time": "+1989-03-18T00:00:00Z"}),
+                "P19": _wikidata_claim("Q213465"),
+                "P2048": _wikidata_claim({"amount": "+1.65", "unit": "http://www.wikidata.org/entity/Q11573"}),
+            },
+            "/w/rest.php/wikibase/v1/entities/items/Q213465/labels/en": "Guildford",
+        }
+        return httpx.Response(200, json=profiles[request.url.path])
+
+    monkeypatch.setattr(eng, "_http_get", fetch)
+    with httpx.Client(transport=httpx.MockTransport(metadata)) as metadata_client:
+        monkeypatch.setattr(metadata_enrichment, "_get_shared_enrichment_client", lambda: metadata_client)
+        path = "/staff/2427409417126694584/titles"
+        small = client.get(path, params={"person_name": "Lily Collins", "per_page": 24})
+        large = client.get(path, params={"person_name": "Lily Collins", "per_page": 50})
+        next_page = client.get(path, params={"person_name": "Lily Collins", "per_page": 50, "page": 2})
+
+    for response, count in ((small, 23), (large, 49)):
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 206
+        assert len(body["items"]) == count
+        assert body["person"] == {
+            "biography": "Lily Collins is an actress from Guildford.", "birthday": "1989-03-18",
+            "deathday": None, "place_of_birth": "Guildford", "height_cm": 165,
+            "source": "Wikipedia and Wikidata", "source_url": "https://en.wikipedia.org/wiki/Lily_Collins",
+            "biography_license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        }
+    assert large.json()["items"][-1]["subject_id"] == "50"
+    assert next_page.json()["items"][0]["subject_id"] == "51"
+
+
+@pytest.mark.parametrize("tvmaze_birthday, ambiguity", [("1989-03-18", False), ("1990-03-18", False), ("1989-03-18", True)])
+def test_wikimedia_tv_verification_requires_a_unique_credit_and_matching_birth_date(monkeypatch, tvmaze_birthday, ambiguity):
+    monkeypatch.delenv("TMDB_API_KEY", raising=False)
+    monkeypatch.setattr(metadata_enrichment, "_person_metadata_cache", {})
+
+    def metadata(request):
+        path = request.url.path
+        if path.endswith("/Lily_Collins"):
+            return httpx.Response(200, json=_wikimedia_profile(
+                extract_html="<p>She appeared in <i>Other Work</i> (2011).</p>",
+            ))
+        if path.endswith("/statements"):
+            return httpx.Response(200, json={"P569": _wikidata_claim({"precision": 11, "time": "+1989-03-18T00:00:00Z"})})
+        if path == "/search/people":
+            people = [{"person": {"id": 1, "name": "Lily Collins", "birthday": tvmaze_birthday}}]
+            if ambiguity:
+                people.append({"person": {"id": 2, "name": "Lily Collins", "birthday": "1995-03-18"}})
+            return httpx.Response(200, json=people)
+        assert path in ("/people/1/castcredits", "/people/2/castcredits")
+        return httpx.Response(200, json=[{"_embedded": {"show": {"name": "Emily in Paris", "premiered": "2020-10-02"}}}])
+
+    with httpx.Client(transport=httpx.MockTransport(metadata)) as client:
+        monkeypatch.setattr(metadata_enrichment, "_get_shared_enrichment_client", lambda: client)
+        credits = [{"title": "Emily in Paris (Season 1)", "year": 2020, "type": "Series"}]
+        result = metadata_enrichment.resolve_person_metadata("Lily Collins", credits)
+    assert bool(result.get("biography")) is (tvmaze_birthday == "1989-03-18" and not ambiguity)
+
+
+def test_wikimedia_ignores_request_only_credits_and_repeated_dub_aliases(monkeypatch):
+    monkeypatch.delenv("TMDB_API_KEY", raising=False)
+    monkeypatch.setattr(metadata_enrichment, "_person_metadata_cache", {})
+
+    def metadata(request):
+        if request.url.path.endswith("/statements"):
+            return httpx.Response(404)
+        return httpx.Response(200, json=_wikimedia_profile(
+            extract_html="<p>She appeared in <i>Abduction</i> (2011) and <i>Mirror Mirror</i> (2012).</p>",
+        ))
+
+    with httpx.Client(transport=httpx.MockTransport(metadata)) as client:
+        monkeypatch.setattr(metadata_enrichment, "_get_shared_enrichment_client", lambda: client)
+        result = metadata_enrichment.resolve_person_metadata(
+            "Lily Collins", [
+                {"title": "Abduction", "year": 2011, "type": "Movie"},
+                {"title": "Abduction [Hindi]", "original_title": "Abduction", "year": 2011, "type": "Movie"},
+            ], tmdb_title_hint={"title": "Mirror Mirror", "year": 2012, "type": "Movie"},
+        )
+    assert result == {}
+
+
 def test_top_rated_uses_cached_broad_pool_and_retains_imdb_votes_across_routes(monkeypatch):
     eng = api.MovieBoxEngine()
     client = _api_client(monkeypatch, eng)
