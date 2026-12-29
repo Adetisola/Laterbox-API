@@ -1093,11 +1093,15 @@ class MovieBoxEngine:
         serverless = is_serverless_runtime()
         max_conns = 32 if serverless else 128
         keepalive_conns = 8 if serverless else 64
-        keepalive_expiry = 15.0 if serverless else 90.0
+        keepalive_expiry = 15.0
         self.http_backend = "httpx"
         extra_kwargs: Dict[str, Any] = dict(proxy_config.httpx_kwargs(self.proxy_url))
-        # Enable HTTP/2 multiplexing when h2 is installed and no SOCKS proxy is active.
-        if not self.proxy_url or not self.proxy_url.lower().startswith("socks"):
+        # Default to HTTP/1.1 because upstream MovieBox/CDN edges frequently reset idle HTTP/2 streams
+        # with RemoteProtocolError; keep HTTP/2 opt-in via MOVIEBOX_HTTP2=1.
+        if (
+            os.environ.get("MOVIEBOX_HTTP2", "").strip().lower() in ("1", "true", "yes")
+            and (not self.proxy_url or not self.proxy_url.lower().startswith("socks"))
+        ):
             try:
                 import h2  # noqa: F401
                 extra_kwargs["http2"] = True
@@ -1129,17 +1133,31 @@ class MovieBoxEngine:
     def _is_curl_cffi_session(self, sess: Any) -> bool:
         return self.http_backend == "curl_cffi" and type(sess).__module__.startswith("curl_cffi")
 
+    @staticmethod
+    def _is_transient_httpx_error(exc: Exception) -> bool:
+        return type(exc).__name__ in (
+            "RemoteProtocolError",
+            "ReadError",
+            "LocalProtocolError",
+            "ConnectError",
+            "PoolTimeout",
+        )
+
     def _http_get(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None):
         sess = self.session
         try:
             return sess.get(url, headers=headers, timeout=timeout)
         except Exception as exc:
-            if not self._is_curl_cffi_session(sess):
-                raise
-            logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
-            self._prefer_httpx = True
-            self.reset_http_session()
-            return self.session.get(url, headers=headers, timeout=timeout)
+            if self._is_curl_cffi_session(sess):
+                logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
+                self._prefer_httpx = True
+                self.reset_http_session()
+                return self.session.get(url, headers=headers, timeout=timeout)
+            if self._is_transient_httpx_error(exc):
+                logger.warning("httpx GET transient error (%s); recycling client and retrying once", type(exc).__name__)
+                self.reset_http_session()
+                return self.session.get(url, headers=headers, timeout=timeout)
+            raise
 
     def _http_post(
         self,
@@ -1156,14 +1174,20 @@ class MovieBoxEngine:
                 return sess.post(url, headers=headers, json=json, timeout=timeout)
             return sess.post(url, headers=headers, data=data, timeout=timeout)
         except Exception as exc:
-            if not self._is_curl_cffi_session(sess):
-                raise
-            logger.warning("curl_cffi POST failed (%s); failing over to httpx", type(exc).__name__)
-            self._prefer_httpx = True
-            self.reset_http_session()
-            if json is not None:
-                return self.session.post(url, headers=headers, json=json, timeout=timeout)
-            return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            if self._is_curl_cffi_session(sess):
+                logger.warning("curl_cffi POST failed (%s); failing over to httpx", type(exc).__name__)
+                self._prefer_httpx = True
+                self.reset_http_session()
+                if json is not None:
+                    return self.session.post(url, headers=headers, json=json, timeout=timeout)
+                return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            if type(exc).__name__ in ("RemoteProtocolError", "LocalProtocolError", "ConnectError"):
+                logger.warning("httpx POST transient error (%s); recycling client and retrying once", type(exc).__name__)
+                self.reset_http_session()
+                if json is not None:
+                    return self.session.post(url, headers=headers, json=json, timeout=timeout)
+                return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            raise
 
     @property
     def session(self):
@@ -5605,12 +5629,23 @@ async def dashboard():
                         dropdownList.style.display = "none";
                         return;
                     }
-                    dropdownList.innerHTML = list.map(item => `
-                        <div class="dropdown-item" onclick="selectItem('${item.subject_id}', '${item.title.replace(/'/g, "\\\\'")}')">
-                            <span style="font-weight: 500;">${item.title}</span>
-                            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-dim);">${item.subject_id}</span>
-                        </div>
-                    `).join("");
+                    dropdownList.textContent = "";
+                    list.forEach(item => {
+                        const row = document.createElement("div");
+                        row.className = "dropdown-item";
+                        const titleSpan = document.createElement("span");
+                        titleSpan.style.fontWeight = "500";
+                        titleSpan.textContent = String(item.title ?? "");
+                        const idSpan = document.createElement("span");
+                        idSpan.style.fontFamily = "var(--mono)";
+                        idSpan.style.fontSize = "11px";
+                        idSpan.style.color = "var(--text-dim)";
+                        idSpan.textContent = String(item.subject_id ?? "");
+                        row.appendChild(titleSpan);
+                        row.appendChild(idSpan);
+                        row.addEventListener("click", () => selectItem(String(item.subject_id ?? ""), String(item.title ?? "")));
+                        dropdownList.appendChild(row);
+                    });
                     dropdownList.style.display = "block";
                 } catch (err) {}
             }, 200);
@@ -5661,30 +5696,103 @@ async def dashboard():
                     return;
                 }
 
-                streamList.innerHTML = streams.map((s, idx) => `
-                    <div class="stream-row">
-                        <div class="stream-spec">
-                            <span class="stream-badge ${s.quality.includes('1080') ? 'hd' : ''}">${s.quality}</span>
-                            <span style="font-weight: 500;">${s.format}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.size_mb ? s.size_mb + ' MB' : 'DASH Master'}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.codec || ''}</span>
-                        </div>
-                        <div style="display: flex; gap: 6px;">
-                            <button class="btn-ghost" onclick="play('${encodeURIComponent(JSON.stringify(s))}')">Play</button>
-                            <a class="btn-ghost" href="${s.url}" target="_blank">Open Raw</a>
-                            <button class="btn-ghost" onclick="copyUrl('${s.url}')">Copy</button>
-                        </div>
-                    </div>
-                `).join("");
+                const safeHttpUrl = (raw) => {
+                    try {
+                        const parsed = new URL(String(raw ?? ""), window.location.origin);
+                        return (parsed.protocol === "https:" || parsed.protocol === "http:") ? parsed.href : "";
+                    } catch (_) {
+                        return "";
+                    }
+                };
+
+                streamList.textContent = "";
+                streams.forEach((s) => {
+                    const row = document.createElement("div");
+                    row.className = "stream-row";
+
+                    const spec = document.createElement("div");
+                    spec.className = "stream-spec";
+
+                    const qualityText = String(s.quality ?? "");
+                    const badge = document.createElement("span");
+                    badge.className = "stream-badge" + (qualityText.includes("1080") ? " hd" : "");
+                    badge.textContent = qualityText;
+
+                    const fmt = document.createElement("span");
+                    fmt.style.fontWeight = "500";
+                    fmt.textContent = String(s.format ?? "");
+
+                    const size = document.createElement("span");
+                    size.style.color = "var(--text-dim)";
+                    size.style.fontSize = "12px";
+                    size.textContent = s.size_mb ? `${s.size_mb} MB` : "DASH Master";
+
+                    const codec = document.createElement("span");
+                    codec.style.color = "var(--text-dim)";
+                    codec.style.fontSize = "12px";
+                    codec.textContent = String(s.codec ?? "");
+
+                    spec.appendChild(badge);
+                    spec.appendChild(fmt);
+                    spec.appendChild(size);
+                    spec.appendChild(codec);
+
+                    const actions = document.createElement("div");
+                    actions.style.display = "flex";
+                    actions.style.gap = "6px";
+
+                    const playBtn = document.createElement("button");
+                    playBtn.className = "btn-ghost";
+                    playBtn.textContent = "Play";
+                    playBtn.addEventListener("click", () => play(encodeURIComponent(JSON.stringify(s))));
+                    actions.appendChild(playBtn);
+
+                    const safeUrl = safeHttpUrl(s.url);
+                    if (safeUrl) {
+                        const rawLink = document.createElement("a");
+                        rawLink.className = "btn-ghost";
+                        rawLink.href = safeUrl;
+                        rawLink.target = "_blank";
+                        rawLink.rel = "noopener noreferrer";
+                        rawLink.textContent = "Open Raw";
+                        actions.appendChild(rawLink);
+
+                        const copyBtn = document.createElement("button");
+                        copyBtn.className = "btn-ghost";
+                        copyBtn.textContent = "Copy";
+                        copyBtn.addEventListener("click", () => copyUrl(safeUrl));
+                        actions.appendChild(copyBtn);
+                    }
+
+                    row.appendChild(spec);
+                    row.appendChild(actions);
+                    streamList.appendChild(row);
+                });
 
                 const subs = capRes.captions || [];
                 const subPicker = document.getElementById("subPicker");
-                subPicker.innerHTML = '<option value="">Subtitles Off</option>' + subs.map(sub => `
-                    <option value="${sub.url}">${sub.language}</option>
-                `).join("");
+                subPicker.textContent = "";
+                const offOpt = document.createElement("option");
+                offOpt.value = "";
+                offOpt.textContent = "Subtitles Off";
+                subPicker.appendChild(offOpt);
+                subs.forEach((sub) => {
+                    const safeSubUrl = safeHttpUrl(sub.url);
+                    if (!safeSubUrl) return;
+                    const opt = document.createElement("option");
+                    opt.value = safeSubUrl;
+                    opt.textContent = String(sub.language ?? "Subtitle");
+                    subPicker.appendChild(opt);
+                });
 
             } catch (err) {
-                streamList.innerHTML = `<div style="padding: 12px; color: #ef4444; font-size: 13px;">Failed: ${err.message}</div>`;
+                streamList.textContent = "";
+                const errDiv = document.createElement("div");
+                errDiv.style.padding = "12px";
+                errDiv.style.color = "#ef4444";
+                errDiv.style.fontSize = "13px";
+                errDiv.textContent = `Failed: ${err && err.message ? err.message : String(err)}`;
+                streamList.appendChild(errDiv);
             }
         }
 

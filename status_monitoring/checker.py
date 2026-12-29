@@ -127,7 +127,9 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
                 continue
             any_non_cooled = True
             resp = None
+            attempt_t0 = time.perf_counter()
             for attempt in range(2):
+                attempt_t0 = time.perf_counter()
                 try:
                     resp = eng._http_get(
                         url,
@@ -144,7 +146,7 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
                             except Exception:
                                 pass
                         continue
-                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
                     last_failure = (
                         False,
                         lat_ms,
@@ -156,7 +158,7 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
                     break
             if resp is None:
                 continue
-            lat_ms = int((time.perf_counter() - t0) * 1000)
+            lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
             code = int(getattr(resp, "status_code", 0) or 0)
             if code == 200:
                 data = resp.json()
@@ -613,7 +615,7 @@ def run_status_check(
     cat_p95_samples = int(cat_perf.get("count", 0) or 0) if isinstance(cat_perf, dict) else 0
     if not cat_ok:
         is_mon_err = cat_err == "probe_exception"
-        raw_cat: ServiceStatus = "degraded" if cat_err == "upstream_rate_limit" else "outage"
+        raw_cat: ServiceStatus = "degraded" if cat_err in ("upstream_rate_limit", "probe_exception") else "outage"
         results["catalogue"] = _finalize_service(
             service_id="catalogue",
             raw_status=raw_cat,

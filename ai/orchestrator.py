@@ -57,6 +57,7 @@ _ALLOWED_SETTINGS_ROUTES = {
     "settings/capture_shortcuts",
     "settings/media_downloads",
     "settings/movies",
+    "settings/movies_tv",
     "settings/app_storage",
     "settings/data_storage",
     "settings/about_privacy",

@@ -825,6 +825,21 @@ class SqliteFirestoreClient:
             self._reader_conns.append(rconn)
         return rconn, False
 
+    def _add_column_if_missing(self, table: str, col_name: str, col_def: str) -> bool:
+        cols = {
+            str(row[1])
+            for row in self._conn.execute(f"PRAGMA table_info({table});").fetchall()
+        }
+        if col_name in cols:
+            return False
+        try:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
+            return True
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" in str(exc).lower():
+                return False
+            raise
+
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.execute(
@@ -840,18 +855,8 @@ class SqliteFirestoreClient:
                 );
                 """
             )
-            doc_cols = {
-                str(row[1])
-                for row in self._conn.execute("PRAGMA table_info(lb_docs);").fetchall()
-            }
-            added_expire = False
-            added_leaf = False
-            if "expire_at_ms" not in doc_cols:
-                self._conn.execute("ALTER TABLE lb_docs ADD COLUMN expire_at_ms INTEGER;")
-                added_expire = True
-            if "collection_leaf" not in doc_cols:
-                self._conn.execute("ALTER TABLE lb_docs ADD COLUMN collection_leaf TEXT;")
-                added_leaf = True
+            added_expire = self._add_column_if_missing("lb_docs", "expire_at_ms", "INTEGER")
+            added_leaf = self._add_column_if_missing("lb_docs", "collection_leaf", "TEXT")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection ON lb_docs(collection);"
             )
@@ -995,12 +1000,7 @@ class SqliteFirestoreClient:
                 );
                 """
             )
-            ei_q_cols = {
-                str(row[1])
-                for row in self._conn.execute("PRAGMA table_info(lb_ei_quality_daily);").fetchall()
-            }
-            if "selected" not in ei_q_cols:
-                self._conn.execute("ALTER TABLE lb_ei_quality_daily ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;")
+            self._add_column_if_missing("lb_ei_quality_daily", "selected", "INTEGER NOT NULL DEFAULT 0")
 
             self._conn.execute(
                 """
@@ -1031,14 +1031,8 @@ class SqliteFirestoreClient:
                 );
                 """
             )
-            notif_cols = {
-                str(row[1])
-                for row in self._conn.execute("PRAGMA table_info(lb_notif_instances);").fetchall()
-            }
-            if "positive_action" not in notif_cols:
-                self._conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN positive_action INTEGER NOT NULL DEFAULT 0;")
-            if "negative_action" not in notif_cols:
-                self._conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN negative_action INTEGER NOT NULL DEFAULT 0;")
+            self._add_column_if_missing("lb_notif_instances", "positive_action", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column_if_missing("lb_notif_instances", "negative_action", "INTEGER NOT NULL DEFAULT 0")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
             )

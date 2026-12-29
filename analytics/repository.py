@@ -31,6 +31,7 @@ from analytics.models import (
     ALLOWED_FEATURE_IDS,
     ALLOWED_PERFORMANCE_METRICS,
     ALLOWED_SCREEN_IDS,
+    COUNT_PERFORMANCE_METRICS,
     HEARTBEAT_ONLY_EVENT_TYPES,
     LIVE_SESSION_WINDOW_MS,
     MIN_COHORT_SIZE,
@@ -929,7 +930,7 @@ def _build_watch_retention_response(
         "playerPrepare": _latency_summary("player_prepare_ms"),
         "firstFrame": _latency_summary("player_first_frame_ms"),
         "rebufferMs": _latency_summary("playback_rebuffer_ms"),
-        "rebufferCount": int((metric_agg.get("playback_rebuffer_count") or {}).get("count", 0)),
+        "rebufferCount": int((metric_agg.get("playback_rebuffer_count") or {}).get("sumMs", 0)),
         "successRate": success_rate,
         "successRateSuppressed": success_denom < min_cohort,
         "totalAttempts": success_denom,
@@ -1453,9 +1454,10 @@ class InMemoryAnalyticsRepository:
             if coh["firstQualifiedDay"] is None or local_day < coh["firstQualifiedDay"]:
                 coh["firstQualifiedDay"] = local_day
             coh["qualifiedDays"].add(local_day)
-            # Also ensure funnel qualifiedWatch stage is recorded once per qualified event
+            # Only record funnel qualifiedWatch on canonical qualifying events (not playback_completed / playback_abandoned)
+            # so a single qualified session is not double-counted across meaningful_playback + playback_completed.
             f_key = (local_day, entry_point, media_kind, "qualifiedWatch", strategy, rail, pos_b, policy_ver, exp_id, exp_arm)
-            if ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+            if ev.eventType == "meaningful_playback":
                 self._watch_funnel_daily[f_key] = self._watch_funnel_daily.get(f_key, 0) + 1
 
         stage = _WATCH_EVENT_TO_STAGE.get(ev.eventType)
@@ -1465,6 +1467,11 @@ class InMemoryAnalyticsRepository:
 
         # QoS rollups
         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
+        effective_failure_cat = ev.failureCategory or (
+            ev.errorCategory
+            if ev.eventType == "app_error_observed" and ev.errorCategory in ("stream_resolution_failed", "playback_error")
+            else ""
+        )
         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
             bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
@@ -1473,9 +1480,9 @@ class InMemoryAnalyticsRepository:
             q_entry["count"] += 1
             q_entry["sumMs"] += dur
             q_entry["buckets"][bkt] = q_entry["buckets"].get(bkt, 0) + 1
-        elif ev.failureCategory or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
+        elif effective_failure_cat or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
             m_name = ev.action if ev.action in ("resume_failed", "fallback_attempt", "fallback_success") else ev.eventType
-            q_key = (local_day, m_name, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
+            q_key = (local_day, m_name, media_kind, ev.resolveSource or "", effective_failure_cat, int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
             q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
             q_entry["count"] += 1
 
@@ -2294,6 +2301,7 @@ def _format_overview_response(
             {
                 "id": mid,
                 "label": ALLOWED_PERFORMANCE_METRICS.get(mid, mid),
+                "unit": "count" if mid in COUNT_PERFORMANCE_METRICS else "ms",
                 "count": sample_count,
                 "avgMs": round(int(mdata.get("sumMs", 0)) / sample_count),
                 "p95Ms": p95_ms,
@@ -2921,18 +2929,12 @@ class FirestoreAnalyticsRepository:
                 self._snapshot_generation += 1
             if installs and self._installs_snapshot_cache is not None:
                 docs, count, expires = self._installs_snapshot_cache
-                if count >= 2000:
-                    self._installs_snapshot_cache = None
-                else:
-                    updated = patch(docs, installs, "installId", "lastSeenAtMs", current_ms - RETENTION_WINDOW_MS)
-                    self._installs_snapshot_cache = (updated, max(count, len(updated)), expires)
+                updated = patch(docs, installs, "installId", "lastSeenAtMs", current_ms - RETENTION_WINDOW_MS)
+                self._installs_snapshot_cache = (updated, max(count, len(updated)), expires)
             if windows and self._windows_snapshot_cache is not None:
                 earliest, docs, count, expires = self._windows_snapshot_cache
-                if count >= 2000:
-                    self._windows_snapshot_cache = None
-                else:
-                    updated = patch(docs, windows, "sessionId", "endMs", earliest)
-                    self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
+                updated = patch(docs, windows, "sessionId", "endMs", earliest)
+                self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
 
     def ingest_events(
         self,
@@ -3583,7 +3585,7 @@ class FirestoreAnalyticsRepository:
                                 "updated_at_ms = excluded.updated_at_ms",
                                 (ih, local_day, install_day, fq_day, current_ms),
                             )
-                            if ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                            if ev.eventType == "meaningful_playback":
                                 conn.execute(
                                     "INSERT INTO lb_watch_funnel_daily("
                                     "local_day, entry_point, stage, policy_version, experiment_id, experiment_arm, count"
@@ -3605,6 +3607,11 @@ class FirestoreAnalyticsRepository:
                             )
 
                         cold_flag = -1 if ev.coldStart is None else (1 if ev.coldStart else 0)
+                        effective_failure_cat = ev.failureCategory or (
+                            ev.errorCategory
+                            if ev.eventType == "app_error_observed" and ev.errorCategory in ("stream_resolution_failed", "playback_error")
+                            else ""
+                        )
                         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
                             dur = int(ev.durationMs)
                             bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
@@ -3639,12 +3646,12 @@ class FirestoreAnalyticsRepository:
                                     "WHERE local_day = ? AND metric_key = ? AND dimension_key = ?",
                                     (int(qrow[0]) + 1, int(qrow[1]) + dur, json.dumps(b_map), local_day, ev.metricName, dim_key),
                                 )
-                        elif ev.failureCategory or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
+                        elif effective_failure_cat or ev.action in ("resume_failed", "fallback_attempt", "fallback_success"):
                             m_key = ev.action if ev.action in ("resume_failed", "fallback_attempt", "fallback_success") else ev.eventType
                             dim_key = _encode_qos_dimension_key(
                                 media_kind=media_kind,
                                 resolve_source=ev.resolveSource or "",
-                                failure_category=ev.failureCategory or "",
+                                failure_category=effective_failure_cat,
                                 api_level=int(ev.apiLevel or 0),
                                 version_code=int(ev.versionCode or 0),
                                 cold_flag=cold_flag,

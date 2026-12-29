@@ -648,7 +648,7 @@ def _build_overview_from_daily_docs(
         "telemetryCapabilities": {
             "deliveryMechanism": "local_android_only",
             "pushProviderConfigured": False,
-            "evaluatedEmitted": False,
+            "evaluatedEmitted": bool(totals["evaluated"] > 0),
             "scheduledEmitted": True,
             "tier1RemindersReportedOnPost": True,
             "instanceAttributionSupported": True,

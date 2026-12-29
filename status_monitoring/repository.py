@@ -437,7 +437,10 @@ def _assemble_overview_response(
 
         ei_repo = get_ei_v3_repository()
         sync_state = ei_repo.get_catalog_sync_state()
-        stats = ei_repo.get_catalog_index_stats(sync_state=sync_state)
+        stats = ei_repo.get_catalog_index_stats(sync_state=sync_state, cached_only=True)
+        total_records = int(getattr(stats, "totalRecords", 0) or 0)
+        if total_records <= 0:
+            total_records = int(getattr(sync_state, "titlesDiscoveredTotal", 0) or 0)
         last_comp = int(
             getattr(sync_state, "lastSuccessfulSyncAtMs", 0)
             or getattr(sync_state, "lastCompletedAtMs", 0)
@@ -451,7 +454,7 @@ def _assemble_overview_response(
         catalog_freshness = {
             "lastCompletedAtIso": _iso_from_ms(last_comp) if last_comp > 0 else None,
             "lastStatus": sync_status_val,
-            "totalRecords": int(getattr(stats, "totalRecords", 0) or 0),
+            "totalRecords": total_records,
         }
     except Exception:
         pass

@@ -58,7 +58,7 @@ Allowed action types (max 4 per reply, exact JSON array, no markdown fences insi
   - OPEN_DOWNLOADS: {"type":"OPEN_DOWNLOADS"}
   - OPEN_YOUTUBE_TRANSCRIPTS: {"type":"OPEN_YOUTUBE_TRANSCRIPTS"}
   - OPEN_COLLECTIONS: {"type":"OPEN_COLLECTIONS"}
-  - OPEN_SETTINGS: {"type":"OPEN_SETTINGS","route":"settings|settings/appearance_profile|settings/reminders_ai|settings/reading_behavior|settings/capture_shortcuts|settings/media_downloads|settings/movies|settings/app_storage|settings/data_storage|settings/about_privacy"}
+  - OPEN_SETTINGS: {"type":"OPEN_SETTINGS","route":"settings|settings/appearance_profile|settings/reminders_ai|settings/reading_behavior|settings/capture_shortcuts|settings/media_downloads|settings/movies|settings/movies_tv|settings/app_storage|settings/data_storage|settings/about_privacy"}
   - OPEN_MOVIES_HOME: {"type":"OPEN_MOVIES_HOME"}
   - SEARCH_MOVIES: {"type":"SEARCH_MOVIES","query":"..."}
   - OPEN_MOVIE_DETAIL: {"type":"OPEN_MOVIE_DETAIL","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","mediaKind":"movie|tv_series"}

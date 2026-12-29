@@ -840,7 +840,7 @@ class FirestoreConfigRepository:
                     config=candidate,
                 )
                 audit = AuditEventRecord(
-                    id=uuid.uuid4().hex,
+                    id=f"publish-{next_rev}",
                     timestamp=now,
                     actorUid=actor.uid,
                     actorEmail=actor.email,
@@ -989,7 +989,7 @@ class FirestoreConfigRepository:
                     config=restored_cfg,
                 )
                 audit = AuditEventRecord(
-                    id=uuid.uuid4().hex,
+                    id=f"rollback-{next_rev}",
                     timestamp=now,
                     actorUid=actor.uid,
                     actorEmail=actor.email,

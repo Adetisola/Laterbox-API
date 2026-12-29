@@ -1738,7 +1738,12 @@ class WatchPartyRepository:
                 calibrated_ms = int(statistics.median(agreeing))
 
         if calibrated_ms is None:
-            if active_count == 1 and new_hits >= 2 and live_elapsed >= SOLE_ACTIVE_CALIBRATION_LIVE_MS:
+            if (
+                active_count == 1
+                and caller_row.get("role") == "host"
+                and new_hits >= 2
+                and live_elapsed >= SOLE_ACTIVE_CALIBRATION_LIVE_MS
+            ):
                 calibrated_ms = rep_ms
 
         # Never allow client duration calibration to retroactively complete an active room instantaneously.

@@ -85,6 +85,10 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/home"): "catalogue",
     ("GET", "/movies"): "catalogue",
     ("GET", "/tv-series"): "catalogue",
+    ("GET", "/api/movies"): "catalogue",
+    ("GET", "/api/tv-series"): "catalogue",
+    ("GET", "/api/browse"): "catalogue",
+    ("GET", "/api/catalogue"): "catalogue",
     ("GET", "/search"): "catalogue",
     ("GET", "/search/suggest"): "catalogue",
     ("GET", "/detail/{subject_id}"): "catalogue",
@@ -103,6 +107,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/api/assistant/tts"): "tts",
     ("GET", "/ai/v1/capabilities/manifest"): "ai_manifest",
     ("POST", "/ai/v1/chat/stream"): "chat",
+    ("POST", "/ai/v1/chat/summarize"): "chat",
     ("POST", "/ai/v1/digest"): "chat",
     ("POST", "/ai/v1/transcribe"): "tts",
     ("POST", "/analytics/v1/ingest"): "analytics",
@@ -889,7 +894,10 @@ def resolve_trusted_client_ip(request: Request) -> str:
     except ValueError:
         trusted_hops = 0
 
-    peer_trusted = _is_trusted_proxy_peer(peer_host) or trusted_hops >= 1
+    # Only trust forwarding headers when the immediate TCP peer is a trusted proxy
+    # (loopback / RFC1918 private network / testclient). Setting LATERBOX_TRUSTED_PROXY_HOPS
+    # must never cause forwarding headers from an untrusted public peer to be accepted.
+    peer_trusted = _is_trusted_proxy_peer(peer_host)
     if peer_trusted:
         forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
         if forwarded_raw:
@@ -897,10 +905,17 @@ def resolve_trusted_client_ip(request: Request) -> str:
             if parts:
                 hops = max(1, trusted_hops)
                 idx = max(0, len(parts) - hops)
-                return parts[idx]
+                candidate = parts[idx]
+                try:
+                    return str(ipaddress.ip_address(candidate))
+                except ValueError:
+                    pass
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
-            return real_ip
+            try:
+                return str(ipaddress.ip_address(real_ip))
+            except ValueError:
+                pass
 
     return peer_host or "unknown"
 

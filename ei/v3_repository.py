@@ -2239,7 +2239,7 @@ class EiV3Repository:
                             break
                 return resolved
 
-        self._load_catalog_manifests_only()
+        self._load_catalog_manifests_readonly()
         resolved_out: Dict[str, CatalogRecordV3] = {}
         key_to_cid: Dict[str, str] = {}
         missing_cids: List[str] = []

@@ -175,7 +175,7 @@ def _verify_mapping(
             if not isinstance(s, dict):
                 continue
             s_num = s.get("se") or s.get("season")
-            max_ep = s.get("maxEp") or s.get("max_ep")
+            max_ep = s.get("maxEp") or s.get("max_ep") or s.get("episode_count")
             if isinstance(s_num, int) and s_num == season:
                 matched_season = True
                 if isinstance(max_ep, int) and max_ep > 0 and episode > max_ep:

@@ -388,12 +388,31 @@ class ModelGateway:
                 ms["errors"] += 1
 
             if err.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
-                cooldown = err.retry_after_sec or policy.projectQuotaCooldownSec
+                base_cooldown = max(float(err.retry_after_sec or 0.0), float(policy.projectQuotaCooldownSec or 20.0))
                 if model:
-                    # Isolate per-model quota exhaustion so sibling models (e.g. flash-lite / embeddings / decisions) stay healthy
-                    self._model_open_until[model] = max(self._model_open_until.get(model, 0.0), now + cooldown)
+                    streak = self._model_failures.get(f"quota:{model}", 0) + 1
+                    self._model_failures[f"quota:{model}"] = streak
+                    # Escalate sustained quota exhaustion (up to 15 min) so free-tier/daily quota limits
+                    # don't get hammered every 20s across all 4-5 fallback models.
+                    escalated = min(900.0, max(base_cooldown, 120.0 * (2 ** min(streak - 1, 3))))
+                    self._model_open_until[model] = max(self._model_open_until.get(model, 0.0), now + escalated)
+                    # Track recent distinct models hitting quota exhaustion in the last 60s;
+                    # when >= 2 distinct models exhaust quota together, open project-level cooldown
+                    # to avoid burning through the rest of the fallback chain synchronously.
+                    recent_q = getattr(self, "_recent_quota_models", None)
+                    if recent_q is None:
+                        recent_q = {}
+                        self._recent_quota_models = recent_q
+                    recent_q[model] = now
+                    recent_q_active = {m: ts for m, ts in recent_q.items() if (now - ts) <= 60.0}
+                    self._recent_quota_models = recent_q_active
+                    if len(recent_q_active) >= 2:
+                        self._project_quota_open_until = max(
+                            self._project_quota_open_until,
+                            now + min(escalated, 300.0),
+                        )
                 else:
-                    self._project_quota_open_until = max(self._project_quota_open_until, now + cooldown)
+                    self._project_quota_open_until = max(self._project_quota_open_until, now + max(base_cooldown, 120.0))
             elif model and err.kind in (
                 GatewayErrorKind.RATE_LIMITED,
                 GatewayErrorKind.SERVER_ERROR,
