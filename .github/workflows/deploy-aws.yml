@@ -75,7 +75,7 @@ jobs:
         env:
           SERVICE: ${{ steps.target.outputs.service }}
         run: |
-          git archive --format=tar.gz HEAD -o "/tmp/deploy-${SERVICE}.tar.gz"
+          git archive --format=tar.gz --add-virtual-file="LATERBOX_RELEASE_SHA:${GITHUB_SHA}" HEAD -o "/tmp/deploy-${SERVICE}.tar.gz"
 
       - name: Upload & deploy on AWS EC2
         env:
@@ -103,8 +103,9 @@ jobs:
           ssh $SSH_OPTS "ubuntu@${AWS_EC2_HOST}" "/opt/laterbox/deploy-service.sh ${SERVICE} /tmp/deploy-${SERVICE}.tar.gz"
 
           for attempt in 1 2 3 4 5 6; do
-            if curl -fsS --max-time 10 "$HEALTH_URL" >/dev/null; then
-              echo "Health check passed for $SERVICE ($HEALTH_URL) on attempt $attempt"
+            if HEADERS=$(curl -fsS --max-time 10 -D - -o /dev/null "$HEALTH_URL") &&
+               [ "$(printf '%s\n' "$HEADERS" | awk 'tolower($1) == "x-laterbox-revision:" { gsub(/\r/, "", $2); print $2 }')" = "$GITHUB_SHA" ]; then
+              echo "Health check passed for $SERVICE ($HEALTH_URL) at $GITHUB_SHA on attempt $attempt"
               exit 0
             fi
             sleep 5

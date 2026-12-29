@@ -36,6 +36,7 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
                                     "detailPath": "sample-title",
                                     "cover": {"url": "https://cdn.example/c.jpg", "width": 400, "height": 600},
                                     "imdbRatingValue": "8.4",
+                                    "imdbRatingCount": 17_000,
                                     "releaseDate": "2024-05-01",
                                     "genre": "Action,Drama",
                                     "countryName": "Korea",
@@ -79,15 +80,15 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
         # K-Drama normalization + TV channelId=2
         r_tv = client.get("/tv-series?sort=TOP_RATED&genre=Drama&country=South%20Korea&classify=hindi%20dub")
         assert r_tv.status_code == 200
-        assert captured_posts[-1][1] == {
-            "channelId": 2,
-            "sort": "Rating",
-            "page": 1,
-            "perPage": 24,
-            "genre": "Drama",
-            "country": "Korea",
-            "classify": "Hindi dub",
+        tv_posts = [payload for _, payload in captured_posts if payload["channelId"] == 2]
+        assert {(payload["sort"], payload["page"]) for payload in tv_posts} == {
+            ("ForYou", 1), ("ForYou", 2), ("ForYou", 3), ("ForYou", 4), ("Rating", 1), ("Rating", 2),
         }
+        for payload in tv_posts:
+            assert {k: v for k, v in payload.items() if k not in ("sort", "page")} == {
+                "channelId": 2, "perPage": 24, "genre": "Drama", "country": "Korea", "classify": "Hindi dub",
+            }
+        assert r_tv.json()["items"][0]["rating_count"] == 17_000
 
         # Anime & Sci-Fi & Fantasy support across TV and Movies
         r_anime_movies = client.get("/movies?genre=anime")

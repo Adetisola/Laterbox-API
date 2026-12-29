@@ -38,6 +38,7 @@ def test_non_personalized_rails_include_concise_reasoning():
             format="MOVIE",
             popularityScore=float(100 - i),
             imdbRating=8.2,
+            imdbRatingCount=4_000,
             releaseDate="2025-05-01",
         )
         for i in range(1, 25)

@@ -897,12 +897,29 @@ def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dic
     if not api_key or not normalized_name:
         return {}
 
+    def credit_type(value: Any) -> str:
+        value = str(value or "").strip().lower()
+        if value in ("movie", "film", "1"):
+            return "movie"
+        if value in ("series", "tv", "tv_series", "show", "2"):
+            return "tv"
+        return ""
+
     credits = {
-        (_person_credit_match_key(credit.get("title")), str(credit["year"]), credit.get("type"))
+        (_person_credit_match_key(credit.get("title")), str(credit["year"])[:4], credit_type(credit.get("type")))
         for credit in titles if credit.get("title") and credit.get("year")
     }
     if not credits:
         return {}
+
+    def matches_credit(credit: Dict[str, Any]) -> bool:
+        media_type = credit_type(credit.get("media_type"))
+        if not media_type:
+            return False
+        title = _person_credit_match_key(credit.get("title") or credit.get("name"))
+        year = str(credit.get("release_date") or credit.get("first_air_date") or "")[:4]
+        return bool(title and year and ((title, year, media_type) in credits or (title, year, "") in credits))
+
     cache_key = repr((normalized_name, sorted(credits)))
     cached = _cache_get(_person_metadata_cache, cache_key)
     if cached is not None:
@@ -918,31 +935,40 @@ def resolve_tmdb_person_metadata(name: str, titles: List[Dict[str, Any]]) -> Dic
             params={**params, "query": name.strip(), "include_adult": "false"},
         )
         search.raise_for_status()
+        namesakes = {
+            candidate["id"]: candidate
+            for candidate in search.json().get("results") or []
+            if isinstance(candidate.get("id"), int) and _person_credit_match_key(candidate.get("name")) == normalized_name
+        }
+        if len(namesakes) > 5:
+            return {}
         matched = []
-        for candidate in search.json().get("results") or []:
-            if _person_credit_match_key(candidate.get("name")) != normalized_name:
-                continue
-            for known in candidate.get("known_for") or []:
-                media_type = known.get("media_type")
-                if media_type not in {"movie", "tv"}:
-                    continue
-                credit_key = (
-                    _person_credit_match_key(known.get("title") or known.get("name")),
-                    str(known.get("release_date") or known.get("first_air_date") or "")[:4],
-                    "Movie" if media_type == "movie" else "Series",
+        for person_id, candidate in namesakes.items():
+            if any(matches_credit(credit) for credit in candidate.get("known_for") or []):
+                matched.append(person_id)
+            else:
+                combined = client.get(
+                    f"{_TMDB_API_BASE}/person/{person_id}/combined_credits", headers=headers, params=params,
                 )
-                if credit_key in credits:
-                    matched.append(candidate.get("id"))
-                    break
+                combined.raise_for_status()
+                filmography = combined.json()
+                if any(matches_credit(credit) for role in ("cast", "crew") for credit in filmography.get(role) or []):
+                    matched.append(person_id)
         if len(matched) == 1 and isinstance(matched[0], int):
             response = client.get(f"{_TMDB_API_BASE}/person/{matched[0]}", headers=headers, params=params)
             response.raise_for_status()
             person = response.json()
+            height = person.get("height_cm") or person.get("height")
+            try:
+                height_cm = int(str(height).lower().removesuffix("cm").strip())
+            except ValueError:
+                height_cm = 0
             result = {
                 "biography": str(person.get("biography") or "").strip()[:6000] or None,
                 "birthday": person.get("birthday"),
                 "deathday": person.get("deathday"),
                 "place_of_birth": person.get("place_of_birth"),
+                "height_cm": height_cm if 50 <= height_cm <= 260 else None,
                 "source": "TMDB",
             }
     except Exception:

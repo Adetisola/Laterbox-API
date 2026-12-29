@@ -13,7 +13,7 @@ from runtime_env import env_flag
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from ei.v3_models import (
     CatalogRecordV3,
@@ -26,7 +26,7 @@ from ei.v3_regional import (
     recommendation_origin_bucket,
     recommendation_origin_preference,
 )
-from ei.v3_repository import get_ei_v3_repository
+from ei.v3_repository import CatalogIndexEntry, get_ei_v3_repository
 from gateway import GatewayRequestOptions, get_model_gateway
 
 logger = logging.getLogger("moviebox.ei.v3_catalog")
@@ -137,6 +137,22 @@ def _safe_int(val: Any) -> Optional[int]:
         return int(float(text))
     except (ValueError, TypeError):
         return None
+
+
+def catalog_rating_count(raw: Dict[str, Any]) -> Optional[int]:
+    for key in ("imdbRatingCount", "imdb_rating_count", "rating_count", "ratingCount"):
+        value = raw.get(key)
+        if isinstance(value, bool):
+            continue
+        text = str(value or "").replace(",", "").strip()
+        if text.isdecimal():
+            try:
+                return int(text)
+            except ValueError:
+                continue
+        if value == 0:
+            return 0
+    return None
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -599,7 +615,7 @@ def normalize_subject_to_catalog_record(
     if imdb_rating is not None and (imdb_rating < 0.0 or imdb_rating > 10.0):
         imdb_rating = None
 
-    pop_raw = _safe_float(raw.get("popularityScore") or raw.get("hotScore") or raw.get("score"))
+    pop_raw = _safe_float(raw.get("popularityScore") or raw.get("popularity") or raw.get("heat") or raw.get("hotScore") or raw.get("score"))
     popularity = max(0.0, float(pop_raw if pop_raw is not None else popularity_hint))
 
     def _coerce_dim(value: Any) -> Optional[int]:
@@ -790,6 +806,7 @@ def normalize_subject_to_catalog_record(
         backdropHeight=bh,
         artworkRefs=artwork_refs,
         imdbRating=imdb_rating,
+        imdbRatingCount=catalog_rating_count(raw),
         popularityScore=popularity,
         providers={pid: presence},
         available=init_available,
@@ -915,7 +932,10 @@ def index_upstream_payload_safely(payload: Any, *, provider_id: str = "moviebox"
         records = extract_catalog_records_from_payload(payload, provider_id=provider_id)
         if not records:
             return 0
-        sig_parts = sorted(f"{r.mediaKey}|{r.title}|{r.imdbId or ''}|{r.tmdbId or ''}" for r in records)
+        sig_parts = sorted(
+            f"{r.mediaKey}|{r.title}|{r.imdbId or ''}|{r.tmdbId or ''}|{r.imdbRatingCount}"
+            for r in records
+        )
         sig = hashlib.sha256(f"{provider_id}:" .encode("utf-8") + "\n".join(sig_parts).encode("utf-8")).hexdigest()[:24]
         now = time.monotonic()
         with _PASSIVE_INDEX_LOCK:
@@ -1121,6 +1141,90 @@ def is_record_eligible_for_recommendation(
     if has_unknown and allow_unknown_stream_status:
         return True, 1
     return False, 0
+
+
+TOP_RATED_MIN_VOTES = 100
+TOP_RATED_PRIOR_WEIGHT = 1_000
+_RatedRecord = TypeVar("_RatedRecord", CatalogRecordV3, CatalogIndexEntry)
+_EDITION_SUFFIX = re.compile(
+    r"\s*[\[(](?:[a-z]+\s+)?(?:dub(?:bed)?|subbed|extended(?: cut)?|director.?s cut)[\])]\s*$",
+    re.IGNORECASE,
+)
+
+
+def rank_top_rated(records: Iterable[_RatedRecord]) -> List[_RatedRecord]:
+    """Bayesian scores over released, playable or unverified titles with credible vote totals."""
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    eligible = []
+    for rec in records:
+        if (
+            not rec.available
+            or not rec.imdbRating
+            or not (0 < rec.imdbRating <= 10)
+            or (rec.imdbRatingCount or 0) < TOP_RATED_MIN_VOTES
+            or is_unreleased_release_date(rec.releaseDate, rec.releaseYear, today_iso=today_iso)
+            or is_cam_or_low_quality_title(rec.title)
+        ):
+            continue
+        if isinstance(rec, CatalogIndexEntry):
+            playable = rec.hasPlayable or rec.hasUnknown
+        else:
+            playable = not rec.providers or any(
+                p.catalogAvailable and p.providerAvailable and p.hasResourceFlag is not False
+                and p.streamStatus in ("PLAYABLE", "UNKNOWN")
+                for p in rec.providers.values()
+            )
+        if playable:
+            eligible.append(rec)
+    if not eligible:
+        return []
+
+    # Use one vote sample per title/edition in the catalogue prior.
+    seen_ids: Set[str] = set()
+    seen_titles: Set[Tuple[str, str, Optional[int]]] = set()
+    unique = []
+    for rec in sorted(eligible, key=lambda r: (r.imdbRatingCount, r.popularityScore, r.mediaKey), reverse=True):
+        title_key = (_norm_title(_EDITION_SUFFIX.sub("", rec.title)), (rec.contentType or rec.format).lower(), rec.releaseYear)
+        canonical_key = rec.canonicalId or rec.mediaKey
+        if canonical_key in seen_ids or title_key in seen_titles:
+            continue
+        seen_ids.add(canonical_key)
+        seen_titles.add(title_key)
+        unique.append(rec)
+
+    total_votes = sum(rec.imdbRatingCount for rec in unique)
+    catalogue_mean = sum(rec.imdbRating * rec.imdbRatingCount for rec in unique) / total_votes
+    return sorted(
+        unique,
+        key=lambda rec: (
+            (rec.imdbRatingCount * rec.imdbRating + TOP_RATED_PRIOR_WEIGHT * catalogue_mean)
+            / (rec.imdbRatingCount + TOP_RATED_PRIOR_WEIGHT),
+            rec.popularityScore,
+            rec.imdbRatingCount,
+            rec.mediaKey,
+        ),
+        reverse=True,
+    )
+
+
+def get_top_rated_catalog_records(
+    repo: Any, fallback_records: Optional[Sequence[CatalogRecordV3]], excluded_keys: Set[str], *, limit: int = 64
+) -> List[CatalogRecordV3]:
+    entries = repo.get_catalog_scoring_index() if hasattr(repo, "get_catalog_scoring_index") else None
+    if entries:
+        ranked = rank_top_rated(
+            entry for entry in entries
+            if entry.canonicalId not in excluded_keys and entry.mediaKey not in excluded_keys
+            and not excluded_keys.intersection(entry.providerMediaKeys)
+        )[:limit]
+        found = repo.get_catalog_records_by_ids([entry.canonicalId for entry in ranked])
+        return [found[entry.canonicalId] for entry in ranked if entry.canonicalId in found]
+    if fallback_records is None:
+        fallback_records = repo.get_catalog_serving_pool()
+    return rank_top_rated(
+        record for record in fallback_records
+        if record.canonicalId not in excluded_keys and record.mediaKey not in excluded_keys
+    )[:limit]
 
 
 def _tokenize_profile_keywords(
