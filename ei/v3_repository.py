@@ -3425,19 +3425,15 @@ class EiV3Repository:
             return self._catalog_sync_status.model_copy(deep=True)
 
     def save_catalog_sync_state(self, state: CatalogIngestionStatusV3) -> CatalogIngestionStatusV3:
-        stored = state.model_copy(deep=True)
-        db = self._require_db()
-        if db is not None:
-            try:
-                self._catalog_col(db).document("sync_state").set(stored.model_dump(mode="json"), merge=False)
-                with self._lock:
-                    self._fs_writes += 1
-            except Exception as exc:
-                raise EiPersistenceError(f"Firestore save_catalog_sync_state failed ({type(exc).__name__})") from exc
-        with self._lock:
-            self._catalog_sync_status = stored
-            self._catalog_sync_status_exp = time.monotonic() + 15.0
-            return stored.model_copy(deep=True)
+        def save_progress(cur: CatalogIngestionStatusV3) -> Tuple[bool, CatalogIngestionStatusV3]:
+            if cur.lockOwner != state.lockOwner or not cur.lockOwner:
+                return False, cur
+            return True, state.model_copy(update={"lockExpiresAtMs": cur.lockExpiresAtMs}, deep=True)
+
+        updated, current = self._update_catalog_sync_lease(self._require_db(), _get_fb_firestore(), save_progress)
+        if not updated:
+            raise EiPersistenceError("Catalog sync lease was superseded before saving progress.")
+        return current
 
     def try_acquire_catalog_sync_lock(self, owner_id: str, ttl_sec: float = 55.0) -> Tuple[bool, CatalogIngestionStatusV3]:
         now_ms = _utc_now_ms()
