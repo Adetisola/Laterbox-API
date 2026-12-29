@@ -437,35 +437,41 @@ class ModelGateway:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         return f"{prefix}:{digest}"
 
+    @staticmethod
+    def _is_model_fallback_invalid_request(exc: GatewayError) -> bool:
+        if exc.kind != GatewayErrorKind.INVALID_REQUEST:
+            return False
+        if exc.status_code == 404:
+            return True
+        if exc.status_code == 400:
+            msg_lower = (exc.message or "").lower()
+            if "thinking" in msg_lower or "not found" in msg_lower or "not supported for" in msg_lower:
+                return True
+        return False
+
     async def _run_with_singleflight(self, dedupe_key: Optional[str], coro_factory):
         if not dedupe_key:
             return await coro_factory()
         loop = asyncio.get_running_loop()
+        loop_key = (id(loop), dedupe_key)
         with self._lock:
-            existing = self._inflight.get(dedupe_key)
+            existing = self._inflight.get(loop_key)
             if existing is None or existing.done():
-                fut: asyncio.Future[Any] = loop.create_future()
-                fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-                self._inflight[dedupe_key] = fut
-                is_leader = True
+                task: asyncio.Task[Any] = loop.create_task(coro_factory())
+
+                def _cleanup(t: asyncio.Task[Any]) -> None:
+                    if not t.cancelled():
+                        t.exception()
+                    with self._lock:
+                        if self._inflight.get(loop_key) is t:
+                            self._inflight.pop(loop_key, None)
+
+                task.add_done_callback(_cleanup)
+                self._inflight[loop_key] = task
             else:
-                fut = existing
-                is_leader = False
-        if not is_leader:
-            return await asyncio.shield(fut)
-        try:
-            result = await coro_factory()
-            if not fut.done():
-                fut.set_result(result)
-            return result
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-            raise
-        finally:
-            with self._lock:
-                if self._inflight.get(dedupe_key) is fut:
-                    self._inflight.pop(dedupe_key, None)
+                task = existing
+        # Shield every caller so one caller disconnecting/cancelling does not cancel coalesced followers.
+        return await asyncio.shield(task)
 
     async def generate_structured(
         self,
@@ -635,6 +641,10 @@ class ModelGateway:
                                 self._record_failure(model, exc, policy, task=options.task)
                                 last_err = exc
                                 attempt_errors.append(f"{model}:{exc.kind.value}")
+                                if self._is_model_fallback_invalid_request(exc):
+                                    # Model unavailable/sunset (404) or rejects model-specific option (e.g. thinkingConfig):
+                                    # advance to the next configured fallback model rather than aborting the chain.
+                                    break
                                 if exc.kind in (
                                     GatewayErrorKind.INVALID_REQUEST,
                                     GatewayErrorKind.AUTH_FAILED,
@@ -772,6 +782,8 @@ class ModelGateway:
                         except GatewayError as exc:
                             self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
+                            if self._is_model_fallback_invalid_request(exc):
+                                break
                             if exc.kind in (
                                 GatewayErrorKind.INVALID_REQUEST,
                                 GatewayErrorKind.AUTH_FAILED,
@@ -928,6 +940,8 @@ class ModelGateway:
                             self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
                             attempt_errors.append(f"{model}:{exc.kind.value}")
+                            if self._is_model_fallback_invalid_request(exc):
+                                break
                             if exc.kind in (
                                 GatewayErrorKind.INVALID_REQUEST,
                                 GatewayErrorKind.AUTH_FAILED,

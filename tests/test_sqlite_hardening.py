@@ -190,14 +190,14 @@ def test_rollup_tables_schema_indexes_and_sql_helpers(tmp_path: Path):
             },
             "lb_ei_quality_daily": {
                 "local_day", "strategy", "rail", "position_bucket", "impressions", "opens",
-                "playback_starts", "first_frames", "meaningful_watches", "qualified_watches",
+                "selected", "playback_starts", "first_frames", "meaningful_watches", "qualified_watches",
                 "completions", "watchlist_adds", "dismissals", "likes", "dislikes", "repeat_exposures",
             },
             "lb_notif_instances": {
                 "instance_id", "local_day", "category", "domain", "policy_version", "experiment_id",
                 "experiment_arm", "evaluated", "eligible", "suppressed", "deferred", "scheduled",
                 "posted", "opened", "actioned", "dismissed", "playback_started", "qualified_watch",
-                "return_watch", "suppression_reason", "updated_at_ms",
+                "return_watch", "suppression_reason", "positive_action", "negative_action", "updated_at_ms",
             },
             "lb_ei_reaction_daily": {"local_day", "reaction_type", "count"},
             "lb_rollup_meta": {"meta_key", "meta_value", "updated_at_ms"},

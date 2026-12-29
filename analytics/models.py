@@ -64,6 +64,8 @@ ALLOWED_SCREEN_IDS = {
     "profile": "Profile",
     "weekly_recap": "Weekly Recap",
     "release_radar": "Release Radar",
+    "home": "Home",
+    "watch_party": "Watch Party",
 }
 
 ALLOWED_FEATURE_IDS = {
@@ -85,6 +87,8 @@ ALLOWED_FEATURE_IDS = {
     "watch_week_open": "Watch Week Open",
     "watch_week_share": "Watch Week Share",
     "watchlist_play": "Watchlist Play",
+    "watch_party_deep_link_open": "Watch Party Deep Link",
+    "custom_smart_reminder": "Custom Smart Reminder",
 }
 
 ALLOWED_ERROR_CATEGORIES = {
@@ -251,7 +255,9 @@ class AnalyticsEventInput(BaseModel):
     actualWatchMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
     runtimeMs: Optional[int] = Field(default=None, ge=0, le=86_400_000)
     qualifiedWatch: Optional[bool] = None
-    mediaKind: Optional[Literal["movie", "series", "episode", "video", "other"]] = None
+    mediaKind: Optional[
+        Literal["movie", "series", "tv_series", "short_drama", "episode", "video", "other"]
+    ] = None
     resolveSource: Optional[str] = Field(default=None, max_length=48)
     failureCategory: Optional[str] = Field(default=None, max_length=48)
     apiLevel: Optional[int] = Field(default=None, ge=19, le=50)
@@ -371,13 +377,13 @@ class AnalyticsEventInput(BaseModel):
             raise ValueError("errorCategory is required when eventType is app_error_observed.")
         if self.httpStatus is not None and self.eventType != "app_error_observed":
             raise ValueError("httpStatus is only supported when eventType is app_error_observed.")
-        if self.coldStart is not None and self.eventType not in (
-            "app_session_started",
-            "watch_session_started",
-            "playback_prepared",
+        if self.coldStart is not None and not (
+            self.eventType in ("app_session_started", "watch_session_started", "playback_prepared")
+            or (self.eventType == "performance_metric" and self.metricName == "player_first_frame_ms")
         ):
             raise ValueError(
-                "coldStart is only supported for app_session_started, watch_session_started, or playback_prepared."
+                "coldStart is only supported for app_session_started, watch_session_started, "
+                "playback_prepared, or player_first_frame_ms performance_metric."
             )
         if self.eventType == "performance_metric" and (not self.metricName or self.durationMs is None):
             raise ValueError("metricName and durationMs are required when eventType is performance_metric.")

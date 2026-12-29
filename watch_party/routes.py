@@ -430,7 +430,11 @@ async def stream_watch_party_reactions(
                     ended_payload = json.dumps({"room_state": init_ended, "server_time_ms": repo.now_ms()})
                     yield f"event: room_ended\ndata: {ended_payload}\n\n"
                     return
-                if init_frames:
+                if init_frames is None:
+                    # Ring buffer could not satisfy cursor (e.g., cold ring or eviction gap);
+                    # fall back immediately to SQLite replay instead of waiting for keepalive timeout.
+                    needs_poll = True
+                elif init_frames:
                     for ev_id, frame in init_frames:
                         yield frame
                         if ev_id > cursor:

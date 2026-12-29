@@ -852,15 +852,31 @@ def upload_hero_asset(
     return get_config_repository().save_hero_asset(validated, actor)
 
 
+_hero_asset_miss_cache: Dict[str, float] = {}
+_HERO_ASSET_MISS_TTL_SEC = 60.0
+_HERO_ASSET_MISS_MAX_ENTRIES = 512
+
+
 def get_hero_asset_payload(asset_id: str) -> Dict[str, Any]:
+    now = time.monotonic()
     with _state_lock:
         cached = _hero_asset_cache.get(asset_id)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            return cached
+        miss_until = _hero_asset_miss_cache.get(asset_id)
+        if miss_until is not None:
+            if now < miss_until:
+                raise HTTPException(status_code=404, detail="Hero asset not found.")
+            _hero_asset_miss_cache.pop(asset_id, None)
     asset = get_config_repository().get_hero_asset(asset_id)
     if asset is None:
+        with _state_lock:
+            if len(_hero_asset_miss_cache) >= _HERO_ASSET_MISS_MAX_ENTRIES:
+                _hero_asset_miss_cache.pop(next(iter(_hero_asset_miss_cache)), None)
+            _hero_asset_miss_cache[asset_id] = time.monotonic() + _HERO_ASSET_MISS_TTL_SEC
         raise HTTPException(status_code=404, detail="Hero asset not found.")
     with _state_lock:
+        _hero_asset_miss_cache.pop(asset_id, None)
         if len(_hero_asset_cache) >= 32:
             _hero_asset_cache.pop(next(iter(_hero_asset_cache)), None)
         _hero_asset_cache[asset_id] = asset
