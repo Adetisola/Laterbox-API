@@ -1093,7 +1093,7 @@ async def compose_homepage_v3(
                     profile=profile,
                     excluded_keys=excluded_keys,
                     completed_keys=completed_keys,
-                    limit=16,
+                    limit=28,
                     allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
                 )
                 if anchor_matches:
@@ -1496,15 +1496,73 @@ async def compose_homepage_v3(
                             if not (matches_completed or matches_active):
                                 continue
                             resolved_anchor_key = raw_anchor
-                            if matches_active and not matches_completed and arec is not None and arec.title:
-                                final_rail_title = f"Because You're Watching {arec.title}"[:120]
+                            anchor_display_title = (
+                                anchor_titles_by_key.get(raw_anchor)
+                                or (arec.title if arec is not None and arec.title else "")
+                            )
+                            if anchor_display_title:
+                                if matches_active and not matches_completed:
+                                    final_rail_title = f"Because You're Watching {anchor_display_title}"[:120]
+                                else:
+                                    final_rail_title = f"Because You Watched {anchor_display_title}"[:120]
+                            # When we have a dedicated similar-candidates pool for this anchor,
+                            # keep only items belonging to that anchor pool so header and items never disagree.
+                            dedicated_matches = anchor_candidates_by_key.get(raw_anchor) or (
+                                anchor_candidates_by_key.get(arec.mediaKey) if arec is not None else None
+                            )
+                            if dedicated_matches:
+                                allowed_anchor_keys = {
+                                    k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
+                                }
+                                valid_items = [
+                                    it for it in valid_items
+                                    if it.mediaKey in allowed_anchor_keys
+                                    or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
+                                ]
+                                if not valid_items:
+                                    continue
                         elif anchor_titles_by_key:
-                            resolved_anchor_key = next(iter(anchor_titles_by_key))
+                            # Infer anchor ONLY when title unambiguously matches an anchor or items strongly overlap one pool;
+                            # never blindly attach the first anchor's title to unrelated Gemini items.
+                            inferred_anchor: Optional[str] = None
+                            for ak, atitle in anchor_titles_by_key.items():
+                                if atitle and atitle.strip().lower() in title_low:
+                                    inferred_anchor = ak
+                                    break
+                            if inferred_anchor is None:
+                                best_ak: Optional[str] = None
+                                best_overlap = 0
+                                item_keys_set = {it.mediaKey for it in valid_items}
+                                for ak, matches in anchor_candidates_by_key.items():
+                                    if ak not in anchor_titles_by_key:
+                                        continue
+                                    match_keys = {m.mediaKey for m in matches}
+                                    overlap = len(item_keys_set & match_keys)
+                                    if overlap > best_overlap:
+                                        best_overlap = overlap
+                                        best_ak = ak
+                                if best_ak is not None and best_overlap >= max(1, len(valid_items) // 2 + (len(valid_items) % 2)):
+                                    inferred_anchor = best_ak
+                            if inferred_anchor is None:
+                                continue
+                            resolved_anchor_key = inferred_anchor
                             anchor_title = anchor_titles_by_key[resolved_anchor_key]
                             if anchor_relation_by_key[resolved_anchor_key] == "active_series":
                                 final_rail_title = f"Because You're Watching {anchor_title}"[:120]
                             else:
-                                final_rail_title = f"Because You Enjoyed {anchor_title}"[:120]
+                                final_rail_title = f"Because You Watched {anchor_title}"[:120]
+                            dedicated_matches = anchor_candidates_by_key.get(resolved_anchor_key)
+                            if dedicated_matches:
+                                allowed_anchor_keys = {
+                                    k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
+                                }
+                                valid_items = [
+                                    it for it in valid_items
+                                    if it.mediaKey in allowed_anchor_keys
+                                    or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
+                                ]
+                                if not valid_items:
+                                    continue
                         else:
                             continue
                     else:
@@ -1901,7 +1959,8 @@ async def compose_homepage_v3(
                                 used_titles.add(nt)
 
                 if len(rail.items) < 8:
-                    if rail.strategy == "because_you_enjoyed" and rail.anchorMediaKey:
+                    is_anchored_byw = bool(rail.strategy == "because_you_enjoyed" and rail.anchorMediaKey)
+                    if is_anchored_byw:
                         dedicated_pool = anchor_candidates_by_key.get(rail.anchorMediaKey)
                         if dedicated_pool:
                             _try_append_pool(
@@ -1911,54 +1970,55 @@ async def compose_homepage_v3(
                                 target_cap=8,
                                 allow_zero_affinity=True,
                             )
-                    if is_exploration_rail and exploration_candidates:
-                        _try_append_pool(
-                            exploration_candidates,
-                            allow_watched=False,
-                            target_list=rail.items,
-                            target_cap=8,
-                            allow_zero_affinity=True,
-                        )
-                    _try_append_pool(candidates, allow_watched=False, target_list=rail.items, target_cap=8)
-                    if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
-                        _try_append_pool(candidates, allow_watched=True, target_list=rail.items, target_cap=8)
-                    if len(rail.items) < 8:
-                        if fallback_catalog is None:
-                            fallback_catalog = retrieve_exploration_candidates_for_user(
-                                profile,
-                                excluded_keys=excluded_keys,
-                                already_used_keys=used_item_keys | used_canonicals,
-                                recent_exposed_keys=recent_exposed_keys,
-                                limit=32,
-                                allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                    if not is_anchored_byw:
+                        if is_exploration_rail and exploration_candidates:
+                            _try_append_pool(
+                                exploration_candidates,
+                                allow_watched=False,
+                                target_list=rail.items,
+                                target_cap=8,
+                                allow_zero_affinity=True,
                             )
-                            if not fallback_catalog:
-                                eligible_extra: List[CatalogRecordV3] = []
-                                for rec in repo.get_catalog_serving_pool(include_unavailable=False):
-                                    ok_elig, _ = is_record_eligible_for_recommendation(
-                                        rec,
-                                        allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
-                                    )
-                                    if ok_elig:
-                                        eligible_extra.append(rec)
-                                fallback_catalog = eligible_extra
-                        _try_append_pool(
-                            fallback_catalog,
-                            allow_watched=False,
-                            target_list=rail.items,
-                            target_cap=8,
-                            allow_zero_affinity=is_exploration_rail,
-                        )
+                        _try_append_pool(candidates, allow_watched=False, target_list=rail.items, target_cap=8)
                         if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
+                            _try_append_pool(candidates, allow_watched=True, target_list=rail.items, target_cap=8)
+                        if len(rail.items) < 8:
+                            if fallback_catalog is None:
+                                fallback_catalog = retrieve_exploration_candidates_for_user(
+                                    profile,
+                                    excluded_keys=excluded_keys,
+                                    already_used_keys=used_item_keys | used_canonicals,
+                                    recent_exposed_keys=recent_exposed_keys,
+                                    limit=32,
+                                    allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                                )
+                                if not fallback_catalog:
+                                    eligible_extra: List[CatalogRecordV3] = []
+                                    for rec in repo.get_catalog_serving_pool(include_unavailable=False):
+                                        ok_elig, _ = is_record_eligible_for_recommendation(
+                                            rec,
+                                            allow_unknown_stream_status=policy.allowUnknownStreamStatusInRecommendations,
+                                        )
+                                        if ok_elig:
+                                            eligible_extra.append(rec)
+                                    fallback_catalog = eligible_extra
                             _try_append_pool(
                                 fallback_catalog,
-                                allow_watched=True,
+                                allow_watched=False,
                                 target_list=rail.items,
                                 target_cap=8,
                                 allow_zero_affinity=is_exploration_rail,
                             )
+                            if len(rail.items) < 8 and rail.strategy not in strict_unwatched_strategies:
+                                _try_append_pool(
+                                    fallback_catalog,
+                                    allow_watched=True,
+                                    target_list=rail.items,
+                                    target_cap=8,
+                                    allow_zero_affinity=is_exploration_rail,
+                                )
 
-                if balance_origins and len(rail.items) < 8:
+                if balance_origins and len(rail.items) < 8 and not (rail.strategy == "because_you_enjoyed" and rail.anchorMediaKey):
                     _try_append_pool(
                         candidates + (fallback_catalog or []),
                         allow_watched=False,
