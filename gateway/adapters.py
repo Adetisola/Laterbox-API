@@ -58,8 +58,9 @@ def classify_http_error(
     retry_after_sec: Optional[float] = None,
     secret_to_redact: Optional[str] = None,
 ) -> GatewayError:
-    snippet = redact_secrets(raw_body, secret_to_redact)[:240]
-    lower = snippet.lower()
+    redacted_body = redact_secrets(raw_body, secret_to_redact)
+    snippet = redacted_body[:240]
+    lower = redacted_body[:4096].lower()
     if status_code == 429:
         is_transient_rate_limit = any(
             tok in lower

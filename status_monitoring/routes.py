@@ -141,6 +141,8 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
             streaks = repo.get_failure_streaks(bypass_cache=True)
         except TypeError:
             streaks = repo.get_failure_streaks()
+        if streaks is None:
+            raise RuntimeError("Status failure streaks unavailable; aborting check to avoid resetting active streaks.")
         run = run_status_check(prev_streaks=streaks)
         try:
             repo.record_check_run(run, release_lock=False)

@@ -133,12 +133,14 @@ UNMAPPED_GEO = GeoContext(kind="unmapped", state_code=None)
 
 
 def is_trusted_vercel_request(headers: Mapping[str, str]) -> bool:
-    """Only trust `x-vercel-ip-*` headers when running behind Vercel's edge proxy."""
-    if os.environ.get("VERCEL", "").strip() == "1":
-        return True
-    # Vercel injects `x-vercel-id` on every edge-routed request.
-    lower = {str(k).lower(): str(v) for k, v in headers.items()}
-    return bool(lower.get("x-vercel-id", "").strip())
+    """Only trust `x-vercel-ip-*` headers when explicitly running inside Vercel (`VERCEL=1`)."""
+    del headers  # Never trust self-asserted `x-vercel-id` headers behind non-Vercel proxies.
+    return os.environ.get("VERCEL", "").strip() == "1"
+
+
+def is_trusted_cloudflare_request() -> bool:
+    """Only trust `cf-*` geolocation/IP headers when explicitly opted in via environment."""
+    return os.environ.get("LATERBOX_TRUST_CLOUDFLARE_HEADERS", "").strip() == "1"
 
 
 def normalize_nigeria_state_code(raw_region: Optional[str]) -> Optional[str]:
@@ -239,28 +241,25 @@ def _extract_public_client_ip(
     lower = {str(k).lower(): str(v) for k, v in headers.items()}
     effective_peer = peer_ip if peer_ip is not None else client_ip
     peer_trusted = _is_peer_trusted_for_geo(effective_peer)
+    cf_trusted = is_trusted_cloudflare_request()
 
-    # 1. Cloudflare connecting IP is only honored when cf-ray is present AND peer is trusted
-    if peer_trusted is True and lower.get("cf-ray", "").strip():
+    # 1. Cloudflare connecting IP is only honored when explicitly opted in, cf-ray is present, AND peer is trusted
+    if cf_trusted and peer_trusted is True and lower.get("cf-ray", "").strip():
         cf_ip = _parse_canonical_global_ip(lower.get("cf-connecting-ip", ""))
         if cf_ip:
             return cf_ip
 
     # 2. When a resolved client_ip was supplied (e.g. from security.resolve_trusted_client_ip),
-    # prefer it directly; if the peer is untrusted, never consult spoofable forwarding headers.
+    # trust ONLY that resolved IP and never fall through to raw forwarding headers.
     if client_ip is not None:
-        direct_ip = _parse_canonical_global_ip(str(client_ip))
-        if direct_ip:
-            return direct_ip
-        if peer_trusted is False:
-            return None
+        return _parse_canonical_global_ip(str(client_ip))
 
     # 3. Only fall back to forwarding headers when the peer is trusted (or omitted in direct unit calls)
     if peer_trusted is False:
         return None
 
     candidates: List[str] = []
-    if lower.get("cf-ray", "").strip():
+    if cf_trusted and lower.get("cf-ray", "").strip():
         raw_cf = lower.get("cf-connecting-ip", "").strip()
         if raw_cf:
             candidates.append(raw_cf)
@@ -338,13 +337,14 @@ def extract_trusted_geo_context(
                 return GeoContext(kind="ng_state", state_code=state_code, source=GEO_LOCATION_SOURCE)
             return UNMAPPED_GEO
 
-    # 2. Cloudflare edge headers (only when cf-ray is present AND peer is trusted)
+    # 2. Cloudflare edge headers (only when explicitly opted in via env, cf-ray is present, AND peer is trusted)
     cf_country = lower.get("cf-ipcountry", "").strip().upper()
     if (
-        cf_country
+        is_trusted_cloudflare_request()
+        and cf_country
         and _ISO_COUNTRY_RE.match(cf_country)
         and lower.get("cf-ray", "").strip()
-        and (peer_trusted is True or (peer_trusted is None and trust_headers is not False))
+        and peer_trusted is True
     ):
         if cf_country != "NG":
             return GeoContext(kind="outside_ng", state_code=None, source=GEO_LOCATION_SOURCE_CLOUDFLARE)

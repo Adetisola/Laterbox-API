@@ -427,7 +427,9 @@ async def stream_watch_party_reactions(
                     after_id=cursor,
                 )
                 if init_ended is not None:
-                    ended_payload = json.dumps({"room_state": init_ended, "server_time_ms": repo.now_ms()})
+                    ended_payload = json.dumps(
+                        {"room_state": init_ended, "code": init_ended, "server_time_ms": repo.now_ms()}
+                    )
                     yield f"event: room_ended\ndata: {ended_payload}\n\n"
                     return
                 if init_frames is None:
@@ -457,7 +459,9 @@ async def stream_watch_party_reactions(
                         after_id=cursor,
                     )
                     if fast_ended is not None:
-                        ended_payload = json.dumps({"room_state": fast_ended, "server_time_ms": repo.now_ms()})
+                        ended_payload = json.dumps(
+                            {"room_state": fast_ended, "code": fast_ended, "server_time_ms": repo.now_ms()}
+                        )
                         yield f"event: room_ended\ndata: {ended_payload}\n\n"
                         break
                     if fast_frames is not None and not db_check_due:
@@ -478,7 +482,9 @@ async def stream_watch_party_reactions(
                             )
                             last_db_check = loop.time()
                         except WatchPartyError as exc:
-                            ended_payload = json.dumps({"room_state": exc.code, "server_time_ms": repo.now_ms()})
+                            ended_payload = json.dumps(
+                                {"room_state": exc.code, "code": exc.code, "server_time_ms": repo.now_ms()}
+                            )
                             yield f"event: room_ended\ndata: {ended_payload}\n\n"
                             break
 
@@ -489,7 +495,11 @@ async def stream_watch_party_reactions(
 
                         if page.room_state != "LIVE":
                             ended_payload = json.dumps(
-                                {"room_state": page.room_state, "server_time_ms": page.server_time_ms}
+                                {
+                                    "room_state": page.room_state,
+                                    "code": page.room_state,
+                                    "server_time_ms": page.server_time_ms,
+                                }
                             )
                             yield f"event: room_ended\ndata: {ended_payload}\n\n"
                             break
@@ -508,7 +518,9 @@ async def stream_watch_party_reactions(
                         after_id=cursor,
                     )
                     if fast_ended_ka is not None:
-                        ended_payload = json.dumps({"room_state": fast_ended_ka, "server_time_ms": repo.now_ms()})
+                        ended_payload = json.dumps(
+                            {"room_state": fast_ended_ka, "code": fast_ended_ka, "server_time_ms": repo.now_ms()}
+                        )
                         yield f"event: room_ended\ndata: {ended_payload}\n\n"
                         break
                     if fast_frames_ka:

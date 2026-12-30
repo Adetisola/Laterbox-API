@@ -1036,6 +1036,9 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
     last_retry_after_sec: Optional[float] = None
     last_timed_out = False
     project_quota_blocked = False
+    attempted_any_model = False
+    all_models_quota_exhausted = False
+    recorded_final_error = False
     succeeded = False
 
     try:
@@ -1069,6 +1072,9 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                     yield ": keepalive\n\n"
 
                 idx = 0
+                pass_attempted = 0
+                pass_quota_hits = 0
+                recorded_final_error = False
                 while idx < len(model_candidates):
                     if _time.monotonic() < float(getattr(gw, "_project_quota_open_until", 0.0) or 0.0):
                         last_status_code = 429
@@ -1106,6 +1112,8 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                             thinking_level=model_thinking_level,
                         )
                         try:
+                            attempted_any_model = True
+                            pass_attempted += 1
                             async with client.stream(
                                 "POST",
                                 url,
@@ -1154,7 +1162,9 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         continue
 
                                     # On 429 / 404 / 5xx: record failure and advance to the next LLM in the fallback chain.
-                                    if idx + 1 < len(model_candidates) and resp.status_code in (
+                                    if classified_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+                                        pass_quota_hits += 1
+                                    should_advance = idx + 1 < len(model_candidates) and resp.status_code in (
                                         400,
                                         403,
                                         404,
@@ -1163,27 +1173,33 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         502,
                                         503,
                                         504,
-                                    ):
-                                        fail_kind = classified_err.kind
-                                        # Only penalize a model's circuit breaker when ungrounded, non-429,
-                                        # or confirmed quota exhaustion, so a Google Search grounding transient 429
-                                        # doesn't wrongly trip healthy models.
-                                        if not model_web_search or resp.status_code != 429 or fail_kind == GatewayErrorKind.QUOTA_EXHAUSTED:
-                                            try:
-                                                gw.record_external_call(
-                                                    task="assistant_reasoning",
-                                                    model=model,
-                                                    latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
-                                                    error_kind=fail_kind,
-                                                    retry_after_sec=classified_err.retry_after_sec,
-                                                )
-                                            except TypeError:
-                                                gw.record_external_call(
-                                                    task="assistant_reasoning",
-                                                    model=model,
-                                                    latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
-                                                    error_kind=fail_kind,
-                                                )
+                                    )
+                                    # Record QUOTA_EXHAUSTED immediately even on the final model of a pass
+                                    # (including grounded passes) so project/model cooldown opens promptly.
+                                    should_record_now = (
+                                        (should_advance and (not model_web_search or resp.status_code != 429 or classified_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED))
+                                        or classified_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED
+                                    )
+                                    if should_record_now:
+                                        try:
+                                            gw.record_external_call(
+                                                task="assistant_reasoning",
+                                                model=model,
+                                                latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
+                                                error_kind=classified_err.kind,
+                                                retry_after_sec=classified_err.retry_after_sec,
+                                            )
+                                        except TypeError:
+                                            gw.record_external_call(
+                                                task="assistant_reasoning",
+                                                model=model,
+                                                latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
+                                                error_kind=classified_err.kind,
+                                            )
+                                        if not should_advance:
+                                            recorded_final_error = True
+                                    if should_advance:
+                                        recorded_final_error = False
                                         yield ": keepalive\n\n"
                                         if resp.status_code not in (404, 429):
                                             await asyncio.sleep(min(0.3 * (2 ** backoff_index), 1.2))
@@ -1351,11 +1367,22 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                         continue
                     break
 
-                if succeeded or sent_display_len > 0 or project_quota_blocked:
+                if pass_attempted > 0 and pass_quota_hits >= pass_attempted:
+                    all_models_quota_exhausted = True
+                if succeeded or sent_display_len > 0 or project_quota_blocked or all_models_quota_exhausted:
                     break
 
         if not succeeded:
-            if last_timed_out:
+            if not attempted_any_model and not project_quota_blocked:
+                yield _format_sse_event(
+                    "response_error",
+                    {
+                        "code": "MODEL_COOLDOWN",
+                        "message": "Laterbox Assistant is temporarily busy cooling down. Please try again in a moment.",
+                        "retryable": True,
+                    },
+                )
+            elif last_timed_out:
                 yield _format_sse_event(
                     "response_error",
                     {
@@ -1365,12 +1392,17 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                     },
                 )
             else:
+                is_quota_exhausted = bool(
+                    project_quota_blocked
+                    or all_models_quota_exhausted
+                    or last_error_kind == GatewayErrorKind.QUOTA_EXHAUSTED
+                )
                 err_kind = last_error_kind or (
                     GatewayErrorKind.RATE_LIMITED
                     if last_status_code == 429
                     else (GatewayErrorKind.AUTH_FAILED if last_status_code in (401, 403) else GatewayErrorKind.SERVER_ERROR)
                 )
-                if not project_quota_blocked:
+                if not project_quota_blocked and not recorded_final_error:
                     try:
                         gw.record_external_call(
                             task="assistant_reasoning",
@@ -1386,20 +1418,31 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                             latency_ms=int((_time.monotonic() - attempt_started_at) * 1000),
                             error_kind=err_kind,
                         )
-                code = "UPSTREAM_RATE_LIMIT" if last_status_code == 429 else "UPSTREAM_ERROR"
-                msg = (
-                    "Laterbox Assistant is busy right now. Please try again in a moment."
-                    if last_status_code == 429
-                    else "Unable to reach the assistant right now. Please try again."
-                )
-                yield _format_sse_event(
-                    "response_error",
-                    {
-                        "code": code,
-                        "message": msg,
-                        "retryable": (last_status_code or 500) in (429, 500, 502, 503, 504),
-                    },
-                )
+                if is_quota_exhausted:
+                    err_payload: Dict[str, Any] = {
+                        "code": "QUOTA_EXHAUSTED",
+                        "message": "Laterbox Assistant has reached its current usage quota. Please try again later.",
+                        "retryable": False,
+                    }
+                    if last_retry_after_sec is not None and last_retry_after_sec > 0:
+                        whole = int(last_retry_after_sec)
+                        err_payload["retryAfterSeconds"] = max(1, whole + (1 if last_retry_after_sec > whole else 0))
+                    yield _format_sse_event("response_error", err_payload)
+                else:
+                    code = "UPSTREAM_RATE_LIMIT" if last_status_code == 429 else "UPSTREAM_ERROR"
+                    msg = (
+                        "Laterbox Assistant is busy right now. Please try again in a moment."
+                        if last_status_code == 429
+                        else "Unable to reach the assistant right now. Please try again."
+                    )
+                    yield _format_sse_event(
+                        "response_error",
+                        {
+                            "code": code,
+                            "message": msg,
+                            "retryable": (last_status_code or 500) in (429, 500, 502, 503, 504),
+                        },
+                    )
             return
 
         full_text = redact_sensitive_text("".join(accumulated_raw), api_key)

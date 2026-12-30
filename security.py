@@ -43,6 +43,7 @@ def __getattr__(name: str):
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SHARE_SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
 APPCHECK_JWKS_URL = "https://firebaseappcheck.googleapis.com/v1/jwks"
 _JWKS_TTL_SECONDS = 3600.0
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
@@ -1647,6 +1648,13 @@ _STAFF_ID_RE = re.compile(r"^\d{1,32}$")
 def validate_subject_id(subject_id: str) -> str:
     clean = (subject_id or "").strip()
     if not _SUBJECT_ID_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid subject_id")
+    return clean
+
+
+def validate_share_subject_id(subject_id: str) -> str:
+    clean = (subject_id or "").strip()
+    if not _SHARE_SUBJECT_ID_RE.match(clean) or ".." in clean:
         raise HTTPException(status_code=400, detail="Invalid subject_id")
     return clean
 

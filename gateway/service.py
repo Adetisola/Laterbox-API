@@ -432,7 +432,10 @@ class ModelGateway:
                 fails = self._model_failures.get(model, 0) + 1
                 self._model_failures[model] = fails
                 if fails >= policy.circuitFailureThreshold or err.kind == GatewayErrorKind.AUTH_FAILED:
-                    self._model_open_until[model] = now + policy.circuitCooldownSec
+                    self._model_open_until[model] = max(
+                        self._model_open_until.get(model, 0.0),
+                        now + policy.circuitCooldownSec,
+                    )
 
     def _cache_get(self, key: Optional[str]) -> Optional[Any]:
         if not key:

@@ -64,7 +64,8 @@ def _make_event(
 # ---------------------------------------------------------------------------
 
 
-def test_all_37_nigeria_states_and_fct_map_correctly():
+def test_all_37_nigeria_states_and_fct_map_correctly(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
     assert len(NIGERIA_STATES) == 37
     assert NIGERIA_STATES["NG-FC"] == "Federal Capital Territory"
     assert NIGERIA_STATES["NG-LA"] == "Lagos"
@@ -87,7 +88,8 @@ def test_all_37_nigeria_states_and_fct_map_correctly():
         assert NIGERIA_STATES[ctx.state_code] == state_name
 
 
-def test_missing_region_non_nigeria_invalid_region_and_untrusted_headers():
+def test_missing_region_non_nigeria_invalid_region_and_untrusted_headers(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
     # Missing region -> unmapped
     ctx_missing = extract_trusted_geo_context(
         {"x-vercel-id": "sin1::1", "x-vercel-ip-country": "NG"}
@@ -109,9 +111,10 @@ def test_missing_region_non_nigeria_invalid_region_and_untrusted_headers():
     assert ctx_invalid.kind == "unmapped"
     assert ctx_invalid.state_code is None
 
-    # Untrusted request (no VERCEL=1 and no x-vercel-id) -> spoofed headers ignored!
+    # Untrusted request (no VERCEL=1 even if self-asserted x-vercel-id is sent) -> spoofed headers ignored!
+    monkeypatch.delenv("VERCEL", raising=False)
     ctx_spoofed = extract_trusted_geo_context(
-        {"x-vercel-ip-country": "NG", "x-vercel-ip-country-region": "LA"}
+        {"x-vercel-id": "sin1::spoof", "x-vercel-ip-country": "NG", "x-vercel-ip-country-region": "LA"}
     )
     assert ctx_spoofed.kind == "unmapped"
     assert ctx_spoofed.state_code is None
@@ -305,6 +308,7 @@ def test_collection_pause_privacy_and_admin_auth(monkeypatch):
         "get_authoritative_analytics_control_for_ingest",
         lambda: AnalyticsControlConfig(collectionEnabled=False, pausedReason="Maintenance"),
     )
+    monkeypatch.setenv("VERCEL", "1")
     app.dependency_overrides[api.security.require_api_auth] = lambda: None
     try:
         resp_paused = client.post(

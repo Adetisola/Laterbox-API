@@ -335,7 +335,7 @@ def _update_incidents(
 
 
 class StatusRepositoryProtocol(Protocol):
-    def get_failure_streaks(self) -> Dict[str, int]: ...
+    def get_failure_streaks(self) -> Optional[Dict[str, int]]: ...
     def get_previous_statuses(self) -> Dict[str, ServiceStatus]: ...
     def try_acquire_refresh_lock(
         self, *, now_ms: Optional[int] = None, force: bool = False
@@ -649,15 +649,16 @@ class FirestoreStatusRepository:
         self._last_seen_remote_refresh_ms: int = 0
         self._cache_gen: int = 0
 
-    def get_alerted_outage_ids(self, *, bypass_cache: bool = False) -> set[str]:
+    def get_alerted_outage_ids(self, *, bypass_cache: bool = False) -> Optional[set[str]]:
         try:
             meta = self._read_meta(bypass_cache=bypass_cache)
             raw = meta.get("alertedOutageServiceIds")
             if isinstance(raw, list):
                 return {str(x) for x in raw if x}
-        except Exception:
-            pass
-        return set()
+            return set()
+        except Exception as exc:
+            logger.debug("Failed reading alertedOutageServiceIds: %s", type(exc).__name__)
+            return None
 
     def set_alerted_outage_ids(self, ids: set[str]) -> None:
         clean = sorted({str(x) for x in ids if x})
@@ -713,15 +714,16 @@ class FirestoreStatusRepository:
                 self._cached_meta_exp = time.monotonic() + 30.0
         return data
 
-    def get_failure_streaks(self, *, bypass_cache: bool = False) -> Dict[str, int]:
+    def get_failure_streaks(self, *, bypass_cache: bool = False) -> Optional[Dict[str, int]]:
         try:
             meta = self._read_meta(bypass_cache=bypass_cache)
             raw = meta.get("streaks")
             if isinstance(raw, dict):
                 return {str(k): int(v or 0) for k, v in raw.items()}
+            return {}
         except Exception as exc:
             logger.debug("Failed reading status failure streaks: %s", type(exc).__name__)
-        return {}
+            return None
 
     def get_previous_statuses(self, *, bypass_cache: bool = False) -> Dict[str, ServiceStatus]:
         try:

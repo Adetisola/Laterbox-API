@@ -814,6 +814,7 @@ def _build_watch_retention_response(
     warm_count = 0
     api_level_stats: Dict[int, Dict[str, Any]] = {}
     app_ver_stats: Dict[int, Dict[str, Any]] = {}
+    has_explicit_fallback_event = False
 
     for qr in qos_rows:
         if qr.get("localDay") not in day_set:
@@ -835,8 +836,10 @@ def _build_watch_retention_response(
             failed_resume_count += cnt
         if m_name == "fallback_attempt":
             fallback_attempts += cnt
+            has_explicit_fallback_event = True
         if m_name == "fallback_success":
             fallback_successes += cnt
+            has_explicit_fallback_event = True
 
         entry = metric_agg.setdefault(m_name, {"count": 0, "sumMs": 0, "buckets": {}})
         entry["count"] += cnt
@@ -950,7 +953,9 @@ def _build_watch_retention_response(
         "earlyExitCount": stage_totals["abandoned"],
         "earlyExitRate": early_exit_rate,
         "fallbackAttempts": fallback_attempts,
-        "fallbackSuccesses": fallback_successes,
+        "fallbackSuccesses": (
+            fallback_successes if (fallback_attempts == 0 or has_explicit_fallback_event) else None
+        ),
         "failedResumeCount": failed_resume_count,
         "coldVsWarm": {
             "cold": {
@@ -2950,7 +2955,7 @@ class FirestoreAnalyticsRepository:
                 earliest, docs, count, expires = self._windows_snapshot_cache
                 updated = patch(docs, windows, "sessionId", "endMs", earliest)
                 if len(updated) == 2000:
-                    earliest = max(earliest, int(updated[-1].get("endMs", 0) or 0))
+                    earliest = max(earliest, int(updated[-1].get("endMs", 0) or 0) + 1)
                 self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
 
     def ingest_events(

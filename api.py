@@ -1642,9 +1642,10 @@ class MovieBoxEngine:
 
         for attempt in range(1, 3):
             t0 = time.monotonic()
+            sess = self.session
             try:
                 if strategy == "h5_fallback":
-                    self._clear_token_cookie_on_session(self.session)
+                    self._clear_token_cookie_on_session(sess)
                 resp = self._http_get(url, headers=headers, timeout=timeout, retry_transient=False)
             except Exception as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -1664,7 +1665,7 @@ class MovieBoxEngine:
                     type(exc).__name__,
                 )
                 if type(exc).__name__ != "PoolTimeout":
-                    self.reset_http_session()
+                    self.reset_http_session(expected_client=sess)
                 if attempt < 2:
                     time.sleep(0.15)
                 continue
@@ -1801,6 +1802,7 @@ class MovieBoxEngine:
         last_exc: Optional[Exception] = None
 
         for attempt in range(1, max_attempts + 1):
+            sess = self.session
             try:
                 if method_upper == "POST":
                     resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=timeout, retry_transient=False)
@@ -1810,7 +1812,7 @@ class MovieBoxEngine:
                 last_exc = exc
                 logger.warning("api_request transport error (%s %s attempt=%d): %s", method_upper, path_or_url, attempt, type(exc).__name__)
                 if type(exc).__name__ != "PoolTimeout":
-                    self.reset_http_session()
+                    self.reset_http_session(expected_client=sess)
                 if attempt < max_attempts:
                     time.sleep(0.15)
                     continue
@@ -6216,7 +6218,7 @@ def get_share_title_metadata(
     kind: Optional[str] = Query(None, max_length=16),
 ):
     """Returns strictly non-streamable social metadata for Laterbox Website OG/Twitter rendering."""
-    clean_id = security.validate_subject_id(subject_id)
+    clean_id = security.validate_share_subject_id(subject_id)
     clean_provider = (provider or "").strip().lower()
     clean_kind = (kind or "").strip().lower()
 

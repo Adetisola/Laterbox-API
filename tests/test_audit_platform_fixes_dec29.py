@@ -495,7 +495,8 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertEqual(wr["watchFunnel"]["qualifiedWatch"], 1)
         self.assertEqual(wr["playbackQuality"]["rebufferCount"], 4)
         self.assertEqual(wr["playbackQuality"]["fallbackAttempts"], 3)
-        self.assertEqual(wr["playbackQuality"]["fallbackSuccesses"], 0)
+        # Legacy stream_fallback_switch_count has no explicit attempt/success events -> None (N/A)
+        self.assertIsNone(wr["playbackQuality"]["fallbackSuccesses"])
         fail_cats = {c["category"]: c["count"] for c in wr["playbackQuality"]["failureCategories"]}
         self.assertEqual(fail_cats.get("stream_resolution_failed"), 1)
 
@@ -566,7 +567,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertEqual(len(updated_docs), 2000)
         self.assertEqual(updated_docs[0]["sessionId"], "s_new")
         self.assertEqual(count, 2000)
-        self.assertEqual(new_earliest, updated_docs[-1]["endMs"])
+        self.assertEqual(new_earliest, updated_docs[-1]["endMs"] + 1)
         self.assertGreater(new_earliest, orig_earliest)
 
     def test_analytics_geo_rejects_spoofed_headers_from_untrusted_peer(self) -> None:
@@ -594,25 +595,40 @@ class PlatformAuditFixesTests(unittest.TestCase):
             )
             self.assertEqual(ctx.kind, "outside_ng")
 
-            # Trusted proxy with cf-ray + cf-connecting-ip succeeds
-            ctx_cf = analytics_geo.extract_trusted_geo_context(
-                {
-                    "cf-ray": "real-ray-123",
-                    "cf-connecting-ip": "102.89.45.10",
-                },
-                client_ip="127.0.0.1",
-                peer_ip="127.0.0.1",
-            )
-            self.assertEqual(ctx_cf.kind, "ng_state")
-            self.assertEqual(ctx_cf.state_code, "NG-LA")
+            # Even trusted proxy ignores cf-* headers unless LATERBOX_TRUST_CLOUDFLARE_HEADERS=1 is set
+            with patch.dict("os.environ", {"LATERBOX_TRUST_CLOUDFLARE_HEADERS": "0"}):
+                ctx_cf_unopted = analytics_geo.extract_trusted_geo_context(
+                    {
+                        "cf-ray": "real-ray-123",
+                        "cf-connecting-ip": "102.89.45.10",
+                        "cf-ipcountry": "NG",
+                        "cf-region-code": "LA",
+                    },
+                    client_ip="8.8.8.8",
+                    peer_ip="127.0.0.1",
+                )
+                self.assertEqual(ctx_cf_unopted.kind, "outside_ng")
 
-            # Trusted proxy WITHOUT cf-ray does NOT trust cf-connecting-ip
-            ctx_no_ray = analytics_geo.extract_trusted_geo_context(
-                {"cf-connecting-ip": "102.89.45.10"},
-                client_ip="8.8.8.8",
-                peer_ip="127.0.0.1",
-            )
-            self.assertEqual(ctx_no_ray.kind, "outside_ng")
+            # Trusted proxy with explicit opt-in + cf-ray + cf-connecting-ip succeeds
+            with patch.dict("os.environ", {"LATERBOX_TRUST_CLOUDFLARE_HEADERS": "1"}):
+                ctx_cf = analytics_geo.extract_trusted_geo_context(
+                    {
+                        "cf-ray": "real-ray-123",
+                        "cf-connecting-ip": "102.89.45.10",
+                    },
+                    client_ip="127.0.0.1",
+                    peer_ip="127.0.0.1",
+                )
+                self.assertEqual(ctx_cf.kind, "ng_state")
+                self.assertEqual(ctx_cf.state_code, "NG-LA")
+
+                # Trusted proxy WITHOUT cf-ray does NOT trust cf-connecting-ip
+                ctx_no_ray = analytics_geo.extract_trusted_geo_context(
+                    {"cf-connecting-ip": "102.89.45.10"},
+                    client_ip="8.8.8.8",
+                    peer_ip="127.0.0.1",
+                )
+                self.assertEqual(ctx_no_ray.kind, "outside_ng")
 
     def test_notifications_non_positive_fallback_and_evaluated_capability(self) -> None:
         repo = InMemoryNotificationsRepository()
@@ -1144,7 +1160,9 @@ class PlatformAuditFixesTests(unittest.TestCase):
             ai_orchestrator, "_fetch_catalog_context_with_sources", return_value=("", [])
         ), patch("gateway.get_model_gateway", return_value=gw_quota):
             joined_q = asyncio.run(_run_empty())
-        self.assertIn("UPSTREAM_RATE_LIMIT", joined_q)
+        self.assertIn("QUOTA_EXHAUSTED", joined_q)
+        self.assertIn('"retryable": false', joined_q.lower())
+        self.assertIn('"retryAfterSeconds": 60', joined_q)
         self.assertEqual(len(seen_urls), 2)
         self.assertGreater(gw_quota._project_quota_open_until, time.monotonic())
 
