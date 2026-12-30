@@ -148,13 +148,28 @@ def test_staff_titles_include_verified_wikimedia_bio_on_short_credit_pages(monke
             "items": items, "pager": {"hasMore": True, "totalCount": 206},
         }})
 
+    def _mw_response(title: str, extract: str, *, pageid: int = 100, shortdesc: str = "English actress", qid: str = "Q229184", fullurl: str = "https://en.wikipedia.org/wiki/Lily_Collins"):
+        return {
+            "query": {
+                "pages": [{
+                    "pageid": pageid,
+                    "title": title,
+                    "extract": extract,
+                    "fullurl": fullurl,
+                    "pageprops": {"wikibase_item": qid, "wikibase-shortdesc": shortdesc},
+                }]
+            }
+        }
+
     def metadata(request):
         if request.url.host == "api.themoviedb.org":
             return httpx.Response(401)
+        if request.url.path == "/w/api.php":
+            return httpx.Response(200, json=_mw_response(
+                "Lily Collins",
+                "Lily Collins is an actress from Guildford. She appeared in Abduction (2011) and Mirror Mirror (2012).",
+            ))
         profiles = {
-            "/api/rest_v1/page/summary/Lily_Collins": _wikimedia_profile(
-                extract_html="<p>She appeared in <i>Abduction</i> (2011) and <i>Mirror Mirror</i> (2012).</p>",
-            ),
             "/w/rest.php/wikibase/v1/entities/items/Q229184/statements": {
                 "P569": _wikidata_claim({"precision": 11, "time": "+1989-03-18T00:00:00Z"}),
                 "P19": _wikidata_claim("Q213465"),
@@ -178,7 +193,8 @@ def test_staff_titles_include_verified_wikimedia_bio_on_short_credit_pages(monke
         assert body["total"] == 206
         assert len(body["items"]) == count
         assert body["person"] == {
-            "biography": "Lily Collins is an actress from Guildford.", "birthday": "1989-03-18",
+            "biography": "Lily Collins is an actress from Guildford. She appeared in Abduction (2011) and Mirror Mirror (2012).",
+            "birthday": "1989-03-18",
             "deathday": None, "place_of_birth": "Guildford", "height_cm": 165,
             "source": "Wikipedia and Wikidata", "source_url": "https://en.wikipedia.org/wiki/Lily_Collins",
             "biography_license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
@@ -194,10 +210,14 @@ def test_wikimedia_tv_verification_requires_a_unique_credit_and_matching_birth_d
 
     def metadata(request):
         path = request.url.path
-        if path.endswith("/Lily_Collins"):
-            return httpx.Response(200, json=_wikimedia_profile(
-                extract_html="<p>She appeared in <i>Other Work</i> (2011).</p>",
-            ))
+        if path == "/w/api.php":
+            return httpx.Response(200, json={"query": {"pages": [{
+                "pageid": 100,
+                "title": "Lily Collins",
+                "extract": "Lily Collins is an actress from Guildford. She appeared in Other Work (2011).",
+                "fullurl": "https://en.wikipedia.org/wiki/Lily_Collins",
+                "pageprops": {"wikibase_item": "Q229184", "wikibase-shortdesc": "English actress"},
+            }]}})
         if path.endswith("/statements"):
             return httpx.Response(200, json={"P569": _wikidata_claim({"precision": 11, "time": "+1989-03-18T00:00:00Z"})})
         if path == "/search/people":

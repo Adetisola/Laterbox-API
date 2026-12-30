@@ -1220,6 +1220,36 @@ def cache_top_rated_records(channel_id: int, records: Sequence[CatalogRecordV3])
             )
 
 
+def _record_identity_keys(rec: CatalogRecordV3) -> Set[str]:
+    keys: Set[str] = set()
+    if rec.canonicalId:
+        keys.add(rec.canonicalId)
+    if rec.mediaKey:
+        keys.add(rec.mediaKey)
+    if rec.providerId and rec.titleId:
+        keys.add(f"{rec.providerId}:{rec.titleId}")
+    for pkey, pval in (rec.providers or {}).items():
+        if pkey and ":" in pkey:
+            keys.add(pkey)
+        if pval.mediaKey:
+            keys.add(pval.mediaKey)
+        if pval.providerId and pval.providerItemId:
+            keys.add(f"{pval.providerId}:{pval.providerItemId}")
+    return keys
+
+
+def _is_record_playable_for_top_rated(rec: CatalogRecordV3) -> bool:
+    if not rec.available:
+        return False
+    if not rec.providers:
+        return True
+    return any(
+        p.catalogAvailable and p.providerAvailable and p.hasResourceFlag is not False
+        and p.streamStatus in ("PLAYABLE", "UNKNOWN")
+        for p in rec.providers.values()
+    )
+
+
 def get_top_rated_catalog_records(
     repo: Any, fallback_records: Optional[Sequence[CatalogRecordV3]], excluded_keys: Set[str], *, limit: int = 64
 ) -> List[CatalogRecordV3]:
@@ -1228,7 +1258,9 @@ def get_top_rated_catalog_records(
     if entries:
         for entry in entries:
             if not entry.available or not (entry.hasPlayable or entry.hasUnknown):
-                blocked_keys.update((entry.canonicalId, entry.mediaKey, *entry.providerMediaKeys))
+                blocked_keys.update(
+                    k for k in (entry.canonicalId, entry.mediaKey, *entry.providerMediaKeys) if k
+                )
         ranked = rank_top_rated(
             entry for entry in entries
             if entry.canonicalId not in excluded_keys and entry.mediaKey not in excluded_keys
@@ -1237,10 +1269,16 @@ def get_top_rated_catalog_records(
         found = repo.get_catalog_records_by_ids([entry.canonicalId for entry in ranked])
         indexed = [found[entry.canonicalId] for entry in ranked if entry.canonicalId in found]
     else:
-        indexed = list(fallback_records if fallback_records is not None else repo.get_catalog_serving_pool())
-        for record in indexed:
-            if not record.available:
-                blocked_keys.update((record.canonicalId, record.mediaKey))
+        pool_all: List[CatalogRecordV3] = []
+        if hasattr(repo, "get_catalog_serving_pool"):
+            try:
+                pool_all = list(repo.get_catalog_serving_pool(include_unavailable=True) or ())
+            except TypeError:
+                pool_all = list(repo.get_catalog_serving_pool() or ())
+        indexed = list(fallback_records if fallback_records is not None else pool_all)
+        for record in (*indexed, *pool_all):
+            if not _is_record_playable_for_top_rated(record):
+                blocked_keys.update(_record_identity_keys(record))
 
     now = time.monotonic()
     with _TOP_RATED_PROVIDER_LOCK:
@@ -1251,7 +1289,8 @@ def get_top_rated_catalog_records(
     rejected = excluded_keys | blocked_keys
     return rank_top_rated(
         record for record in (*indexed, *observed)
-        if record.canonicalId not in rejected and record.mediaKey not in rejected
+        if _is_record_playable_for_top_rated(record)
+        and not rejected.intersection(_record_identity_keys(record))
     )[:limit]
 
 
