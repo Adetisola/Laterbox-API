@@ -413,7 +413,9 @@ async def stream_watch_party_reactions(
             )
             yield f"event: ready\ndata: {ready_payload}\n\n"
             if room_state != "LIVE":
-                ended_payload = json.dumps({"room_state": room_state, "server_time_ms": server_time_ms})
+                ended_payload = json.dumps(
+                    {"room_state": room_state, "code": room_state, "server_time_ms": server_time_ms}
+                )
                 yield f"event: room_ended\ndata: {ended_payload}\n\n"
                 return
 

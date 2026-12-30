@@ -467,3 +467,229 @@ def test_validate_share_subject_id_allows_canonical_and_rejects_traversal():
     with pytest.raises(HTTPException) as exc2:
         security.validate_share_subject_id("bad/id")
     assert exc2.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Round 4 PR #14 fixes: orchestrator pass state + watch party room_ended code
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrator_pass1_open_circuits_no_double_record_and_no_search_cooldown():
+    recorded: List[Dict[str, Any]] = []
+    open_models: set[str] = set()
+    calls: List[tuple[str, bool]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: bytes):
+            self.status_code = status_code
+            self.headers: Dict[str, str] = {}
+            self._body = body
+
+        async def aread(self):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            model = url.split("/")[-1].split(":")[0]
+            has_tools = bool(json and json.get("tools"))
+            calls.append((model, has_tools))
+            if model == "m1":
+                # Transient RPM 429 on m1 advances to m2 (and we simulate circuit opening afterward)
+                open_models.add("m1")
+                return _FakeResp(429, b'{"error": {"message": "Rate limit per minute"}}')
+            # Final model m2 hits hard daily QUOTA_EXHAUSTED, opening its circuit
+            open_models.add("m2")
+            return _FakeResp(429, b'{"error": {"message": "Exceeded your current quota per_day"}}')
+
+    class _FakeHttpx:
+        Timeout = lambda *a, **kw: None
+        AsyncClient = _FakeAsyncClient
+        TimeoutException = TimeoutError
+        HTTPError = RuntimeError
+
+    class _FakeGw:
+        _project_quota_open_until = 0.0
+
+        def get_policy(self):
+            return GatewayRuntimeConfig(disabledModels=[])
+
+        def _is_circuit_open(self, model: str) -> bool:
+            return model in open_models
+
+        def record_external_call(self, **kwargs):
+            recorded.append(kwargs)
+
+    req = ChatStreamRequest(
+        conversationId="conv_round4_pass1",
+        messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
+    )
+
+    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
+    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
+    try:
+        async def _run():
+            events = []
+            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
+                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
+                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
+                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
+                async for ev in ai_orch.stream_chat_events(req):
+                    events.append(ev)
+            return events
+
+        out = "".join(asyncio.run(_run()))
+        # Grounding cooldown must NOT be set when last error is QUOTA_EXHAUSTED
+        assert ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL == 0.0
+    finally:
+        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
+
+    assert calls == [("m1", True), ("m2", True)]
+    # Grounded RPM 429 on m1 is intentionally not recorded as a circuit failure;
+    # m2's QUOTA_EXHAUSTED is recorded exactly once (never double-recorded when Pass 1 skips open circuits)!
+    assert [r["model"] for r in recorded] == ["m2"]
+    assert [r["error_kind"] for r in recorded] == [GatewayErrorKind.QUOTA_EXHAUSTED]
+    assert '"code": "QUOTA_EXHAUSTED"' in out
+
+
+def test_orchestrator_same_model_400_retry_does_not_inflate_pass_attempted():
+    recorded: List[Dict[str, Any]] = []
+    calls: List[tuple[bool, bool]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: bytes):
+            self.status_code = status_code
+            self.headers: Dict[str, str] = {}
+            self._body = body
+
+        async def aread(self):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            has_tools = bool(json and json.get("tools"))
+            has_thinking = bool(json and (json.get("generationConfig") or {}).get("thinkingConfig"))
+            calls.append((has_tools, has_thinking))
+            if has_thinking:
+                return _FakeResp(400, b'{"error": {"message": "thinkingConfig unsupported"}}')
+            return _FakeResp(429, b'{"error": {"message": "Exceeded your current quota per_day"}}')
+
+    class _FakeHttpx:
+        Timeout = lambda *a, **kw: None
+        AsyncClient = _FakeAsyncClient
+        TimeoutException = TimeoutError
+        HTTPError = RuntimeError
+
+    class _FakeGw:
+        _project_quota_open_until = 0.0
+
+        def get_policy(self):
+            return GatewayRuntimeConfig(disabledModels=[])
+
+        def _is_circuit_open(self, model: str) -> bool:
+            return False
+
+        def record_external_call(self, **kwargs):
+            recorded.append(kwargs)
+
+    req = ChatStreamRequest(
+        conversationId="conv_round4_retry",
+        messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
+    )
+
+    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
+    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
+    try:
+        async def _run():
+            events = []
+            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
+                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
+                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
+                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m_only"]):
+                async for ev in ai_orch.stream_chat_events(req):
+                    events.append(ev)
+            return events
+
+        out = "".join(asyncio.run(_run()))
+        assert ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL == 0.0
+    finally:
+        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
+
+    # First call fails 400 (thinkingConfig), same-model retry fails 429 QUOTA_EXHAUSTED;
+    # distinct attempted model count is 1 so ungrounded pass is skipped!
+    assert len(calls) == 2
+    assert all(has_tools for has_tools, _ in calls)
+    assert len(recorded) == 1
+    assert recorded[0]["error_kind"] == GatewayErrorKind.QUOTA_EXHAUSTED
+    assert '"code": "QUOTA_EXHAUSTED"' in out
+
+
+def test_watch_party_initial_non_live_room_ended_event_includes_code():
+    from watch_party import routes as wp_routes
+
+    class _FakeRepo:
+        def check_reaction_stream_access(self, **kwargs):
+            return ("room_ended", "ENDED", 10, 1700000000000)
+
+        def register_reaction_waiter(self, *args, **kwargs):
+            pass
+
+        def unregister_reaction_waiter(self, *args, **kwargs):
+            pass
+
+    class _FakeRequest:
+        headers: Dict[str, str] = {}
+
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        with patch.object(wp_routes, "get_watch_party_repository", return_value=_FakeRepo()), \
+             patch.object(wp_routes, "_resolve_caller_identity_key", return_value="u1"):
+            resp = await wp_routes.stream_watch_party_reactions(
+                invite_token="tok_ended",
+                request=_FakeRequest(),
+                after_id=None,
+                session_id="sess_1",
+            )
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
+            return "".join(chunks)
+
+    body = asyncio.run(_run())
+    assert "event: room_ended" in body
+    ended_lines = [line for line in body.splitlines() if line.startswith("data: ")]
+    ended_json = json.loads(ended_lines[-1][len("data: "):])
+    assert ended_json["room_state"] == "ENDED"
+    assert ended_json["code"] == "ENDED"
+    assert ended_json["server_time_ms"] == 1700000000000

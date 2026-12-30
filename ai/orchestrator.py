@@ -1063,7 +1063,7 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                 if pass_idx > 0:
                     # Grounded pass exhausted all models (e.g. Google Search grounding quota 429).
                     # Briefly cool down grounding so follow-up turns succeed immediately via ungrounded models.
-                    if last_status_code == 429:
+                    if last_status_code == 429 and last_error_kind != GatewayErrorKind.QUOTA_EXHAUSTED:
                         _GOOGLE_SEARCH_COOLDOWN_UNTIL = _time.monotonic() + _GOOGLE_SEARCH_COOLDOWN_SEC
                     logger.warning(
                         "All models failed with web_search=True (last_status=%s); falling back to ungrounded pass",
@@ -1072,9 +1072,8 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                     yield ": keepalive\n\n"
 
                 idx = 0
-                pass_attempted = 0
+                pass_attempted_models: set[str] = set()
                 pass_quota_hits = 0
-                recorded_final_error = False
                 while idx < len(model_candidates):
                     if _time.monotonic() < float(getattr(gw, "_project_quota_open_until", 0.0) or 0.0):
                         last_status_code = 429
@@ -1113,7 +1112,8 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                         )
                         try:
                             attempted_any_model = True
-                            pass_attempted += 1
+                            pass_attempted_models.add(model)
+                            recorded_final_error = False
                             async with client.stream(
                                 "POST",
                                 url,
@@ -1367,7 +1367,7 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                         continue
                     break
 
-                if pass_attempted > 0 and pass_quota_hits >= pass_attempted:
+                if pass_attempted_models and pass_quota_hits >= len(pass_attempted_models):
                     all_models_quota_exhausted = True
                 if succeeded or sent_display_len > 0 or project_quota_blocked or all_models_quota_exhausted:
                     break
