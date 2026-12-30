@@ -1409,7 +1409,6 @@ async def compose_homepage_v3(
                 rail_keys_added: Set[str] = set()
                 rail_canonicals_added: Set[str] = set()
                 rail_titles_added: Set[str] = set()
-                rail_top_candidates: List[str] = []
                 for mk in rplan.mediaKeys:
                     cand = candidates_by_key.get(mk)
                     if cand is None or mk in excluded_keys or mk in used_item_keys or mk in rail_keys_added:
@@ -1454,7 +1453,6 @@ async def compose_homepage_v3(
                         rail_canonicals_added.add(cand.canonicalId)
                     if nt:
                         rail_titles_added.add(nt)
-                    rail_top_candidates.append(mk)
                     if len(valid_items) >= 10:
                         break
                 if valid_items:
@@ -1464,6 +1462,7 @@ async def compose_homepage_v3(
                         or rplan.strategy == "because_you_watched"
                         or title_low.startswith("because you watched")
                         or title_low.startswith("because you're watching")
+                        or title_low.startswith("because you\u2019re watching")
                         or title_low.startswith("because you enjoyed")
                     )
                     resolved_anchor_key: Optional[str] = None
@@ -1548,7 +1547,7 @@ async def compose_homepage_v3(
                             # never allow substring collisions ("You", "It", "Her", "Us") or blind fallback.
                             inferred_anchor: Optional[str] = None
                             stripped_byw_title = re.sub(
-                                r"^\s*because\s+you(?:'re|\s+are|re)?\s+(?:watch(?:ed|ing)|enjoy(?:ed|ing)|liked?)\s+",
+                                r"^\s*because\s+you(?:['\u2019]re|\s+are|re)?\s+(?:watch(?:ed|ing)|enjoy(?:ed|ing)|liked?)\s+",
                                 "",
                                 title_low,
                             ).strip()
@@ -1563,16 +1562,38 @@ async def compose_homepage_v3(
                             if inferred_anchor is None:
                                 best_ak: Optional[str] = None
                                 best_overlap = 0
-                                item_keys_set = {it.mediaKey for it in valid_items}
+                                best_tied = False
+                                item_keys_set: Set[str] = set()
+                                for it in valid_items:
+                                    item_keys_set.add(it.mediaKey)
+                                    crec = candidates_by_key.get(it.mediaKey)
+                                    if crec is not None and crec.canonicalId:
+                                        item_keys_set.add(crec.canonicalId)
                                 for ak, matches in anchor_candidates_by_key.items():
                                     if ak not in anchor_titles_by_key:
                                         continue
-                                    match_keys = {m.mediaKey for m in matches}
-                                    overlap = len(item_keys_set & match_keys)
+                                    match_keys = {
+                                        k for m in matches for k in (m.mediaKey, m.canonicalId) if k
+                                    }
+                                    overlap = sum(
+                                        1 for it in valid_items
+                                        if it.mediaKey in match_keys
+                                        or (
+                                            candidates_by_key.get(it.mediaKey) is not None
+                                            and candidates_by_key[it.mediaKey].canonicalId in match_keys
+                                        )
+                                    )
                                     if overlap > best_overlap:
                                         best_overlap = overlap
                                         best_ak = ak
-                                if best_ak is not None and best_overlap >= max(1, len(valid_items) // 2 + (len(valid_items) % 2)):
+                                        best_tied = False
+                                    elif overlap > 0 and overlap == best_overlap:
+                                        best_tied = True
+                                if (
+                                    best_ak is not None
+                                    and not best_tied
+                                    and best_overlap >= max(1, len(valid_items) // 2 + (len(valid_items) % 2))
+                                ):
                                     inferred_anchor = best_ak
                             if inferred_anchor is None:
                                 continue
@@ -1599,12 +1620,18 @@ async def compose_homepage_v3(
                             continue
                     else:
                         resolved_anchor_key = rplan.anchorMediaKey if rplan.anchorMediaKey in candidates_by_key else None
-                    used_item_keys.update(rail_keys_added)
-                    used_canonicals_early.update(rail_canonicals_added)
-                    used_titles_early.update(rail_titles_added)
-                    for tmk in rail_top_candidates:
+                    for it in valid_items:
+                        used_item_keys.add(it.mediaKey)
+                        cand_surv = candidates_by_key.get(it.mediaKey)
+                        if cand_surv is not None:
+                            used_item_keys.add(cand_surv.mediaKey)
+                            if cand_surv.canonicalId:
+                                used_canonicals_early.add(cand_surv.canonicalId)
+                            nt_surv = _norm_title_key(cand_surv.title)
+                            if nt_surv:
+                                used_titles_early.add(nt_surv)
                         if len(top_keys_for_validation) < 8:
-                            top_keys_for_validation.append(tmk)
+                            top_keys_for_validation.append(it.mediaKey)
                     rail_reasoning_clean = (rplan.reasoning or "").strip()
                     if rail_reasoning_clean and valid_items:
                         rail_rec_for_check = candidates_by_key.get(valid_items[0].mediaKey)

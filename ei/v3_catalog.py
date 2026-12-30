@@ -1256,22 +1256,18 @@ def get_top_rated_catalog_records(
     entries = repo.get_catalog_scoring_index(include_unavailable=True) if hasattr(repo, "get_catalog_scoring_index") else None
     blocked_keys: Set[str] = set()
     if entries:
-        blocked_cids: List[str] = []
         for entry in entries:
             if not entry.available or not (entry.hasPlayable or entry.hasUnknown):
                 blocked_keys.update(
                     k for k in (entry.canonicalId, entry.mediaKey, *entry.providerMediaKeys) if k
                 )
-                if entry.canonicalId:
-                    blocked_cids.append(entry.canonicalId)
-        if blocked_cids:
-            blocked_recs = repo.get_catalog_records_by_ids(blocked_cids)
-            for brec in blocked_recs.values():
-                blocked_keys.update(_record_identity_keys(brec))
+        rejected_index_keys = excluded_keys | blocked_keys
         ranked = rank_top_rated(
             entry for entry in entries
-            if entry.canonicalId not in excluded_keys and entry.mediaKey not in excluded_keys
-            and not excluded_keys.intersection(entry.providerMediaKeys)
+            if entry.available and (entry.hasPlayable or entry.hasUnknown)
+            and entry.canonicalId not in rejected_index_keys
+            and entry.mediaKey not in rejected_index_keys
+            and not rejected_index_keys.intersection(entry.providerMediaKeys)
         )[:limit]
         found = repo.get_catalog_records_by_ids([entry.canonicalId for entry in ranked])
         indexed = [found[entry.canonicalId] for entry in ranked if entry.canonicalId in found]
