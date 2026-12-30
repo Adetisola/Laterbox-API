@@ -321,6 +321,8 @@ class _LaterboxRequestMiddleware:
         set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
         route_token = set_route_ctx(f"{method} {path or 'unmatched'}")
         ctx_token = _REQUEST_ID_CTX.set(req_id)
+        from gateway.usage import request_state
+        usage_token = request_state.set(scope.setdefault("state", {}))
 
         req_id_bytes = req_id.encode("latin-1")
 
@@ -484,6 +486,7 @@ class _LaterboxRequestMiddleware:
                         bg_cpu_ms,
                         total_cpu_ms,
                     )
+            request_state.reset(usage_token)
             _REQUEST_ID_CTX.reset(ctx_token)
             reset_route_ctx(route_token)
 

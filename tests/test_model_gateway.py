@@ -356,3 +356,84 @@ def test_gateway_metrics_tracks_task_error_counts_and_rolls_on_new_day():
     gw._day_key = "1999-01-01"
     snap_next_day = gw.get_metrics_snapshot()
     assert snap_next_day["taskErrorCounts"] == {}
+
+
+def test_multi_quota_falls_through_to_healthy_model_and_keeps_dictation_available():
+    adapter = _MockAdapter()
+    policy = GatewayRuntimeConfig(taskRoutes={
+        "assistant_reasoning": TaskRouteConfig(
+            primaryModel="gemini-3.8-flash",
+            fallbackModels=["gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
+        )
+    })
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: policy)
+
+    async def generate(model, payload):
+        if model in {"gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"}:
+            raise GatewayError(GatewayErrorKind.QUOTA_EXHAUSTED, "daily", model=model)
+        return {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}
+
+    adapter.gen_handler = generate
+    for task, expected in (("assistant_reasoning", "gemini-3.5-flash-lite"),
+                           ("speech_transcribe", "gemini-3.5-transcribe")):
+        result = asyncio.run(gw.generate_structured(
+            options=GatewayRequestOptions(task=task), contents=[{"parts": [{"text": "hi"}]}]))
+        assert result.model == expected
+    assert len(adapter.calls) == 5
+    assert gw.get_metrics_snapshot()["projectQuotaCooldownSec"] == 0
+
+
+def test_usage_persists_without_raw_ids_and_reserves_background_capacity(tmp_path, caplog):
+    from gateway.usage import UsageLedger, request_state
+    path = str(tmp_path / "usage.db")
+    ledger = UsageLedger(path)
+    model = "gemini-4-hydrogen"
+    for user in ("alice", "bob"):
+        token = request_state.set({"account_uid": user})
+        try:
+            assert ledger.admit(model, "catalogue_enrichment", background=True)
+        finally:
+            request_state.reset(token)
+    assert ledger.admit(model, "catalogue_enrichment", background=True)
+    assert not ledger.admit(model, "catalogue_enrichment", background=True)
+    for _ in range(17):
+        assert ledger.admit(model, "assistant_reasoning", background=False)
+    ledger.db.close()
+    ledger = UsageLedger(path)
+    rows = ledger.breakdown(100, 0)
+    assert sum(r["attempts"] for r in rows) == 20
+    assert len({r["actor"] for r in rows}) == 3
+    assert "alice" not in str(rows) and "bob" not in str(rows)
+    assert ledger.summary()[model]["thresholdsReached"] == [70, 85, 95]
+    assert caplog.text.count("model_quota_alert") == 3
+    assert ledger.breakdown(1, 1) == rows[1:2]
+
+
+def test_daily_reserve_survives_minute_rollover(monkeypatch):
+    from gateway.usage import UsageLedger
+    for staging, allowed in ((True, 2), (False, 14)):
+        ledger = UsageLedger(staging=staging)
+        for i in range(allowed + 1):
+            monkeypatch.setattr("gateway.usage.time.time", lambda: 1798632000 + i * 61)
+            assert ledger.admit("gemini-3.8-flash", "user_understanding", background=True) == (i < allowed)
+        assert ledger.admit("gemini-3.8-flash", "assistant_reasoning", background=False)
+
+
+def test_reserve_does_not_trip_interactive_breakers_or_call_provider():
+    adapter = _MockAdapter()
+    model = "gemini-4-hydrogen"
+    policy = GatewayRuntimeConfig(taskRoutes={"catalogue_enrichment": TaskRouteConfig(primaryModel=model)})
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: policy)
+    for _ in range(3):
+        assert gw.admit_attempt(model, "catalogue_enrichment", background=True)
+    with pytest.raises(GatewayError) as err:
+        asyncio.run(gw.generate_structured(
+            options=GatewayRequestOptions(task="catalogue_enrichment", priority=TaskPriority.CATALOGUE_BACKGROUND),
+            contents=[{"parts": [{"text": "background"}]}]))
+    assert err.value.kind == GatewayErrorKind.RATE_LIMITED
+    assert not adapter.calls
+    assert not gw._is_circuit_open(model)
+    result = asyncio.run(gw.generate_structured(
+        options=GatewayRequestOptions(task="assistant_reasoning"), contents=[{"parts": [{"text": "hello"}]}]))
+    assert result.model == model
+    assert len(adapter.calls) == 1

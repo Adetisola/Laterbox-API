@@ -468,6 +468,21 @@ def invalidate_admin_ei_overview_cache() -> None:
         _ADMIN_EI_OVERVIEW_CACHE = None
 
 
+@admin_router.get("/model-usage")
+def get_admin_model_usage(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: AdminPrincipal = Depends(config_auth.require_admin_auth),
+) -> Dict[str, Any]:
+    usage = get_model_gateway().usage
+    rows = usage.breakdown(limit + 1, offset)
+    return {
+        "scope": "deployment", "timeZone": "America/Los_Angeles",
+        "today": usage.summary(), "rows": rows[:limit],
+        "nextOffset": offset + limit if len(rows) > limit else None,
+    }
+
+
 @admin_router.get("/overview")
 def get_admin_ei_overview(
     refresh: int = Query(default=0, ge=0, le=1),

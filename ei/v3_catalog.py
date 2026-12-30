@@ -27,7 +27,7 @@ from ei.v3_regional import (
     recommendation_origin_preference,
 )
 from ei.v3_repository import CatalogIndexEntry, get_ei_v3_repository
-from gateway import GatewayRequestOptions, get_model_gateway
+from gateway import GatewayRequestOptions, TaskPriority, get_model_gateway
 
 logger = logging.getLogger("moviebox.ei.v3_catalog")
 
@@ -1053,6 +1053,7 @@ async def backfill_catalog_embeddings(
                 text=text,
                 options=GatewayRequestOptions(
                     task="semantic_embedding",
+                    priority=TaskPriority.CATALOGUE_BACKGROUND,
                     cacheKey=f"emb:{rec.canonicalId}:{rec.metadataVersion or 'v1'}",
                     cacheTtlSec=3600,
                 ),

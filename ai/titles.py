@@ -89,11 +89,14 @@ def generate_conversation_title(
     if api_key:
         try:
             from gateway import get_model_gateway
-            policy = get_model_gateway().get_policy()
-            if policy.globalPaused or model in set(policy.disabledModels or []):
+            gateway = get_model_gateway()
+            policy = gateway.get_policy()
+            if (policy.globalPaused or model in set(policy.disabledModels or [])
+                    or gateway._is_circuit_open(model)
+                    or not gateway.admit_attempt(model, "title_generation", background=True)):
                 api_key = None
         except Exception:
-            pass
+            api_key = None
     if api_key:
         url = f"{GEMINI_GENERATE_BASE}/{model}:generateContent"
         reply_excerpt = (first_assistant_reply or "").strip()[:300]
@@ -131,7 +134,7 @@ def generate_conversation_title(
                     in_tok = int((u_meta or {}).get("promptTokenCount") or 0)
                     out_tok = int((u_meta or {}).get("candidatesTokenCount") or 0)
                     get_model_gateway().record_external_call(
-                        task="routine_extraction",
+                        task="title_generation",
                         model=model,
                         latency_ms=int((_time.monotonic() - t_attempt) * 1000),
                         input_tokens=in_tok,
@@ -157,7 +160,7 @@ def generate_conversation_title(
                         else GatewayErrorKind.SERVER_ERROR
                     )
                     get_model_gateway().record_external_call(
-                        task="routine_extraction",
+                        task="title_generation",
                         model=model,
                         latency_ms=int((_time.monotonic() - t_attempt) * 1000),
                         error_kind=err_kind,
@@ -168,7 +171,7 @@ def generate_conversation_title(
             try:
                 from gateway import GatewayErrorKind, get_model_gateway
                 get_model_gateway().record_external_call(
-                    task="routine_extraction",
+                    task="title_generation",
                     model=model,
                     latency_ms=int((_time.monotonic() - t_attempt) * 1000),
                     error_kind=GatewayErrorKind.CONNECTION_ERROR,

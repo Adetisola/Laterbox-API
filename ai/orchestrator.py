@@ -1115,6 +1115,9 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                             thinking_level=model_thinking_level,
                         )
                         try:
+                            admit = getattr(gw, "admit_attempt", None)
+                            if callable(admit):
+                                await asyncio.to_thread(admit, model, "assistant_reasoning", background=False)
                             attempted_any_model = True
                             pass_attempted_models.add(model)
                             recorded_final_error = False
@@ -1179,7 +1182,7 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         504,
                                     )
                                     # Record QUOTA_EXHAUSTED immediately even on the final model of a pass
-                                    # (including grounded passes) so project/model cooldown opens promptly.
+                                    # (including grounded passes) so its model cooldown opens promptly.
                                     should_record_now = (
                                         (should_advance and (not model_web_search or resp.status_code != 429 or classified_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED))
                                         or classified_err.kind == GatewayErrorKind.QUOTA_EXHAUSTED

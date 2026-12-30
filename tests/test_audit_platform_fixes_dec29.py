@@ -302,7 +302,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
             finally:
                 db.close()
 
-    def test_gateway_quota_streak_resets_concurrent_burst_guard_and_stops_fallback(self) -> None:
+    def test_gateway_quota_streak_resets_concurrent_burst_guard_and_continues_fallback(self) -> None:
         # 1. Gemini camelCase RPM limit is classified as RATE_LIMITED (not QUOTA_EXHAUSTED)
         rpm_err = classify_http_error(
             429,
@@ -333,7 +333,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertEqual(gw._quota_streaks["gemini-2.5-flash"], 1)
         self.assertEqual(gw._project_quota_open_until, 0.0)
 
-        # 3. _record_success resets quota streak & recent quota marker
+        # 3. _record_success resets quota streak
         gw._record_success(
             task="homepage_composition",
             model="gemini-2.5-flash",
@@ -343,7 +343,6 @@ class PlatformAuditFixesTests(unittest.TestCase):
             cached_tokens=0,
         )
         self.assertNotIn("gemini-2.5-flash", gw._quota_streaks)
-        self.assertNotIn("gemini-2.5-flash", gw._recent_quota_models)
 
         # 4. Disabled models are excluded from openCircuits in get_metrics_snapshot
         gw._model_open_until["gemini-disabled-model"] = time.monotonic() + 300.0
@@ -351,7 +350,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
         snap = gw.get_metrics_snapshot()
         self.assertNotIn("gemini-disabled-model", snap["openCircuits"])
 
-        # 5. Project quota cooldown stops remaining fallback models in generate_structured, decide, embed_text
+        # 5. Independent quotas allow all fallback models in generate_structured, decide, embed_text
         called_models: list[str] = []
 
         class _QuotaAdapter:
@@ -397,12 +396,11 @@ class PlatformAuditFixesTests(unittest.TestCase):
                 )
             )
         self.assertEqual(cm.exception.kind, GatewayErrorKind.QUOTA_EXHAUSTED)
-        self.assertEqual(called_models, ["m1", "m2"])
+        self.assertEqual(called_models, ["m1", "m2", "m3"])
 
         called_models.clear()
         gw_chain._project_quota_open_until = 0.0
         gw_chain._model_open_until.clear()
-        gw_chain._recent_quota_models.clear()
         gw_chain._quota_streaks.clear()
         with self.assertRaises(GatewayError):
             asyncio.run(
@@ -412,12 +410,11 @@ class PlatformAuditFixesTests(unittest.TestCase):
                     questions={"fit": DecisionQuestionNoul(instructions="Good fit?")},
                 )
             )
-        self.assertEqual(called_models, ["m1", "m2"])
+        self.assertEqual(called_models, ["m1", "m2", "m3"])
 
         called_models.clear()
         gw_chain._project_quota_open_until = 0.0
         gw_chain._model_open_until.clear()
-        gw_chain._recent_quota_models.clear()
         gw_chain._quota_streaks.clear()
         with self.assertRaises(GatewayError):
             asyncio.run(
@@ -426,11 +423,12 @@ class PlatformAuditFixesTests(unittest.TestCase):
                     text="sci-fi adventure",
                 )
             )
-        self.assertEqual(called_models, ["m1", "m2"])
+        self.assertEqual(called_models, ["m1", "m2", "m3"])
 
     def test_watch_retention_parity_fallback_switches_unit_and_snapshot_eviction(self) -> None:
         repo = InMemoryAnalyticsRepository()
-        now_ms = int(time.time() * 1000)
+        # Keep the entire fixture on one UTC day, including runs just before midnight.
+        now_ms = int(time.time() // 86400) * 86_400_000 + 43_200_000
         base = dict(installId="inst_audit_q1", sessionId="sess_audit_q1", versionCode=236, versionName="1.1.0")
         events = [
             AnalyticsEventInput(
@@ -1109,7 +1107,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertIn("EMPTY_RESPONSE", joined)
         self.assertEqual(gw_empty._daily_requests, 0)
 
-        # 2. Quota 429 on 2 distinct models opens project cooldown and skips 3rd fallback model
+        # 2. Quota 429 on two distinct models still permits the third fallback
         seen_urls: list[str] = []
         gw_quota = ModelGateway(
             policy_loader=lambda: GatewayRuntimeConfig(
@@ -1164,10 +1162,12 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertIn('"retryable": false', joined_q.lower())
         data_lines = [line for line in joined_q.splitlines() if line.startswith("data: ")]
         q_payload = json.loads(data_lines[-1][len("data: "):])
-        # Project quota cooldown (min 120s) supersedes individual model's shorter 60s Retry-After
-        self.assertGreaterEqual(q_payload.get("retryAfterSeconds", 0), 115)
-        self.assertEqual(len(seen_urls), 2)
-        self.assertGreater(gw_quota._project_quota_open_until, time.monotonic())
+        self.assertEqual(q_payload["retryAfterSeconds"], 60)
+        self.assertEqual(len(seen_urls), len(set(seen_urls)))
+        self.assertTrue(any("m-q3:" in u for u in seen_urls))
+        self.assertTrue(any("gemini-4-hydrogen:" in u for u in seen_urls))
+        self.assertTrue(any("gemini-3.5-flash-lite:" in u for u in seen_urls))
+        self.assertEqual(gw_quota._project_quota_open_until, 0.0)
 
 
 if __name__ == "__main__":

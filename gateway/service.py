@@ -9,12 +9,14 @@ import hashlib
 import json
 import logging
 import random
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from pydantic import BaseModel
 
+from gateway.usage import UsageLedger
 from gateway.adapters import GeminiRestAdapter, ProviderAdapter
 from gateway.models import (
     DEFAULT_TASK_ROUTES,
@@ -87,6 +89,7 @@ class ModelGateway:
         self,
         *,
         adapter: Optional[ProviderAdapter] = None,
+        usage: Optional[UsageLedger] = None,
         policy_loader: Optional[Callable[[], GatewayRuntimeConfig]] = None,
     ) -> None:
         self._adapters: Dict[str, ProviderAdapter] = {
@@ -103,7 +106,7 @@ class ModelGateway:
         self._model_failures: Dict[str, int] = {}
         self._model_open_until: Dict[str, float] = {}
         self._quota_streaks: Dict[str, int] = {}
-        self._recent_quota_models: Dict[str, float] = {}
+        self.usage = usage if usage is not None else UsageLedger()
         self._project_quota_open_until: float = 0.0
 
         # Usage and operational counters
@@ -160,7 +163,6 @@ class ModelGateway:
             self._error_counts.clear()
             self._model_stats.clear()
             self._quota_streaks.clear()
-            self._recent_quota_models.clear()
             self._cache_hits = 0
             self._cache_misses = 0
         if mkey != self._month_key:
@@ -186,6 +188,13 @@ class ModelGateway:
             if clean and clean not in disabled and clean not in out:
                 out.append(clean)
         return out
+
+    def admit_attempt(self, model: str, feature: str, *, background: bool) -> bool:
+        try:
+            return self.usage.admit(model, feature, background=background)
+        except sqlite3.Error:
+            logger.exception("Model usage ledger unavailable")
+            return not background
 
     def _get_semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -243,8 +252,8 @@ class ModelGateway:
                 retry_after_sec=wait_left,
             )
 
-        # Background work yields early before consuming the final 10% of daily/monthly budgets
-        headroom_factor = 0.90 if options.priority >= TaskPriority.CATALOGUE_BACKGROUND else 1.0
+        # Background work yields early before consuming the final 20% of daily/monthly budgets
+        headroom_factor = 0.80 if options.priority > TaskPriority.USER_FACING else 1.0
         if policy.dailyTokenBudget > 0:
             if (self._daily_tokens + self._inflight_reserved_tokens + options.budgetReservationTokens) >= (policy.dailyTokenBudget * headroom_factor):
                 raise GatewayError(
@@ -294,7 +303,6 @@ class ModelGateway:
             self._model_failures[model] = 0
             self._model_open_until.pop(model, None)
             self._quota_streaks.pop(model, None)
-            self._recent_quota_models.pop(model, None)
             self._daily_requests += 1
             tot_tok = input_tokens + output_tokens
             self._daily_tokens += tot_tok
@@ -407,19 +415,8 @@ class ModelGateway:
                     # don't get hammered every 20s across all 4-5 fallback models.
                     escalated = min(900.0, max(base_cooldown, 120.0 * (2 ** min(streak - 1, 3))))
                     self._model_open_until[model] = max(self._model_open_until.get(model, 0.0), now + escalated)
-                    # Track recent distinct models hitting quota exhaustion in the last 60s;
-                    # when >= 2 distinct models exhaust quota together, open project-level cooldown
-                    # to avoid burning through the rest of the fallback chain synchronously.
-                    self._recent_quota_models[model] = now
-                    recent_q_active = {
-                        m: ts for m, ts in self._recent_quota_models.items() if (now - ts) <= 60.0
-                    }
-                    self._recent_quota_models = recent_q_active
-                    if len(recent_q_active) >= 2:
-                        self._project_quota_open_until = max(
-                            self._project_quota_open_until,
-                            now + min(escalated, 300.0),
-                        )
+                    # A quota response tied to a model says nothing about siblings.
+                    # Only an explicitly unscoped quota failure may pause the project.
                 else:
                     self._project_quota_open_until = max(self._project_quota_open_until, now + max(base_cooldown, 120.0))
             elif model and err.kind in (
@@ -609,6 +606,15 @@ class ModelGateway:
 
                         attempts = 1 + max(0, policy.maxRetriesPerModel)
                         for attempt in range(attempts):
+                            if not await asyncio.to_thread(
+                                self.admit_attempt, model, options.task,
+                                background=options.priority > TaskPriority.USER_FACING,
+                            ):
+                                last_err = GatewayError(
+                                    GatewayErrorKind.RATE_LIMITED, "Background capacity reserved for interactive requests.",
+                                    status_code=429, model=model,
+                                )
+                                break
                             started = time.monotonic()
                             try:
                                 raw = await adapter.generate_content(
@@ -809,6 +815,15 @@ class ModelGateway:
                         continue
 
                     for attempt in range(attempts):
+                        if not await asyncio.to_thread(
+                            self.admit_attempt, model, options.task,
+                            background=options.priority > TaskPriority.USER_FACING,
+                        ):
+                            last_err = GatewayError(
+                                GatewayErrorKind.RATE_LIMITED, "Background capacity reserved for interactive requests.",
+                                status_code=429, model=model,
+                            )
+                            break
                         started = time.monotonic()
                         try:
                             raw = await adapter.decide(
@@ -950,6 +965,15 @@ class ModelGateway:
 
                     attempts = 1 + max(0, policy.maxRetriesPerModel)
                     for attempt in range(attempts):
+                        if not await asyncio.to_thread(
+                            self.admit_attempt, model, options.task,
+                            background=options.priority > TaskPriority.USER_FACING,
+                        ):
+                            last_err = GatewayError(
+                                GatewayErrorKind.RATE_LIMITED, "Background capacity reserved for interactive requests.",
+                                status_code=429, model=model,
+                            )
+                            break
                         started = time.monotonic()
                         try:
                             raw = await adapter.embed_content(
@@ -1098,6 +1122,7 @@ class ModelGateway:
             return {
                 "providerConfigured": self._adapters["google_gemini"].is_configured(),
                 "telemetryScope": "worker_process",
+                "modelUsageToday": self.usage.summary(),
                 "costIsEstimated": True,
                 "globalPaused": policy.globalPaused,
                 "pausedReason": policy.pausedReason,
@@ -1198,7 +1223,7 @@ def get_model_gateway() -> ModelGateway:
     global _gateway_singleton
     with _gateway_lock:
         if _gateway_singleton is None:
-            _gateway_singleton = ModelGateway()
+            _gateway_singleton = ModelGateway(usage=UsageLedger.deployed())
         return _gateway_singleton
 
 

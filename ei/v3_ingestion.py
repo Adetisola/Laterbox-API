@@ -25,7 +25,7 @@ from ei.v3_models import (
     CatalogSyncCursorV3,
 )
 from ei.v3_repository import get_ei_v3_repository
-from gateway import GatewayRequestOptions, get_model_gateway
+from gateway import GatewayRequestOptions, TaskPriority, get_model_gateway
 from runtime_env import is_serverless_runtime
 
 logger = logging.getLogger("moviebox.ei.v3_ingestion")
@@ -543,6 +543,7 @@ async def enrich_catalog_records_selective(
             gw_res = await gateway.generate_structured(
                 options=GatewayRequestOptions(
                     task="catalogue_enrichment",
+                    priority=TaskPriority.CATALOGUE_BACKGROUND,
                     cacheKey=f"cat_enrich:{rec.canonicalId}:{rec.metadataVersion or '1'}",
                     cacheTtlSec=3600,
                     useGoogleSearchGrounding=use_grounding,

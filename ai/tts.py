@@ -106,7 +106,12 @@ def _run_tts_attempts_with_client(
     payload: Dict[str, Any],
     per_attempt_timeout: float,
 ) -> Optional[Tuple[bytes, str]]:
+    from gateway import get_model_gateway
+    gateway = get_model_gateway()
     for idx, tts_model in enumerate(candidates):
+        if gateway._is_circuit_open(tts_model):
+            continue
+        gateway.admit_attempt(tts_model, "assistant_tts", background=False)
         if idx > 0:
             time.sleep(min(0.3 * (2 ** (idx - 1)), 0.8))
         url = f"{GEMINI_GENERATE_BASE}/{tts_model}:generateContent"
