@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from collections import Counter
@@ -1495,9 +1496,35 @@ async def compose_homepage_v3(
                             )
                             if not (matches_completed or matches_active):
                                 continue
-                            resolved_anchor_key = raw_anchor
+                            # Resolve anchor key to the actual key present in anchor_candidates_by_key
+                            # (preferring arec.mediaKey when raw_anchor is an alias). Skip anchored BYW rail
+                            # when dedicated_matches is empty/missing instead of letting arbitrary Gemini items through.
+                            if (
+                                arec is not None
+                                and arec.mediaKey in anchor_candidates_by_key
+                                and anchor_candidates_by_key[arec.mediaKey]
+                            ):
+                                resolved_anchor_key = arec.mediaKey
+                                dedicated_matches = anchor_candidates_by_key[arec.mediaKey]
+                            elif (
+                                raw_anchor in anchor_candidates_by_key
+                                and anchor_candidates_by_key[raw_anchor]
+                            ):
+                                resolved_anchor_key = raw_anchor
+                                dedicated_matches = anchor_candidates_by_key[raw_anchor]
+                            elif (
+                                arec is not None
+                                and arec.canonicalId
+                                and arec.canonicalId in anchor_candidates_by_key
+                                and anchor_candidates_by_key[arec.canonicalId]
+                            ):
+                                resolved_anchor_key = arec.canonicalId
+                                dedicated_matches = anchor_candidates_by_key[arec.canonicalId]
+                            else:
+                                continue
                             anchor_display_title = (
-                                anchor_titles_by_key.get(raw_anchor)
+                                anchor_titles_by_key.get(resolved_anchor_key)
+                                or anchor_titles_by_key.get(raw_anchor)
                                 or (arec.title if arec is not None and arec.title else "")
                             )
                             if anchor_display_title:
@@ -1505,30 +1532,34 @@ async def compose_homepage_v3(
                                     final_rail_title = f"Because You're Watching {anchor_display_title}"[:120]
                                 else:
                                     final_rail_title = f"Because You Watched {anchor_display_title}"[:120]
-                            # When we have a dedicated similar-candidates pool for this anchor,
-                            # keep only items belonging to that anchor pool so header and items never disagree.
-                            dedicated_matches = anchor_candidates_by_key.get(raw_anchor) or (
-                                anchor_candidates_by_key.get(arec.mediaKey) if arec is not None else None
-                            )
-                            if dedicated_matches:
-                                allowed_anchor_keys = {
-                                    k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
-                                }
-                                valid_items = [
-                                    it for it in valid_items
-                                    if it.mediaKey in allowed_anchor_keys
-                                    or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
-                                ]
-                                if not valid_items:
-                                    continue
+                            allowed_anchor_keys = {
+                                k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
+                            }
+                            valid_items = [
+                                it for it in valid_items
+                                if it.mediaKey in allowed_anchor_keys
+                                or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
+                            ]
+                            if not valid_items:
+                                continue
                         elif anchor_titles_by_key:
-                            # Infer anchor ONLY when title unambiguously matches an anchor or items strongly overlap one pool;
-                            # never blindly attach the first anchor's title to unrelated Gemini items.
+                            # Infer anchor ONLY when title (after stripping BYW prefix) unambiguously matches an
+                            # anchor's exact normalized title, or items strongly overlap one pool;
+                            # never allow substring collisions ("You", "It", "Her", "Us") or blind fallback.
                             inferred_anchor: Optional[str] = None
-                            for ak, atitle in anchor_titles_by_key.items():
-                                if atitle and atitle.strip().lower() in title_low:
-                                    inferred_anchor = ak
-                                    break
+                            stripped_byw_title = re.sub(
+                                r"^\s*because\s+you(?:'re|\s+are|re)?\s+(?:watch(?:ed|ing)|enjoy(?:ed|ing)|liked?)\s+",
+                                "",
+                                title_low,
+                            ).strip()
+                            stripped_byw_norm = _norm_title_key(stripped_byw_title)
+                            if stripped_byw_norm:
+                                exact_matches = [
+                                    ak for ak, atitle in anchor_titles_by_key.items()
+                                    if atitle and _norm_title_key(atitle) == stripped_byw_norm
+                                ]
+                                if len(exact_matches) == 1:
+                                    inferred_anchor = exact_matches[0]
                             if inferred_anchor is None:
                                 best_ak: Optional[str] = None
                                 best_overlap = 0
@@ -1545,24 +1576,25 @@ async def compose_homepage_v3(
                                     inferred_anchor = best_ak
                             if inferred_anchor is None:
                                 continue
+                            dedicated_matches = anchor_candidates_by_key.get(inferred_anchor)
+                            if not dedicated_matches:
+                                continue
                             resolved_anchor_key = inferred_anchor
                             anchor_title = anchor_titles_by_key[resolved_anchor_key]
                             if anchor_relation_by_key[resolved_anchor_key] == "active_series":
                                 final_rail_title = f"Because You're Watching {anchor_title}"[:120]
                             else:
                                 final_rail_title = f"Because You Watched {anchor_title}"[:120]
-                            dedicated_matches = anchor_candidates_by_key.get(resolved_anchor_key)
-                            if dedicated_matches:
-                                allowed_anchor_keys = {
-                                    k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
-                                }
-                                valid_items = [
-                                    it for it in valid_items
-                                    if it.mediaKey in allowed_anchor_keys
-                                    or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
-                                ]
-                                if not valid_items:
-                                    continue
+                            allowed_anchor_keys = {
+                                k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
+                            }
+                            valid_items = [
+                                it for it in valid_items
+                                if it.mediaKey in allowed_anchor_keys
+                                or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
+                            ]
+                            if not valid_items:
+                                continue
                         else:
                             continue
                     else:
@@ -2042,34 +2074,35 @@ async def compose_homepage_v3(
                             mark_global=False,
                             allow_zero_affinity=True,
                         )
-                if is_exploration_rail and exploration_candidates:
-                    _try_append_pool(
-                        exploration_candidates,
-                        allow_watched=False,
-                        target_list=reserve_list,
-                        target_cap=6,
-                        mark_global=False,
-                        allow_zero_affinity=True,
-                    )
-                if len(reserve_list) < 6:
-                    _try_append_pool(
-                        candidates,
-                        allow_watched=False,
-                        target_list=reserve_list,
-                        target_cap=6,
-                        mark_global=False,
-                        allow_zero_affinity=is_exploration_rail,
-                    )
-                if balance_origins and len(reserve_list) < 6:
-                    _try_append_pool(
-                        candidates,
-                        allow_watched=False,
-                        target_list=reserve_list,
-                        target_cap=6,
-                        mark_global=False,
-                        allow_zero_affinity=is_exploration_rail,
-                        relax_origin_cap=True,
-                    )
+                else:
+                    if is_exploration_rail and exploration_candidates:
+                        _try_append_pool(
+                            exploration_candidates,
+                            allow_watched=False,
+                            target_list=reserve_list,
+                            target_cap=6,
+                            mark_global=False,
+                            allow_zero_affinity=True,
+                        )
+                    if len(reserve_list) < 6:
+                        _try_append_pool(
+                            candidates,
+                            allow_watched=False,
+                            target_list=reserve_list,
+                            target_cap=6,
+                            mark_global=False,
+                            allow_zero_affinity=is_exploration_rail,
+                        )
+                    if balance_origins and len(reserve_list) < 6:
+                        _try_append_pool(
+                            candidates,
+                            allow_watched=False,
+                            target_list=reserve_list,
+                            target_cap=6,
+                            mark_global=False,
+                            allow_zero_affinity=is_exploration_rail,
+                            relax_origin_cap=True,
+                        )
                 rail.reserveItems = reserve_list[:6]
 
         # If Gemini failed or returned zero valid rails: preserve last valid snapshot before falling back
