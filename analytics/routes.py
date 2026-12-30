@@ -69,8 +69,9 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
             "collectionEnabled": False,
         }
     repo = get_analytics_repository()
-    client_ip = request.client.host if request.client else None
-    geo_context = extract_trusted_geo_context(request.headers, client_ip=client_ip)
+    peer_ip = request.client.host if request.client else None
+    client_ip = security.resolve_trusted_client_ip(request)
+    geo_context = extract_trusted_geo_context(request.headers, client_ip=client_ip, peer_ip=peer_ip)
     try:
         return repo.ingest_events(body.events, geo_context=geo_context)
     except HTTPException:

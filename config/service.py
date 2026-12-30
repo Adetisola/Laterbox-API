@@ -371,12 +371,17 @@ def get_published_cached(
 
 def _is_repo_configured_fast() -> bool:
     with _state_lock:
+        has_split_sa = bool(
+            os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+            and os.environ.get("FIREBASE_CLIENT_EMAIL", "").strip()
+            and os.environ.get("FIREBASE_PRIVATE_KEY", "").strip()
+        )
         return (
             _repo_override is not None
             or _published_cache is not None
+            or has_split_sa
             or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
             or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
-            or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
         )
 
 

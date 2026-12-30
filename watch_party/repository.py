@@ -1715,34 +1715,62 @@ class WatchPartyRepository:
         caller_row["reported_duration_ms"] = rep_ms
         caller_row["reported_duration_hits"] = new_hits
 
-        valid_reports = [
-            int(p["reported_duration_ms"])
+        active_participants = [
+            p
             for p in participants
             if p["presence"] == "active"
             and (now_ms - int(p["last_heartbeat_at_ms"])) <= self._stale_presence_ms
-            and p["reported_duration_ms"] is not None
+        ]
+        valid_reports = [
+            int(p["reported_duration_ms"])
+            for p in active_participants
+            if p["reported_duration_ms"] is not None
             and MIN_CALIBRATED_DURATION_MS <= int(p["reported_duration_ms"]) <= MAX_DURATION_MS
         ]
+        host_active = any(p.get("role") == "host" for p in active_participants)
+        host_report = next(
+            (
+                int(p["reported_duration_ms"])
+                for p in active_participants
+                if p.get("role") == "host"
+                and p["reported_duration_ms"] is not None
+                and MIN_CALIBRATED_DURATION_MS <= int(p["reported_duration_ms"]) <= MAX_DURATION_MS
+            ),
+            None,
+        )
 
-        active_count = self._active_count(participants, now_ms)
+        active_count = len(active_participants)
         started_at = room["playback_started_at_ms"]
         live_elapsed = (now_ms - int(started_at)) if started_at is not None else 0
 
         calibrated_ms: Optional[int] = None
+        calibrated_with_host = False
         if len(valid_reports) >= 2:
             med = float(statistics.median(valid_reports))
             tolerance = med * 0.05
             agreeing = [v for v in valid_reports if abs(v - med) <= tolerance]
             quorum = max(2, (active_count + 1) // 2)
-            if len(agreeing) >= quorum:
+            host_agrees = host_report is not None and abs(host_report - med) <= tolerance
+            # When the room host is active, require host agreement so colliding guests cannot
+            # override the host and shorten/terminate the room.
+            if len(agreeing) >= quorum and (not host_active or host_agrees):
                 calibrated_ms = int(statistics.median(agreeing))
+                calibrated_with_host = host_agrees
 
         if calibrated_ms is None:
-            if active_count == 1 and new_hits >= 2 and live_elapsed >= SOLE_ACTIVE_CALIBRATION_LIVE_MS:
+            if (
+                active_count == 1
+                and caller_row.get("role") == "host"
+                and new_hits >= 2
+                and live_elapsed >= SOLE_ACTIVE_CALIBRATION_LIVE_MS
+            ):
                 calibrated_ms = rep_ms
+                calibrated_with_host = True
 
         # Never allow client duration calibration to retroactively complete an active room instantaneously.
-        if calibrated_ms is not None and calibrated_ms <= live_elapsed:
+        # For guest-only quorum (when host has left), also enforce a 60s safety margin above live_elapsed.
+        min_safe_duration = live_elapsed if calibrated_with_host else (live_elapsed + 60_000)
+        if calibrated_ms is not None and calibrated_ms <= min_safe_duration:
             calibrated_ms = None
 
         if calibrated_ms is not None:

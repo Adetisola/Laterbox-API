@@ -1062,6 +1062,7 @@ class MovieBoxEngine:
         self._cooldown_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._shared_httpx_client: Any = None
+        self._last_http_reset_at: float = -10.0
         self._shared_executor = ThreadPoolExecutor(max_workers=20, thread_name_prefix="moviebox-io")
         self._dub_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="moviebox-dub")
         self._meta_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="moviebox-meta")
@@ -1093,11 +1094,15 @@ class MovieBoxEngine:
         serverless = is_serverless_runtime()
         max_conns = 32 if serverless else 128
         keepalive_conns = 8 if serverless else 64
-        keepalive_expiry = 15.0 if serverless else 90.0
+        keepalive_expiry = 15.0
         self.http_backend = "httpx"
         extra_kwargs: Dict[str, Any] = dict(proxy_config.httpx_kwargs(self.proxy_url))
-        # Enable HTTP/2 multiplexing when h2 is installed and no SOCKS proxy is active.
-        if not self.proxy_url or not self.proxy_url.lower().startswith("socks"):
+        # Default to HTTP/1.1 because upstream MovieBox/CDN edges frequently reset idle HTTP/2 streams
+        # with RemoteProtocolError; keep HTTP/2 opt-in via MOVIEBOX_HTTP2=1.
+        if (
+            os.environ.get("MOVIEBOX_HTTP2", "").strip().lower() in ("1", "true", "yes")
+            and (not self.proxy_url or not self.proxy_url.lower().startswith("socks"))
+        ):
             try:
                 import h2  # noqa: F401
                 extra_kwargs["http2"] = True
@@ -1129,17 +1134,37 @@ class MovieBoxEngine:
     def _is_curl_cffi_session(self, sess: Any) -> bool:
         return self.http_backend == "curl_cffi" and type(sess).__module__.startswith("curl_cffi")
 
-    def _http_get(self, url: str, *, headers: Optional[Dict[str, str]] = None, timeout: Optional[float] = None):
+    @staticmethod
+    def _is_transient_httpx_error(exc: Exception) -> bool:
+        return type(exc).__name__ in (
+            "RemoteProtocolError",
+            "ReadError",
+            "LocalProtocolError",
+            "ConnectError",
+        )
+
+    def _http_get(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
+        retry_transient: bool = True,
+    ):
         sess = self.session
         try:
             return sess.get(url, headers=headers, timeout=timeout)
         except Exception as exc:
-            if not self._is_curl_cffi_session(sess):
-                raise
-            logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
-            self._prefer_httpx = True
-            self.reset_http_session()
-            return self.session.get(url, headers=headers, timeout=timeout)
+            if self._is_curl_cffi_session(sess):
+                logger.warning("curl_cffi GET failed (%s); failing over to httpx", type(exc).__name__)
+                self._prefer_httpx = True
+                self.reset_http_session(expected_client=sess, force=True)
+                return self.session.get(url, headers=headers, timeout=timeout)
+            if retry_transient and self._is_transient_httpx_error(exc):
+                logger.warning("httpx GET transient error (%s); recycling client and retrying once", type(exc).__name__)
+                self.reset_http_session(expected_client=sess)
+                return self.session.get(url, headers=headers, timeout=timeout)
+            raise
 
     def _http_post(
         self,
@@ -1149,6 +1174,7 @@ class MovieBoxEngine:
         data: Any = None,
         json: Any = None,
         timeout: Optional[float] = None,
+        retry_transient: bool = False,
     ):
         sess = self.session
         try:
@@ -1156,14 +1182,20 @@ class MovieBoxEngine:
                 return sess.post(url, headers=headers, json=json, timeout=timeout)
             return sess.post(url, headers=headers, data=data, timeout=timeout)
         except Exception as exc:
-            if not self._is_curl_cffi_session(sess):
-                raise
-            logger.warning("curl_cffi POST failed (%s); failing over to httpx", type(exc).__name__)
-            self._prefer_httpx = True
-            self.reset_http_session()
-            if json is not None:
-                return self.session.post(url, headers=headers, json=json, timeout=timeout)
-            return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            if self._is_curl_cffi_session(sess):
+                logger.warning("curl_cffi POST failed (%s); failing over to httpx", type(exc).__name__)
+                self._prefer_httpx = True
+                self.reset_http_session(expected_client=sess, force=True)
+                if json is not None:
+                    return self.session.post(url, headers=headers, json=json, timeout=timeout)
+                return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            if retry_transient and type(exc).__name__ in ("RemoteProtocolError", "ConnectError"):
+                logger.warning("httpx POST transient error (%s); recycling client and retrying once", type(exc).__name__)
+                self.reset_http_session(expected_client=sess)
+                if json is not None:
+                    return self.session.post(url, headers=headers, json=json, timeout=timeout)
+                return self.session.post(url, headers=headers, data=data, timeout=timeout)
+            raise
 
     @property
     def session(self):
@@ -1210,18 +1242,35 @@ class MovieBoxEngine:
     def session(self, value) -> None:
         self._thread_local.session = value
 
-    def reset_http_session(self) -> None:
+    _HTTP_RESET_COOLDOWN_SEC = 1.5
+
+    def reset_http_session(self, expected_client: Any = None, *, force: bool = False) -> bool:
         """Recycle thread-local/shared HTTP client pointer without wiping caches or
-        synchronously closing an httpx.Client that concurrent threads may still hold."""
+        synchronously closing an httpx.Client that concurrent threads may still hold.
+        Compares expected_client against the shared client and enforces a short cooldown
+        so concurrent errors cannot churn brand-new connection pools."""
+        cleared = False
         client = getattr(self._thread_local, "session", None)
-        self._thread_local.session = None
-        if client is not None and self._is_curl_cffi_session(client) and hasattr(client, "close"):
-            try:
-                client.close()
-            except Exception:
-                pass
+        if client is not None and (expected_client is None or client is expected_client):
+            self._thread_local.session = None
+            cleared = True
+            if self._is_curl_cffi_session(client) and hasattr(client, "close"):
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        now = time.monotonic()
         with self._session_lock:
+            current_shared = self._shared_httpx_client
+            if current_shared is None:
+                return cleared
+            if expected_client is not None and current_shared is not expected_client:
+                return cleared
+            if not force and (now - self._last_http_reset_at) < self._HTTP_RESET_COOLDOWN_SEC:
+                return cleared
             self._shared_httpx_client = None
+            self._last_http_reset_at = now
+            return True
 
     def reset_session(self) -> None:
         with self._catalogue_cache_lock:
@@ -1249,6 +1298,7 @@ class MovieBoxEngine:
         with self._session_lock:
             shared = self._shared_httpx_client
             self._shared_httpx_client = None
+            self._last_http_reset_at = -10.0
         if shared is not None and hasattr(shared, "close"):
             try:
                 shared.close()
@@ -1592,10 +1642,11 @@ class MovieBoxEngine:
 
         for attempt in range(1, 3):
             t0 = time.monotonic()
+            sess = self.session
             try:
                 if strategy == "h5_fallback":
-                    self._clear_token_cookie_on_session(self.session)
-                resp = self._http_get(url, headers=headers, timeout=timeout)
+                    self._clear_token_cookie_on_session(sess)
+                resp = self._http_get(url, headers=headers, timeout=timeout, retry_transient=False)
             except Exception as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 last_classification = f"transport_{type(exc).__name__}"
@@ -1613,7 +1664,8 @@ class MovieBoxEngine:
                     bool(self.proxy_url),
                     type(exc).__name__,
                 )
-                self.reset_http_session()
+                if type(exc).__name__ != "PoolTimeout":
+                    self.reset_http_session(expected_client=sess)
                 if attempt < 2:
                     time.sleep(0.15)
                 continue
@@ -1750,15 +1802,17 @@ class MovieBoxEngine:
         last_exc: Optional[Exception] = None
 
         for attempt in range(1, max_attempts + 1):
+            sess = self.session
             try:
                 if method_upper == "POST":
-                    resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=timeout)
+                    resp = self._http_post(full_url, headers=headers, data=data_bytes, timeout=timeout, retry_transient=False)
                 else:
-                    resp = self._http_get(full_url, headers=headers, timeout=timeout)
+                    resp = self._http_get(full_url, headers=headers, timeout=timeout, retry_transient=False)
             except Exception as exc:
                 last_exc = exc
                 logger.warning("api_request transport error (%s %s attempt=%d): %s", method_upper, path_or_url, attempt, type(exc).__name__)
-                self.reset_http_session()
+                if type(exc).__name__ != "PoolTimeout":
+                    self.reset_http_session(expected_client=sess)
                 if attempt < max_attempts:
                     time.sleep(0.15)
                     continue
@@ -5584,6 +5638,18 @@ async def dashboard():
         const searchInput = document.getElementById("searchInput");
         const dropdownList = document.getElementById("dropdownList");
 
+        function safeHttpUrl(raw) {
+            if (typeof raw !== "string") return "";
+            const trimmed = raw.trim();
+            if (!trimmed) return "";
+            try {
+                const parsed = new URL(trimmed);
+                return (parsed.protocol === "https:" || parsed.protocol === "http:") ? parsed.href : "";
+            } catch (_) {
+                return "";
+            }
+        }
+
         searchInput.addEventListener("input", (e) => {
             clearTimeout(searchTimer);
             const val = e.target.value.trim();
@@ -5605,12 +5671,23 @@ async def dashboard():
                         dropdownList.style.display = "none";
                         return;
                     }
-                    dropdownList.innerHTML = list.map(item => `
-                        <div class="dropdown-item" onclick="selectItem('${item.subject_id}', '${item.title.replace(/'/g, "\\\\'")}')">
-                            <span style="font-weight: 500;">${item.title}</span>
-                            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-dim);">${item.subject_id}</span>
-                        </div>
-                    `).join("");
+                    dropdownList.textContent = "";
+                    list.forEach(item => {
+                        const row = document.createElement("div");
+                        row.className = "dropdown-item";
+                        const titleSpan = document.createElement("span");
+                        titleSpan.style.fontWeight = "500";
+                        titleSpan.textContent = String(item.title ?? "");
+                        const idSpan = document.createElement("span");
+                        idSpan.style.fontFamily = "var(--mono)";
+                        idSpan.style.fontSize = "11px";
+                        idSpan.style.color = "var(--text-dim)";
+                        idSpan.textContent = String(item.subject_id ?? "");
+                        row.appendChild(titleSpan);
+                        row.appendChild(idSpan);
+                        row.addEventListener("click", () => selectItem(String(item.subject_id ?? ""), String(item.title ?? "")));
+                        dropdownList.appendChild(row);
+                    });
                     dropdownList.style.display = "block";
                 } catch (err) {}
             }, 200);
@@ -5638,19 +5715,21 @@ async def dashboard():
             streamList.innerHTML = '<div style="padding: 12px; color: var(--text-dim); font-size: 13px;">Resolving streams...</div>';
 
             try {
+                const encodedId = encodeURIComponent(subjectId);
                 const [streamRes, capRes, detailRes] = await Promise.all([
-                    fetch(`/api/stream/${subjectId}?se=${se}&ep=${ep}`).then(r => r.json()),
-                    fetch(`/api/stream/${subjectId}/captions?se=${se}&ep=${ep}`).then(r => r.json()),
-                    fetch(`/detail/${subjectId}`).then(r => r.json()).catch(() => null)
+                    fetch(`/api/stream/${encodedId}?se=${se}&ep=${ep}`).then(r => r.json()),
+                    fetch(`/api/stream/${encodedId}/captions?se=${se}&ep=${ep}`).then(r => r.json()),
+                    fetch(`/detail/${encodedId}`).then(r => r.json()).catch(() => null)
                 ]);
 
                 if (detailRes && detailRes.title) {
                     document.getElementById("mediaHeader").style.display = "flex";
                     document.getElementById("mediaTitle").textContent = `${detailRes.title} (${detailRes.type})`;
                     document.getElementById("mediaMeta").textContent = `${detailRes.release_date || ""} • IMDb: ${detailRes.imdb_rating || "N/A"} • ${detailRes.genre || ""}`;
-                    if (detailRes.cover) {
+                    const safeCover = safeHttpUrl(detailRes.cover);
+                    if (safeCover) {
                         const p = document.getElementById("mediaPoster");
-                        p.src = detailRes.cover;
+                        p.src = safeCover;
                         p.style.display = "block";
                     }
                 }
@@ -5661,40 +5740,105 @@ async def dashboard():
                     return;
                 }
 
-                streamList.innerHTML = streams.map((s, idx) => `
-                    <div class="stream-row">
-                        <div class="stream-spec">
-                            <span class="stream-badge ${s.quality.includes('1080') ? 'hd' : ''}">${s.quality}</span>
-                            <span style="font-weight: 500;">${s.format}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.size_mb ? s.size_mb + ' MB' : 'DASH Master'}</span>
-                            <span style="color: var(--text-dim); font-size: 12px;">${s.codec || ''}</span>
-                        </div>
-                        <div style="display: flex; gap: 6px;">
-                            <button class="btn-ghost" onclick="play('${encodeURIComponent(JSON.stringify(s))}')">Play</button>
-                            <a class="btn-ghost" href="${s.url}" target="_blank">Open Raw</a>
-                            <button class="btn-ghost" onclick="copyUrl('${s.url}')">Copy</button>
-                        </div>
-                    </div>
-                `).join("");
+                streamList.textContent = "";
+                streams.forEach((s) => {
+                    const row = document.createElement("div");
+                    row.className = "stream-row";
+
+                    const spec = document.createElement("div");
+                    spec.className = "stream-spec";
+
+                    const qualityText = String(s.quality ?? "");
+                    const badge = document.createElement("span");
+                    badge.className = "stream-badge" + (qualityText.includes("1080") ? " hd" : "");
+                    badge.textContent = qualityText;
+
+                    const fmt = document.createElement("span");
+                    fmt.style.fontWeight = "500";
+                    fmt.textContent = String(s.format ?? "");
+
+                    const size = document.createElement("span");
+                    size.style.color = "var(--text-dim)";
+                    size.style.fontSize = "12px";
+                    size.textContent = s.size_mb ? `${s.size_mb} MB` : "DASH Master";
+
+                    const codec = document.createElement("span");
+                    codec.style.color = "var(--text-dim)";
+                    codec.style.fontSize = "12px";
+                    codec.textContent = String(s.codec ?? "");
+
+                    spec.appendChild(badge);
+                    spec.appendChild(fmt);
+                    spec.appendChild(size);
+                    spec.appendChild(codec);
+
+                    const actions = document.createElement("div");
+                    actions.style.display = "flex";
+                    actions.style.gap = "6px";
+
+                    const safeUrl = safeHttpUrl(s.url);
+                    if (safeUrl) {
+                        const playBtn = document.createElement("button");
+                        playBtn.className = "btn-ghost";
+                        playBtn.textContent = "Play";
+                        playBtn.addEventListener("click", () => play(s, safeUrl));
+                        actions.appendChild(playBtn);
+
+                        const rawLink = document.createElement("a");
+                        rawLink.className = "btn-ghost";
+                        rawLink.href = safeUrl;
+                        rawLink.target = "_blank";
+                        rawLink.rel = "noopener noreferrer";
+                        rawLink.textContent = "Open Raw";
+                        actions.appendChild(rawLink);
+
+                        const copyBtn = document.createElement("button");
+                        copyBtn.className = "btn-ghost";
+                        copyBtn.textContent = "Copy";
+                        copyBtn.addEventListener("click", () => copyUrl(safeUrl));
+                        actions.appendChild(copyBtn);
+                    }
+
+                    row.appendChild(spec);
+                    row.appendChild(actions);
+                    streamList.appendChild(row);
+                });
 
                 const subs = capRes.captions || [];
                 const subPicker = document.getElementById("subPicker");
-                subPicker.innerHTML = '<option value="">Subtitles Off</option>' + subs.map(sub => `
-                    <option value="${sub.url}">${sub.language}</option>
-                `).join("");
+                subPicker.textContent = "";
+                const offOpt = document.createElement("option");
+                offOpt.value = "";
+                offOpt.textContent = "Subtitles Off";
+                subPicker.appendChild(offOpt);
+                subs.forEach((sub) => {
+                    const safeSubUrl = safeHttpUrl(sub.url);
+                    if (!safeSubUrl) return;
+                    const opt = document.createElement("option");
+                    opt.value = safeSubUrl;
+                    opt.textContent = String(sub.language ?? "Subtitle");
+                    subPicker.appendChild(opt);
+                });
 
             } catch (err) {
-                streamList.innerHTML = `<div style="padding: 12px; color: #ef4444; font-size: 13px;">Failed: ${err.message}</div>`;
+                streamList.textContent = "";
+                const errDiv = document.createElement("div");
+                errDiv.style.padding = "12px";
+                errDiv.style.color = "#ef4444";
+                errDiv.style.fontSize = "13px";
+                errDiv.textContent = `Failed: ${err && err.message ? err.message : String(err)}`;
+                streamList.appendChild(errDiv);
             }
         }
 
-        function play(encoded) {
-            const stream = JSON.parse(decodeURIComponent(encoded));
+        function play(stream, safeUrl) {
+            const targetUrl = safeHttpUrl(safeUrl ?? (stream && stream.url));
+            if (!targetUrl) return;
             const player = document.getElementById("player");
             const container = document.getElementById("playerContainer");
             container.style.display = "flex";
-            document.getElementById("playerStatus").textContent = `Playing: ${stream.quality} ${stream.format}`;
-            player.src = stream.url;
+            document.getElementById("playerStatus").textContent = `Playing: ${(stream && stream.quality) || ""} ${(stream && stream.format) || ""}`.trim();
+            player.src = targetUrl;
             player.play().catch(() => {});
         }
 
@@ -5705,12 +5849,13 @@ async def dashboard():
         function switchSubtitle(url) {
             const player = document.getElementById("player");
             player.querySelectorAll("track").forEach(t => t.remove());
-            if (!url) return;
+            const safeSub = safeHttpUrl(url);
+            if (!safeSub) return;
             const t = document.createElement("track");
             t.kind = "captions";
             t.label = "Selected";
             t.srclang = "en";
-            t.src = url;
+            t.src = safeSub;
             t.default = true;
             player.appendChild(t);
         }
@@ -6073,7 +6218,7 @@ def get_share_title_metadata(
     kind: Optional[str] = Query(None, max_length=16),
 ):
     """Returns strictly non-streamable social metadata for Laterbox Website OG/Twitter rendering."""
-    clean_id = security.validate_subject_id(subject_id)
+    clean_id = security.validate_share_subject_id(subject_id)
     clean_provider = (provider or "").strip().lower()
     clean_kind = (kind or "").strip().lower()
 

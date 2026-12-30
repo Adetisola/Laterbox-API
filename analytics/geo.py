@@ -133,12 +133,14 @@ UNMAPPED_GEO = GeoContext(kind="unmapped", state_code=None)
 
 
 def is_trusted_vercel_request(headers: Mapping[str, str]) -> bool:
-    """Only trust `x-vercel-ip-*` headers when running behind Vercel's edge proxy."""
-    if os.environ.get("VERCEL", "").strip() == "1":
-        return True
-    # Vercel injects `x-vercel-id` on every edge-routed request.
-    lower = {str(k).lower(): str(v) for k, v in headers.items()}
-    return bool(lower.get("x-vercel-id", "").strip())
+    """Only trust `x-vercel-ip-*` headers when explicitly running inside Vercel (`VERCEL=1`)."""
+    del headers  # Never trust self-asserted `x-vercel-id` headers behind non-Vercel proxies.
+    return os.environ.get("VERCEL", "").strip() == "1"
+
+
+def is_trusted_cloudflare_request() -> bool:
+    """Only trust `cf-*` geolocation/IP headers when explicitly opted in via environment."""
+    return os.environ.get("LATERBOX_TRUST_CLOUDFLARE_HEADERS", "").strip() == "1"
 
 
 def normalize_nigeria_state_code(raw_region: Optional[str]) -> Optional[str]:
@@ -203,23 +205,72 @@ def reset_geoip_reader_for_testing() -> None:
         _MMDB_OPEN_FAILED_PATH = None
 
 
-def _extract_public_client_ip(headers: Mapping[str, str], client_ip: Optional[str] = None) -> Optional[str]:
-    """Extract the leftmost public client IP for ephemeral in-memory GeoIP lookup (never stored)."""
-    candidates: List[str] = []
+def _parse_canonical_global_ip(raw_ip: str) -> Optional[str]:
+    cleaned = (raw_ip or "").strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr) if addr.is_global else None
+
+
+def _is_peer_trusted_for_geo(peer_ip: Optional[str]) -> Optional[bool]:
+    if peer_ip is None:
+        return None
+    import security
+
+    return security._is_trusted_proxy_peer(peer_ip)
+
+
+def _extract_public_client_ip(
+    headers: Mapping[str, str],
+    client_ip: Optional[str] = None,
+    *,
+    peer_ip: Optional[str] = None,
+) -> Optional[str]:
+    """Extract a trusted public client IP for ephemeral in-memory GeoIP lookup (never stored).
+
+    Never blindly trusts spoofable forwarding headers (`cf-connecting-ip`, `x-forwarded-for`,
+    `x-real-ip`) from untrusted peers. Only trusts `cf-connecting-ip` when `cf-ray` is present
+    and the immediate TCP peer is a trusted proxy.
+    """
     lower = {str(k).lower(): str(v) for k, v in headers.items()}
-    for hdr in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
+    effective_peer = peer_ip if peer_ip is not None else client_ip
+    peer_trusted = _is_peer_trusted_for_geo(effective_peer)
+    cf_trusted = is_trusted_cloudflare_request()
+
+    # 1. Cloudflare connecting IP is only honored when explicitly opted in, cf-ray is present, AND peer is trusted
+    if cf_trusted and peer_trusted is True and lower.get("cf-ray", "").strip():
+        cf_ip = _parse_canonical_global_ip(lower.get("cf-connecting-ip", ""))
+        if cf_ip:
+            return cf_ip
+
+    # 2. When a resolved client_ip was supplied (e.g. from security.resolve_trusted_client_ip),
+    # trust ONLY that resolved IP and never fall through to raw forwarding headers.
+    if client_ip is not None:
+        return _parse_canonical_global_ip(str(client_ip))
+
+    # 3. Only fall back to forwarding headers when the peer is trusted (or omitted in direct unit calls)
+    if peer_trusted is False:
+        return None
+
+    candidates: List[str] = []
+    if cf_trusted and lower.get("cf-ray", "").strip():
+        raw_cf = lower.get("cf-connecting-ip", "").strip()
+        if raw_cf:
+            candidates.append(raw_cf)
+    for hdr in ("x-forwarded-for", "x-real-ip"):
         raw = lower.get(hdr, "").strip()
         if raw:
             candidates.extend(part.strip() for part in raw.split(",") if part.strip())
-    if client_ip:
-        candidates.append(str(client_ip).strip())
     for raw_ip in candidates:
-        try:
-            addr = ipaddress.ip_address(raw_ip)
-            if addr.is_global:
-                return str(addr)
-        except ValueError:
-            continue
+        pub = _parse_canonical_global_ip(raw_ip)
+        if pub:
+            return pub
     return None
 
 
@@ -266,14 +317,17 @@ def extract_trusted_geo_context(
     *,
     trust_headers: Optional[bool] = None,
     client_ip: Optional[str] = None,
+    peer_ip: Optional[str] = None,
 ) -> GeoContext:
     """Derive a coarse Nigerian state classification from Vercel/Cloudflare headers or offline EC2 GeoIP MMDB."""
     hdrs = headers or {}
     lower = {str(k).lower(): str(v) for k, v in hdrs.items()}
+    effective_peer = peer_ip if peer_ip is not None else client_ip
+    peer_trusted = _is_peer_trusted_for_geo(effective_peer)
 
     # 1. Trusted Vercel edge headers
     trusted_vercel = is_trusted_vercel_request(hdrs) if trust_headers is None else bool(trust_headers)
-    if trusted_vercel:
+    if trusted_vercel and peer_trusted is not False:
         raw_country = lower.get("x-vercel-ip-country", "").strip().upper()
         if raw_country and _ISO_COUNTRY_RE.match(raw_country):
             if raw_country != "NG":
@@ -283,9 +337,15 @@ def extract_trusted_geo_context(
                 return GeoContext(kind="ng_state", state_code=state_code, source=GEO_LOCATION_SOURCE)
             return UNMAPPED_GEO
 
-    # 2. Cloudflare edge headers (if ever fronted by Cloudflare)
+    # 2. Cloudflare edge headers (only when explicitly opted in via env, cf-ray is present, AND peer is trusted)
     cf_country = lower.get("cf-ipcountry", "").strip().upper()
-    if cf_country and _ISO_COUNTRY_RE.match(cf_country) and lower.get("cf-ray", "").strip():
+    if (
+        is_trusted_cloudflare_request()
+        and cf_country
+        and _ISO_COUNTRY_RE.match(cf_country)
+        and lower.get("cf-ray", "").strip()
+        and peer_trusted is True
+    ):
         if cf_country != "NG":
             return GeoContext(kind="outside_ng", state_code=None, source=GEO_LOCATION_SOURCE_CLOUDFLARE)
         state_code = normalize_nigeria_state_code(
@@ -296,7 +356,7 @@ def extract_trusted_geo_context(
 
     # 3. Offline EC2 GeoIP MMDB lookup using ephemeral in-memory client IP (never stored)
     if trust_headers is not False:
-        pub_ip = _extract_public_client_ip(hdrs, client_ip=client_ip)
+        pub_ip = _extract_public_client_ip(hdrs, client_ip=client_ip, peer_ip=peer_ip)
         if pub_ip:
             return _lookup_geo_from_mmdb(pub_ip)
 

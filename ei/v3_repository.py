@@ -1769,15 +1769,15 @@ class EiV3Repository:
 
     def invalidate_catalog_cache(self) -> None:
         with self._lock:
-            self._catalog_shards.clear()
-            self._manifest_shards.clear()
+            self._catalog_shards = {}
+            self._manifest_shards = {}
             self._manifests_have_lookup_index = False
             self._point_record_cache.clear()
             self._point_record_miss_exp.clear()
-            self._canonical_ids_set.clear()
-            self._provider_to_canonical.clear()
-            self._ext_id_to_canonical.clear()
-            self._title_year_to_canonical.clear()
+            self._canonical_ids_set = set()
+            self._provider_to_canonical = {}
+            self._ext_id_to_canonical = {}
+            self._title_year_to_canonical = {}
             self._catalog_cache_exp = 0.0
             self._index_cache_exp = 0.0
             self._serving_pool_records = None
@@ -1860,11 +1860,20 @@ class EiV3Repository:
                 ext_map: Dict[str, str] = {}
                 cids_set: Set[str] = set()
                 has_lookup = False
-                for i, snap in enumerate(snaps):
-                    sid = f"shard_{i:02d}"
-                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                        shard_obj = CatalogShardV3.model_validate(snap.to_dict())
+                for snap in snaps:
+                    raw = snap.to_dict() if getattr(snap, "exists", False) and hasattr(snap, "to_dict") else None
+                    ref = getattr(snap, "reference", None)
+                    ref_id = str(getattr(ref, "id", "") or getattr(snap, "id", "") or "").strip()
+                    if isinstance(raw, dict):
+                        shard_obj = CatalogShardV3.model_validate(raw)
+                        sid = (ref_id or shard_obj.shardId or "").strip()
+                        if not sid:
+                            continue
+                        shard_obj.shardId = sid
                     else:
+                        sid = ref_id
+                        if not sid:
+                            continue
                         shard_obj = CatalogShardV3(shardId=sid)
                     if shard_obj.canonicalIds:
                         cids_set.update(shard_obj.canonicalIds)
@@ -1999,11 +2008,20 @@ class EiV3Repository:
             snaps = self._batch_get(db, refs)
             loaded_shards: Dict[str, CatalogShardV3] = {}
             extra_reads = 0
-            for i, snap in enumerate(snaps):
-                sid = f"shard_{i:02d}"
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    shard_obj = CatalogShardV3.model_validate(snap.to_dict())
+            for snap in snaps:
+                raw = snap.to_dict() if getattr(snap, "exists", False) and hasattr(snap, "to_dict") else None
+                ref = getattr(snap, "reference", None)
+                ref_id = str(getattr(ref, "id", "") or getattr(snap, "id", "") or "").strip()
+                if isinstance(raw, dict):
+                    shard_obj = CatalogShardV3.model_validate(raw)
+                    sid = (ref_id or shard_obj.shardId or "").strip()
+                    if not sid:
+                        continue
+                    shard_obj.shardId = sid
                 else:
+                    sid = ref_id
+                    if not sid:
+                        continue
                     shard_obj = CatalogShardV3(shardId=sid)
                 # Load scalable per-title subcollection documents if present
                 try:
@@ -2239,7 +2257,7 @@ class EiV3Repository:
                             break
                 return resolved
 
-        self._load_catalog_manifests_only()
+        self._load_catalog_manifests_readonly()
         resolved_out: Dict[str, CatalogRecordV3] = {}
         key_to_cid: Dict[str, str] = {}
         missing_cids: List[str] = []
@@ -2266,23 +2284,40 @@ class EiV3Repository:
 
         db = self._require_db()
         if db is not None and missing_cids:
+            doc_id_to_cid = {_safe_doc_id(cid): cid for cid in missing_cids}
             refs = [self._catalog_record_doc(db, _shard_id_for_media_key(cid), cid) for cid in missing_cids]
             try:
                 snaps = self._batch_get(db, refs)
+                fetched_by_cid: Dict[str, CatalogRecordV3] = {}
                 with self._lock:
                     self._fs_reads += len(refs)
                     self._fs_point_reads += len(refs)
-                    for cid, snap in zip(missing_cids, snaps):
+                    for snap in snaps:
                         if getattr(snap, "exists", False):
                             rdata = snap.to_dict() if hasattr(snap, "to_dict") else None
                             if isinstance(rdata, dict):
                                 rec = CatalogRecordV3.model_validate(rdata)
-                                self._cache_point_record_locked(cid, rec)
+                                ref = getattr(snap, "reference", None)
+                                snap_id = str(getattr(ref, "id", "") or getattr(snap, "id", "") or "").strip()
+                                cid = (
+                                    doc_id_to_cid.get(snap_id)
+                                    or (snap_id if snap_id in missing_cids else "")
+                                    or rec.canonicalId
+                                    or rec.mediaKey
+                                    or snap_id
+                                ).strip()
+                                if cid:
+                                    self._cache_point_record_locked(cid, rec)
+                                    fetched_by_cid[cid] = rec
+                                    if rec.canonicalId and rec.canonicalId != cid:
+                                        fetched_by_cid.setdefault(rec.canonicalId, rec)
+                                    if rec.mediaKey and rec.mediaKey != cid:
+                                        fetched_by_cid.setdefault(rec.mediaKey, rec)
                 for key, cid in key_to_cid.items():
                     if key not in resolved_out:
-                        cached = self._point_record_cache.get(cid)
-                        if cached is not None:
-                            resolved_out[key] = cached[0].model_copy(deep=True)
+                        fetched_rec = fetched_by_cid.get(cid)
+                        if fetched_rec is not None:
+                            resolved_out[key] = fetched_rec.model_copy(deep=True)
             except Exception as exc:
                 if _is_quota_or_rate_error(exc):
                     with self._lock:
@@ -2575,8 +2610,16 @@ class EiV3Repository:
         now_ms = _utc_now_ms()
         upserted = 0
 
+        staged_cids_add: Set[str] = set()
+        staged_ext_updates: Dict[str, str] = {}
+        staged_prov_updates: Dict[str, str] = {}
+        staged_ty_updates: Dict[str, str] = {}
+
         with self._lock:
             shards = dict(self._catalog_shards or shards)
+            local_ext = dict(self._ext_id_to_canonical)
+            local_prov = dict(self._provider_to_canonical)
+            local_ty = dict(self._title_year_to_canonical)
             cloned_shards: Set[str] = set()
 
             def _cow_shard(target_sid: str) -> CatalogShardV3:
@@ -2602,14 +2645,14 @@ class EiV3Repository:
                             target_cid = rec.canonicalId
                             break
                 if target_cid is None and rec.imdbId:
-                    target_cid = self._ext_id_to_canonical.get(f"imdb:{rec.imdbId.strip().lower()}")
+                    target_cid = local_ext.get(f"imdb:{rec.imdbId.strip().lower()}")
                 if target_cid is None and rec.tmdbId:
-                    target_cid = self._ext_id_to_canonical.get(f"tmdb:{rec.tmdbId.strip().lower()}")
+                    target_cid = local_ext.get(f"tmdb:{rec.tmdbId.strip().lower()}")
                 if target_cid is None and rec.mediaKey:
-                    target_cid = self._provider_to_canonical.get(rec.mediaKey)
+                    target_cid = local_prov.get(rec.mediaKey)
                 if target_cid is None:
                     for pval in rec.providers.values():
-                        cand = self._provider_to_canonical.get(f"{pval.providerId}:{pval.providerItemId}")
+                        cand = local_prov.get(f"{pval.providerId}:{pval.providerItemId}")
                         if cand:
                             target_cid = cand
                             break
@@ -2617,7 +2660,7 @@ class EiV3Repository:
                     norm = rec.normalizedTitle or _catalog_norm_title(rec.title)
                     ctype = (rec.contentType or rec.format or "movie").lower()
                     if norm:
-                        target_cid = self._title_year_to_canonical.get(f"{ctype}:{norm}:{rec.releaseYear}")
+                        target_cid = local_ty.get(f"{ctype}:{norm}:{rec.releaseYear}")
 
                 preferred_cid = (rec.canonicalId or "").strip()
                 # Canonical ID upgrade when imdb:/tmdb: arrives later for a weaker moviebox:/title: key
@@ -2688,27 +2731,33 @@ class EiV3Repository:
                 changed_records[(sid, canonical_id)] = merged
                 removed_records.discard((sid, canonical_id))
                 upserted += 1
-                # Incremental O(1) index update so intra-batch dedup stays accurate without O(N*M) full rebuilds.
-                self._canonical_ids_set.add(canonical_id)
+                # Stage O(1) index updates locally so failed Firestore commits never poison in-memory state.
+                staged_cids_add.add(canonical_id)
                 if merged.imdbId:
-                    self._ext_id_to_canonical[f"imdb:{merged.imdbId.strip().lower()}"] = canonical_id
+                    ek = f"imdb:{merged.imdbId.strip().lower()}"
+                    local_ext[ek] = canonical_id
+                    staged_ext_updates[ek] = canonical_id
                 if merged.tmdbId:
-                    self._ext_id_to_canonical[f"tmdb:{merged.tmdbId.strip().lower()}"] = canonical_id
+                    ek = f"tmdb:{merged.tmdbId.strip().lower()}"
+                    local_ext[ek] = canonical_id
+                    staged_ext_updates[ek] = canonical_id
                 if merged.mediaKey:
-                    self._provider_to_canonical[merged.mediaKey] = canonical_id
+                    local_prov[merged.mediaKey] = canonical_id
+                    staged_prov_updates[merged.mediaKey] = canonical_id
                 for pval in merged.providers.values():
-                    self._provider_to_canonical[f"{pval.providerId}:{pval.providerItemId}"] = canonical_id
+                    pk = f"{pval.providerId}:{pval.providerItemId}"
+                    local_prov[pk] = canonical_id
+                    staged_prov_updates[pk] = canonical_id
                 if merged.releaseYear:
                     norm = merged.normalizedTitle or _catalog_norm_title(merged.title)
                     ctype = (merged.contentType or merged.format or "movie").lower()
                     if norm:
-                        self._title_year_to_canonical[f"{ctype}:{norm}:{merged.releaseYear}"] = canonical_id
+                        tk = f"{ctype}:{norm}:{merged.releaseYear}"
+                        local_ty[tk] = canonical_id
+                        staged_ty_updates[tk] = canonical_id
 
             if not dirty_shards:
                 return 0
-            self._catalog_shards = shards
-            if removed_records:
-                self._rebuild_catalog_indexes_locked()
             shards_snapshot = shards
 
         # Perform Firestore network I/O OUTSIDE self._lock
@@ -2739,11 +2788,26 @@ class EiV3Repository:
                 if writes:
                     writes_done += self._batch_set(db, writes)
             except Exception as exc:
+                if _is_quota_or_rate_error(exc):
+                    with self._lock:
+                        self._fs_quota_errors += 1
                 raise EiPersistenceError(f"Firestore upsert_catalog_records failed ({type(exc).__name__})") from exc
         else:
             pool_records, _ = self._build_serving_pool_payload(shards_snapshot)
 
         with self._lock:
+            self._catalog_shards = shards_snapshot
+            if removed_records:
+                self._rebuild_catalog_indexes_locked()
+            else:
+                self._canonical_ids_set.update(staged_cids_add)
+                self._ext_id_to_canonical.update(staged_ext_updates)
+                self._provider_to_canonical.update(staged_prov_updates)
+                self._title_year_to_canonical.update(staged_ty_updates)
+            for _, cid in changed_records:
+                self._point_record_cache.pop(cid, None)
+            for _, old_cid in removed_records:
+                self._point_record_cache.pop(old_cid, None)
             self._fs_writes += writes_done
             now_after = time.monotonic()
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
@@ -2928,8 +2992,13 @@ class EiV3Repository:
             self._fs_writes += writes_done
             self._cache_point_record_locked(cid, rec_copy)
             if sid in self._catalog_shards:
-                self._catalog_shards[sid].records[cid] = rec_copy
-                self._catalog_shards[sid].updatedAtMs = now_ms
+                old_shard = self._catalog_shards[sid]
+                new_records = dict(old_shard.records)
+                new_records[cid] = rec_copy
+                new_shard = old_shard.model_copy(update={"records": new_records, "updatedAtMs": now_ms})
+                new_shards = dict(self._catalog_shards)
+                new_shards[sid] = new_shard
+                self._catalog_shards = new_shards
             if self._scoring_index is not None:
                 self._patch_scoring_index_locked([rec_copy])
             return rec_copy

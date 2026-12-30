@@ -43,6 +43,7 @@ def __getattr__(name: str):
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SHARE_SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
 APPCHECK_JWKS_URL = "https://firebaseappcheck.googleapis.com/v1/jwks"
 _JWKS_TTL_SECONDS = 3600.0
 _JWKS_MIN_REFRESH_INTERVAL_SECONDS = 60.0
@@ -85,6 +86,10 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/home"): "catalogue",
     ("GET", "/movies"): "catalogue",
     ("GET", "/tv-series"): "catalogue",
+    ("GET", "/api/movies"): "catalogue",
+    ("GET", "/api/tv-series"): "catalogue",
+    ("GET", "/api/browse"): "catalogue",
+    ("GET", "/api/catalogue"): "catalogue",
     ("GET", "/search"): "catalogue",
     ("GET", "/search/suggest"): "catalogue",
     ("GET", "/detail/{subject_id}"): "catalogue",
@@ -103,6 +108,7 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("POST", "/api/assistant/tts"): "tts",
     ("GET", "/ai/v1/capabilities/manifest"): "ai_manifest",
     ("POST", "/ai/v1/chat/stream"): "chat",
+    ("POST", "/ai/v1/chat/summarize"): "chat",
     ("POST", "/ai/v1/digest"): "chat",
     ("POST", "/ai/v1/transcribe"): "tts",
     ("POST", "/analytics/v1/ingest"): "analytics",
@@ -862,14 +868,30 @@ def reset_guest_rate_limits() -> None:
         _guest_failure_buckets.clear()
 
 
+def _parse_canonical_ip(raw: str) -> Optional[str]:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
 def _is_trusted_proxy_peer(host: str) -> bool:
     cleaned = (host or "").strip().lower()
     if not cleaned:
         return False
     if cleaned in ("127.0.0.1", "::1", "localhost", "testclient"):
         return True
+    canonical = _parse_canonical_ip(cleaned)
+    if not canonical:
+        return False
     try:
-        ip = ipaddress.ip_address(cleaned)
+        ip = ipaddress.ip_address(canonical)
         return ip.is_loopback or ip.is_private
     except ValueError:
         return False
@@ -878,31 +900,52 @@ def _is_trusted_proxy_peer(host: str) -> bool:
 def resolve_trusted_client_ip(request: Request) -> str:
     """Resolve client IP without blindly trusting spoofable leftmost proxy headers."""
     peer_host = request.client.host if request.client else ""
+    canonical_peer = _parse_canonical_ip(peer_host) or (peer_host.strip() if peer_host else "")
     if is_truthy_env("VERCEL", default=False):
         vercel_fwd = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
-        if vercel_fwd:
-            return vercel_fwd
+        parsed_vercel = _parse_canonical_ip(vercel_fwd)
+        if parsed_vercel:
+            return parsed_vercel
 
     raw_hops = os.environ.get("LATERBOX_TRUSTED_PROXY_HOPS", "").strip()
-    try:
-        trusted_hops = int(raw_hops) if raw_hops else 0
-    except ValueError:
-        trusted_hops = 0
+    if raw_hops:
+        try:
+            trusted_hops = int(raw_hops)
+        except ValueError:
+            trusted_hops = 0
+        if trusted_hops <= 0:
+            return canonical_peer or "unknown"
+    else:
+        trusted_hops = 1
 
-    peer_trusted = _is_trusted_proxy_peer(peer_host) or trusted_hops >= 1
+    # Only trust forwarding headers when the immediate TCP peer is a trusted proxy
+    # (loopback / RFC1918 private network / testclient). Setting LATERBOX_TRUSTED_PROXY_HOPS
+    # must never cause forwarding headers from an untrusted public peer to be accepted.
+    peer_trusted = _is_trusted_proxy_peer(peer_host)
     if peer_trusted:
-        forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
+        if hasattr(request.headers, "getlist"):
+            xff_values = [v.strip() for v in request.headers.getlist("x-forwarded-for") if v and v.strip()]
+            forwarded_raw = ",".join(xff_values)
+        else:
+            forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
         if forwarded_raw:
             parts = [p.strip() for p in forwarded_raw.split(",") if p.strip()]
             if parts:
-                hops = max(1, trusted_hops)
-                idx = max(0, len(parts) - hops)
-                return parts[idx]
+                idx = max(0, len(parts) - trusted_hops)
+                candidate = parts[idx]
+                parsed_xff = _parse_canonical_ip(candidate)
+                if parsed_xff:
+                    return parsed_xff
+                # XFF was present but the selected hop entry is malformed: fail safe to peer_host
+                # instead of falling through to x-real-ip.
+                return canonical_peer or "unknown"
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
-            return real_ip
+            parsed_real = _parse_canonical_ip(real_ip)
+            if parsed_real:
+                return parsed_real
 
-    return peer_host or "unknown"
+    return canonical_peer or "unknown"
 
 
 def _guest_client_ip(request: Request) -> str:
@@ -1605,6 +1648,13 @@ _STAFF_ID_RE = re.compile(r"^\d{1,32}$")
 def validate_subject_id(subject_id: str) -> str:
     clean = (subject_id or "").strip()
     if not _SUBJECT_ID_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid subject_id")
+    return clean
+
+
+def validate_share_subject_id(subject_id: str) -> str:
+    clean = (subject_id or "").strip()
+    if not _SHARE_SUBJECT_ID_RE.match(clean) or ".." in clean:
         raise HTTPException(status_code=400, detail="Invalid subject_id")
     return clean
 
