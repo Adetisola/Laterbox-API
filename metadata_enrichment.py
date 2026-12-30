@@ -1023,13 +1023,56 @@ def _normalize_person_intro_text(text: str) -> str:
     return _NON_ALNUM_RE.sub(" ", ascii_only.lower()).strip()
 
 
+_GENERIC_CREDIT_PHRASES = frozenset({
+    "new york", "new jersey", "los angeles", "san francisco", "united states",
+    "united kingdom", "great britain", "south africa", "north korea", "south korea",
+    "hong kong", "my life", "his life", "her life", "our lives", "their lives",
+    "real life", "good life", "the show", "tv show", "tv series", "the series",
+    "the movie", "the film", "short film", "feature film", "on air", "in love",
+    "first love", "love story", "true story", "the story", "best friend",
+    "high school", "big city", "back home", "at home", "one night", "last night",
+    "next day", "the day", "the night", "the world", "world war", "the war",
+    "the end", "the beginning", "in time", "on time", "the game", "the house",
+    "the family", "the man", "the woman", "old man", "young man", "bad boy",
+    "good girl", "my heart", "the book", "the star", "box office", "golden globe",
+    "academy award", "film festival", "red carpet", "lead role", "supporting role",
+    "title role", "critical acclaim", "screen debut", "drama series", "comedy series",
+    "action film", "horror film", "season one", "season two", "part one", "part two",
+    "the return", "the truth", "the secret", "the dream", "the music", "the way",
+    "the light", "the dark", "the city", "the town", "the road",
+})
+
+_CREDIT_STOPWORDS = frozenset({
+    "the", "a", "an", "in", "on", "at", "to", "of", "for", "and", "or", "but",
+    "is", "was", "are", "be", "my", "your", "his", "her", "our", "their",
+    "this", "that", "it", "us", "you", "me", "he", "she", "we", "they",
+    "with", "from", "by", "as", "all", "one", "two", "new", "old", "big",
+    "life", "lives", "love", "show", "film", "movie", "series", "air", "story",
+    "time", "day", "night", "world", "man", "woman", "boy", "girl", "together",
+    "american", "british", "english", "french", "german", "spanish", "korean",
+    "japanese", "chinese", "indian", "director", "actor", "actress", "producer",
+    "writer", "star", "role", "cast", "part", "season", "chapter", "home",
+    "back", "first", "last", "next", "best", "good", "bad", "true", "real",
+    "high", "low", "up", "down", "out", "over", "into", "about", "after",
+    "before", "no", "not", "more", "only", "very", "just", "now", "then",
+    "here", "there", "where", "when", "who", "what", "how", "why", "still",
+    "again", "always", "never", "forever", "alone", "away", "long", "short",
+    "dark", "light", "young", "dead", "alive", "free", "wild", "lost", "found",
+    "born", "made", "seen", "gone", "done", "live", "living", "making", "coming",
+    "going", "people", "family", "friend", "friends", "city", "town", "house",
+    "school", "game", "war", "end", "way", "year", "years", "work", "works",
+    "play", "plays", "drama", "comedy", "action", "horror", "thriller",
+    "documentary", "biopic", "animated", "television", "music", "art", "tv",
+})
+
+
 def _credit_entries_for_wikimedia(
     titles: List[Dict[str, Any]],
     tmdb_title_hint: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, Optional[int], str]]:
     """Return deduplicated `(compact_key, norm_spaced_title, year_or_None, kind)` tuples."""
     raw_items: List[Dict[str, Any]] = list(titles or [])
-    if isinstance(tmdb_title_hint, dict) and tmdb_title_hint.get("title"):
+    if isinstance(tmdb_title_hint, dict) and (tmdb_title_hint.get("title") or tmdb_title_hint.get("original_title")):
         raw_items.append(tmdb_title_hint)
 
     seen_keys: set[Tuple[str, Optional[int]]] = set()
@@ -1040,20 +1083,32 @@ def _credit_entries_for_wikimedia(
             continue
         raw_year = _extract_year(str(credit.get("year") or ""))
         kind = _person_credit_type(credit.get("type"))
-        # Prefer primary title and strip dub/season suffixes; deduplicate aliases cleanly.
-        cand_title = _strip_title_suffixes(credit.get("original_title") or credit.get("title"))
-        norm_spaced = _normalize_match_title(cand_title)
-        compact = _person_credit_match_key(cand_title)
-        if not compact or not norm_spaced:
-            continue
-        if (compact, raw_year) in seen_keys:
-            continue
-        if raw_year is None and compact in seen_titles:
-            continue
-        seen_keys.add((compact, raw_year))
-        seen_titles.add(compact)
-        out.append((compact, norm_spaced, raw_year, kind))
+        # Emit candidates from BOTH title and original_title so non-Latin original titles
+        # (e.g., Korean/Japanese/Chinese) never drop the English title.
+        for field in ("title", "original_title"):
+            raw_field = credit.get(field)
+            if not raw_field:
+                continue
+            cand_title = _strip_title_suffixes(raw_field)
+            norm_spaced = _normalize_match_title(cand_title)
+            compact = _person_credit_match_key(cand_title)
+            if not compact or not norm_spaced:
+                continue
+            if (compact, raw_year) in seen_keys:
+                continue
+            if raw_year is None and compact in seen_titles:
+                continue
+            seen_keys.add((compact, raw_year))
+            seen_titles.add(compact)
+            out.append((compact, norm_spaced, raw_year, kind))
     return out
+
+
+def _is_generic_or_stopword_title(norm_spaced: str) -> bool:
+    if not norm_spaced or norm_spaced in _GENERIC_CREDIT_PHRASES:
+        return True
+    tokens = norm_spaced.split()
+    return all(tok in _CREDIT_STOPWORDS for tok in tokens)
 
 
 def _score_extract_credit_matches(
@@ -1063,8 +1118,12 @@ def _score_extract_credit_matches(
     """Return `(matched_distinct_titles, strong_matches)` against plain-text intro extract.
 
     A match is considered *strong* when:
-    - The credit title matches on word boundaries AND a year within ±1 appears nearby in the intro, OR
-    - The credit title is distinctive (>= 8 alnum chars or multi-word) and matches on word boundaries.
+    - The credit title matches on word boundaries AND a year within ±1 appears nearby in ANY occurrence, OR
+    - The credit title is non-generic/distinctive (not generic/all-stopword AND >= 10 alnum chars or
+      multi-word with >= 8 alnum chars and a non-stopword token >= 4 chars) and matches on word boundaries.
+
+    Generic/stopword titles and very short titles require year proximity to count so homonyms
+    and ordinary English phrases cannot false-match.
     """
     if not extract_text or not credit_entries:
         return 0, 0
@@ -1075,24 +1134,44 @@ def _score_extract_credit_matches(
 
     for compact, norm_spaced, year, _kind in credit_entries:
         needle = f" {norm_spaced} "
-        pos = padded_extract.find(needle)
-        if pos < 0:
+        matches = list(re.finditer(re.escape(needle), padded_extract))
+        if not matches:
             continue
-        # Map approximate position for nearby year check inside normalized text
+        is_generic = _is_generic_or_stopword_title(norm_spaced)
+        tokens = norm_spaced.split()
+        has_substantive_token = any(tok not in _CREDIT_STOPWORDS and len(tok) >= 4 for tok in tokens)
+        is_distinctive = (
+            not is_generic
+            and (
+                len(compact) >= 10
+                or (" " in norm_spaced and len(compact) >= 8 and has_substantive_token)
+            )
+        )
+        # Tighten year proximity window for short/non-distinctive titles so distant decades never validate homonyms.
+        back_pad = 40 if is_distinctive else 24
+        fwd_pad = 80 if is_distinctive else 40
         year_ok = False
         if year is not None:
-            window_start = max(0, pos - 40)
-            window_end = min(len(padded_extract), pos + len(needle) + 80)
-            window = padded_extract[window_start:window_end]
-            for yr_str in _YEAR_IN_TEXT_RE.findall(window):
-                yr = int(yr_str)
-                if abs(yr - year) <= 1:
-                    year_ok = True
+            for m in matches:
+                window_start = max(0, m.start() - back_pad)
+                window_end = min(len(padded_extract), m.end() + fwd_pad)
+                window = padded_extract[window_start:window_end]
+                for yr_str in _YEAR_IN_TEXT_RE.findall(window):
+                    yr = int(yr_str)
+                    if abs(yr - year) <= 1:
+                        year_ok = True
+                        break
+                if year_ok:
                     break
-        is_distinctive = len(compact) >= 8 or (" " in norm_spaced and len(compact) >= 5)
-        matched_titles.add(compact)
-        if year_ok or is_distinctive:
+        # Generic/stopword titles and very short titles (< 4 chars) MUST have year proximity to count at all.
+        if year_ok:
+            matched_titles.add(compact)
             strong_titles.add(compact)
+        elif is_distinctive:
+            matched_titles.add(compact)
+            strong_titles.add(compact)
+        elif not is_generic and len(compact) >= 4:
+            matched_titles.add(compact)
     return len(matched_titles), len(strong_titles)
 
 
@@ -1131,7 +1210,10 @@ def _wikidata_claim(claims: Dict[str, Any], property_id: str) -> Any:
 def _wikidata_date(claim: Any) -> Optional[str]:
     if not isinstance(claim, dict) or claim.get("precision") != 11:
         return None
-    match = re.fullmatch(r"\+(\d{4}-\d{2}-\d{2})T00:00:00Z", claim.get("time") or "")
+    raw_time = claim.get("time")
+    if not isinstance(raw_time, str):
+        return None
+    match = re.fullmatch(r"\+(\d{4}-\d{2}-\d{2})T00:00:00Z", raw_time)
     return match[1] if match else None
 
 
@@ -1259,26 +1341,30 @@ def _wikimedia_person_metadata(
         and (candidates[0][0] >= 1 or candidates[0][1] >= 2)
     )
     if not best_is_verified:
-        try:
-            search_payload = _wikimedia_json(
-                client,
-                _WIKIPEDIA_API_URL,
-                params={
-                    **base_params,
-                    "generator": "search",
-                    "gsrsearch": f'"{name.strip()}" actor OR actress OR film OR television',
-                    "gsrlimit": "5",
-                },
-                timeout=2.5,
-            )
-            seen_page_ids = {p.get("pageid") for p in exact_pages if p.get("pageid") is not None}
-            merged_pages = list(exact_pages)
-            for sp in _extract_mediawiki_pages(search_payload):
-                if sp.get("pageid") not in seen_page_ids:
-                    merged_pages.append(sp)
-            candidates = _evaluate_candidates(merged_pages)
-        except (http_error, ValueError):
-            pass
+        safe_search_name = name.replace('"', "").strip()
+        if safe_search_name:
+            try:
+                search_payload = _wikimedia_json(
+                    client,
+                    _WIKIPEDIA_API_URL,
+                    params={
+                        **base_params,
+                        "exlimit": "5",
+                        "generator": "search",
+                        "gsrnamespace": "0",
+                        "gsrsearch": f'"{safe_search_name}" actor OR actress OR film OR television',
+                        "gsrlimit": "5",
+                    },
+                    timeout=2.5,
+                )
+                seen_page_ids = {p.get("pageid") for p in exact_pages if p.get("pageid") is not None}
+                merged_pages = list(exact_pages)
+                for sp in _extract_mediawiki_pages(search_payload):
+                    if sp.get("pageid") not in seen_page_ids:
+                        merged_pages.append(sp)
+                candidates = _evaluate_candidates(merged_pages)
+            except (http_error, ValueError):
+                pass
 
     if not candidates:
         return {}
@@ -1348,7 +1434,7 @@ def _wikimedia_person_metadata(
     height = _wikidata_claim(chosen_claims, "P2048")
     if isinstance(height, dict):
         unit = str(height.get("unit") or "").rsplit("/", 1)[-1]
-        multiplier = {"Q11573": 100, "Q174728": 1}.get(unit)
+        multiplier = {"Q11573": 100, "Q174728": 1, "Q3710": 30.48, "Q218593": 2.54}.get(unit)
         if multiplier is not None:
             try:
                 value = float(height.get("amount")) * multiplier
@@ -1391,12 +1477,15 @@ def resolve_person_metadata(
 
     wiki_credits = set(credits)
     if isinstance(tmdb_title_hint, dict):
-        hint_title = _person_credit_match_key(_strip_title_suffixes(tmdb_title_hint.get("title")))
         hint_year = _extract_year(str(tmdb_title_hint.get("year") or ""))
-        if hint_title and hint_year is not None:
-            wiki_credits.add((hint_title, hint_year, _person_credit_type(tmdb_title_hint.get("type"))))
+        if hint_year is not None:
+            hint_kind = _person_credit_type(tmdb_title_hint.get("type"))
+            for field in ("title", "original_title"):
+                hint_title = _person_credit_match_key(_strip_title_suffixes(tmdb_title_hint.get(field)))
+                if hint_title:
+                    wiki_credits.add((hint_title, hint_year, hint_kind))
 
-    cache_key = repr(("wikimedia", normalized_name, sorted((c, y or 0) for c, _ns, y, _k in credit_entries)))
+    cache_key = repr(("wikimedia", normalized_name, sorted((c, y or 0, k) for c, _ns, y, k in credit_entries)))
     cached = _cache_get(_person_metadata_cache, cache_key)
     if cached is None:
         try:
