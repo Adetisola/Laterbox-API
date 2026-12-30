@@ -131,11 +131,21 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
             "overview": overview,
         }
 
+    alerts_sent = []
     try:
-        prev_statuses = repo.get_previous_statuses()
-        streaks = repo.get_failure_streaks()
+        try:
+            prev_statuses = repo.get_previous_statuses(bypass_cache=True)
+        except TypeError:
+            prev_statuses = repo.get_previous_statuses()
+        try:
+            streaks = repo.get_failure_streaks(bypass_cache=True)
+        except TypeError:
+            streaks = repo.get_failure_streaks()
         run = run_status_check(prev_streaks=streaks)
-        repo.record_check_run(run)
+        try:
+            repo.record_check_run(run, release_lock=False)
+        except TypeError:
+            repo.record_check_run(run)
     except Exception as exc:
         repo.release_refresh_lock()
         logger.warning("System status check failed: %s", type(exc).__name__)
@@ -147,9 +157,13 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
             },
         ) from exc
 
-    alerts_sent = []
     try:
-        alerted_ids = repo.get_alerted_outage_ids() if hasattr(repo, "get_alerted_outage_ids") else None
+        alerted_ids = None
+        if hasattr(repo, "get_alerted_outage_ids"):
+            try:
+                alerted_ids = repo.get_alerted_outage_ids(bypass_cache=True)
+            except TypeError:
+                alerted_ids = repo.get_alerted_outage_ids()
         alerts_sent = evaluate_and_send_transition_alerts(
             prev_statuses,
             run,
@@ -172,6 +186,8 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
                 repo.set_alerted_outage_ids(next_alerted)
     except Exception as alert_exc:
         logger.warning("Status transition alert dispatch failed: %s", type(alert_exc).__name__)
+    finally:
+        repo.release_refresh_lock()
 
     overview = repo.get_overview(range_key=range_key)
     sqlite_prune = None

@@ -62,7 +62,8 @@ def classify_http_error(
     lower = snippet.lower()
     if status_code == 429:
         is_transient_rate_limit = any(
-            tok in lower for tok in ("per_minute", "per minute", "per_second", "per second")
+            tok in lower
+            for tok in ("per_minute", "per minute", "perminute", "per_second", "per second", "persecond")
         )
         is_daily_or_project = (not is_transient_rate_limit) and any(
             tok in lower

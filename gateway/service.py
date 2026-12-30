@@ -102,6 +102,8 @@ class ModelGateway:
         # Circuit breakers and shared project quota cooldown
         self._model_failures: Dict[str, int] = {}
         self._model_open_until: Dict[str, float] = {}
+        self._quota_streaks: Dict[str, int] = {}
+        self._recent_quota_models: Dict[str, float] = {}
         self._project_quota_open_until: float = 0.0
 
         # Usage and operational counters
@@ -157,6 +159,8 @@ class ModelGateway:
             self._fallback_counts.clear()
             self._error_counts.clear()
             self._model_stats.clear()
+            self._quota_streaks.clear()
+            self._recent_quota_models.clear()
             self._cache_hits = 0
             self._cache_misses = 0
         if mkey != self._month_key:
@@ -289,6 +293,8 @@ class ModelGateway:
             self._roll_periods_if_needed_locked()
             self._model_failures[model] = 0
             self._model_open_until.pop(model, None)
+            self._quota_streaks.pop(model, None)
+            self._recent_quota_models.pop(model, None)
             self._daily_requests += 1
             tot_tok = input_tokens + output_tokens
             self._daily_tokens += tot_tok
@@ -390,8 +396,13 @@ class ModelGateway:
             if err.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
                 base_cooldown = max(float(err.retry_after_sec or 0.0), float(policy.projectQuotaCooldownSec or 20.0))
                 if model:
-                    streak = self._model_failures.get(f"quota:{model}", 0) + 1
-                    self._model_failures[f"quota:{model}"] = streak
+                    # Only increment streak once per cooldown window so concurrent 429 bursts
+                    # do not immediately jump straight to the 900s maximum cap.
+                    if self._model_open_until.get(model, 0.0) <= now:
+                        streak = self._quota_streaks.get(model, 0) + 1
+                        self._quota_streaks[model] = streak
+                    else:
+                        streak = max(1, self._quota_streaks.get(model, 1))
                     # Escalate sustained quota exhaustion (up to 15 min) so free-tier/daily quota limits
                     # don't get hammered every 20s across all 4-5 fallback models.
                     escalated = min(900.0, max(base_cooldown, 120.0 * (2 ** min(streak - 1, 3))))
@@ -399,12 +410,10 @@ class ModelGateway:
                     # Track recent distinct models hitting quota exhaustion in the last 60s;
                     # when >= 2 distinct models exhaust quota together, open project-level cooldown
                     # to avoid burning through the rest of the fallback chain synchronously.
-                    recent_q = getattr(self, "_recent_quota_models", None)
-                    if recent_q is None:
-                        recent_q = {}
-                        self._recent_quota_models = recent_q
-                    recent_q[model] = now
-                    recent_q_active = {m: ts for m, ts in recent_q.items() if (now - ts) <= 60.0}
+                    self._recent_quota_models[model] = now
+                    recent_q_active = {
+                        m: ts for m, ts in self._recent_quota_models.items() if (now - ts) <= 60.0
+                    }
                     self._recent_quota_models = recent_q_active
                     if len(recent_q_active) >= 2:
                         self._project_quota_open_until = max(
@@ -566,6 +575,19 @@ class ModelGateway:
                 attempt_errors: List[str] = []
                 async with sem:
                     for idx, model in enumerate(models):
+                        now_loop = time.monotonic()
+                        if now_loop < self._project_quota_open_until:
+                            wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
+                            last_err = GatewayError(
+                                GatewayErrorKind.QUOTA_EXHAUSTED,
+                                f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                                status_code=429,
+                                retryable=False,
+                                retry_after_sec=wait_left,
+                                provider=provider_id,
+                            )
+                            attempt_errors.append(f"{model}:PROJECT_QUOTA_COOLDOWN")
+                            break
                         if self._is_circuit_open(model):
                             last_err = GatewayError(
                                 GatewayErrorKind.CIRCUIT_OPEN,
@@ -753,6 +775,18 @@ class ModelGateway:
             attempts = 1 + max(0, policy.maxRetriesPerModel)
             async with sem:
                 for idx, model in enumerate(models):
+                    now_loop = time.monotonic()
+                    if now_loop < self._project_quota_open_until:
+                        wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
+                        last_err = GatewayError(
+                            GatewayErrorKind.QUOTA_EXHAUSTED,
+                            f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                            status_code=429,
+                            retryable=False,
+                            retry_after_sec=wait_left,
+                            provider=provider_id,
+                        )
+                        break
                     if model in (policy.disabledModels or []):
                         last_err = GatewayError(
                             GatewayErrorKind.MODEL_DISABLED,
@@ -888,6 +922,19 @@ class ModelGateway:
             attempt_errors: List[str] = []
             async with sem:
                 for idx, model in enumerate(models):
+                    now_loop = time.monotonic()
+                    if now_loop < self._project_quota_open_until:
+                        wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
+                        last_err = GatewayError(
+                            GatewayErrorKind.QUOTA_EXHAUSTED,
+                            f"Shared provider quota cooldown active ({wait_left}s remaining).",
+                            status_code=429,
+                            retryable=False,
+                            retry_after_sec=wait_left,
+                            provider=provider_id,
+                        )
+                        attempt_errors.append(f"{model}:PROJECT_QUOTA_COOLDOWN")
+                        break
                     if self._is_circuit_open(model):
                         last_err = GatewayError(
                             GatewayErrorKind.CIRCUIT_OPEN,
@@ -992,6 +1039,7 @@ class ModelGateway:
         output_tokens: int = 0,
         cached_tokens: int = 0,
         error_kind: Optional[GatewayErrorKind] = None,
+        retry_after_sec: Optional[float] = None,
     ) -> None:
         """Allows streaming endpoints (e.g., SSE chat) to record gateway metrics and accounting."""
         if error_kind is None:
@@ -1005,11 +1053,17 @@ class ModelGateway:
             )
         else:
             policy = self.get_policy()
-            self._record_failure(model, GatewayError(error_kind, error_kind.value, model=model), policy, task=task)
+            self._record_failure(
+                model,
+                GatewayError(error_kind, error_kind.value, model=model, retry_after_sec=retry_after_sec),
+                policy,
+                task=task,
+            )
 
     def get_metrics_snapshot(self) -> Dict[str, Any]:
         policy = self.get_policy()
         now = time.monotonic()
+        disabled_set = set(policy.disabledModels or [])
         with self._lock:
             self._roll_periods_if_needed_locked()
             expired_keys = [k for k, (exp, _val) in self._cache.items() if now >= exp]
@@ -1020,7 +1074,7 @@ class ModelGateway:
             open_circuits = {
                 m: round(until - now, 1)
                 for m, until in self._model_open_until.items()
-                if until > now
+                if until > now and m not in disabled_set
             }
             models_summary: Dict[str, Dict[str, Any]] = {}
             for m, s in self._model_stats.items():

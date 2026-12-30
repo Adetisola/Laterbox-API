@@ -143,6 +143,13 @@ def _is_qualified_watch_event(ev: AnalyticsEventInput, retention_cfg: Any = None
     return False
 
 
+def _should_increment_extra_qualified_watch_stage(ev: AnalyticsEventInput, is_qual: bool) -> bool:
+    """Return True when a qualifying watch event should increment the funnel 'qualifiedWatch'
+    stage in addition to its primary _WATCH_EVENT_TO_STAGE mapping, without double-counting
+    playback_completed or playback_abandoned after meaningful_playback."""
+    return bool(is_qual and ev.eventType == "meaningful_playback")
+
+
 _WATCH_EVENT_TO_STAGE: Dict[str, str] = {
     "recommendation_impression": "impression",
     "recommendation_opened": "open",
@@ -260,7 +267,11 @@ def _ensure_watch_rollup_tables(db: Any) -> bool:
             for row in conn.execute("PRAGMA table_info(lb_ei_quality_daily);").fetchall()
         }
         if "selected" not in ei_q_cols:
-            conn.execute("ALTER TABLE lb_ei_quality_daily ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;")
+            try:
+                conn.execute("ALTER TABLE lb_ei_quality_daily ADD COLUMN selected INTEGER NOT NULL DEFAULT 0;")
+            except Exception as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS lb_ei_reaction_daily (
@@ -819,9 +830,7 @@ def _build_watch_retention_response(
         if fcat:
             failure_categories[fcat] = failure_categories.get(fcat, 0) + cnt
         if m_name == "stream_fallback_switch_count":
-            fallback_attempts += cnt
-            if not fcat:
-                fallback_successes += cnt
+            fallback_attempts += s_ms
         if m_name == "resume_failed":
             failed_resume_count += cnt
         if m_name == "fallback_attempt":
@@ -1457,7 +1466,7 @@ class InMemoryAnalyticsRepository:
             # Only record funnel qualifiedWatch on canonical qualifying events (not playback_completed / playback_abandoned)
             # so a single qualified session is not double-counted across meaningful_playback + playback_completed.
             f_key = (local_day, entry_point, media_kind, "qualifiedWatch", strategy, rail, pos_b, policy_ver, exp_id, exp_arm)
-            if ev.eventType == "meaningful_playback":
+            if _should_increment_extra_qualified_watch_stage(ev, True):
                 self._watch_funnel_daily[f_key] = self._watch_funnel_daily.get(f_key, 0) + 1
 
         stage = _WATCH_EVENT_TO_STAGE.get(ev.eventType)
@@ -2115,6 +2124,7 @@ class InMemoryAnalyticsRepository:
             if cnt > 0:
                 perf_summary.append({
                     "id": mid,
+                    "unit": "count" if mid in COUNT_PERFORMANCE_METRICS else "ms",
                     "count": cnt,
                     "avgMs": round(int(mdata.get("sumMs", 0)) / cnt),
                     "p95Ms": estimate_histogram_p95_ms(mdata.get("buckets") or {}),
@@ -2915,7 +2925,12 @@ class FirestoreAnalyticsRepository:
         now_dt = datetime.fromtimestamp(current_ms / 1000, tz=timezone.utc)
 
         def patch(docs, updates, key, order, minimum):
-            updated = [doc for doc in docs if doc.get(key) not in updates]
+            updated = [
+                doc for doc in docs
+                if doc.get(key) not in updates
+                and int(doc.get(order, 0) or 0) >= minimum
+                and not _is_doc_expired(doc, now_dt)
+            ]
             updated.extend(
                 doc for doc in updates.values()
                 if int(doc.get(order, 0) or 0) >= minimum and not _is_doc_expired(doc, now_dt)
@@ -2934,6 +2949,8 @@ class FirestoreAnalyticsRepository:
             if windows and self._windows_snapshot_cache is not None:
                 earliest, docs, count, expires = self._windows_snapshot_cache
                 updated = patch(docs, windows, "sessionId", "endMs", earliest)
+                if len(updated) == 2000:
+                    earliest = max(earliest, int(updated[-1].get("endMs", 0) or 0))
                 self._windows_snapshot_cache = (earliest, updated, max(count, len(updated)), expires)
 
     def ingest_events(
@@ -3585,7 +3602,7 @@ class FirestoreAnalyticsRepository:
                                 "updated_at_ms = excluded.updated_at_ms",
                                 (ih, local_day, install_day, fq_day, current_ms),
                             )
-                            if ev.eventType == "meaningful_playback":
+                            if _should_increment_extra_qualified_watch_stage(ev, is_qual):
                                 conn.execute(
                                     "INSERT INTO lb_watch_funnel_daily("
                                     "local_day, entry_point, stage, policy_version, experiment_id, experiment_arm, count"
@@ -3768,7 +3785,7 @@ class FirestoreAnalyticsRepository:
                     dp = daily_patches.setdefault(local_day, {"day": local_day, "stages": {}})
                     if stage:
                         dp["stages"][stage] = dp["stages"].get(stage, 0) + 1
-                    if is_qual and ev.eventType not in ("watch_cycle_qualified", "rewatch_cycle_qualified"):
+                    if _should_increment_extra_qualified_watch_stage(ev, is_qual):
                         dp["stages"]["qualifiedWatch"] = dp["stages"].get("qualifiedWatch", 0) + 1
                 cp = cohort_patches.setdefault(ih, {"installHash": ih, "lastSeenDay": local_day, "activeDays": set(), "qualifiedDays": set()})
                 cp["activeDays"].add(local_day)
@@ -4739,6 +4756,7 @@ class FirestoreAnalyticsRepository:
             if cnt > 0:
                 perf_summary.append({
                     "id": mid,
+                    "unit": "count" if mid in COUNT_PERFORMANCE_METRICS else "ms",
                     "count": cnt,
                     "avgMs": round(int(mdata.get("sumMs", 0)) / cnt),
                     "p95Ms": estimate_histogram_p95_ms(mdata.get("buckets") or {}),

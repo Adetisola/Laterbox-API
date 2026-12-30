@@ -206,10 +206,15 @@ def _ensure_notif_instances_table(db: Any) -> bool:
             str(row[1])
             for row in conn.execute("PRAGMA table_info(lb_notif_instances);").fetchall()
         }
-        if "positive_action" not in notif_cols:
-            conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN positive_action INTEGER NOT NULL DEFAULT 0;")
-        if "negative_action" not in notif_cols:
-            conn.execute("ALTER TABLE lb_notif_instances ADD COLUMN negative_action INTEGER NOT NULL DEFAULT 0;")
+        for col_name in ("positive_action", "negative_action"):
+            if col_name not in notif_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE lb_notif_instances ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0;"
+                    )
+                except Exception as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_lb_notif_instances_day_category ON lb_notif_instances(local_day, category);"
         )
@@ -446,7 +451,10 @@ def _build_overview_from_daily_docs(
     decision_denom = totals["posted"] + totals["suppressed"]
 
     def _row_non_positive(stats: Dict[str, Any]) -> int:
-        return int(stats.get("nonPositiveActions", stats.get("negativeActions", 0)) or 0)
+        return max(
+            int(stats.get("nonPositiveActions", 0) or 0),
+            int(stats.get("negativeActions", 0) or 0),
+        )
 
     by_domain: List[Dict[str, Any]] = []
     for dom in sorted(
@@ -648,7 +656,8 @@ def _build_overview_from_daily_docs(
         "telemetryCapabilities": {
             "deliveryMechanism": "local_android_only",
             "pushProviderConfigured": False,
-            "evaluatedEmitted": bool(totals["evaluated"] > 0),
+            "evaluatedEmitted": True,
+            "evaluatedObserved": bool(totals["evaluated"] > 0),
             "scheduledEmitted": True,
             "tier1RemindersReportedOnPost": True,
             "instanceAttributionSupported": True,

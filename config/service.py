@@ -382,7 +382,6 @@ def _is_repo_configured_fast() -> bool:
             or has_split_sa
             or bool(os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip())
             or bool(os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip())
-            or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip())
         )
 
 

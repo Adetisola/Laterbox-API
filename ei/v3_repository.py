@@ -1769,15 +1769,15 @@ class EiV3Repository:
 
     def invalidate_catalog_cache(self) -> None:
         with self._lock:
-            self._catalog_shards.clear()
-            self._manifest_shards.clear()
+            self._catalog_shards = {}
+            self._manifest_shards = {}
             self._manifests_have_lookup_index = False
             self._point_record_cache.clear()
             self._point_record_miss_exp.clear()
-            self._canonical_ids_set.clear()
-            self._provider_to_canonical.clear()
-            self._ext_id_to_canonical.clear()
-            self._title_year_to_canonical.clear()
+            self._canonical_ids_set = set()
+            self._provider_to_canonical = {}
+            self._ext_id_to_canonical = {}
+            self._title_year_to_canonical = {}
             self._catalog_cache_exp = 0.0
             self._index_cache_exp = 0.0
             self._serving_pool_records = None
@@ -2269,6 +2269,7 @@ class EiV3Repository:
             refs = [self._catalog_record_doc(db, _shard_id_for_media_key(cid), cid) for cid in missing_cids]
             try:
                 snaps = self._batch_get(db, refs)
+                fetched_by_cid: Dict[str, CatalogRecordV3] = {}
                 with self._lock:
                     self._fs_reads += len(refs)
                     self._fs_point_reads += len(refs)
@@ -2278,11 +2279,12 @@ class EiV3Repository:
                             if isinstance(rdata, dict):
                                 rec = CatalogRecordV3.model_validate(rdata)
                                 self._cache_point_record_locked(cid, rec)
+                                fetched_by_cid[cid] = rec
                 for key, cid in key_to_cid.items():
                     if key not in resolved_out:
-                        cached = self._point_record_cache.get(cid)
-                        if cached is not None:
-                            resolved_out[key] = cached[0].model_copy(deep=True)
+                        fetched_rec = fetched_by_cid.get(cid)
+                        if fetched_rec is not None:
+                            resolved_out[key] = fetched_rec.model_copy(deep=True)
             except Exception as exc:
                 if _is_quota_or_rate_error(exc):
                     with self._lock:
@@ -2928,8 +2930,13 @@ class EiV3Repository:
             self._fs_writes += writes_done
             self._cache_point_record_locked(cid, rec_copy)
             if sid in self._catalog_shards:
-                self._catalog_shards[sid].records[cid] = rec_copy
-                self._catalog_shards[sid].updatedAtMs = now_ms
+                old_shard = self._catalog_shards[sid]
+                new_records = dict(old_shard.records)
+                new_records[cid] = rec_copy
+                new_shard = old_shard.model_copy(update={"records": new_records, "updatedAtMs": now_ms})
+                new_shards = dict(self._catalog_shards)
+                new_shards[sid] = new_shard
+                self._catalog_shards = new_shards
             if self._scoring_index is not None:
                 self._patch_scoring_index_locked([rec_copy])
             return rec_copy

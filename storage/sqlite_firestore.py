@@ -791,13 +791,13 @@ class SqliteFirestoreClient:
 
     def _open_conn(self, *, read_only: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=15000;")
         if not read_only:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA journal_size_limit=67108864;")
         else:
             conn.execute("PRAGMA query_only=ON;")
-        conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA cache_size=-32000;")
         try:
@@ -1092,19 +1092,10 @@ class SqliteFirestoreClient:
                 );
                 """
             )
-            wp_cols = {
-                str(row[1])
-                for row in self._conn.execute("PRAGMA table_info(lb_watch_party_rooms);").fetchall()
-            }
-            if "start_mode" not in wp_cols:
-                self._conn.execute("ALTER TABLE lb_watch_party_rooms ADD COLUMN start_mode TEXT;")
-            for name, definition in (
-                ("queue_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("queue_position", "INTEGER NOT NULL DEFAULT 0"),
-                ("queue_revision", "INTEGER NOT NULL DEFAULT 0"),
-            ):
-                if name not in wp_cols:
-                    self._conn.execute(f"ALTER TABLE lb_watch_party_rooms ADD COLUMN {name} {definition};")
+            self._add_column_if_missing("lb_watch_party_rooms", "start_mode", "TEXT")
+            self._add_column_if_missing("lb_watch_party_rooms", "queue_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._add_column_if_missing("lb_watch_party_rooms", "queue_position", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column_if_missing("lb_watch_party_rooms", "queue_revision", "INTEGER NOT NULL DEFAULT 0")
             # Drop redundant index duplicating UNIQUE(invite_token).
             self._conn.execute("DROP INDEX IF EXISTS idx_lb_wp_rooms_invite_token;")
             self._conn.execute(

@@ -867,14 +867,30 @@ def reset_guest_rate_limits() -> None:
         _guest_failure_buckets.clear()
 
 
+def _parse_canonical_ip(raw: str) -> Optional[str]:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
 def _is_trusted_proxy_peer(host: str) -> bool:
     cleaned = (host or "").strip().lower()
     if not cleaned:
         return False
     if cleaned in ("127.0.0.1", "::1", "localhost", "testclient"):
         return True
+    canonical = _parse_canonical_ip(cleaned)
+    if not canonical:
+        return False
     try:
-        ip = ipaddress.ip_address(cleaned)
+        ip = ipaddress.ip_address(canonical)
         return ip.is_loopback or ip.is_private
     except ValueError:
         return False
@@ -883,41 +899,52 @@ def _is_trusted_proxy_peer(host: str) -> bool:
 def resolve_trusted_client_ip(request: Request) -> str:
     """Resolve client IP without blindly trusting spoofable leftmost proxy headers."""
     peer_host = request.client.host if request.client else ""
+    canonical_peer = _parse_canonical_ip(peer_host) or (peer_host.strip() if peer_host else "")
     if is_truthy_env("VERCEL", default=False):
         vercel_fwd = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
-        if vercel_fwd:
-            return vercel_fwd
+        parsed_vercel = _parse_canonical_ip(vercel_fwd)
+        if parsed_vercel:
+            return parsed_vercel
 
     raw_hops = os.environ.get("LATERBOX_TRUSTED_PROXY_HOPS", "").strip()
-    try:
-        trusted_hops = int(raw_hops) if raw_hops else 0
-    except ValueError:
-        trusted_hops = 0
+    if raw_hops:
+        try:
+            trusted_hops = int(raw_hops)
+        except ValueError:
+            trusted_hops = 0
+        if trusted_hops <= 0:
+            return canonical_peer or "unknown"
+    else:
+        trusted_hops = 1
 
     # Only trust forwarding headers when the immediate TCP peer is a trusted proxy
     # (loopback / RFC1918 private network / testclient). Setting LATERBOX_TRUSTED_PROXY_HOPS
     # must never cause forwarding headers from an untrusted public peer to be accepted.
     peer_trusted = _is_trusted_proxy_peer(peer_host)
     if peer_trusted:
-        forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
+        if hasattr(request.headers, "getlist"):
+            xff_values = [v.strip() for v in request.headers.getlist("x-forwarded-for") if v and v.strip()]
+            forwarded_raw = ",".join(xff_values)
+        else:
+            forwarded_raw = request.headers.get("x-forwarded-for", "").strip()
         if forwarded_raw:
             parts = [p.strip() for p in forwarded_raw.split(",") if p.strip()]
             if parts:
-                hops = max(1, trusted_hops)
-                idx = max(0, len(parts) - hops)
+                idx = max(0, len(parts) - trusted_hops)
                 candidate = parts[idx]
-                try:
-                    return str(ipaddress.ip_address(candidate))
-                except ValueError:
-                    pass
+                parsed_xff = _parse_canonical_ip(candidate)
+                if parsed_xff:
+                    return parsed_xff
+                # XFF was present but the selected hop entry is malformed: fail safe to peer_host
+                # instead of falling through to x-real-ip.
+                return canonical_peer or "unknown"
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
-            try:
-                return str(ipaddress.ip_address(real_ip))
-            except ValueError:
-                pass
+            parsed_real = _parse_canonical_ip(real_ip)
+            if parsed_real:
+                return parsed_real
 
-    return peer_host or "unknown"
+    return canonical_peer or "unknown"
 
 
 def _guest_client_ip(request: Request) -> str:

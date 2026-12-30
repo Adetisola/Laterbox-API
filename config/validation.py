@@ -731,12 +731,20 @@ def filter_config_for_client(
         # maintenance timestamps remain (ends_at/expires_at already in the past, starts_at not in the future),
         # clear the stale maintenance timestamps instead of silently hiding the banner.
         raw_dur = float(maint.get("duration_hours") or 0.0)
+        starts_at_invalid = False
         try:
             start_dt = _parse_iso_dt(maint.get("starts_at"))
         except ValueError:
             start_dt = None
+            starts_at_invalid = True
         is_future_start = start_dt is not None and start_dt > current_dt
-        if (not maint.get("enabled")) and maint.get("showBannerInNormalMode") and raw_dur <= 0.0 and not is_future_start:
+        if (
+            not starts_at_invalid
+            and (not maint.get("enabled"))
+            and maint.get("showBannerInNormalMode")
+            and raw_dur <= 0.0
+            and not is_future_start
+        ):
             data["maintenance"] = {
                 **maint,
                 "starts_at": None,
