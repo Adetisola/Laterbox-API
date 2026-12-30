@@ -1162,7 +1162,10 @@ class PlatformAuditFixesTests(unittest.TestCase):
             joined_q = asyncio.run(_run_empty())
         self.assertIn("QUOTA_EXHAUSTED", joined_q)
         self.assertIn('"retryable": false', joined_q.lower())
-        self.assertIn('"retryAfterSeconds": 60', joined_q)
+        data_lines = [line for line in joined_q.splitlines() if line.startswith("data: ")]
+        q_payload = json.loads(data_lines[-1][len("data: "):])
+        # Project quota cooldown (min 120s) supersedes individual model's shorter 60s Retry-After
+        self.assertGreaterEqual(q_payload.get("retryAfterSeconds", 0), 115)
         self.assertEqual(len(seen_urls), 2)
         self.assertGreater(gw_quota._project_quota_open_until, time.monotonic())
 

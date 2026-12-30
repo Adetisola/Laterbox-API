@@ -1075,9 +1075,13 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                 pass_attempted_models: set[str] = set()
                 pass_quota_hits = 0
                 while idx < len(model_candidates):
-                    if _time.monotonic() < float(getattr(gw, "_project_quota_open_until", 0.0) or 0.0):
+                    now_mono = _time.monotonic()
+                    proj_open_until = float(getattr(gw, "_project_quota_open_until", 0.0) or 0.0)
+                    if now_mono < proj_open_until:
                         last_status_code = 429
                         last_error_kind = GatewayErrorKind.QUOTA_EXHAUSTED
+                        last_retry_after_sec = max(1.0, round(proj_open_until - now_mono, 1))
+                        last_timed_out = False
                         project_quota_blocked = True
                         break
                     model = model_candidates[idx]
@@ -1316,6 +1320,10 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                 break
                         except hx.TimeoutException:
                             last_timed_out = True
+                            last_error_kind = GatewayErrorKind.TIMEOUT
+                            last_status_code = None
+                            last_retry_after_sec = None
+                            recorded_final_error = True
                             gw.record_external_call(
                                 task="assistant_reasoning",
                                 model=model,
@@ -1336,6 +1344,11 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                             raise
                         except hx.HTTPError as http_exc:
                             logger.warning("Gemini stream (%s) transport error: %s", model, http_exc)
+                            last_error_kind = GatewayErrorKind.CONNECTION_ERROR
+                            last_status_code = None
+                            last_retry_after_sec = None
+                            last_timed_out = False
+                            recorded_final_error = True
                             gw.record_external_call(
                                 task="assistant_reasoning",
                                 model=model,

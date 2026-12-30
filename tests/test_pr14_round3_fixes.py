@@ -693,3 +693,140 @@ def test_watch_party_initial_non_live_room_ended_event_includes_code():
     assert ended_json["room_state"] == "ENDED"
     assert ended_json["code"] == "ENDED"
     assert ended_json["server_time_ms"] == 1700000000000
+
+
+def test_orchestrator_project_quota_open_emits_retry_after_and_clears_timeout():
+    import time as _t
+
+    class _FakeHttpx:
+        class TimeoutException(Exception):
+            pass
+
+        class HTTPError(Exception):
+            pass
+
+        class Timeout:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class AsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, *args, **kwargs):
+                raise AssertionError("Should short-circuit on project quota cooldown")
+
+    class _FakeGw:
+        _project_quota_open_until = _t.monotonic() + 75.0
+
+        def get_policy(self):
+            return GatewayRuntimeConfig(disabledModels=[])
+
+        def _is_circuit_open(self, model: str) -> bool:
+            return False
+
+        def record_external_call(self, **kwargs):
+            raise AssertionError("Should not record external call when project quota is open")
+
+    req = ChatStreamRequest(
+        conversationId="conv_proj_quota_ra",
+        messages=[ChatTurnInput(role="user", text="Hi")],
+    )
+
+    async def _run():
+        events = []
+        with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
+             patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
+             patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
+             patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
+            async for ev in ai_orch.stream_chat_events(req):
+                events.append(ev)
+        return "".join(events)
+
+    out = asyncio.run(_run())
+    assert '"code": "QUOTA_EXHAUSTED"' in out
+    assert '"retryable": false' in out
+    data_lines = [line for line in out.splitlines() if line.startswith("data: ")]
+    payload = json.loads(data_lines[-1][len("data: "):])
+    assert payload["retryAfterSeconds"] >= 60
+
+
+def test_orchestrator_grounded_http_error_does_not_leak_stale_timeout():
+
+    recorded = []
+    open_circuits: set[str] = set()
+
+    class _FakeTimeout(Exception):
+        pass
+
+    class _FakeHttpErr(Exception):
+        pass
+
+    class _FakeHttpx:
+        TimeoutException = _FakeTimeout
+        HTTPError = _FakeHttpErr
+
+        class Timeout:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        class AsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                if "m1" in url:
+                    open_circuits.add("m1")
+                    raise _FakeTimeout("m1 timed out")
+                open_circuits.add("m2")
+                raise _FakeHttpErr("m2 transport drop")
+
+    class _FakeGw:
+        _project_quota_open_until = 0.0
+
+        def get_policy(self):
+            return GatewayRuntimeConfig(disabledModels=[])
+
+        def _is_circuit_open(self, model: str) -> bool:
+            return model in open_circuits
+
+        def record_external_call(self, **kwargs):
+            recorded.append(kwargs)
+
+    req = ChatStreamRequest(
+        conversationId="conv_grounded_httperr",
+        messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
+    )
+
+    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
+    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
+    try:
+        async def _run():
+            events = []
+            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
+                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
+                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
+                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
+                async for ev in ai_orch.stream_chat_events(req):
+                    events.append(ev)
+            return "".join(events)
+
+        out = asyncio.run(_run())
+    finally:
+        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
+
+    assert [r["error_kind"] for r in recorded] == [GatewayErrorKind.TIMEOUT, GatewayErrorKind.CONNECTION_ERROR]
+    assert '"code": "UPSTREAM_ERROR"' in out
+    assert '"code": "TIMEOUT"' not in out
