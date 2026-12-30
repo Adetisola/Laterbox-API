@@ -1177,10 +1177,10 @@ def _score_extract_credit_matches(
 
 def _wikidata_has_screen_occupation(claims: Dict[str, Any]) -> bool:
     for claim in claims.get("P106", []):
-        if claim.get("rank") == "deprecated":
+        if not isinstance(claim, dict) or claim.get("rank") == "deprecated":
             continue
-        val = claim.get("value", {})
-        if val.get("type") == "value" and val.get("content") in _SCREEN_OCCUPATION_QIDS:
+        val = claim.get("value")
+        if isinstance(val, dict) and val.get("type") == "value" and val.get("content") in _SCREEN_OCCUPATION_QIDS:
             return True
     return False
 
@@ -1198,10 +1198,13 @@ def _wikimedia_json(client: Any, url: str, *, params: Optional[Dict[str, Any]] =
 
 def _wikidata_claim(claims: Dict[str, Any], property_id: str) -> Any:
     for rank in ("preferred", "normal"):
-        values = [
-            claim["value"]["content"] for claim in claims.get(property_id, [])
-            if claim.get("rank") == rank and claim.get("value", {}).get("type") == "value"
-        ]
+        values = []
+        for claim in claims.get(property_id, []):
+            if not isinstance(claim, dict) or claim.get("rank") != rank:
+                continue
+            val = claim.get("value")
+            if isinstance(val, dict) and val.get("type") == "value":
+                values.append(val.get("content"))
         if values:
             return values[0] if all(value == values[0] for value in values) else None
     return None

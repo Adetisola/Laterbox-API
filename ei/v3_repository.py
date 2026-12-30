@@ -226,13 +226,19 @@ class CatalogIndexEntry:
         has_playable = False
         has_unknown = False
         retry_after_ms = 0
-        pmks: List[str] = []
+        pmks_seen: Dict[str, None] = {}
+        if rec.providerId and rec.titleId:
+            pmks_seen[f"{rec.providerId}:{rec.titleId}"] = None
         if not rec.providers:
             has_unknown = bool(rec.available)
         else:
-            for p in rec.providers.values():
+            for pkey, p in rec.providers.items():
+                if pkey and ":" in pkey:
+                    pmks_seen[pkey] = None
                 if p.mediaKey:
-                    pmks.append(p.mediaKey)
+                    pmks_seen[p.mediaKey] = None
+                if p.providerId and p.providerItemId:
+                    pmks_seen[f"{p.providerId}:{p.providerItemId}"] = None
                 if not (p.catalogAvailable and p.providerAvailable):
                     continue
                 if p.hasResourceFlag is False:
@@ -249,6 +255,7 @@ class CatalogIndexEntry:
                     cand_retry = p.streamVerifiedAtMs + UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS
                     if retry_after_ms == 0 or cand_retry < retry_after_ms:
                         retry_after_ms = cand_retry
+        pmks: List[str] = list(pmks_seen.keys())
         tokens: Set[str] = set()
         for field_text in (
             rec.title,
@@ -325,16 +332,26 @@ class CatalogIndexEntry:
         has_playable = False
         has_unknown = False
         retry_after_ms = 0
-        pmks: List[str] = []
+        pmks_seen: Dict[str, None] = {}
+        top_pid = str(raw.get("providerId") or "").strip()
+        top_tid = str(raw.get("titleId") or "").strip()
+        if top_pid and top_tid:
+            pmks_seen[f"{top_pid}:{top_tid}"] = None
         if not isinstance(providers, dict) or not providers:
             has_unknown = bool(raw.get("available", True))
         else:
-            for p in providers.values():
+            for pkey, p in providers.items():
+                if isinstance(pkey, str) and ":" in pkey:
+                    pmks_seen[pkey.strip()] = None
                 if not isinstance(p, dict):
                     continue
                 pmk = str(p.get("mediaKey") or "").strip()
                 if pmk:
-                    pmks.append(pmk)
+                    pmks_seen[pmk] = None
+                ppid = str(p.get("providerId") or "").strip()
+                ppid_item = str(p.get("providerItemId") or "").strip()
+                if ppid and ppid_item:
+                    pmks_seen[f"{ppid}:{ppid_item}"] = None
                 if not (p.get("catalogAvailable", True) and p.get("providerAvailable", True)):
                     continue
                 if p.get("hasResourceFlag") is False:
@@ -351,6 +368,7 @@ class CatalogIndexEntry:
                         cand_retry = sv_ms + UNAVAILABLE_EMPTY_STREAM_RETRY_TTL_MS
                         if retry_after_ms == 0 or cand_retry < retry_after_ms:
                             retry_after_ms = cand_retry
+        pmks: List[str] = list(pmks_seen.keys())
 
         title = str(raw.get("title") or "")
         synopsis = str(raw.get("synopsis") or "")

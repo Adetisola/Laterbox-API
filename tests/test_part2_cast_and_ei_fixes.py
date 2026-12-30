@@ -687,19 +687,136 @@ def test_top_rated_scoring_index_blocks_full_record_identity_keys_for_observed_d
     )
 
     class _IndexedRepo:
+        def __init__(self):
+            self.hydrated_batches = []
+
         def get_catalog_scoring_index(self, include_unavailable=False):
             recs = [unavail_rec, good_rec] if include_unavailable else [good_rec]
             return [CatalogIndexEntry.from_record(r) for r in recs]
 
         def get_catalog_records_by_ids(self, cids):
+            self.hydrated_batches.append(list(cids))
             mapping = {r.canonicalId: r for r in (unavail_rec, good_rec)}
             return {cid: mapping[cid] for cid in cids if cid in mapping}
 
+    indexed_repo = _IndexedRepo()
     v3_catalog._TOP_RATED_PROVIDER_POOLS.clear()
     v3_catalog.cache_top_rated_records(1, [observed_dup_by_tid, observed_dup_by_pkey])
     try:
-        top = v3_catalog.get_top_rated_catalog_records(_IndexedRepo(), None, excluded_keys=set())
+        top = v3_catalog.get_top_rated_catalog_records(indexed_repo, None, excluded_keys=set())
     finally:
         v3_catalog._TOP_RATED_PROVIDER_POOLS.clear()
 
     assert [r.title for r in top] == ["Playable Indexed Film"]
+    # Blocked entries must never trigger point hydration reads in get_catalog_records_by_ids
+    assert all(unavail_rec.canonicalId not in batch for batch in indexed_repo.hydrated_batches)
+
+
+def test_wikidata_null_value_claims_do_not_crash():
+    claims = {
+        "P106": [
+            {"rank": "normal", "value": None},
+            {"rank": "normal", "value": {"type": "value", "content": "Q33999"}},
+        ],
+        "P569": [
+            {"rank": "preferred", "value": None},
+            {"rank": "normal", "value": {"type": "value", "content": {"time": "+1981-06-13T00:00:00Z", "precision": 11}}},
+        ],
+    }
+    assert metadata_enrichment._wikidata_has_screen_occupation(claims) is True
+    assert metadata_enrichment._wikidata_date(metadata_enrichment._wikidata_claim(claims, "P569")) == "1981-06-13"
+
+
+def test_byw_rejected_non_anchor_items_remain_available_for_later_rails(monkeypatch):
+    """Items pruned by the anchored-BYW filter must not pollute used_item_keys for later rails."""
+    monkeypatch.setenv("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", "false")
+    set_ei_repository_for_testing(InMemoryEiRepository())
+    repo = reset_ei_v3_repository_for_testing(EiV3Repository())
+    v3_composer._NON_PERS_CACHE.clear()
+
+    adapter = _MockAdapter()
+
+    async def gen_handler(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        plan = {
+            "rails": [
+                {
+                    "id": "rail_byw",
+                    "title": "Because You Watched Breaking Bad",
+                    "strategy": "because_you_enjoyed",
+                    "anchorMediaKey": "moviebox:anchor_bb",
+                    "mediaKeys": ["moviebox:bcs", "moviebox:barbie"],
+                    "reasoning": "Same world as Breaking Bad.",
+                },
+                {
+                    "id": "rail_picked",
+                    "title": "Picked For You",
+                    "strategy": "picked_for_you",
+                    "mediaKeys": ["moviebox:barbie", "moviebox:dune"],
+                    "reasoning": "Matches your taste.",
+                },
+            ]
+        }
+        return {"candidates": [{"content": {"parts": [{"text": json.dumps(plan)}]}}]}
+
+    adapter.gen_handler = gen_handler
+    pol = GatewayRuntimeConfig()
+    reset_model_gateway_for_testing(ModelGateway(adapter=adapter, policy_loader=lambda: pol))
+
+    def _rec(sid: str, title: str, genres, content_type="movie", lang="en"):
+        return CatalogRecordV3(
+            canonicalId=f"imdb:tt777{sid}",
+            mediaKey=f"moviebox:{sid}",
+            providerId="moviebox",
+            titleId=sid,
+            title=title,
+            contentType=content_type,
+            format=content_type,
+            genres=list(genres),
+            originalLanguageCode=lang,
+            releaseDate="2023-01-01",
+            releaseYear=2023,
+            available=True,
+            providers={
+                "moviebox": ProviderPresenceV3(
+                    providerId="moviebox",
+                    providerItemId=sid,
+                    mediaKey=f"moviebox:{sid}",
+                    catalogAvailable=True,
+                    providerAvailable=True,
+                    streamStatus="PLAYABLE",
+                    hasResourceFlag=True,
+                )
+            },
+        )
+
+    anchor = _rec("anchor_bb", "Breaking Bad", ["Crime", "Drama"], content_type="series")
+    match1 = _rec("bcs", "Better Call Saul", ["Crime", "Drama"], content_type="series")
+    unrelated = _rec("barbie", "Barbie", ["Comedy", "Fantasy"], content_type="movie")
+    picked2 = _rec("dune", "Dune", ["Sci-Fi", "Adventure"], content_type="movie")
+    repo.upsert_catalog_records([anchor, match1, unrelated, picked2])
+
+    scope = "install:inst-byw-dedup-r5"
+    repo.set_consent(scope, ConsentUpdateRequestV3(cloudPersonalizationConsent=True, consentSource="test"))
+
+    # Restrict anchor_bb's similar pool strictly to Better Call Saul so Barbie is pruned from BYW
+    monkeypatch.setattr(
+        v3_composer,
+        "retrieve_similar_candidates_for_anchor",
+        lambda a, *args, **kwargs: [match1] if a.mediaKey == anchor.mediaKey else [],
+    )
+
+    res = asyncio.run(
+        v3_composer.compose_homepage_v3(
+            scope,
+            ComposeRequestV3(
+                refresh=True,
+                watchHistoryKeys=[anchor.mediaKey],
+                completedKeys=[anchor.mediaKey],
+            ),
+        )
+    )
+    byw_rails = [r for r in res.composition.rails if r.strategy == "because_you_enjoyed"]
+    picked_rails = [r for r in res.composition.rails if r.strategy == "picked_for_you"]
+    assert byw_rails and [i.mediaKey for i in byw_rails[0].items] == [match1.mediaKey]
+    # Barbie was pruned from BYW, so it MUST survive in Picked For You!
+    assert picked_rails and unrelated.mediaKey in [i.mediaKey for i in picked_rails[0].items]
