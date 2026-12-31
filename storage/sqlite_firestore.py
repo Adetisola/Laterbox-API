@@ -1307,6 +1307,40 @@ class SqliteFirestoreClient:
             yield conn
 
     @contextmanager
+    def sql_read_tx(self) -> Iterator[sqlite3.Connection]:
+        """Yield a SQLite connection inside an explicit read transaction snapshot (BEGIN ... ROLLBACK).
+
+        Safely reuses an already-active transaction so nested calls or callers inside
+        sql_transaction() do not issue a nested BEGIN/ROLLBACK.
+        """
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                if getattr(self._tx_local, "depth", 0) > 0 or conn.in_transaction:
+                    yield conn
+                    return
+                conn.execute("BEGIN")
+                try:
+                    yield conn
+                finally:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+        else:
+            if conn.in_transaction:
+                yield conn
+                return
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+
+    @contextmanager
     def sql_transaction(self) -> Iterator[sqlite3.Connection]:
         """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE (or nested SAVEPOINT) transaction."""
         with self._lock:
