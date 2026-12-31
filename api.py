@@ -6166,7 +6166,7 @@ class MovieRuntimeLookupItem(BaseModel):
             return None
         try:
             year = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return year if 1888 <= year <= 2100 else None
 
@@ -6177,7 +6177,7 @@ class MovieRuntimeLookupItem(BaseModel):
             return None
         try:
             val = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return val if val >= 1 else None
 
@@ -6188,7 +6188,7 @@ class MovieRuntimeLookupItem(BaseModel):
             return None
         try:
             val = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return val if 1 <= val <= 20 else None
 

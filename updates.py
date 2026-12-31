@@ -1498,15 +1498,18 @@ def get_latest_production_recommendation() -> Optional[Tuple[int, str]]:
         recommendation = None
         upstream_failed = False
         try:
-            release, _ = _get_latest_release_cached(repo)
-            tag = release["tag_name"]
-            has_apk = any(asset["name"].lower().endswith(".apk") for asset in release["assets"])
-            if has_apk and not release["draft"] and not release["prerelease"] and _RELEASE_TAG_RE.fullmatch(tag):
-                code = _resolve_release_version_code(repo, release)
-                if code and 0 < code <= 1_000_000:
-                    recommendation = (code, tag)
-                else:
-                    upstream_failed = True
+            release, cache_status = _get_latest_release_cached(repo)
+            if cache_status == "stale":
+                upstream_failed = True
+            else:
+                tag = release["tag_name"]
+                has_apk = any(asset["name"].lower().endswith(".apk") for asset in release["assets"])
+                if has_apk and not release["draft"] and not release["prerelease"] and _RELEASE_TAG_RE.fullmatch(tag):
+                    code = _resolve_release_version_code(repo, release)
+                    if code and 0 < code <= 1_000_000:
+                        recommendation = (code, tag)
+                    else:
+                        upstream_failed = True
         except _UpdateUpstreamError:
             upstream_failed = True
         if recommendation is not None:

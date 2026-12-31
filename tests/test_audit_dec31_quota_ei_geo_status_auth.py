@@ -497,3 +497,49 @@ def test_updates_no_release_clears_last_good_before_upstream_failure(monkeypatch
     assert updates._recommendation_cache[repo][2:] == (0.0, None)
     expire()
     assert updates.get_latest_production_recommendation() is None
+
+
+def test_recommendation_stale_release_status_preserves_original_last_good_timestamp(monkeypatch):
+    import updates
+
+    repo = "owner/stale-rec"
+    updates._recommendation_cache.clear()
+    monkeypatch.setattr(updates, "_get_repo_slug", lambda _channel="public": repo)
+    monkeypatch.setattr(updates, "_resolve_release_version_code", lambda _repo, _rel: 245)
+
+    valid_rel = {
+        "tag_name": "v1.2.5",
+        "draft": False,
+        "prerelease": False,
+        "assets": [{"name": "Laterbox-v1.2.5.apk"}],
+    }
+    state = {"status": "fresh", "now": 1000.0}
+    monkeypatch.setattr(updates, "_get_latest_release_cached", lambda _repo: (valid_rel, state["status"]))
+    monkeypatch.setattr(updates.time, "monotonic", lambda: state["now"])
+
+    assert updates.get_latest_production_recommendation() == (245, "v1.2.5")
+    assert updates._recommendation_cache[repo][2] == 1000.0
+
+    # Stale upstream response within 1h keeps original last_good_at (1000.0), not resetting to 1600.0
+    state["status"] = "stale"
+    state["now"] = 1600.0
+    assert updates.get_latest_production_recommendation() == (245, "v1.2.5")
+    assert updates._recommendation_cache[repo][2] == 1000.0
+
+    # Past 1h from original fresh timestamp (1000.0 + 3601.0), stale response must stop serving LKG
+    state["now"] = 4601.0
+    assert updates.get_latest_production_recommendation() is None
+
+
+def test_movie_runtime_lookup_item_normalizes_non_finite_floats():
+    import api
+
+    item = api.MovieRuntimeLookupItem(
+        subject_id="mb_inf",
+        release_year=float("inf"),
+        tmdb_id=float("-inf"),
+        subject_type=float("nan"),
+    )
+    assert item.release_year is None
+    assert item.tmdb_id is None
+    assert item.subject_type is None
