@@ -640,26 +640,39 @@ class EiV3Repository:
         *,
         max_hops: int = 16,
     ) -> Tuple[str, int]:
-        """Follows persisted catalog alias redirect pointers inside a transaction, stopping cleanly on cycles."""
+        """Follows persisted catalog alias redirect pointers inside a transaction, stopping cleanly on cycles or hop cap."""
         cur = (start_cid or "").strip()
         if not cur:
             return cur, 0
         visited: Set[str] = {cur}
         reads = 0
-        for _ in range(max_hops):
+        reached_terminal = False
+        for hop in range(max_hops + 1):
             redir_ref = self._catalog_redirect_doc(db, cur)
             snap = self._tx_get(db, tx, redir_ref)
             reads += 1
             if not getattr(snap, "exists", False):
+                reached_terminal = True
                 break
             data = snap.to_dict() if hasattr(snap, "to_dict") else None
             if not isinstance(data, dict):
+                reached_terminal = True
                 break
             nxt = str(data.get("redirectTo") or data.get("canonicalId") or "").strip()
             if not nxt or nxt == cur:
+                reached_terminal = True
                 break
             if nxt in visited:
                 logger.warning("Detected catalog redirect cycle starting at %s -> %s", start_cid, nxt)
+                break
+            if hop >= max_hops:
+                logger.warning(
+                    "Catalog redirect chain exceeded max_hops=%d starting at %s (unresolved at %s -> %s)",
+                    max_hops,
+                    start_cid,
+                    cur,
+                    nxt,
+                )
                 break
             visited.add(nxt)
             cur = nxt
@@ -4384,9 +4397,17 @@ class EiV3Repository:
                 continue
 
             shard_obj = CatalogShardV3.model_validate(raw)
+            cand_keys = self._collect_inline_redirect_keys(shard_obj.records)
+            redir_map, redir_reads = self._lookup_catalog_redirects(db, cand_keys)
+            with self._lock:
+                self._fs_reads += redir_reads
             writes: List[Tuple[Any, Dict[str, Any], bool]] = []
             for cid, rec in shard_obj.records.items():
-                writes.append((self._catalog_record_doc(db, sid, cid), rec.model_dump(mode="json"), False))
+                rec_dict = rec.model_dump(mode="json")
+                key_target = str(redir_map.get(cid) or "").strip()
+                if (key_target and key_target != cid) or self._is_inline_entry_redirected(cid, rec_dict, redir_map):
+                    continue
+                writes.append((self._catalog_record_doc(db, sid, cid), rec_dict, False))
                 migrated_records += 1
             shard_obj.version += 1
             shard_obj.updatedAtMs = now_ms
@@ -5078,12 +5099,6 @@ class EiV3Repository:
 
         db = self._get_db()
         if db is not None and callable(getattr(db, "sql_read", None)):
-            # Group by deterministic shard collection so SQLite uses PRIMARY KEY (collection, doc_id) index seeks.
-            by_shard_col: Dict[str, List[Tuple[str, str]]] = {}
-            for cid in missing:
-                sid = _shard_id_for_media_key(cid)
-                col = f"{self._prefix}_ei_v3_catalog/{sid}/records"
-                by_shard_col.setdefault(col, []).append((_safe_doc_id(cid), cid))
             try:
                 per_record_docs_by_id: Dict[str, CatalogRecordV3] = {}
                 per_record_raw_ids: Set[str] = set()
@@ -5093,11 +5108,7 @@ class EiV3Repository:
                 redir_col_name = f"{self._prefix}_ei_v3_catalog_redirects"
 
                 def _record_per_record_row(
-                    conn_obj: Any,
                     rows_in: Sequence[Tuple[Any, Any]],
-                    id_lookup: Optional[Mapping[str, str]] = None,
-                    *,
-                    populate_found: bool = True,
                 ) -> None:
                     for doc_id, dj in rows_in:
                         doc_id_str = str(doc_id or "").strip()
@@ -5126,16 +5137,6 @@ class EiV3Repository:
                         if rec.mediaKey:
                             per_record_docs_by_id[rec.mediaKey] = rec
                             per_record_raw_ids.add(rec.mediaKey)
-                        orig_cid = (
-                            id_lookup.get(doc_id_str, rec.canonicalId or rec.mediaKey)
-                            if id_lookup is not None
-                            else (rec.canonicalId or rec.mediaKey)
-                        )
-                        if populate_found and orig_cid:
-                            found[orig_cid] = rec
-                            cache_to_write.append((orig_cid, rec))
-                            if rec.canonicalId:
-                                found[rec.canonicalId] = rec
 
                 def _fetch_redirects_sql(conn_obj: Any, keys: Iterable[str]) -> Dict[str, str]:
                     clean_keys = list(dict.fromkeys(str(k).strip() for k in keys if k and str(k).strip()))
@@ -5182,7 +5183,7 @@ class EiV3Repository:
                     rmap: Dict[str, str] = {}
                     queried: Set[str] = set()
                     frontier = list(starts)
-                    for _ in range(max_hops):
+                    for _ in range(max_hops + 1):
                         if not frontier:
                             break
                         queried.update(frontier)
@@ -5196,55 +5197,155 @@ class EiV3Repository:
                                 next_frontier.append(t)
                         frontier = list(dict.fromkeys(next_frontier))
                     targets: Dict[str, str] = {}
-                    cycled: Set[str] = set()
+                    unresolved: Set[str] = set()
                     for s in starts:
                         cur = s
                         visited: Set[str] = {cur}
-                        hit_cycle = False
+                        hit_problem = False
+                        reached_terminal = False
                         for _ in range(max_hops):
                             nxt = str(rmap.get(cur) or "").strip()
                             if not nxt or nxt == cur:
+                                if cur in queried:
+                                    reached_terminal = True
+                                else:
+                                    hit_problem = True
                                 break
                             if nxt in visited:
-                                hit_cycle = True
+                                hit_problem = True
                                 break
                             visited.add(nxt)
                             cur = nxt
+                        if not reached_terminal and not hit_problem:
+                            nxt = str(rmap.get(cur) or "").strip()
+                            if cur in queried and (not nxt or nxt == cur):
+                                reached_terminal = True
+                            else:
+                                hit_problem = True
                         targets[s] = cur
-                        if hit_cycle:
-                            cycled.add(s)
-                    return rmap, targets, cycled
+                        if hit_problem or not reached_terminal:
+                            unresolved.add(s)
+                    return rmap, targets, unresolved
 
                 # Run ALL SQLite hydration queries inside ONE explicit read transaction snapshot.
                 with self._sqlite_read_snapshot(db) as conn:
-                    for col, pairs in by_shard_col.items():
-                        doc_id_to_cid = {did: orig for did, orig in pairs}
-                        doc_ids = list(doc_id_to_cid.keys())
-                        for start in range(0, len(doc_ids), 200):
-                            chunk = doc_ids[start : start + 200]
+                    # Resolve redirects for ALL requested IDs FIRST before querying or caching any per-record doc.
+                    rmap, resolved_targets, cycled_keys = _resolve_chains_sql(conn, missing)
+
+                    def _lookup_per_record(ident: str) -> Optional[CatalogRecordV3]:
+                        if not ident:
+                            return None
+                        return (
+                            per_record_docs_by_id.get(ident)
+                            or per_record_docs_by_id.get(_safe_doc_id(ident))
+                        )
+
+                    def _has_per_record(ident: str) -> bool:
+                        return bool(ident) and (
+                            ident in per_record_raw_ids or _safe_doc_id(ident) in per_record_raw_ids
+                        )
+
+                    def _cache_if_not_redirected(key: str, rec_obj: CatalogRecordV3) -> None:
+                        if not key or key in rmap or key in cycled_keys:
+                            return
+                        cache_to_write.append((key, rec_obj))
+
+                    active_missing = [cid for cid in missing if cid not in cycled_keys]
+                    target_ids = list(dict.fromkeys(resolved_targets.get(cid, cid) for cid in active_missing))
+                    by_shard_col: Dict[str, List[str]] = {}
+                    for tid in target_ids:
+                        sid = _shard_id_for_media_key(tid)
+                        col = f"{self._prefix}_ei_v3_catalog/{sid}/records"
+                        by_shard_col.setdefault(col, []).append(_safe_doc_id(tid))
+                    for col, doc_ids in by_shard_col.items():
+                        unique_dids = list(dict.fromkeys(doc_ids))
+                        for start in range(0, len(unique_dids), 200):
+                            chunk = unique_dids[start : start + 200]
                             placeholders = ",".join("?" for _ in chunk)
                             rows = conn.execute(
                                 f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({placeholders})",
                                 [col, *chunk],
                             ).fetchall()
-                            _record_per_record_row(conn, rows, doc_id_to_cid, populate_found=True)
+                            _record_per_record_row(rows)
 
-                    # Fallback only for any unfound legacy IDs stored under a non-canonical shard.
-                    still_missing = [cid for cid in missing if cid not in found]
-                    if still_missing:
-                        sm_map = {_safe_doc_id(cid): cid for cid in still_missing}
-                        sm_ids = list(sm_map.keys())
-                        for start in range(0, len(sm_ids), 200):
-                            chunk = sm_ids[start : start + 200]
+                    # Fallback only for resolved targets not yet found under their canonical shard.
+                    unfound_targets = [tid for tid in target_ids if not _has_per_record(tid)]
+                    if unfound_targets:
+                        ut_dids = list(dict.fromkeys(_safe_doc_id(tid) for tid in unfound_targets))
+                        for start in range(0, len(ut_dids), 200):
+                            chunk = ut_dids[start : start + 200]
                             id_ph = ",".join("?" for _ in chunk)
                             rows = conn.execute(
                                 f"SELECT doc_id, data_json FROM lb_docs WHERE collection IN ({col_ph}) AND doc_id IN ({id_ph})",
                                 [*shard_cols, *chunk],
                             ).fetchall()
-                            _record_per_record_row(conn, rows, sm_map, populate_found=True)
+                            _record_per_record_row(rows)
 
-                        still_missing = [cid for cid in missing if cid not in found]
-                        if still_missing:
+                    # Check redirects on canonicalIds of any fetched per-record docs before accepting them.
+                    extra_pr_cids: Set[str] = set()
+                    for tid in target_ids:
+                        pr_rec = _lookup_per_record(tid)
+                        if pr_rec is not None and pr_rec.canonicalId:
+                            if pr_rec.canonicalId not in resolved_targets and pr_rec.canonicalId not in cycled_keys:
+                                extra_pr_cids.add(pr_rec.canonicalId)
+                    if extra_pr_cids:
+                        e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, extra_pr_cids)
+                        rmap.update(e_rmap)
+                        resolved_targets.update(e_targets)
+                        cycled_keys.update(e_cycled)
+                        new_pr_targets = list(dict.fromkeys(
+                            t
+                            for cid in extra_pr_cids
+                            if cid not in cycled_keys
+                            for t in (resolved_targets.get(cid, cid),)
+                            if t and t != cid and not _has_per_record(t)
+                        ))
+                        if new_pr_targets:
+                            nt_dids = list(dict.fromkeys(_safe_doc_id(t) for t in new_pr_targets))
+                            for start in range(0, len(nt_dids), 200):
+                                chunk = nt_dids[start : start + 200]
+                                id_ph = ",".join("?" for _ in chunk)
+                                rows = conn.execute(
+                                    f"SELECT doc_id, data_json FROM lb_docs WHERE collection IN ({col_ph}) AND doc_id IN ({id_ph})",
+                                    [*shard_cols, *chunk],
+                                ).fetchall()
+                                _record_per_record_row(rows)
+
+                    # Populate found/cache only from verified non-redirected per-record targets.
+                    blocked_by_pr: Set[str] = set()
+                    for req_cid in active_missing:
+                        tgt = resolved_targets.get(req_cid, req_cid)
+                        if not tgt or tgt in cycled_keys:
+                            continue
+                        if _has_per_record(tgt):
+                            pr_rec = _lookup_per_record(tgt)
+                            if pr_rec is None:
+                                blocked_by_pr.add(req_cid)
+                                continue
+                            pr_cid = pr_rec.canonicalId
+                            if pr_cid and pr_cid in cycled_keys:
+                                blocked_by_pr.add(req_cid)
+                                continue
+                            if pr_cid:
+                                pr_tgt = resolved_targets.get(pr_cid, pr_cid)
+                                if pr_tgt and pr_tgt != pr_cid:
+                                    if pr_tgt in cycled_keys:
+                                        blocked_by_pr.add(req_cid)
+                                        continue
+                                    pr_rec = _lookup_per_record(pr_tgt)
+                                    if pr_rec is None:
+                                        if _has_per_record(pr_tgt):
+                                            blocked_by_pr.add(req_cid)
+                                        continue
+                            found[req_cid] = pr_rec
+                            _cache_if_not_redirected(req_cid, pr_rec)
+                            if pr_rec.canonicalId:
+                                found[pr_rec.canonicalId] = pr_rec
+                                if pr_rec.canonicalId != req_cid:
+                                    _cache_if_not_redirected(pr_rec.canonicalId, pr_rec)
+
+                    still_missing = [cid for cid in active_missing if cid not in found and cid not in blocked_by_pr]
+                    if still_missing:
                             catalog_col_name = f"{self._prefix}_ei_v3_catalog"
                             shard_ids = [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
                             sid_ph = ",".join("?" for _ in shard_ids)
@@ -5285,7 +5386,15 @@ class EiV3Repository:
                                         if cand:
                                             check_redirect_keys.add(cand)
 
-                            rmap, resolved_targets, cycled_keys = _resolve_chains_sql(conn, check_redirect_keys)
+                            unchecked_inline_keys = [
+                                k for k in check_redirect_keys
+                                if k and k not in resolved_targets and k not in cycled_keys
+                            ]
+                            if unchecked_inline_keys:
+                                i_rmap, i_targets, i_cycled = _resolve_chains_sql(conn, unchecked_inline_keys)
+                                rmap.update(i_rmap)
+                                resolved_targets.update(i_targets)
+                                cycled_keys.update(i_cycled)
 
                             # Discover any inline-only redirect targets and resolve redirects on their
                             # identities within the same SQLite read snapshot.
@@ -5370,20 +5479,7 @@ class EiV3Repository:
                                             f"SELECT doc_id, data_json FROM lb_docs WHERE collection IN ({col_ph}) AND ({where_probe})",
                                             params,
                                         ).fetchall()
-                                        _record_per_record_row(conn, prows, None, populate_found=False)
-
-                            def _lookup_per_record(ident: str) -> Optional[CatalogRecordV3]:
-                                if not ident:
-                                    return None
-                                return (
-                                    per_record_docs_by_id.get(ident)
-                                    or per_record_docs_by_id.get(_safe_doc_id(ident))
-                                )
-
-                            def _has_per_record(ident: str) -> bool:
-                                return bool(ident) and (
-                                    ident in per_record_raw_ids or _safe_doc_id(ident) in per_record_raw_ids
-                                )
+                                        _record_per_record_row(prows)
 
                             def _resolve_inline_target(target_id: str) -> Optional[CatalogRecordV3]:
                                 if not target_id or target_id in cycled_keys:
@@ -5422,11 +5518,6 @@ class EiV3Repository:
                                     except Exception:
                                         continue
                                 return None
-
-                            def _cache_if_not_redirected(key: str, rec_obj: CatalogRecordV3) -> None:
-                                if not key or key in rmap or key in cycled_keys:
-                                    return
-                                cache_to_write.append((key, rec_obj))
 
                             # First satisfy any requested ID whose redirect resolves to an existing
                             # per-record doc (preferred) or valid inline-only record.
