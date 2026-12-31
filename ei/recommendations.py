@@ -361,14 +361,18 @@ async def compute_recommendations_v2(
 
     hidden_keys = set(req.hiddenKeys)
     muted_keys = set(req.mutedKeys)
-    watch_history_set = set(req.watchHistoryKeys)
+    watch_history_set = set(req.watchHistoryKeys) | set(req.completedKeys or ())
     disliked_keys: Set[str] = set()
     liked_feedback = []
     if user_profile is not None:
+        seen_fb_keys: Set[str] = set()
         for fb in sorted(user_profile.explicitTitleFeedback, key=lambda x: x.updatedAtMs, reverse=True):
+            if fb.mediaKey in seen_fb_keys:
+                continue
+            seen_fb_keys.add(fb.mediaKey)
             if fb.reaction == "DISLIKE":
                 disliked_keys.add(fb.mediaKey)
-            elif fb.reaction == "LIKE" and fb.mediaKey not in hidden_keys and fb.mediaKey not in disliked_keys:
+            elif fb.reaction == "LIKE" and fb.mediaKey not in hidden_keys:
                 liked_feedback.append(fb)
 
     surface_scope: SurfaceScope = "LIBRARY" if (req.surfaceKey or "").strip().lower().startswith("library") else "MOVIES"
@@ -385,12 +389,17 @@ async def compute_recommendations_v2(
         eligible_candidates.append(cand)
 
     # Batch-resolve anchor profiles (and candidate profiles when a personalized user profile exists).
+    liked_by_key = {fb.mediaKey: fb for fb in liked_feedback}
     liked_anchor_keys = [fb.mediaKey for fb in liked_feedback[:4]] if req.completedKeys is None else []
     anchor_history_source = req.completedKeys if req.completedKeys is not None else req.watchHistoryKeys
-    history_anchor_keys = [
-        wk for wk in anchor_history_source[:6]
+    validated_history_keys = [
+        wk for wk in anchor_history_source
         if wk not in disliked_keys and wk not in hidden_keys
     ]
+    prioritized_history_keys = [wk for wk in validated_history_keys if wk in liked_by_key] + [
+        wk for wk in validated_history_keys if wk not in liked_by_key
+    ]
+    history_anchor_keys = prioritized_history_keys[:6]
     candidate_lookup_keys = [c.mediaKey for c in eligible_candidates] if user_profile is not None else []
     lookup_keys = list(
         dict.fromkeys(candidate_lookup_keys + liked_anchor_keys + history_anchor_keys)
@@ -660,16 +669,7 @@ async def compute_recommendations_v2(
     anchor_pool: List[Tuple[str, str, MediaContentProfileV2]] = []
     seen_anchor_keys: Set[str] = set()
     candidates_by_key = {c.mediaKey: c for c in req.candidates}
-    liked_by_key = {fb.mediaKey: fb for fb in liked_feedback}
 
-    anchor_history_source = req.completedKeys if req.completedKeys is not None else req.watchHistoryKeys
-    validated_history_keys = [
-        wk for wk in anchor_history_source
-        if wk not in disliked_keys and wk not in hidden_keys
-    ]
-    prioritized_history_keys = [wk for wk in validated_history_keys if wk in liked_by_key] + [
-        wk for wk in validated_history_keys if wk not in liked_by_key
-    ]
     for wkey in prioritized_history_keys[:6]:
         if wkey in seen_anchor_keys:
             continue

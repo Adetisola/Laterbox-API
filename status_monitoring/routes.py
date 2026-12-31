@@ -119,11 +119,44 @@ def _verify_internal_tick_secret(request: Request) -> None:
         )
 
 
+def _load_overview_or_http_error(repo: Any, range_key: StatusRange) -> Dict[str, Any]:
+    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
+
+    try:
+        return repo.get_overview(range_key=range_key)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if isinstance(exc, StatusStorageThrottled) or is_firestore_quota_error(exc):
+            backoff = (
+                exc.retry_after
+                if isinstance(exc, StatusStorageThrottled)
+                else trip_firestore_quota_breaker(repository="status", collection="system_status")
+            )
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "firestore_quota_exceeded",
+                    "message": "System status store is temporarily throttled due to Firestore quota.",
+                    "retry_after_seconds": backoff,
+                },
+                headers={"Retry-After": str(backoff)},
+            ) from exc
+        logger.warning("Failed loading system status overview: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "status_unavailable",
+                "message": "System status store is temporarily unavailable.",
+            },
+        ) from exc
+
+
 def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str, object]:
     repo = get_status_repository()
     acquired, skip_reason = repo.try_acquire_refresh_lock(force=force)
     if not acquired:
-        overview = repo.get_overview(range_key=range_key)
+        overview = _load_overview_or_http_error(repo, range_key)
         return {
             "refreshed": False,
             "skippedReason": skip_reason or "cooldown",
@@ -191,7 +224,7 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
     finally:
         repo.release_refresh_lock()
 
-    overview = repo.get_overview(range_key=range_key)
+    overview = _load_overview_or_http_error(repo, range_key)
     sqlite_prune = None
     try:
         from storage.sqlite_firestore import is_sqlite_backend_enabled
@@ -222,36 +255,8 @@ def get_admin_status_overview(
     range: StatusRange = Query(default="24h"),
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ):
-    from firestore_telemetry import is_firestore_quota_error, trip_firestore_quota_breaker
-
     repo = get_status_repository()
-    try:
-        return repo.get_overview(range_key=range)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        if isinstance(exc, StatusStorageThrottled) or is_firestore_quota_error(exc):
-            backoff = (
-                exc.retry_after if isinstance(exc, StatusStorageThrottled)
-                else trip_firestore_quota_breaker(repository="status", collection="system_status")
-            )
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "System status store is temporarily throttled due to Firestore quota.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        logger.warning("Failed loading system status overview: %s", type(exc).__name__)
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "status_unavailable",
-                "message": "System status store is temporarily unavailable.",
-            },
-        ) from exc
+    return _load_overview_or_http_error(repo, range)
 
 
 @admin_router.post("/refresh")

@@ -123,6 +123,9 @@ def _normalize_notice_schedule(
     if starts_dt is not None and ends_dt is not None and ends_dt <= starts_dt:
         errors.append({"field": f"{field_prefix}.ends_at", "message": "ends_at must be after starts_at."})
         return
+    if starts_dt is not None and ends_dt is None and explicit_exp_dt is not None and explicit_exp_dt <= starts_dt:
+        errors.append({"field": f"{field_prefix}.expires_at", "message": "expires_at must be after starts_at."})
+        return
 
     raw_dict = raw_notice if isinstance(raw_notice, dict) else {}
     raw_has_expires = bool(str(raw_dict.get("expires_at") or "").strip())
@@ -573,6 +576,29 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
                 }
             )
 
+    seen_seasonal_ids: set[str] = set()
+    for s_idx, rule in enumerate(parsed.seasonalCategoryRules):
+        rule_id = rule.id.strip()
+        rule.id = rule_id
+        rule.label = rule.label.strip()
+        rule.keywords = [kw.strip() for kw in rule.keywords if kw.strip()]
+        if not rule_id:
+            errors.append({"field": f"seasonalCategoryRules[{s_idx}].id", "message": "Rule id cannot be empty."})
+        elif rule_id in seen_seasonal_ids:
+            errors.append({"field": f"seasonalCategoryRules[{s_idx}].id", "message": f"Duplicate seasonal rule id '{rule_id}'."})
+        else:
+            seen_seasonal_ids.add(rule_id)
+        for field_name, val in (("id", rule.id), ("label", rule.label)):
+            if _contains_unsafe_markup(val):
+                errors.append({"field": f"seasonalCategoryRules[{s_idx}].{field_name}", "message": "HTML/script markup is not permitted."})
+        for kw_idx, kw in enumerate(rule.keywords):
+            if _contains_unsafe_markup(kw):
+                errors.append({"field": f"seasonalCategoryRules[{s_idx}].keywords[{kw_idx}]", "message": "HTML/script markup is not permitted."})
+        for m in rule.months:
+            if not isinstance(m, int) or m < 1 or m > 12:
+                errors.append({"field": f"seasonalCategoryRules[{s_idx}].months", "message": "Months must be integers between 1 and 12."})
+                break
+
     if errors:
         return None, errors
     return parsed, []
@@ -664,6 +690,10 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
     if previous.ui.components != candidate.ui.components:
         changes.append(
             f"ui.components: {len(previous.ui.components)}->{len(candidate.ui.components)} component(s)"
+        )
+    if previous.seasonalCategoryRules != candidate.seasonalCategoryRules:
+        changes.append(
+            f"seasonalCategoryRules: {len(previous.seasonalCategoryRules)}->{len(candidate.seasonalCategoryRules)} rule(s)"
         )
     if previous.festiveExperience != candidate.festiveExperience:
         prev_fe = previous.festiveExperience

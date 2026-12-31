@@ -26,7 +26,7 @@ from ei.v3_models import (
     CatalogSyncCursorV3,
 )
 from ei.v3_repository import get_ei_v3_repository
-from gateway import GatewayRequestOptions, TaskPriority, get_model_gateway
+from gateway import GatewayError, GatewayErrorKind, GatewayRequestOptions, TaskPriority, get_model_gateway
 from runtime_env import is_serverless_runtime
 
 logger = logging.getLogger("moviebox.ei.v3_ingestion")
@@ -618,7 +618,7 @@ async def enrich_catalog_records_selective(
                     if not copy.language:
                         copy.language = ol_name or ol_code
                     if "gemini_enrichment" not in copy.regionalOriginSources:
-                        copy.regionalOriginSources = [*copy.regionalOriginSources, "gemini_enrichment"][:12]
+                        copy.regionalOriginSources = [*copy.regionalOriginSources, "gemini_enrichment"][:8]
                     copy.regionalOriginConfidence = max(copy.regionalOriginConfidence, min(0.8, float(parsed.confidence)))
 
             if parsed.productionCountries and not copy.productionCountries:
@@ -647,7 +647,7 @@ async def enrich_catalog_records_selective(
                 copy.regionalOriginConfidence = round(max(copy.regionalOriginConfidence, cl_conf), 3)
                 for s in cl_sources:
                     if s not in copy.regionalOriginSources:
-                        copy.regionalOriginSources = [*copy.regionalOriginSources, s][:12]
+                        copy.regionalOriginSources = [*copy.regionalOriginSources, s][:8]
 
             copy.metadataConfidence = max(copy.metadataConfidence, float(parsed.confidence))
             copy.enrichmentStatus = "COMPLETED"
@@ -681,6 +681,24 @@ async def enrich_catalog_records_selective(
             )
             updated_batch.append(copy)
             stats["enriched"] += 1
+        except GatewayError as gw_exc:
+            if gw_exc.kind in (
+                GatewayErrorKind.RATE_LIMITED,
+                GatewayErrorKind.QUOTA_EXHAUSTED,
+                GatewayErrorKind.BUDGET_EXCEEDED,
+                GatewayErrorKind.PAUSED,
+                GatewayErrorKind.CIRCUIT_OPEN,
+                GatewayErrorKind.SERVER_ERROR,
+                GatewayErrorKind.TIMEOUT,
+                GatewayErrorKind.NETWORK_ERROR,
+            ):
+                break
+            copy = rec.model_copy(deep=True)
+            copy.enrichmentStatus = "FAILED"
+            copy.enrichmentAttempts += 1
+            copy.enrichmentError = f"GatewayError:{gw_exc.kind.value}"[:120]
+            updated_batch.append(copy)
+            stats["failed"] += 1
         except Exception as exc:
             copy = rec.model_copy(deep=True)
             copy.enrichmentStatus = "FAILED"
@@ -860,10 +878,14 @@ async def run_catalog_sync_cycle(
     max_streams = req.maxVerifyStreams if req.maxVerifyStreams is not None else policy.streamVerificationCronBudget
 
     slices = list(CATALOG_SWEEP_SLICES)
+    targeted_categories = False
+    saved_global_cursor: Optional[CatalogSyncCursorV3] = None
     if req.categories:
         wanted = {c.strip().lower() for c in req.categories if c.strip()}
         filtered_slices = [s for s in slices if str(s["label"]).lower() in wanted]
         if filtered_slices:
+            targeted_categories = True
+            saved_global_cursor = state.cursor.model_copy(deep=True)
             slices = filtered_slices
             state.cursor.sliceIndex = 0
             state.cursor.page = 1
@@ -976,14 +998,16 @@ async def run_catalog_sync_cycle(
                 next_idx = idx + 1
                 if next_idx >= len(slices):
                     next_idx = 0
-                    state.cursor.completedFullCycleCount += 1
+                    if not targeted_categories:
+                        state.cursor.completedFullCycleCount += 1
                 state.cursor.sliceIndex = next_idx
                 state.cursor.page = 1
                 state.cursor.lastPageSignature = ""
             else:
                 state.cursor.page += 1
 
-            repo.save_catalog_sync_state(state)
+            if not targeted_categories:
+                repo.save_catalog_sync_state(state)
 
         # 2. Selective Detail Hydration (incomplete high-priority titles)
         if req.hydrateDetails and max_hydrate > 0 and not circuit.is_circuit_open():
@@ -1017,9 +1041,11 @@ async def run_catalog_sync_cycle(
                     detail_payload = await detail_fn(pres.providerItemId)
                     circuit.record_success()
                     extracted = v3_catalog.extract_catalog_records_from_payload(detail_payload)
+                    matched_target = False
                     if extracted:
                         for item in extracted:
                             if item.titleId == pres.providerItemId:
+                                matched_target = True
                                 item.hydrationAttempts = rec.hydrationAttempts + 1
                                 item.lastHydrationAttemptAtMs = int(time.time() * 1000)
                                 item.lastHydrationError = ""
@@ -1071,7 +1097,7 @@ async def run_catalog_sync_cycle(
                                             )
                                             for s in ["tmdb_origin", *cl_sources]:
                                                 if s not in item.regionalOriginSources:
-                                                    item.regionalOriginSources = [*item.regionalOriginSources, s][:12]
+                                                    item.regionalOriginSources = [*item.regionalOriginSources, s][:8]
                                             item.metadataVersion = v3_catalog._compute_metadata_version(
                                                 title=item.title,
                                                 synopsis=item.synopsis,
@@ -1099,6 +1125,12 @@ async def run_catalog_sync_cycle(
                         repo.upsert_catalog_records(extracted)
                         details_hydrated += 1
                         state.detailsHydratedTotal += 1
+                    if not extracted or not matched_target:
+                        empty_copy = rec.model_copy(deep=True)
+                        empty_copy.hydrationAttempts += 1
+                        empty_copy.lastHydrationAttemptAtMs = int(time.time() * 1000)
+                        empty_copy.lastHydrationError = "empty_detail_payload"
+                        repo.upsert_catalog_records([empty_copy])
                 except Exception as exc:
                     code, _, cat, ra = _classify_exception(exc)
                     circuit.record_failure(status_code=code, retry_after_sec=ra)
@@ -1194,6 +1226,8 @@ async def run_catalog_sync_cycle(
         state.lastRunLatencyMs = int((time.monotonic() - t_start) * 1000)
         raise
     finally:
+        if saved_global_cursor is not None:
+            state.cursor = saved_global_cursor
         saved_state = repo.release_catalog_sync_lock(owner_id, final_state=state)
 
     return AdminCatalogSyncResponseV3(

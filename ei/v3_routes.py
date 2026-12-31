@@ -336,7 +336,19 @@ def get_metrics_v3(request: Request) -> Dict[str, Any]:
 def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
-        return get_ei_v3_repository().delete_account_data(identity.scope_key)
+        status = get_ei_v3_repository().delete_account_data(identity.scope_key)
+    if status.status != "COMPLETED":
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "account_data_deletion_incomplete",
+                "message": "Account data deletion did not complete cleanly. Please retry.",
+                "status": status.status,
+                "retryable": True,
+                "result": status.model_dump(mode="json"),
+            },
+        )
+    return status
 
 
 @router.post("/internal/cron")
@@ -410,8 +422,14 @@ def get_admin_catalog_status_v3(
 @router.post("/admin/catalog/migrate")
 def post_admin_catalog_migrate_v3(
     maxShards: int = 8,
+    startAfterShard: Optional[str] = None,
+    rebuildServingPool: bool = False,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
     """Idempotently migrates legacy inline catalog shards to scalable per-title Firestore documents."""
     with _translate_v3_persistence_errors():
-        return get_ei_v3_repository().migrate_legacy_catalog_shards(max_shards=max(1, min(8, maxShards)))
+        return get_ei_v3_repository().migrate_legacy_catalog_shards(
+            max_shards=max(1, min(8, maxShards)),
+            start_after_shard=startAfterShard,
+            rebuild_serving_pool=rebuildServingPool,
+        )

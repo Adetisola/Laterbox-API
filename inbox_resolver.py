@@ -763,9 +763,10 @@ async def download_instagram_proxy(
     url: str = Query(..., min_length=10, max_length=4096),
 ):
     """Legacy compatibility redirect to a validated Instagram CDN URL without proxying media bytes."""
-    if not _is_allowed_ig_cdn_url(url):
+    clean_url = url.strip()
+    if not _is_allowed_ig_cdn_url(clean_url):
         raise HTTPException(status_code=400, detail="Unsupported Instagram CDN URL")
-    return RedirectResponse(url=url, status_code=307, headers={"Cache-Control": "no-store"})
+    return RedirectResponse(url=clean_url, status_code=307, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/resolve/spotify", dependencies=[Depends(security.require_api_auth)])
@@ -843,6 +844,8 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
                     logger.warning("inbox.resolve.spotify piped_search_status track_id=%s status=%s", track_id, search_resp.status_code)
                     return _unsupported("no_youtube_match", spotify_meta)
                 search_json = search_resp.json()
+                if not isinstance(search_json, dict):
+                    return _unsupported("no_youtube_match", spotify_meta)
             except hx.TimeoutException:
                 logger.warning("inbox.resolve.spotify piped_search_timeout track_id=%s", track_id)
                 return _unsupported("upstream_timeout", spotify_meta)
@@ -874,6 +877,8 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
                     logger.warning("inbox.resolve.spotify piped_streams_status track_id=%s video_id=%s status=%s", track_id, video_id, stream_resp.status_code)
                     return _unsupported("no_youtube_match", spotify_meta)
                 stream_json = stream_resp.json()
+                if not isinstance(stream_json, dict):
+                    return _unsupported("no_youtube_match", spotify_meta)
             except hx.TimeoutException:
                 logger.warning("inbox.resolve.spotify piped_streams_timeout track_id=%s video_id=%s", track_id, video_id)
                 return _unsupported("upstream_timeout", spotify_meta)
@@ -892,7 +897,13 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
                 logger.info("inbox.resolve.spotify no_audio_streams track_id=%s video_id=%s", track_id, video_id)
                 return _unsupported("no_youtube_match", spotify_meta)
 
-            best_stream = max(audio_streams, key=lambda s: int(s.get("bitrate") or 0))
+            def _safe_bitrate(stream_obj: Dict[str, Any]) -> int:
+                try:
+                    return int(stream_obj.get("bitrate") or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            best_stream = max(audio_streams, key=_safe_bitrate)
             audio_url = str(best_stream["url"]).strip()
             logger.info(
                 "inbox.resolve.spotify ok track_id=%s video_id=%s confidence=%s",

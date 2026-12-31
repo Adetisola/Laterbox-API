@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_GATEWAY_MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 CONFIG_SCHEMA_VERSION = 1
 
@@ -395,11 +398,22 @@ class UiConfiguration(BaseModel):
 class TaskRouteSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    primaryModel: str = Field(min_length=1, max_length=96)
+    primaryModel: str = Field(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9._-]+$")
     fallbackModels: List[str] = Field(default_factory=list, max_length=6)
     timeoutSec: float = Field(default=25.0, ge=2.0, le=55.0)
     maxConcurrency: int = Field(default=6, ge=1, le=64)
     thinkingLevel: Optional[str] = Field(default=None, max_length=16)
+
+    @field_validator("fallbackModels")
+    @classmethod
+    def _validate_fallback_models(cls, value: List[str]) -> List[str]:
+        out: List[str] = []
+        for item in value:
+            clean = item.strip()
+            if not clean or len(clean) > 96 or not _GATEWAY_MODEL_ID_RE.match(clean):
+                raise ValueError(f"Invalid fallback model identifier: {item!r}")
+            out.append(clean)
+        return out
 
 
 class IntelligenceGatewayControlConfig(BaseModel):
@@ -408,6 +422,17 @@ class IntelligenceGatewayControlConfig(BaseModel):
     globalPaused: bool = False
     pausedReason: str = Field(default="", max_length=240)
     disabledModels: List[str] = Field(default_factory=list, max_length=32)
+
+    @field_validator("disabledModels")
+    @classmethod
+    def _validate_disabled_models(cls, value: List[str]) -> List[str]:
+        out: List[str] = []
+        for item in value:
+            clean = item.strip()
+            if not clean or len(clean) > 96 or not _GATEWAY_MODEL_ID_RE.match(clean):
+                raise ValueError(f"Invalid disabled model identifier: {item!r}")
+            out.append(clean)
+        return out
     dailyTokenBudget: int = Field(default=2_000_000, ge=0, le=500_000_000)
     monthlyCostBudgetUsd: float = Field(default=50.0, ge=0.0, le=50_000.0)
     maxRetriesPerModel: int = Field(default=1, ge=0, le=4)

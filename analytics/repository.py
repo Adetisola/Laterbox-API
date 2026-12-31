@@ -1550,12 +1550,8 @@ class InMemoryAnalyticsRepository:
     ) -> None:
         clean = str(outcome or "").strip()
         # Serverless: a sleeping daemon flush thread keeps the invocation billed, and the
-        # counter is best-effort. Skip on Vercel unless explicitly enabled or while quota is blown.
+        # counter is best-effort. Skip on Vercel unless explicitly enabled.
         if is_serverless_runtime() and not env_flag("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
-            return
-        from firestore_telemetry import get_firestore_quota_retry_after as _qra
-
-        if _qra(record_short_circuit=True) > 0:
             return
         if clean not in (
             "supported",
@@ -2550,7 +2546,8 @@ def _format_installs_history_response(
     has_historical_gap = bool(
         (earliest_day and earliest_day > start_str and missing_earlier_installs)
         or (
-            lifetime_installs_exact
+            range_key == "all"
+            and lifetime_installs_exact
             and lifetime_installs is not None
             and lifetime_installs > tracked_total
         )
@@ -2795,7 +2792,9 @@ class FirestoreAnalyticsRepository:
                 if not self._pending_enforcement:
                     self._enforcement_flush_inflight = False
                     return
-                if get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+                from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+                if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after(record_short_circuit=True) > 0:
                     # Quota breaker is open; drop best-effort enforcement telemetry instead of hammering Firestore.
                     self._pending_enforcement.clear()
                     self._enforcement_flush_inflight = False
@@ -3639,8 +3638,12 @@ class FirestoreAnalyticsRepository:
                             )
 
                         # Track compact activeDays & experiment assignment in lb_docs cohort meta
-                        mp = meta_patches.setdefault(ih, {"activeDays": set(), "experimentId": "", "experimentArm": ""})
+                        mp = meta_patches.setdefault(
+                            ih,
+                            {"activeDays": set(), "experimentId": "", "experimentArm": "", "lastActiveAtMs": 0},
+                        )
                         mp["activeDays"].add(local_day)
+                        mp["lastActiveAtMs"] = max(int(mp["lastActiveAtMs"]), int(effective_ts))
                         if exp_id:
                             mp["experimentId"] = exp_id
                         if exp_arm:
@@ -3799,23 +3802,70 @@ class FirestoreAnalyticsRepository:
                     except Exception:
                         pass
                     raise
-            # Store compact activeDays & experiment assignment via lb_docs
+            # Store compact activeDays, monotonic lastActiveAtMs & experiment assignment in lb_docs
             if meta_patches:
                 try:
                     fb_fs = _get_fb_firestore()
                     au = getattr(fb_fs, "ArrayUnion", None) if fb_fs is not None else None
                     meta_col = db.collection(f"{self._prefix}_watch_cohort_meta")
-                    batch = db.batch()
-                    for ih, mp in meta_patches.items():
+
+                    def _build_meta_patch(mp: Dict[str, Any], existing_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                        existing_last = 0
+                        if isinstance(existing_doc, dict):
+                            try:
+                                existing_last = int(existing_doc.get("lastActiveAtMs") or 0)
+                            except (TypeError, ValueError):
+                                existing_last = 0
+                        active_days = mp["activeDays"]
+                        if au is None and isinstance(existing_doc, dict):
+                            existing_days = existing_doc.get("activeDays")
+                            if isinstance(existing_days, list):
+                                active_days = active_days.union(day for day in existing_days if isinstance(day, str))
                         patch: Dict[str, Any] = {
-                            "activeDays": au(sorted(mp["activeDays"])) if au is not None else sorted(mp["activeDays"]),
+                            "activeDays": au(sorted(active_days)) if au is not None else sorted(active_days),
+                            "lastActiveAtMs": max(existing_last, int(mp["lastActiveAtMs"])),
                         }
                         if mp["experimentId"]:
                             patch["experimentId"] = mp["experimentId"]
                         if mp["experimentArm"]:
                             patch["experimentArm"] = mp["experimentArm"]
-                        batch.set(meta_col.document(ih), patch, merge=True)
-                    batch.commit()
+                        return patch
+
+                    if hasattr(db, "transaction") and hasattr(db, "sql_transaction"):
+                        # SqliteFirestoreClient: atomic BEGIN IMMEDIATE transaction
+                        with db.transaction() as tx:
+                            for ih, mp in meta_patches.items():
+                                ref = meta_col.document(ih)
+                                snap = tx.get(ref)
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                                tx.set(ref, _build_meta_patch(mp, ex), merge=True)
+                    elif hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+                        # Real Firestore: transactional read-modify-max per batch
+                        @fb_fs.transactional
+                        def _txn_patch_meta(tx: Any) -> None:
+                            snaps_by_ih: Dict[str, Any] = {}
+                            for ih in meta_patches:
+                                ref = meta_col.document(ih)
+                                snaps_by_ih[ih] = ref.get(transaction=tx)
+                            for ih, mp in meta_patches.items():
+                                ref = meta_col.document(ih)
+                                snap = snaps_by_ih[ih]
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                                tx.set(ref, _build_meta_patch(mp, ex), merge=True)
+
+                        _txn_patch_meta(db.transaction())
+                    else:
+                        batch = db.batch()
+                        for ih, mp in meta_patches.items():
+                            ref = meta_col.document(ih)
+                            ex = None
+                            try:
+                                snap = ref.get()
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                            except Exception:
+                                ex = None
+                            batch.set(ref, _build_meta_patch(mp, ex), merge=True)
+                        batch.commit()
                 except Exception:
                     pass
             return
@@ -3884,7 +3934,8 @@ class FirestoreAnalyticsRepository:
             if conn is not None and lock is not None:
                 meta_by_ih: Dict[str, Dict[str, Any]] = {}
                 try:
-                    for snap in self._bounded_stream(db.collection(f"{self._prefix}_watch_cohort_meta"), 5000):
+                    meta_col = db.collection(f"{self._prefix}_watch_cohort_meta")
+                    for snap in meta_col.stream():
                         meta_by_ih[str(snap.id)] = snap.to_dict() or {}
                 except Exception:
                     pass
@@ -4023,6 +4074,7 @@ class FirestoreAnalyticsRepository:
         try:
             wr_col = db.collection(f"{self._prefix}_watch_retention_daily")
             day_keys = [(now_dt.date() - timedelta(days=o)).strftime("%Y-%m-%d") for o in range(days)]
+            day_keys.append((now_dt.date() + timedelta(days=1)).strftime("%Y-%m-%d"))
             for snap in self._fs_get_all_with_timeout(db, [wr_col.document(dk) for dk in day_keys]):
                 if getattr(snap, "exists", False):
                     d = snap.to_dict() or {}

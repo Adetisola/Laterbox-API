@@ -184,6 +184,7 @@ async def post_understanding_refresh(
             new_events=[],
             seed_profile=body.seedProfile,
             use_cloud_model=True,
+            force_refresh=bool(body.forceCloudSynthesis),
         )
     return {
         "scopeKey": identity.scope_key,
@@ -401,16 +402,13 @@ async def post_sync_link_guest(
             seed_profile=guest_prof,
             use_cloud_model=False,
         )
-        v3_stats: Dict[str, Any] = {}
-        try:
-            from ei.v3_repository import get_ei_v3_repository
+        # V2 copies guest data first. V3 cleans up both guest stores after its migration succeeds.
+        from ei.v3_repository import get_ei_v3_repository
 
-            v3_stats = get_ei_v3_repository().link_guest_to_account_v3(
-                guest_scope,
-                account_identity.scope_key,
-            )
-        except Exception:
-            v3_stats = {}
+        v3_stats = get_ei_v3_repository().link_guest_to_account_v3(
+            guest_scope,
+            account_identity.scope_key,
+        )
     return {
         "linked": True,
         "guestScopeKey": guest_scope,
@@ -426,14 +424,24 @@ async def post_sync_link_guest(
 def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
-        deleted = get_ei_repository().delete_scope_data(identity.scope_key)
-        try:
-            from ei.v3_repository import get_ei_v3_repository
+        from ei.v3_repository import get_ei_v3_repository
 
-            get_ei_v3_repository().delete_account_data(identity.scope_key)
-        except Exception:
-            pass
-    return {"deleted": deleted, "scopeKey": identity.scope_key}
+        v3_status = get_ei_v3_repository().delete_account_data(identity.scope_key)
+    if v3_status.status != "COMPLETED":
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "account_data_deletion_incomplete",
+                "message": "Account data deletion did not complete cleanly. Please retry.",
+                "status": v3_status.status,
+                "retryable": True,
+            },
+        )
+    return {
+        "deleted": True,
+        "scopeKey": identity.scope_key,
+        "v3Status": v3_status.status,
+    }
 
 
 @router.post("/assistant/context", dependencies=[Depends(security.require_api_auth)])

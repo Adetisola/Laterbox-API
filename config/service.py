@@ -96,6 +96,7 @@ _hero_asset_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _capabilities_catalog_cache: Optional[Dict[str, Any]] = None
 _last_seen_stamp_mtime_ns: int = 0
 _last_seen_stamp_revision: Optional[int] = None
+_cache_generation: int = 0
 _last_stamp_stat_check_mono: float = 0.0
 _last_stamp_path_checked: str = ""
 _STAMP_STAT_MIN_INTERVAL_SEC: float = 0.25
@@ -180,12 +181,15 @@ def get_cached_published_revision_fast() -> Optional[int]:
 
 
 def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) -> None:
-    global _repo_override, _published_cache, _published_failure_backoff_until, _default_firestore_repo, _policy_refresh_inflight
+    global _repo_override, _published_cache, _published_failure_backoff_until, _default_firestore_repo, _policy_refresh_inflight, _cache_generation, _last_seen_stamp_revision, _last_seen_stamp_mtime_ns
     with _state_lock:
+        _cache_generation += 1
         _repo_override = repo
         _published_cache = None
         _published_failure_backoff_until = 0.0
         _policy_refresh_inflight = False
+        _last_seen_stamp_revision = None
+        _last_seen_stamp_mtime_ns = 0
         _client_payload_cache.clear()
         _hero_asset_cache.clear()
         if repo is None:
@@ -193,8 +197,9 @@ def set_config_repository_for_testing(repo: Optional[ConfigRepositoryProtocol]) 
 
 
 def reset_config_cache(*, reset_quota_breaker: bool = True) -> None:
-    global _published_cache, _published_failure_backoff_until, _policy_refresh_inflight
+    global _published_cache, _published_failure_backoff_until, _policy_refresh_inflight, _cache_generation
     with _state_lock:
+        _cache_generation += 1
         _published_cache = None
         _published_failure_backoff_until = 0.0
         _policy_refresh_inflight = False
@@ -281,8 +286,8 @@ def get_published_cached(
                 cache_status="hit",
             )
             return cached["record"], "hit"
-        if not force_refresh and failure_backoff_sec > 0.0 and (
-            now < _published_failure_backoff_until or get_firestore_quota_retry_after() > 0
+        if failure_backoff_sec > 0.0 and (
+            get_firestore_quota_retry_after() > 0 or (not force_refresh and now < _published_failure_backoff_until)
         ):
             record_firestore_op(
                 repository="config",
@@ -301,6 +306,7 @@ def get_published_cached(
         global _published_cache, _published_failure_backoff_until
         inner_now = time.monotonic()
         with _state_lock:
+            start_gen = _cache_generation
             inner_cached = _published_cache
             if not force_refresh and inner_cached and cache_ttl > 0.0 and (inner_now - inner_cached["fetched_at"]) < cache_ttl:
                 record_firestore_op(
@@ -310,8 +316,8 @@ def get_published_cached(
                     cache_status="hit",
                 )
                 return inner_cached["record"], "hit"
-            if not force_refresh and failure_backoff_sec > 0.0 and (
-                inner_now < _published_failure_backoff_until or get_firestore_quota_retry_after() > 0
+            if failure_backoff_sec > 0.0 and (
+                get_firestore_quota_retry_after() > 0 or (not force_refresh and inner_now < _published_failure_backoff_until)
             ):
                 if allow_stale_fallback and inner_cached and (inner_now - inner_cached["fetched_at"]) <= stale_max:
                     return inner_cached["record"], "stale"
@@ -355,10 +361,20 @@ def get_published_cached(
             ) from exc
 
         with _state_lock:
-            _published_cache = {
-                "record": record,
-                "fetched_at": time.monotonic(),
-            }
+            can_store = (
+                _cache_generation == start_gen
+                and (
+                    _repo_override is not None
+                    or _last_seen_stamp_revision is None
+                    or int(record.revision) >= int(_last_seen_stamp_revision)
+                )
+                and (_published_cache is None or int(record.revision) >= int(_published_cache["record"].revision))
+            )
+            if can_store:
+                _published_cache = {
+                    "record": record,
+                    "fetched_at": time.monotonic(),
+                }
             _published_failure_backoff_until = 0.0
         return record, "miss"
 
@@ -932,6 +948,10 @@ async def stream_published_config_events(
     started = time.monotonic()
     last_keepalive = started
     last_remote_check = started
+    next_retry_at = 0.0
+    failure_backoff_sec = 0.0
+    min_failure_backoff_sec = min(5.0, remote_poll_sec)
+    max_failure_backoff_sec = max(min_failure_backoff_sec, min(60.0, remote_poll_sec))
 
     def _current_meta(force: bool = False) -> Tuple[int, str, str]:
         rec, _ = get_published_cached(
@@ -955,20 +975,34 @@ async def stream_published_config_events(
         with _state_lock:
             stamp_bumped = _sync_cross_worker_stamp_locked(allow_with_override=False)
             cached_rev = int(_published_cache["record"].revision) if _published_cache is not None else None
-        needs_remote_check = stamp_bumped or (cached_rev is not None and cached_rev != last_emitted_rev) or (
-            (now - last_remote_check) >= remote_poll_sec
+            stamp_rev = int(_last_seen_stamp_revision) if _last_seen_stamp_revision is not None else None
+        stamp_ahead = stamp_rev is not None and stamp_rev != last_emitted_rev
+        needs_remote_check = (
+            stamp_bumped
+            or stamp_ahead
+            or (cached_rev is not None and cached_rev != last_emitted_rev)
+            or ((now - last_remote_check) >= remote_poll_sec)
         )
-        if needs_remote_check:
+        if needs_remote_check and now >= next_retry_at:
             last_remote_check = now
+            force_fetch = stamp_bumped or (stamp_ahead and cached_rev != stamp_rev)
             try:
-                new_rev, new_pub_at, new_etag = await asyncio.to_thread(_current_meta, stamp_bumped)
+                new_rev, new_pub_at, new_etag = await asyncio.to_thread(_current_meta, force_fetch)
             except Exception:
-                continue
-            if new_rev != last_emitted_rev:
-                last_emitted_rev = new_rev
-                last_keepalive = now
-                yield f"event: config_updated\ndata: {json.dumps({'revision': new_rev, 'publishedAt': new_pub_at, 'etag': new_etag})}\n\n"
-                continue
+                failure_backoff_sec = (
+                    min_failure_backoff_sec
+                    if failure_backoff_sec <= 0.0
+                    else min(max_failure_backoff_sec, failure_backoff_sec * 2.0)
+                )
+                next_retry_at = now + failure_backoff_sec
+            else:
+                failure_backoff_sec = 0.0
+                next_retry_at = 0.0
+                if new_rev != last_emitted_rev:
+                    last_emitted_rev = new_rev
+                    last_keepalive = now
+                    yield f"event: config_updated\ndata: {json.dumps({'revision': new_rev, 'publishedAt': new_pub_at, 'etag': new_etag})}\n\n"
+                    continue
         if (now - last_keepalive) >= 20.0:
             last_keepalive = now
             yield ": keepalive\n\n"

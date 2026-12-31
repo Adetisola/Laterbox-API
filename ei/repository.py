@@ -221,7 +221,9 @@ def _merge_sync_entity_dicts(
         merged_env["payload"] = merged_payload
         merged_env["updatedAtMs"] = max(ex_ts, in_ts)
         # Never wipe a COMPLETED cycle via delete tombstone
-        merged_env["deleted"] = False if ex_rank >= 3 else bool(incoming.get("deleted") if in_ts >= ex_ts else existing.get("deleted"))
+        merged_status = str(merged_payload.get("status") or "").strip().upper()
+        merged_rank = _WATCH_CYCLE_STATUS_RANK.get(merged_status, 0)
+        merged_env["deleted"] = False if max(ex_rank, merged_rank) >= 3 else bool(incoming.get("deleted") if in_ts >= ex_ts else existing.get("deleted"))
         if merged_env == existing:
             return False, existing
         return True, merged_env
@@ -772,8 +774,20 @@ class FirestoreEiRepository:
                 self._last_error = None
                 return None
             data = snap.to_dict() or {}
-            profile_dict = data.get("profile") if isinstance(data.get("profile"), dict) else data
+            if isinstance(data.get("profile"), dict):
+                profile_dict = data["profile"]
+            elif "profileVersion" in data or "schemaVersion" in data:
+                profile_dict = data
+            else:
+                with self._cache_lock:
+                    if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
+                        self._profile_cache.clear()
+                    self._profile_cache[scope_key] = (None, time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
+                self._last_error = None
+                return None
             prof = CloudUserProfile.model_validate(profile_dict)
+            if not prof.scopeKey:
+                prof.scopeKey = scope_key
             self._fallback.save_profile(scope_key, prof)
             with self._cache_lock:
                 if len(self._profile_cache) >= self._MAX_PROFILE_CACHE_ENTRIES:
@@ -795,7 +809,12 @@ class FirestoreEiRepository:
         new_dump = stored.model_dump(mode="json")
         with self._cache_lock:
             cached_entry = self._profile_cache.get(scope_key)
-            if cached_entry is not None and cached_entry[0] is not None and cached_entry[0].model_dump(mode="json") == new_dump:
+            if (
+                cached_entry is not None
+                and cached_entry[0] is not None
+                and time.monotonic() < cached_entry[1]
+                and cached_entry[0].model_dump(mode="json") == new_dump
+            ):
                 self._profile_cache[scope_key] = (stored.model_copy(deep=True), time.monotonic() + self._PROFILE_CACHE_TTL_SEC)
                 return self._fallback.save_profile(scope_key, stored)
         try:
@@ -1035,8 +1054,14 @@ class FirestoreEiRepository:
             return self._fallback.save_media_profile(profile)
         stored = profile.model_copy(deep=True)
         from firestore_telemetry import get_firestore_quota_retry_after
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
 
-        if get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+        if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+            with self._cache_lock:
+                if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
+                    self._media_hit_until.clear()
+                self._media_hit_until[stored.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
+                self._media_miss_until.pop(stored.mediaKey, None)
             return self._fallback.save_media_profile(stored)
         try:
             self._media_col(db).document(_safe_doc_id(stored.mediaKey)).set(stored.model_dump(mode="json"))

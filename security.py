@@ -68,6 +68,7 @@ _guest_failure_buckets: "OrderedDict[str, deque]" = OrderedDict()
 _MAX_RATE_BUCKET_KEYS = 5000
 _MAX_GUEST_RATE_WINDOW_SEC = 300.0
 _last_rate_prune_mono: float = 0.0
+_last_rate_prune_by_map: Dict[int, float] = {}
 
 # Explicit allowlist of (HTTP_METHOD, FastAPI_route_template) accessible via lower-trust
 # Firebase Anonymous guest authentication. Bounded /ai/v1/capabilities/manifest,
@@ -528,13 +529,20 @@ def _get_jwks_http_client():
         return client
 
 
+class JwksUnavailableError(RuntimeError):
+    """Raised when the upstream App Check JWKS endpoint returns an error or malformed payload."""
+
+
 def _fetch_appcheck_jwks() -> Dict[str, Any]:
     client = _get_jwks_http_client()
     resp = client.get(APPCHECK_JWKS_URL)
     resp.raise_for_status()
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        raise JwksUnavailableError("Invalid App Check JWKS JSON payload") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
-        raise ValueError("Invalid App Check JWKS payload")
+        raise JwksUnavailableError("Invalid App Check JWKS payload")
     return payload
 
 
@@ -590,8 +598,11 @@ def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
             return _jwks_parsed_keys
 
     jwt_mod = _get_jwt()
-    jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
-    parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
+    try:
+        jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
+        parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
+    except Exception as exc:
+        raise JwksUnavailableError("Malformed App Check JWKS key set") from exc
     with _jwks_lock:
         if _jwks_generation == gen:
             _jwks_parsed_generation = gen
@@ -967,9 +978,12 @@ def _prune_bucket_map(buckets: "OrderedDict[str, deque]", now: float) -> None:
     global _last_rate_prune_mono
     if len(buckets) < _MAX_RATE_BUCKET_KEYS:
         return
-    # Sweep stale entries across the maximum window (300s) at most once every 10s, avoiding
-    # per-request O(N) scans and preventing short-window categories from wiping 300s buckets.
-    if (now - _last_rate_prune_mono) >= 10.0:
+    # Sweep stale entries across the maximum window (300s) at most once every 10s per bucket map,
+    # avoiding per-request O(N) scans and preventing one bucket map from suppressing cleanup on another.
+    map_id = id(buckets)
+    last_prune = _last_rate_prune_by_map.get(map_id, 0.0)
+    if (now - last_prune) >= 10.0:
+        _last_rate_prune_by_map[map_id] = now
         _last_rate_prune_mono = now
         global_cutoff = now - _MAX_GUEST_RATE_WINDOW_SEC
         stale_keys = [k for k, vals in buckets.items() if not vals or vals[-1] <= global_cutoff]
@@ -983,15 +997,15 @@ def _check_auth_failure_rate_limit(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_failure_buckets, now)
         entries = _guest_failure_buckets.get(ip)
         if entries is None:
-            entries = deque()
-            _guest_failure_buckets[ip] = entries
-        else:
-            while entries and entries[0] <= cutoff:
-                entries.popleft()
-            _guest_failure_buckets.move_to_end(ip)
+            return
+        while entries and entries[0] <= cutoff:
+            entries.popleft()
+        if not entries:
+            _guest_failure_buckets.pop(ip, None)
+            return
+        _guest_failure_buckets.move_to_end(ip)
         if len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
             retry_after = max(1, int(round(_GUEST_FAILURE_WINDOW_SECONDS - (now - entries[0]))))
             raise HTTPException(
@@ -1384,9 +1398,19 @@ def resolve_ei_identity(request: Request, *, require_account: bool = False) -> E
             is_anonymous=True,
         )
 
+    auth_method = getattr(request.state, "auth_method", None)
+    if auth_method == "appcheck":
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "user_identity_required",
+                "message": "A verified user or installation identity is required.",
+            },
+        )
+
     return EiCallerIdentity(
         scope_key="dev:local",
-        auth_kind=str(getattr(request.state, "auth_method", None) or "dev"),
+        auth_kind=str(auth_method or "dev"),
         is_account=False,
         is_anonymous=True,
     )
@@ -1451,7 +1475,7 @@ def require_api_auth(request: Request, response: Response) -> None:
     allow_guest = is_guest_auth_enabled()
     allowed_app_ids = get_allowed_appcheck_app_ids()
 
-    if require_appcheck and not project_number and (not allow_legacy or not configured_key):
+    if require_appcheck and not project_number:
         raise HTTPException(
             status_code=503,
             detail="Firebase App Check is required but FIREBASE_PROJECT_NUMBER is not configured.",
@@ -1495,8 +1519,26 @@ def require_api_auth(request: Request, response: Response) -> None:
                 project_number=project_number,
                 allowed_app_ids=allowed_app_ids or None,
             )
-        except Exception as exc:
+        except JwksUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "auth_service_unavailable",
+                    "message": "App Check verifier is temporarily unavailable.",
+                },
+            ) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=401, detail=f"Unauthorized: {exc}") from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "auth_service_unavailable",
+                    "message": "App Check verifier is temporarily unavailable.",
+                },
+            ) from exc
 
         if user_auth_token:
             claims = verify_firebase_user_id_token(user_auth_token)

@@ -55,11 +55,15 @@ def test_sqlite_firestore_client_crud_transforms_subcollections_and_batch(tmp_pa
         with pytest.raises(_GoogleAlreadyExists):
             ref.create({"count": 99})
 
-        # set merge with Increment + dotted path
-        ref.set({"count": _FakeIncrement(3), "nested.b": 2}, merge=True)
+        # set merge with Increment preserves literal dotted keys; update() expands dotted paths
+        ref.set({"count": _FakeIncrement(3), "literal.key": 2}, merge=True)
         merged = ref.get().to_dict()
         assert merged["count"] == 8
-        assert merged["nested"] == {"a": 1, "b": 2}
+        assert merged["literal.key"] == 2
+        assert merged["nested"] == {"a": 1}
+        ref.update({"nested.b": 2})
+        updated = ref.get().to_dict()
+        assert updated["nested"] == {"a": 1, "b": 2}
 
         # subcollection + query where/order_by/limit
         sub = ref.collection("events")

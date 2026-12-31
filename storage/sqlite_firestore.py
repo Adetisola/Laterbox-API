@@ -22,6 +22,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -260,7 +261,13 @@ def _apply_field_value(existing_val: Any, new_val: Any, *, inplace: bool = False
     return True, (new_val if inplace else _clone_doc(new_val))
 
 
-def _set_dotted_path(target: Dict[str, Any], path: str, val: Any, *, inplace: bool = False) -> None:
+def _set_dotted_path(
+    target: Dict[str, Any],
+    path: str,
+    val: Any,
+    *,
+    inplace: bool = False,
+) -> None:
     parts = path.split(".")
     cur = target
     for part in parts[:-1]:
@@ -277,19 +284,35 @@ def _set_dotted_path(target: Dict[str, Any], path: str, val: Any, *, inplace: bo
         cur.pop(leaf, None)
 
 
-def _merge_dict(base: Dict[str, Any], patch: Dict[str, Any], *, inplace: bool = False) -> Dict[str, Any]:
+def _merge_dict(
+    base: Dict[str, Any],
+    patch: Dict[str, Any],
+    *,
+    inplace: bool = False,
+    expand_dotted: bool = False,
+    replace_maps: bool = False,
+) -> Dict[str, Any]:
     out = base if inplace else _clone_doc(base)
     for raw_k, val in patch.items():
         k = raw_k if type(raw_k) is str else str(raw_k)
-        if "." in k:
+        if expand_dotted and "." in k:
             _set_dotted_path(out, k, val, inplace=inplace)
             continue
         if type(val) is dict:
-            existing = out.get(k)
-            if type(existing) is dict:
-                out[k] = _merge_dict(existing, val, inplace=inplace)
+            if replace_maps:
+                ok, resolved = _apply_field_value(None, val, inplace=inplace)
+                if ok:
+                    out[k] = resolved
+                else:
+                    out.pop(k, None)
+            elif not val:
+                out[k] = {}
             else:
-                out[k] = _merge_dict({}, val, inplace=inplace)
+                existing = out.get(k)
+                if type(existing) is dict:
+                    out[k] = _merge_dict(existing, val, inplace=inplace, expand_dotted=False, replace_maps=False)
+                else:
+                    out[k] = _merge_dict({}, val, inplace=inplace, expand_dotted=False, replace_maps=False)
         else:
             ok, resolved = _apply_field_value(out.get(k), val, inplace=inplace)
             if ok:
@@ -311,11 +334,15 @@ def _get_field_path(doc: Dict[str, Any], field_path: str) -> Tuple[bool, Any]:
 def _compare_values(left: Any, right: Any) -> Optional[int]:
     if left is None or right is None:
         return None
+    if isinstance(left, bool) or isinstance(right, bool):
+        if isinstance(left, bool) and isinstance(right, bool):
+            return -1 if left < right else (1 if left > right else 0)
+        return None
     if isinstance(left, datetime) and isinstance(right, datetime):
         l_dt = left if left.tzinfo is not None else left.replace(tzinfo=timezone.utc)
         r_dt = right if right.tzinfo is not None else right.replace(tzinfo=timezone.utc)
         return -1 if l_dt < r_dt else (1 if l_dt > r_dt else 0)
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)) and not isinstance(left, bool) and not isinstance(right, bool):
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return -1 if left < right else (1 if left > right else 0)
     if isinstance(left, str) and isinstance(right, str):
         return -1 if left < right else (1 if left > right else 0)
@@ -325,20 +352,41 @@ def _compare_values(left: Any, right: Any) -> Optional[int]:
         return None
 
 
-def _matches_filter(doc: Dict[str, Any], field_path: str, op: str, target: Any) -> bool:
-    exists, val = _get_field_path(doc, field_path)
+def _firestore_eq(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return a == b
+
+
+def _matches_filter(
+    doc: Dict[str, Any],
+    field_path: str,
+    op: str,
+    target: Any,
+    *,
+    doc_id: Optional[str] = None,
+) -> bool:
+    if field_path == "__name__" and doc_id is not None:
+        exists, val = True, doc_id
+    else:
+        exists, val = _get_field_path(doc, field_path)
     if op == "==":
-        return exists and val == target
+        return exists and _firestore_eq(val, target)
     if op == "!=":
-        return (not exists) or val != target
+        return exists and not _firestore_eq(val, target)
     if op == "in":
-        return exists and isinstance(target, (list, tuple, set)) and val in target
+        return exists and isinstance(target, (list, tuple, set)) and any(_firestore_eq(val, t) for t in target)
     if op == "not-in":
-        return (not exists) or (isinstance(target, (list, tuple, set)) and val not in target)
+        return exists and isinstance(target, (list, tuple, set)) and not any(_firestore_eq(val, t) for t in target)
     if op == "array_contains":
-        return exists and isinstance(val, list) and target in val
+        return exists and isinstance(val, list) and any(_firestore_eq(x, target) for x in val)
     if op == "array_contains_any":
-        return exists and isinstance(val, list) and isinstance(target, (list, tuple, set)) and any(x in val for x in target)
+        return (
+            exists
+            and isinstance(val, list)
+            and isinstance(target, (list, tuple, set))
+            and any(_firestore_eq(x, t) for x in val for t in target)
+        )
     if not exists:
         return False
     cmp_res = _compare_values(val, target)
@@ -496,7 +544,7 @@ class SqliteQuery:
         matched: List[Tuple[str, str, Dict[str, Any]]] = []
         limit_early = self._limit_n if not self._orderings else None
         for col_path, doc_id, data in rows:
-            if not self._filters or all(_matches_filter(data, fp, op, val) for fp, op, val in self._filters):
+            if not self._filters or all(_matches_filter(data, fp, op, val, doc_id=doc_id) for fp, op, val in self._filters):
                 matched.append((col_path, doc_id, data))
                 if limit_early is not None and len(matched) >= limit_early:
                     break
@@ -666,12 +714,12 @@ class SqliteTransaction:
         self._client._lock.acquire()
         self._lock_held = True
         try:
-            self._client._conn.execute("BEGIN IMMEDIATE")
+            self._savepoint_name = self._client._tx_begin_locked()
             self._in_tx = True
-            self._client._tx_local.depth = getattr(self._client._tx_local, "depth", 0) + 1
             self._id = retry_id if retry_id is not None else os.urandom(8)
         except Exception:
             self._in_tx = False
+            self._savepoint_name = None
             self._id = None
             self._release_lock()
             raise
@@ -680,18 +728,16 @@ class SqliteTransaction:
         if not self._in_tx:
             self._release_lock()
             return
+        sp_name = getattr(self, "_savepoint_name", None)
         try:
-            self._client._conn.execute("COMMIT")
+            self._client._tx_commit_locked(sp_name)
             self._in_tx = False
-            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
+            self._savepoint_name = None
             self._id = None
-        except Exception:
-            try:
-                self._client._conn.execute("ROLLBACK")
-            except Exception:
-                pass
+        except BaseException:
+            self._client._tx_rollback_locked(sp_name)
             self._in_tx = False
-            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
+            self._savepoint_name = None
             self._id = None
             raise
         finally:
@@ -699,12 +745,10 @@ class SqliteTransaction:
 
     def _rollback(self) -> None:
         if self._in_tx:
-            try:
-                self._client._conn.execute("ROLLBACK")
-            except sqlite3.OperationalError:
-                pass
+            sp_name = getattr(self, "_savepoint_name", None)
+            self._client._tx_rollback_locked(sp_name)
             self._in_tx = False
-            self._client._tx_local.depth = max(0, getattr(self._client._tx_local, "depth", 1) - 1)
+            self._savepoint_name = None
         self._id = None
         self._release_lock()
 
@@ -808,13 +852,33 @@ class SqliteFirestoreClient:
 
     def _get_reader_conn(self) -> Tuple[sqlite3.Connection, bool]:
         """Return (conn, needs_write_lock). Uses lock-free thread-local WAL reader outside write txs."""
-        if self._is_memory or getattr(self._tx_local, "depth", 0) > 0:
+        if self._closed or self._is_memory or getattr(self._tx_local, "depth", 0) > 0:
+            if self._closed:
+                self._reader_tls.holder = None
+                self._reader_tls.conn = None
             return self._conn, True
-        rconn = getattr(self._reader_tls, "conn", None)
-        if rconn is not None:
-            return rconn, False
+        holder = getattr(self._reader_tls, "holder", None)
+        if holder is not None:
+            return holder.conn, False
         rconn = self._open_conn(read_only=True)
-        self._reader_tls.conn = rconn
+        class _ReaderHolder:
+            __slots__ = ("conn", "__weakref__")
+            def __init__(self, c: sqlite3.Connection) -> None:
+                self.conn = c
+        holder = _ReaderHolder(rconn)
+        conns_lock = self._reader_conns_lock
+        conns_list = self._reader_conns
+        def _cleanup_reader(c: sqlite3.Connection = rconn) -> None:
+            with conns_lock:
+                try:
+                    conns_list.remove(c)
+                except ValueError:
+                    pass
+            try:
+                c.close()
+            except Exception:
+                pass
+        weakref.finalize(holder, _cleanup_reader)
         with self._reader_conns_lock:
             if self._closed:
                 try:
@@ -823,7 +887,39 @@ class SqliteFirestoreClient:
                     pass
                 return self._conn, True
             self._reader_conns.append(rconn)
+        self._reader_tls.holder = holder
+        self._reader_tls.conn = rconn
         return rconn, False
+
+    def _tx_begin_locked(self) -> Optional[str]:
+        depth = getattr(self._tx_local, "depth", 0)
+        if depth > 0:
+            sp_name = f"lb_sp_{depth}"
+            self._conn.execute(f"SAVEPOINT {sp_name}")
+            self._tx_local.depth = depth + 1
+            return sp_name
+        self._conn.execute("BEGIN IMMEDIATE")
+        self._tx_local.depth = 1
+        return None
+
+    def _tx_commit_locked(self, sp_name: Optional[str]) -> None:
+        if sp_name is not None:
+            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        else:
+            self._conn.execute("COMMIT")
+        self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
+
+    def _tx_rollback_locked(self, sp_name: Optional[str]) -> None:
+        try:
+            if sp_name is not None:
+                self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            else:
+                self._conn.execute("ROLLBACK")
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
 
     def _add_column_if_missing(self, table: str, col_name: str, col_def: str) -> bool:
         cols = {
@@ -842,66 +938,75 @@ class SqliteFirestoreClient:
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS lb_docs (
-                    collection TEXT NOT NULL,
-                    doc_id TEXT NOT NULL,
-                    data_json TEXT NOT NULL,
-                    updated_at_ms INTEGER NOT NULL,
-                    expire_at_ms INTEGER,
-                    collection_leaf TEXT,
-                    PRIMARY KEY (collection, doc_id)
-                );
-                """
-            )
-            added_expire = self._add_column_if_missing("lb_docs", "expire_at_ms", "INTEGER")
-            added_leaf = self._add_column_if_missing("lb_docs", "collection_leaf", "TEXT")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection ON lb_docs(collection);"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_lb_docs_expire_at ON lb_docs(expire_at_ms) WHERE expire_at_ms IS NOT NULL;"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection_leaf ON lb_docs(collection_leaf);"
-            )
-            if added_leaf:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
                 self._conn.execute(
-                    "UPDATE lb_docs SET collection_leaf = "
-                    "CASE WHEN instr(collection, '/') > 0 THEN substr(collection, length(collection) - instr(collection, '/') + 1) ELSE collection END "
-                    "WHERE collection_leaf IS NULL;"
+                    """
+                    CREATE TABLE IF NOT EXISTS lb_docs (
+                        collection TEXT NOT NULL,
+                        doc_id TEXT NOT NULL,
+                        data_json TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        expire_at_ms INTEGER,
+                        collection_leaf TEXT,
+                        PRIMARY KEY (collection, doc_id)
+                    );
+                    """
                 )
-                # Ensure nested multi-slash paths have exact rightmost leaf segment.
-                bad_rows = self._conn.execute(
-                    "SELECT rowid, collection FROM lb_docs WHERE collection LIKE '%/%';"
-                ).fetchall()
-                if bad_rows:
-                    self._conn.executemany(
-                        "UPDATE lb_docs SET collection_leaf = ? WHERE rowid = ?",
-                        [(str(c).rsplit("/", 1)[-1], int(rid)) for rid, c in bad_rows],
+                added_expire = self._add_column_if_missing("lb_docs", "expire_at_ms", "INTEGER")
+                added_leaf = self._add_column_if_missing("lb_docs", "collection_leaf", "TEXT")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection ON lb_docs(collection);"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lb_docs_expire_at ON lb_docs(expire_at_ms) WHERE expire_at_ms IS NOT NULL;"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lb_docs_collection_leaf ON lb_docs(collection_leaf);"
+                )
+                if added_leaf:
+                    self._conn.execute(
+                        "UPDATE lb_docs SET collection_leaf = "
+                        "CASE WHEN instr(collection, '/') > 0 THEN substr(collection, length(collection) - instr(collection, '/') + 1) ELSE collection END "
+                        "WHERE collection_leaf IS NULL;"
                     )
-            if added_expire:
-                exp_rows = self._conn.execute(
-                    "SELECT rowid, data_json FROM lb_docs WHERE data_json LIKE ?",
-                    ('%"expireAt"%',),
-                ).fetchall()
-                if exp_rows:
-                    updates_exp: List[Tuple[int, int]] = []
-                    for rid, raw_j in exp_rows:
-                        try:
-                            parsed = json.loads(raw_j)
-                            if isinstance(parsed, dict):
-                                exp_ms = _extract_expire_at_ms(parsed)
-                                if exp_ms is not None:
-                                    updates_exp.append((exp_ms, int(rid)))
-                        except Exception:
-                            continue
-                    if updates_exp:
+                    # Ensure nested multi-slash paths have exact rightmost leaf segment.
+                    bad_rows = self._conn.execute(
+                        "SELECT rowid, collection FROM lb_docs WHERE collection LIKE '%/%';"
+                    ).fetchall()
+                    if bad_rows:
                         self._conn.executemany(
-                            "UPDATE lb_docs SET expire_at_ms = ? WHERE rowid = ?",
-                            updates_exp,
+                            "UPDATE lb_docs SET collection_leaf = ? WHERE rowid = ?",
+                            [(str(c).rsplit("/", 1)[-1], int(rid)) for rid, c in bad_rows],
                         )
+                if added_expire:
+                    exp_rows = self._conn.execute(
+                        "SELECT rowid, data_json FROM lb_docs WHERE data_json LIKE ?",
+                        ('%"expireAt"%',),
+                    ).fetchall()
+                    if exp_rows:
+                        updates_exp: List[Tuple[int, int]] = []
+                        for rid, raw_j in exp_rows:
+                            try:
+                                parsed = json.loads(raw_j)
+                                if isinstance(parsed, dict):
+                                    exp_ms = _extract_expire_at_ms(parsed)
+                                    if exp_ms is not None:
+                                        updates_exp.append((exp_ms, int(rid)))
+                            except Exception:
+                                continue
+                        if updates_exp:
+                            self._conn.executemany(
+                                "UPDATE lb_docs SET expire_at_ms = ? WHERE rowid = ?",
+                                updates_exp,
+                            )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
 
             # Dedicated indexed analytics / EI / notification rollup tables.
             self._conn.execute(
@@ -1202,27 +1307,63 @@ class SqliteFirestoreClient:
             yield conn
 
     @contextmanager
+    def sql_read_tx(self) -> Iterator[sqlite3.Connection]:
+        """Yield a SQLite connection inside an explicit read transaction snapshot (BEGIN ... ROLLBACK).
+
+        Safely reuses an already-active transaction so nested calls or callers inside
+        sql_transaction() do not issue a nested BEGIN/ROLLBACK.
+        """
+        conn, needs_lock = self._get_reader_conn()
+        if needs_lock:
+            with self._lock:
+                if getattr(self._tx_local, "depth", 0) > 0 or conn.in_transaction:
+                    yield conn
+                    return
+                conn.execute("BEGIN")
+                try:
+                    yield conn
+                finally:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+        else:
+            if conn.in_transaction:
+                yield conn
+                return
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+
+    @contextmanager
     def sql_transaction(self) -> Iterator[sqlite3.Connection]:
-        """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE transaction."""
+        """Yield the SQLite connection inside a thread-locked BEGIN IMMEDIATE (or nested SAVEPOINT) transaction."""
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            self._tx_local.depth = getattr(self._tx_local, "depth", 0) + 1
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 yield self._conn
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.OperationalError:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
-            finally:
-                self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
 
     def execute_sql(self, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
         """Execute a single SQL statement safely (using lock-free WAL reader for pure SELECTs)."""
-        sql_head = sql.lstrip()[:7].upper()
-        if sql_head.startswith("SELECT ") or sql_head.startswith("WITH "):
+        stripped = sql.lstrip()
+        head_tok = stripped.split(None, 1)[0].upper() if stripped else ""
+        is_readonly_query = head_tok == "SELECT" or (
+            head_tok == "WITH"
+            and not re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", stripped, re.IGNORECASE)
+        )
+        if is_readonly_query:
             conn, needs_lock = self._get_reader_conn()
             if needs_lock:
                 with self._lock:
@@ -1233,21 +1374,21 @@ class SqliteFirestoreClient:
             return cur.fetchall()
 
     def executemany_sql(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> int:
-        """Execute a parameterized SQL statement for many rows inside BEGIN IMMEDIATE."""
+        """Execute a parameterized SQL statement for many rows inside BEGIN IMMEDIATE (or nested SAVEPOINT)."""
         rows = [tuple(p) for p in seq_of_params]
         if not rows:
             return 0
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 cur = self._conn.executemany(sql, rows)
-                self._conn.execute("COMMIT")
+                self._tx_commit_locked(sp_name)
+                committed = True
                 return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows))
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.OperationalError:
-                    pass
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
     def get_last_pruned_at_ms(self) -> Optional[int]:
@@ -1439,6 +1580,21 @@ class SqliteFirestoreClient:
         if not filters:
             return clauses, params
         for fp, op, val in filters:
+            if fp == "__name__":
+                if op == "==" and isinstance(val, str):
+                    clauses.append("doc_id = ?")
+                    params.append(val)
+                elif op == "!=" and isinstance(val, str):
+                    clauses.append("doc_id != ?")
+                    params.append(val)
+                elif op in ("<", "<=", ">", ">=") and isinstance(val, str):
+                    clauses.append(f"doc_id {op} ?")
+                    params.append(val)
+                elif op == "in" and isinstance(val, (list, tuple, set)) and 0 < len(val) <= 200 and all(isinstance(x, str) for x in val):
+                    placeholders = ",".join("?" for _ in val)
+                    clauses.append(f"doc_id IN ({placeholders})")
+                    params.extend(val)
+                continue
             if not isinstance(fp, str) or not _SAFE_JSON_FIELD_RE.fullmatch(fp):
                 continue
             jpath = f"$.{fp}"
@@ -1459,13 +1615,13 @@ class SqliteFirestoreClient:
                 params.extend([jpath, jpath, val])
             elif op == "==" and isinstance(val, (int, float)) and not isinstance(val, bool):
                 clauses.append(
-                    "json_type(data_json, ?) IN ('integer', 'real', 'true', 'false') "
+                    "json_type(data_json, ?) IN ('integer', 'real') "
                     "AND json_extract(data_json, ?) = ?"
                 )
                 params.extend([jpath, jpath, val])
             elif op == "==" and isinstance(val, bool):
                 clauses.append(
-                    "json_type(data_json, ?) IN ('true', 'false', 'integer', 'real') "
+                    "json_type(data_json, ?) IN ('true', 'false') "
                     "AND json_extract(data_json, ?) = ?"
                 )
                 params.extend([jpath, jpath, 1 if val else 0])
@@ -1479,7 +1635,7 @@ class SqliteFirestoreClient:
                 elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val):
                     placeholders = ",".join("?" for _ in val)
                     clauses.append(
-                        f"json_type(data_json, ?) IN ('integer', 'real', 'true', 'false') "
+                        f"json_type(data_json, ?) IN ('integer', 'real') "
                         f"AND json_extract(data_json, ?) IN ({placeholders})"
                     )
                     params.extend([jpath, jpath, *val])
@@ -1534,7 +1690,7 @@ class SqliteFirestoreClient:
             return
         leaf = col.rsplit("/", 1)[-1]
         if op == "create":
-            resolved = _merge_dict({}, payload or {}, inplace=True)
+            resolved = _merge_dict({}, payload or {}, inplace=True, expand_dotted=False)
             exp_ms = _extract_expire_at_ms(resolved)
             try:
                 self._conn.execute(
@@ -1553,7 +1709,7 @@ class SqliteFirestoreClient:
             if row is None:
                 raise _GoogleNotFound(f"Document not found: {col}/{doc_id}")
             existing = _loads_doc(row[0])
-            merged = _merge_dict(existing, payload or {}, inplace=True)
+            merged = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=True, replace_maps=True)
             exp_ms = _extract_expire_at_ms(merged)
             self._conn.execute(
                 "UPDATE lb_docs SET data_json = ?, updated_at_ms = ?, expire_at_ms = ?, collection_leaf = ? "
@@ -1568,9 +1724,9 @@ class SqliteFirestoreClient:
                     (col, doc_id),
                 ).fetchone()
                 existing = _loads_doc(row[0]) if row is not None else {}
-                final_doc = _merge_dict(existing, payload or {}, inplace=True)
+                final_doc = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=False, replace_maps=False)
             else:
-                final_doc = _merge_dict({}, payload or {}, inplace=True)
+                final_doc = _merge_dict({}, payload or {}, inplace=True, expand_dotted=False, replace_maps=False)
             exp_ms = _extract_expire_at_ms(final_doc)
             self._conn.execute(
                 "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms, expire_at_ms, collection_leaf) "
@@ -1584,69 +1740,69 @@ class SqliteFirestoreClient:
     def _create_doc(self, col: str, doc_id: str, data: Dict[str, Any]) -> None:
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 self._apply_op_in_tx("create", col, doc_id, data, False, now_ms)
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
     def _set_doc(self, col: str, doc_id: str, data: Dict[str, Any], *, merge: bool) -> None:
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 self._apply_op_in_tx("set", col, doc_id, data, merge, now_ms)
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
     def _update_doc(self, col: str, doc_id: str, updates: Dict[str, Any]) -> None:
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 self._apply_op_in_tx("update", col, doc_id, updates, True, now_ms)
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
     def _delete_doc(self, col: str, doc_id: str) -> None:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 self._apply_op_in_tx("delete", col, doc_id, None, False, int(time.time() * 1000))
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
     def _commit_batch(self, ops: List[Tuple[str, SqliteDocumentRef, Optional[Dict[str, Any]], bool]]) -> None:
         now_ms = int(time.time() * 1000)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 for op, ref, payload, merge in ops:
                     self._apply_op_in_tx(op, ref._collection_path, ref.id, payload, merge, now_ms)
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise

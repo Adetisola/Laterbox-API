@@ -530,10 +530,17 @@ def evaluate_capabilities(
     remote_config: Optional[ConfigPayload] = None,
 ) -> Dict[str, Any]:
     """Resolve effective live capability states from static manifest + remote config + Android runtime snapshot."""
+    from config.validation import is_notice_active_at
+
     manifest = _DEFAULT_MANIFEST
     features = remote_config.features if (remote_config and remote_config.features) else {}
     maint = remote_config.maintenance if remote_config else None
-    online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
+    online_maintenance = bool(
+        maint
+        and maint.enabled
+        and maint.mode in ("partial", "full")
+        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
+    )
     services_paused = online_maintenance or (
         runtime is not None and runtime.onlineServicesPaused is True
     )
