@@ -3816,8 +3816,13 @@ class FirestoreAnalyticsRepository:
                                 existing_last = int(existing_doc.get("lastActiveAtMs") or 0)
                             except (TypeError, ValueError):
                                 existing_last = 0
+                        active_days = mp["activeDays"]
+                        if au is None and isinstance(existing_doc, dict):
+                            existing_days = existing_doc.get("activeDays")
+                            if isinstance(existing_days, list):
+                                active_days = active_days.union(day for day in existing_days if isinstance(day, str))
                         patch: Dict[str, Any] = {
-                            "activeDays": au(sorted(mp["activeDays"])) if au is not None else sorted(mp["activeDays"]),
+                            "activeDays": au(sorted(active_days)) if au is not None else sorted(active_days),
                             "lastActiveAtMs": max(existing_last, int(mp["lastActiveAtMs"])),
                         }
                         if mp["experimentId"]:

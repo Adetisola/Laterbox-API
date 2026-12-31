@@ -1024,6 +1024,7 @@ def test_analytics_watch_cohort_meta_last_active_at_ms_monotonic(tmp_path, monke
     db_path = tmp_path / "cohort_mono.db"
     db = SqliteFirestoreClient(str(db_path))
     monkeypatch.setenv("LATERBOX_STORAGE_BACKEND", "sqlite")
+    monkeypatch.setattr("analytics.repository._get_fb_firestore", lambda: None)
     repo = FirestoreAnalyticsRepository(prefix="test_mono")
 
     t_today = 1_798_700_000_000
@@ -1054,6 +1055,7 @@ def test_analytics_watch_cohort_meta_last_active_at_ms_monotonic(tmp_path, monke
     doc = db.collection("test_mono_watch_cohort_meta").document(_hash_install_id("inst_mono")).get().to_dict()
     assert doc is not None
     assert doc["lastActiveAtMs"] == t_today
+    assert doc["activeDays"] == ["2026-12-30", "2026-12-31"]
     db.close()
 
 
@@ -1099,3 +1101,239 @@ def test_security_malformed_jwks_returns_503_not_401(monkeypatch):
     client = TestClient(api.app)
     resp = client.get("/home", headers={"X-Firebase-AppCheck": tok})
     assert resp.status_code == 503
+
+
+@pytest.mark.parametrize("playable", [True, False])
+def test_catalog_upgrade_merges_live_weak_record_before_deletion(playable):
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    upgrading = EiV3Repository(prefix="upgrade_catalog", db_override=db)
+    playback = EiV3Repository(prefix="upgrade_catalog", db_override=db)
+    weak = CatalogRecordV3(
+        canonicalId="moviebox:101", mediaKey="moviebox:101", providerId="moviebox",
+        titleId="101", title="Upgrade Me", metadataVersion="weak",
+        providers={"moviebox": ProviderPresenceV3(
+            providerId="moviebox", providerItemId="101", mediaKey="moviebox:101",
+            lastVerifiedAtMs=1, detailPath="/old-detail",
+        )},
+    )
+    upgrading.upsert_catalog_records([weak])
+    updated_presence = weak.providers["moviebox"].model_copy(update={
+        "detailPath": "/new-detail", "lastVerifiedAtMs": 2,
+    })
+    playback.upsert_catalog_records([weak.model_copy(update={"providers": {"moviebox": updated_presence}})])
+    playback_record = playback.record_provider_stream_outcome(
+        "moviebox", "101", playable=playable, failure_category="" if playable else "empty_streams",
+    )
+    expected_presence = playback_record.providers["moviebox"]
+    intermediate = weak.model_copy(update={"canonicalId": "tmdb:101", "tmdbId": "101"})
+    upgraded = weak.model_copy(update={
+        "canonicalId": "imdb:tt1000101", "imdbId": "tt1000101", "metadataVersion": "canonical",
+    })
+    upgrading.upsert_catalog_records([intermediate, upgraded])
+
+    weak_ref = upgrading._catalog_record_doc(db, _shard_id_for_media_key(weak.canonicalId), weak.canonicalId)
+    assert not weak_ref.get().exists
+    reader = EiV3Repository(prefix="upgrade_catalog", db_override=db)
+    final = reader.resolve_catalog_record(weak.mediaKey)
+    assert final is not None
+    assert final.canonicalId == upgraded.canonicalId
+    assert final.metadataVersion == "canonical"
+    assert final.tmdbId == "101"
+    presence = final.providers["moviebox"]
+    assert presence.detailPath == "/new-detail"
+    for field in (
+        "streamStatus", "streamVerifiedAtMs", "consecutiveEmptyFailures", "availabilityVersion",
+        "lastFailureCategory", "lastPlaybackFailureAtMs", "lastPlaybackSuccessAtMs",
+    ):
+        assert getattr(presence, field) == getattr(expected_presence, field)
+
+
+def test_catalog_upgrade_chunks_weak_deletes_with_their_canonical_writes(monkeypatch):
+    from ei.v3_repository import _shard_id_for_media_key
+    from storage.sqlite_firestore import SqliteTransaction
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="chunk_catalog", db_override=db)
+    weak_records = [
+        CatalogRecordV3(canonicalId=f"moviebox:{i}", mediaKey=f"moviebox:{i}", title=f"Title {i}")
+        for i in range(250)
+    ]
+    repo.upsert_catalog_records(weak_records)
+    upgrades = [rec.model_copy(update={"canonicalId": f"imdb:tt{i:07d}"}) for i, rec in enumerate(weak_records)]
+    targets_by_weak = {weak.canonicalId: target.canonicalId for weak, target in zip(weak_records, upgrades)}
+    weak_keys_by_doc_id = {
+        repo._catalog_record_doc(db, _shard_id_for_media_key(key), key).id: key
+        for key in targets_by_weak
+    }
+
+    operations = []
+    deleted = set()
+    original_get = SqliteTransaction.get
+    original_set = SqliteTransaction.set
+    original_delete = SqliteTransaction.delete
+
+    def track_get(tx, ref):
+        operations.append(("get", ref.id))
+        return original_get(tx, ref)
+
+    def track_set(tx, ref, data, **kwargs):
+        operations.append(("set", data["canonicalId"]))
+        return original_set(tx, ref, data, **kwargs)
+
+    def track_delete(tx, ref):
+        weak_id = weak_keys_by_doc_id[ref.id]
+        operations.append(("delete", weak_id))
+        deleted.add(weak_id)
+        return original_delete(tx, ref)
+
+    original_run = repo._run_db_tx
+
+    def check_transaction(db_arg, firebase, callback):
+        operations.clear()
+        result = original_run(db_arg, firebase, callback)
+        assert len(operations) <= 450
+        for index, (operation, key) in enumerate(operations):
+            if operation == "delete":
+                assert ("set", targets_by_weak[key]) in operations[:index]
+        return result
+
+    monkeypatch.setattr(SqliteTransaction, "get", track_get)
+    monkeypatch.setattr(SqliteTransaction, "set", track_set)
+    monkeypatch.setattr(SqliteTransaction, "delete", track_delete)
+    monkeypatch.setattr(repo, "_run_db_tx", check_transaction)
+    repo.upsert_catalog_records(upgrades)
+    assert deleted == set(targets_by_weak)
+
+
+def test_catalog_upsert_indexes_fields_loaded_only_in_the_transaction():
+    from ei.v3_models import ProviderPresenceV3
+
+    db = SqliteFirestoreClient(":memory:")
+    first = EiV3Repository(prefix="index_catalog", db_override=db)
+    stale = EiV3Repository(prefix="index_catalog", db_override=db)
+    base = CatalogRecordV3(canonicalId="moviebox:222", mediaKey="moviebox:222", title="Alias Target")
+    first.upsert_catalog_records([base])
+    stale._load_catalog_shards()
+    first.upsert_catalog_records([base.model_copy(update={
+        "imdbId": "tt2222222",
+        "tmdbId": "222",
+        "releaseYear": 2025,
+        "metadataVersion": "enriched",
+        "providers": {"provider:alias": ProviderPresenceV3(
+            providerId="provider", providerItemId="222", mediaKey="provider:alternate",
+        )},
+    })])
+    stale.upsert_catalog_records([base.model_copy(update={"hydrationStatus": "COMPLETE"})])
+
+    for alias in ("imdb:tt2222222", "tmdb:222", "provider:222", "provider:alternate", "provider:alias"):
+        assert stale.resolve_canonical_id(alias) == base.canonicalId
+    assert stale._title_year_to_canonical["movie:alias target:2025"] == base.canonicalId
+
+
+@pytest.mark.parametrize(("field", "preference"), [
+    ("audioTrackPreferences", {"en": 2.0}),
+    ("subtitleLanguagePreferences", {"es": 2.0}),
+    ("negativeGenreAttribution", {"horror": {"entity": 2.0}}),
+])
+def test_guest_link_preserves_account_with_only_one_preference(field, preference, monkeypatch):
+    from ei.repository import InMemoryEiRepository
+
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", InMemoryEiRepository)
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="link_preferences", db_override=db)
+    account, guest = "account:pref", "guest:pref"
+    repo.save_profile(account, UserUnderstandingProfileV3(scopeKey=account, **{field: preference}))
+    repo.save_profile(guest, UserUnderstandingProfileV3(
+        scopeKey=guest, explicitPreferences={"genre:comedy": 1.0}, summaryNarrative="Guest profile",
+    ))
+
+    assert repo.link_guest_to_account_v3(guest, account)["profileMerged"] == 1
+    final = repo.get_profile(account)
+    assert getattr(final, field) == preference
+    assert final.explicitPreferences == {"genre:comedy": 1.0}
+    assert final.summaryNarrative == ""
+
+
+@pytest.mark.parametrize("failure_stage", ["migration", "cleanup"])
+def test_guest_link_returns_503_and_retains_legacy_source_until_retry(monkeypatch, failure_stage):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ei import routes
+    from ei.models import SyncEntityEnvelope
+    from ei.repository import EiPersistenceError, InMemoryEiRepository
+
+    guest, account = "guest:link-retry", "account:link-retry"
+    v2_repo = InMemoryEiRepository()
+    v2_repo.upsert_sync_items(guest, [
+        SyncEntityEnvelope(entityType="movie_watchlist", entityId="movie", updatedAtMs=1),
+    ])
+    db = SqliteFirestoreClient(":memory:")
+    v3_repo = EiV3Repository(prefix="link_retry", db_override=db)
+    monkeypatch.setenv("LATERBOX_STORAGE_BACKEND", "sqlite")
+    monkeypatch.setattr(routes, "get_ei_repository", lambda: v2_repo)
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", lambda: v2_repo)
+    monkeypatch.setattr("ei.v3_repository.get_ei_v3_repository", lambda: v3_repo)
+    monkeypatch.setattr(routes.security, "resolve_ei_identity", lambda *a, **kw: SimpleNamespace(scope_key=account))
+    monkeypatch.setattr(routes.security, "verify_firebase_guest_id_token", lambda token: {"uid": "link-retry"})
+
+    async def synthesize(*args, **kwargs):
+        return SimpleNamespace(profileVersion=1), None
+
+    monkeypatch.setattr(routes.user_understanding, "synthesize_user_understanding", synthesize)
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.security.require_api_auth] = lambda: None
+    client = TestClient(app)
+
+    def link():
+        return client.post("/ei/v2/sync/link-guest", headers={"X-Laterbox-Guest-Token": "token"}, json={})
+
+    def fail(*args):
+        raise EiPersistenceError("Simulated storage outage")
+
+    with monkeypatch.context() as failing:
+        if failure_stage == "migration":
+            failing.setattr(v3_repo, "_stream_all_subcollection_snaps", fail)
+        else:
+            failing.setattr(v2_repo, "delete_scope_data", fail)
+        response = link()
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "ei_persistence_unavailable"
+        assert len(v2_repo.pull_sync_items(guest)[0]) == 1
+
+    assert link().status_code == 200
+    assert not v2_repo.pull_sync_items(guest)[0]
+    assert len(v2_repo.pull_sync_items(account)[0]) == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"error": "Login failed"},
+    {"data": ["invalid envelope"]},
+    {"data": {"token": "  "}},
+    {"data": {"token": {"invalid": "shape"}}},
+])
+def test_failed_visitor_login_cannot_replace_token_from_x_user(monkeypatch, payload):
+    from types import SimpleNamespace
+
+    import api
+
+    engine = api.MovieBoxEngine()
+    engine._native_v4_token = "existing-token"
+    monkeypatch.setattr(api, "NATIVE_HOST_POOL", ["https://upstream.example"])
+    monkeypatch.setattr(engine, "_http_post", lambda *a, **kw: SimpleNamespace(
+        status_code=200,
+        headers={"x-user": '{"token": "stale-token"}'},
+        json=lambda: payload,
+    ))
+
+    with pytest.raises(HTTPException) as exc:
+        engine._v4_visitor_login(force=True)
+    assert exc.value.status_code == 502
+    assert engine._native_v4_token == "existing-token"

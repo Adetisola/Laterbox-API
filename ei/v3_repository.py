@@ -2121,6 +2121,33 @@ class EiV3Repository:
     # Sharded Canonical Content Intelligence Index (8 Shards)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _index_catalog_record(
+        cid: str,
+        rec: CatalogRecordV3,
+        ext_map: Dict[str, str],
+        prov_map: Dict[str, str],
+        ty_map: Dict[str, str],
+    ) -> None:
+        if rec.mediaKey:
+            prov_map[rec.mediaKey] = cid
+        if rec.providerId and rec.titleId:
+            prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
+        for pkey, pval in rec.providers.items():
+            prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
+            if pval.mediaKey:
+                prov_map[pval.mediaKey] = cid
+            if pkey and ":" in pkey:
+                prov_map[pkey] = cid
+        if rec.imdbId:
+            ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+        if rec.tmdbId:
+            ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
+        norm = rec.normalizedTitle or _catalog_norm_title(rec.title)
+        if norm and rec.releaseYear:
+            ctype = (rec.contentType or rec.format or "movie").lower()
+            ty_map[f"{ctype}:{norm}:{rec.releaseYear}"] = cid
+
     def _rebuild_catalog_indexes_locked(self) -> None:
         prov_map: Dict[str, str] = {}
         ext_map: Dict[str, str] = {}
@@ -2129,24 +2156,7 @@ class EiV3Repository:
         for shard in self._catalog_shards.values():
             for cid, rec in shard.records.items():
                 cids_set.add(cid)
-                if rec.mediaKey:
-                    prov_map[rec.mediaKey] = cid
-                if rec.providerId and rec.titleId:
-                    prov_map[f"{rec.providerId}:{rec.titleId}"] = cid
-                for pkey, pval in rec.providers.items():
-                    prov_map[f"{pval.providerId}:{pval.providerItemId}"] = cid
-                    if pval.mediaKey:
-                        prov_map[pval.mediaKey] = cid
-                    if pkey and ":" in pkey:
-                        prov_map[pkey] = cid
-                if rec.imdbId:
-                    ext_map[f"imdb:{rec.imdbId.strip().lower()}"] = cid
-                if rec.tmdbId:
-                    ext_map[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
-                norm = rec.normalizedTitle or _catalog_norm_title(rec.title)
-                if norm and rec.releaseYear:
-                    ctype = (rec.contentType or rec.format or "movie").lower()
-                    ty_map[f"{ctype}:{norm}:{rec.releaseYear}"] = cid
+                self._index_catalog_record(cid, rec, ext_map, prov_map, ty_map)
         self._canonical_ids_set = cids_set
         self._provider_to_canonical = prov_map
         self._ext_id_to_canonical = ext_map
@@ -2751,22 +2761,27 @@ class EiV3Repository:
         if existing is None:
             return incoming.model_copy(deep=True)
         merged = existing.model_copy(deep=True)
-        merged.mediaKey = incoming.mediaKey or existing.mediaKey
-        merged.detailPath = incoming.detailPath or existing.detailPath
-        merged.catalogAvailable = incoming.catalogAvailable
-        merged.providerAvailable = incoming.providerAvailable
-        merged.lastVerifiedAtMs = max(existing.lastVerifiedAtMs, incoming.lastVerifiedAtMs)
-        merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
-        if incoming.dubs:
+        incoming_is_current = incoming.lastVerifiedAtMs >= existing.lastVerifiedAtMs
+        if incoming_is_current or not existing.mediaKey:
+            merged.mediaKey = incoming.mediaKey or existing.mediaKey
+        if incoming_is_current or not existing.detailPath:
+            merged.detailPath = incoming.detailPath or existing.detailPath
+        if incoming_is_current or not existing.metadataVersion:
+            merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
+        if incoming.dubs and (incoming_is_current or not existing.dubs):
             merged.dubs = list(incoming.dubs)
-        # Propagate MovieBox hasResource transitions cleanly (including auto-recovery)
-        if incoming.hasResourceFlag is False:
+        if incoming_is_current:
+            merged.catalogAvailable = incoming.catalogAvailable
+            merged.providerAvailable = incoming.providerAvailable
+        merged.lastVerifiedAtMs = max(existing.lastVerifiedAtMs, incoming.lastVerifiedAtMs)
+        # Propagate MovieBox hasResource transitions, including auto-recovery.
+        if incoming.hasResourceFlag is False and incoming_is_current:
             merged.hasResourceFlag = False
             merged.streamStatus = "UNAVAILABLE"
             merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, incoming.streamVerifiedAtMs or incoming.lastVerifiedAtMs)
             merged.lastFailureCategory = "no_resource"
             merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
-        elif incoming.hasResourceFlag is True:
+        elif incoming.hasResourceFlag is True and incoming_is_current:
             merged.hasResourceFlag = True
             if existing.streamStatus == "UNAVAILABLE" and existing.lastFailureCategory == "no_resource":
                 merged.streamStatus = "UNKNOWN"
@@ -2782,7 +2797,13 @@ class EiV3Repository:
             merged.lastPlaybackSuccessAtMs = incoming.lastPlaybackSuccessAtMs
         if incoming.lastPlaybackFailureAtMs > merged.lastPlaybackFailureAtMs:
             merged.lastPlaybackFailureAtMs = incoming.lastPlaybackFailureAtMs
-            merged.lastFailureCategory = incoming.lastFailureCategory or merged.lastFailureCategory
+        if max(incoming.lastPlaybackSuccessAtMs, incoming.lastPlaybackFailureAtMs) > max(
+            existing.lastPlaybackSuccessAtMs, existing.lastPlaybackFailureAtMs
+        ):
+            merged.lastFailureCategory = incoming.lastFailureCategory
+            merged.consecutiveEmptyFailures = incoming.consecutiveEmptyFailures
+            merged.streamVerifiedAtMs = max(merged.streamVerifiedAtMs, incoming.streamVerifiedAtMs)
+            merged.availabilityVersion = max(merged.availabilityVersion, incoming.availabilityVersion)
         return merged
 
     @staticmethod
@@ -3013,15 +3034,10 @@ class EiV3Repository:
     def _upsert_catalog_records_serialized(self, records: Sequence[CatalogRecordV3]) -> int:
         shards = self._load_catalog_shards()
         changed_records: Dict[Tuple[str, str], CatalogRecordV3] = {}
-        removed_records: Set[Tuple[str, str]] = set()
+        removed_records: Dict[Tuple[str, str], Tuple[str, str]] = {}
         dirty_shards: Set[str] = set()
         now_ms = _utc_now_ms()
         upserted = 0
-
-        staged_cids_add: Set[str] = set()
-        staged_ext_updates: Dict[str, str] = {}
-        staged_prov_updates: Dict[str, str] = {}
-        staged_ty_updates: Dict[str, str] = {}
 
         with self._lock:
             shards = dict(self._catalog_shards or shards)
@@ -3092,6 +3108,7 @@ class EiV3Repository:
                 cur_shard = shards.get(sid)
                 existing = cur_shard.records.get(canonical_id) if cur_shard is not None else None
 
+                removed_alias = False
                 # Clean up upgraded weak ID or legacy non-canonical duplicate keyed by raw mediaKey
                 for weak_key in {k for k in (target_cid, rec.mediaKey) if k and k != canonical_id}:
                     for old_sid in list(shards.keys()):
@@ -3107,12 +3124,14 @@ class EiV3Repository:
                             old_shard.updatedAtMs = now_ms
                             old_shard.recordCount = len(old_shard.records)
                             dirty_shards.add(old_sid)
-                            removed_records.add((old_sid, weak_key))
+                            removed_records[(old_sid, weak_key)] = (sid, canonical_id)
+                            removed_alias = True
                             changed_records.pop((old_sid, weak_key), None)
 
                 merged = self._merge_catalog_records(existing, rec, canonical_id, now_ms)
                 if (
-                    existing is not None
+                    not removed_alias
+                    and existing is not None
                     and existing.metadataVersion == merged.metadataVersion
                     and existing.imdbRating == merged.imdbRating
                     and existing.imdbRatingCount == merged.imdbRatingCount
@@ -3137,32 +3156,9 @@ class EiV3Repository:
                 shard.recordCount = len(shard.records)
                 dirty_shards.add(sid)
                 changed_records[(sid, canonical_id)] = merged
-                removed_records.discard((sid, canonical_id))
+                removed_records.pop((sid, canonical_id), None)
                 upserted += 1
-                # Stage O(1) index updates locally so failed Firestore commits never poison in-memory state.
-                staged_cids_add.add(canonical_id)
-                if merged.imdbId:
-                    ek = f"imdb:{merged.imdbId.strip().lower()}"
-                    local_ext[ek] = canonical_id
-                    staged_ext_updates[ek] = canonical_id
-                if merged.tmdbId:
-                    ek = f"tmdb:{merged.tmdbId.strip().lower()}"
-                    local_ext[ek] = canonical_id
-                    staged_ext_updates[ek] = canonical_id
-                if merged.mediaKey:
-                    local_prov[merged.mediaKey] = canonical_id
-                    staged_prov_updates[merged.mediaKey] = canonical_id
-                for pval in merged.providers.values():
-                    pk = f"{pval.providerId}:{pval.providerItemId}"
-                    local_prov[pk] = canonical_id
-                    staged_prov_updates[pk] = canonical_id
-                if merged.releaseYear:
-                    norm = merged.normalizedTitle or _catalog_norm_title(merged.title)
-                    ctype = (merged.contentType or merged.format or "movie").lower()
-                    if norm:
-                        tk = f"{ctype}:{norm}:{merged.releaseYear}"
-                        local_ty[tk] = canonical_id
-                        staged_ty_updates[tk] = canonical_id
+                self._index_catalog_record(canonical_id, merged, local_ext, local_prov, local_ty)
 
             if not dirty_shards:
                 return 0
@@ -3185,57 +3181,75 @@ class EiV3Repository:
                 deletes: List[Any] = []
                 if supports_subcol:
                     if supports_tx and changed_records:
-                        # Group removed weak keys so each canonical upsert merges atomically
-                        # against the CURRENT durable record (preventing cross-worker overwrites).
-                        removed_list = list(removed_records)
-                        tx_items = list(changed_records.items())
-                        # Keep transactions bounded well under Firestore's 500-op limit
-                        tx_chunk_size = 100
-                        removed_handled = False
-                        for start in range(0, len(tx_items), tx_chunk_size):
-                            chunk = tx_items[start : start + tx_chunk_size]
-                            chunk_removed = removed_list if not removed_handled else []
-                            removed_handled = True
+                        aliases_by_target: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+                        for old_key, target in removed_records.items():
+                            # A single batch can upgrade the same record more than once.
+                            while target in removed_records:
+                                target = removed_records[target]
+                            aliases_by_target.setdefault(target, []).append(old_key)
 
-                            def _apply_catalog_tx(tx: Any, _chunk=chunk, _rem=chunk_removed) -> Tuple[Dict[Tuple[str, str], CatalogRecordV3], int, int]:
-                                # All reads precede writes for Firestore transaction compatibility.
-                                snaps_by_key: Dict[Tuple[str, str], Any] = {}
-                                for (sid, cid), _mrec in _chunk:
-                                    ref = self._catalog_record_doc(db, sid, cid)
-                                    snaps_by_key[(sid, cid)] = tx.get(ref) if hasattr(db, "sql_transaction") else ref.get(transaction=tx)
-                                rem_snaps: List[Tuple[Any, Any]] = []
-                                for old_sid, old_cid in _rem:
-                                    old_ref = self._catalog_record_doc(db, old_sid, old_cid)
-                                    rem_snaps.append((old_ref, tx.get(old_ref) if hasattr(db, "sql_transaction") else old_ref.get(transaction=tx)))
+                        # Each document can cost one read and one write. Split oversized
+                        # alias groups across transactions that each merge into the same target.
+                        chunk_doc_limit = 225
+                        chunks: List[Dict[Tuple[str, str], List[Tuple[str, str]]]] = []
+                        chunk: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+                        chunk_docs = 0
+                        for key in changed_records:
+                            aliases = aliases_by_target.get(key, [])
+                            for start in range(0, max(1, len(aliases)), chunk_doc_limit - 1):
+                                group = aliases[start : start + chunk_doc_limit - 1]
+                                group_docs = 1 + len(group)
+                                if chunk_docs + group_docs > chunk_doc_limit:
+                                    chunks.append(chunk)
+                                    chunk = {}
+                                    chunk_docs = 0
+                                chunk[key] = group
+                                chunk_docs += group_docs
+                        if chunk:
+                            chunks.append(chunk)
 
-                                merged_out: Dict[Tuple[str, str], CatalogRecordV3] = {}
-                                tx_writes = 0
-                                for (sid, cid), mrec in _chunk:
-                                    snap = snaps_by_key[(sid, cid)]
-                                    durable_rec: Optional[CatalogRecordV3] = None
+                        def _apply_catalog_tx(
+                            tx: Any, targets: Dict[Tuple[str, str], List[Tuple[str, str]]],
+                        ) -> Tuple[Dict[Tuple[str, str], CatalogRecordV3], int, int]:
+                            # Firestore requires all reads to precede writes.
+                            refs = {}
+                            durable = {}
+                            for key, aliases in targets.items():
+                                for doc_key in [key, *aliases]:
+                                    ref = self._catalog_record_doc(db, *doc_key)
+                                    refs[doc_key] = ref
+                                    snap = tx.get(ref) if hasattr(db, "sql_transaction") else ref.get(transaction=tx)
                                     if getattr(snap, "exists", False):
-                                        raw = snap.to_dict() if hasattr(snap, "to_dict") else None
-                                        if isinstance(raw, dict):
-                                            try:
-                                                durable_rec = CatalogRecordV3.model_validate(raw)
-                                            except Exception:
-                                                durable_rec = None
-                                    final_rec = self._merge_catalog_records(durable_rec, mrec, cid, now_ms)
-                                    tx.set(self._catalog_record_doc(db, sid, cid), final_rec.model_dump(mode="json"), merge=False)
-                                    merged_out[(sid, cid)] = final_rec
-                                    tx_writes += 1
-                                for old_ref, _old_snap in rem_snaps:
-                                    tx.delete(old_ref)
-                                    tx_writes += 1
-                                return merged_out, len(snaps_by_key) + len(rem_snaps), tx_writes
+                                        try:
+                                            durable[doc_key] = CatalogRecordV3.model_validate(snap.to_dict())
+                                        except (TypeError, ValueError):
+                                            pass
 
-                            merged_chunk, tx_r, tx_w = self._run_db_tx(db, fb_fs, _apply_catalog_tx)
+                            merged_out = {}
+                            tx_writes = 0
+                            for key, aliases in targets.items():
+                                _, cid = key
+                                base = durable.get(key)
+                                for old_key in aliases:
+                                    if old_key in durable:
+                                        base = self._merge_catalog_records(base, durable[old_key], cid, now_ms)
+                                final_rec = self._merge_catalog_records(base, changed_records[key], cid, now_ms)
+                                tx.set(refs[key], final_rec.model_dump(mode="json"), merge=False)
+                                for old_key in aliases:
+                                    tx.delete(refs[old_key])
+                                merged_out[key] = final_rec
+                                tx_writes += 1 + len(aliases)
+                            return merged_out, len(refs), tx_writes
+
+                        for targets in chunks:
+                            merged_chunk, tx_r, tx_w = self._run_db_tx(
+                                db, fb_fs, lambda tx: _apply_catalog_tx(tx, targets)
+                            )
                             reads_done += tx_r
                             writes_done += tx_w
                             for (sid, cid), final_rec in merged_chunk.items():
                                 changed_records[(sid, cid)] = final_rec
-                                if sid in shards_snapshot:
-                                    shards_snapshot[sid].records[cid] = final_rec
+                                shards_snapshot[sid].records[cid] = final_rec
                         for sid in dirty_shards:
                             writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
                     else:
@@ -3269,10 +3283,11 @@ class EiV3Repository:
             if removed_records:
                 self._rebuild_catalog_indexes_locked()
             else:
-                self._canonical_ids_set.update(staged_cids_add)
-                self._ext_id_to_canonical.update(staged_ext_updates)
-                self._provider_to_canonical.update(staged_prov_updates)
-                self._title_year_to_canonical.update(staged_ty_updates)
+                for (_, cid), final_rec in changed_records.items():
+                    self._canonical_ids_set.add(cid)
+                    self._index_catalog_record(
+                        cid, final_rec, self._ext_id_to_canonical, self._provider_to_canonical, self._title_year_to_canonical,
+                    )
             for _, cid in changed_records:
                 self._point_record_cache.pop(cid, None)
             for _, old_cid in removed_records:
@@ -4237,6 +4252,9 @@ class EiV3Repository:
             prof.creatorAffinities,
             prof.franchiseAffinities,
             prof.languagePreferences,
+            prof.audioTrackPreferences,
+            prof.subtitleLanguagePreferences,
+            prof.negativeGenreAttribution,
             prof.originalLanguagePreferences,
             prof.productionCountryPreferences,
             prof.cinemaIndustryPreferences,
@@ -4471,7 +4489,9 @@ class EiV3Repository:
         self.invalidate_snapshot(account_scope)
 
         # Delete guest source data ONLY after all events, feedback, and profile merge succeeded.
-        self.delete_account_data(guest_scope)
+        deletion = self.delete_account_data(guest_scope)
+        if deletion.status != "COMPLETED":
+            raise EiPersistenceError(f"Guest source data deletion did not complete ({deletion.status})")
         return {
             "movedEvents": moved_events,
             "movedFeedback": moved_feedback,

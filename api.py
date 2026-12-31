@@ -2003,14 +2003,17 @@ class MovieBoxEngine:
                     payload = resp.json()
                 except Exception:
                     continue
+                data = payload.get("data") if isinstance(payload, dict) else None
+                raw_token = data.get("token") if isinstance(data, dict) else None
+                token = raw_token.strip() if isinstance(raw_token, str) else ""
+                if not token:
+                    continue
                 self._absorb_v4_x_user(getattr(resp, "headers", None), expected_generation=login_generation)
-                token = str(((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("token") or "").strip()
-                if token:
-                    self._native_v4_token = token
-                    self._native_v4_token_created_at = time.monotonic()
-                    self._native_v4_request_count = 0
-                    self._native_v4_host_idx = idx
-                    return token
+                self._native_v4_token = token
+                self._native_v4_token_created_at = time.monotonic()
+                self._native_v4_request_count = 0
+                self._native_v4_host_idx = idx
+                return token
 
             if saw_429:
                 retry_sec = int(max(1, round(max_retry_after or self._NATIVE_429_COOLDOWN_SEC)))

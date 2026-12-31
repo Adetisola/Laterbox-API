@@ -402,16 +402,13 @@ async def post_sync_link_guest(
             seed_profile=guest_prof,
             use_cloud_model=False,
         )
-        v3_stats: Dict[str, Any] = {}
-        try:
-            from ei.v3_repository import get_ei_v3_repository
+        # V2 copies guest data first. V3 cleans up both guest stores after its migration succeeds.
+        from ei.v3_repository import get_ei_v3_repository
 
-            v3_stats = get_ei_v3_repository().link_guest_to_account_v3(
-                guest_scope,
-                account_identity.scope_key,
-            )
-        except Exception:
-            v3_stats = {}
+        v3_stats = get_ei_v3_repository().link_guest_to_account_v3(
+            guest_scope,
+            account_identity.scope_key,
+        )
     return {
         "linked": True,
         "guestScopeKey": guest_scope,
