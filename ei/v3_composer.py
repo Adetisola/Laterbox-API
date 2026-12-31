@@ -203,10 +203,42 @@ class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
             out["nextBestWatchReason"] = ""
         else:
             out["nextBestWatchReason"] = str(out["nextBestWatchReason"]).strip()[:220]
-        for list_field in ("tonightsThreeKeys", "tonightsThreeReasons", "tonightsBackupKeys", "tonightsBackupReasons"):
-            raw_list = out.get(list_field)
-            if isinstance(raw_list, list):
-                out[list_field] = [str(x).strip()[:220] for x in raw_list if x is not None][:3]
+        for keys_field, reasons_field in (
+            ("tonightsThreeKeys", "tonightsThreeReasons"),
+            ("tonightsBackupKeys", "tonightsBackupReasons"),
+        ):
+            raw_keys = out.get(keys_field)
+            raw_reasons = out.get(reasons_field)
+            has_keys = isinstance(raw_keys, list)
+            has_reasons = isinstance(raw_reasons, list)
+            if has_keys or has_reasons:
+                reasons_list = raw_reasons if has_reasons else []
+                if has_keys:
+                    norm_keys: List[str] = []
+                    norm_reasons: List[str] = []
+                    seen_keys: Set[str] = set()
+                    for idx, raw_k in enumerate(raw_keys):
+                        if raw_k is None:
+                            continue
+                        k = str(raw_k).strip()[:220]
+                        if not k or k in seen_keys:
+                            continue
+                        seen_keys.add(k)
+                        raw_r = reasons_list[idx] if idx < len(reasons_list) else None
+                        r = "" if raw_r is None else str(raw_r).strip()[:220]
+                        norm_keys.append(k)
+                        if has_reasons:
+                            norm_reasons.append(r)
+                        if len(norm_keys) >= 3:
+                            break
+                    out[keys_field] = norm_keys
+                    if has_reasons:
+                        out[reasons_field] = norm_reasons
+                else:
+                    out[reasons_field] = [
+                        "" if x is None else str(x).strip()[:220]
+                        for x in reasons_list[:3]
+                    ]
         return out
 
 

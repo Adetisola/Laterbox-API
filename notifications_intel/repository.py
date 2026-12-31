@@ -29,6 +29,9 @@ _fb_firestore_lock = threading.Lock()
 
 MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
 RETENTION_WINDOW_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
+# Outside _SAFE_META_TOKEN_RE (^[A-Za-z0-9_.:-]{1,64}$) so missing versions
+# can never collide with an explicit policyVersion="unspecified" input.
+MISSING_POLICY_VERSION_KEY = "$missing"
 
 DOMAIN_LABELS = {
     "movies_tv": "Watch Tab",
@@ -599,14 +602,15 @@ def _build_overview_from_daily_docs(
         for outcome in pv_tracked_sums
     }
     if any(v > 0 for v in unversioned_rem.values()):
-        unspec = policy_version_totals.setdefault("unspecified", {o: 0 for o in ALL_OUTCOME_KEYS})
+        missing_bucket = policy_version_totals.setdefault(MISSING_POLICY_VERSION_KEY, {o: 0 for o in ALL_OUTCOME_KEYS})
         for outcome, rem in unversioned_rem.items():
             if rem > 0:
-                unspec[outcome] = int(unspec.get(outcome, 0) or 0) + rem
+                missing_bucket[outcome] = int(missing_bucket.get(outcome, 0) or 0) + rem
 
     by_policy_version: List[Dict[str, Any]] = [
         {
-            "policyVersion": pv,
+            "policyVersion": "unspecified" if pv == MISSING_POLICY_VERSION_KEY else pv,
+            "policyVersionSpecified": pv != MISSING_POLICY_VERSION_KEY,
             "evaluated": int(stats.get("evaluated", 0) or 0),
             "eligible": int(stats.get("eligible", 0) or 0),
             "postedToOs": int(stats.get("posted", 0) or 0),
@@ -621,7 +625,7 @@ def _build_overview_from_daily_docs(
         }
         for pv, stats in sorted(
             policy_version_totals.items(),
-            key=lambda kv: (kv[0] == "unspecified", kv[0]),
+            key=lambda kv: (kv[0] == MISSING_POLICY_VERSION_KEY, kv[0] == "unspecified", kv[0]),
         )
     ]
 
@@ -781,7 +785,7 @@ class InMemoryNotificationsRepository:
                 if is_non_positive_action:
                     tier_entry["nonPositiveActions"] = int(tier_entry.get("nonPositiveActions", 0) or 0) + 1
 
-                pv_key = (ev.policyVersion or "").strip() or "unspecified"
+                pv_key = (ev.policyVersion or "").strip() or MISSING_POLICY_VERSION_KEY
                 pv_entry = bucket["policyVersions"].setdefault(pv_key, {})
                 pv_entry[ev.outcome] = int(pv_entry.get(ev.outcome, 0) or 0) + 1
                 if is_non_positive_action:
@@ -1028,7 +1032,7 @@ class FirestoreNotificationsRepository:
                 if is_non_positive_action:
                     tier_entry["nonPositiveActions"] = int(tier_entry.get("nonPositiveActions", 0) or 0) + 1
 
-                pv_key = (ev.policyVersion or "").strip() or "unspecified"
+                pv_key = (ev.policyVersion or "").strip() or MISSING_POLICY_VERSION_KEY
                 pv_entry = day_acc["policyVersions"].setdefault(pv_key, {})
                 pv_entry[ev.outcome] = int(pv_entry.get(ev.outcome, 0) or 0) + 1
                 if is_non_positive_action:

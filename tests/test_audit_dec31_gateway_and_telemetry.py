@@ -15,8 +15,8 @@ from pydantic import BaseModel, Field
 from analytics.repository import _format_overview_response
 from ei.v3_composer import _GeminiHomepagePlan, _GeminiHomepagePlanCore, _GeminiRailPlan
 from ei.v3_ingestion import _CatalogEnrichmentOutput
-from ei.v3_models import UserUnderstandingProfileV3
-from ei.v3_understanding import _GeminiUserSynthesisV3, synthesize_user_understanding_v3
+from ei.v3_models import EiV3Event, UserUnderstandingProfileV3
+from ei.v3_understanding import _GeminiUserSynthesisV3, _sanitize_map, synthesize_user_understanding_v3
 from gateway import (
     GatewayError,
     GatewayErrorKind,
@@ -191,6 +191,7 @@ def test_synthesize_user_understanding_skips_event_scan_when_clean_and_fresh():
 
 def test_analytics_overview_reports_confirmed_ttl_for_sqlite_backend():
     now_dt = datetime(2026, 12, 31, 0, 0, 0, tzinfo=timezone.utc)
+    now_ms = int(now_dt.timestamp() * 1000)
     common = dict(
         range_key="4d",
         now_dt=now_dt,
@@ -216,13 +217,37 @@ def test_analytics_overview_reports_confirmed_ttl_for_sqlite_backend():
         missing_version_install_count=0,
         trend=[],
     )
-    sqlite_res = _format_overview_response(**common, storage_backend="sqlite")
-    assert sqlite_res["ttlPolicyConfirmed"] is True
-    assert "SQLite WAL" in sqlite_res["ttlPolicyNote"]
+    sqlite_unconfirmed = _format_overview_response(**common, storage_backend="sqlite")
+    assert sqlite_unconfirmed["ttlPolicyConfirmed"] is False
+    assert "SQLite WAL" in sqlite_unconfirmed["ttlPolicyNote"]
+    assert "no completed prune run" in sqlite_unconfirmed["ttlPolicyNote"]
+    assert "Retained daily aggregate" in sqlite_unconfirmed["ttlPolicyNote"]
+
+    sqlite_stale = _format_overview_response(
+        **common,
+        storage_backend="sqlite",
+        last_pruned_at_ms=now_ms - (72 * 60 * 60 * 1000),
+    )
+    assert sqlite_stale["ttlPolicyConfirmed"] is False
+    assert "not currently confirmed" in sqlite_stale["ttlPolicyNote"]
+    assert "Retained daily aggregate" in sqlite_stale["ttlPolicyNote"]
+
+    sqlite_confirmed = _format_overview_response(
+        **common,
+        storage_backend="sqlite",
+        last_pruned_at_ms=now_ms - (15 * 60 * 1000),
+    )
+    assert sqlite_confirmed["ttlPolicyConfirmed"] is True
+    assert "SQLite WAL" in sqlite_confirmed["ttlPolicyNote"]
+    assert "Expiring analytics records" in sqlite_confirmed["ttlPolicyNote"]
+    assert "Retained daily aggregate" in sqlite_confirmed["ttlPolicyNote"]
+    assert "2026-12-30T23:45:00Z" in sqlite_confirmed["ttlPolicyNote"]
 
     fs_res = _format_overview_response(**common, storage_backend="firestore")
     assert fs_res["ttlPolicyConfirmed"] is False
     assert "Firestore" in fs_res["ttlPolicyNote"]
+    assert "Expiring analytics records" in fs_res["ttlPolicyNote"]
+    assert "Retained daily aggregate" in fs_res["ttlPolicyNote"]
 
 
 def test_notifications_by_policy_version_reconciles_unversioned_and_legacy_events():
@@ -298,3 +323,429 @@ def test_admin_ei_overview_reaction_total_includes_dismissals():
     assert counts["titleDislikes"] == 1
     assert counts["dismissals"] == 1
     assert counts["total"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Pass 1 Review Regression Tests (Items 1-8)
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_enforces_wall_clock_budget_across_queue_admit_and_provider(monkeypatch):
+    import gateway.service as gw_service
+
+    # 1. Semaphore wait timeout returns clean GatewayError(TIMEOUT)
+    async def _run_sem_timeout():
+        adapter = _RecordingAdapter()
+        cfg = GatewayRuntimeConfig(
+            maxRetriesPerModel=0,
+            taskRoutes={
+                "homepage_composition": TaskRouteConfig(
+                    primaryModel="gemini-3.5-flash-lite",
+                    fallbackModels=["gemini-3.8-flash"],
+                    timeoutSec=10.0,
+                    maxConcurrency=1,
+                )
+            },
+        )
+        gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+        sem = gw._get_semaphore("task:homepage_composition", 1)
+        await sem.acquire()
+
+        real_wait_for = asyncio.wait_for
+        seen_timeouts: List[float] = []
+
+        async def fast_timeout_wait_for(coro, timeout):
+            seen_timeouts.append(timeout)
+            return await real_wait_for(coro, timeout=0.02)
+
+        monkeypatch.setattr(gw_service.asyncio, "wait_for", fast_timeout_wait_for)
+        try:
+            with pytest.raises(GatewayError) as exc_info:
+                await gw.generate_structured(
+                    options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                    contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                    response_schema_model=_StructuredContract,
+                )
+            assert exc_info.value.kind == GatewayErrorKind.TIMEOUT
+            assert seen_timeouts and seen_timeouts[0] > 0
+            assert adapter.calls == []
+        finally:
+            sem.release()
+
+    asyncio.run(_run_sem_timeout())
+
+    # 2. Slow admit_attempt consuming budget causes recomputed smaller provider timeout & wait_for cancellation
+    async def _run_admit_and_provider_budget():
+        provider_started = asyncio.Event()
+
+        async def slow_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+            provider_started.set()
+            await asyncio.sleep(5.0)
+            return {}
+
+        adapter = _RecordingAdapter(handler=slow_handler)
+        cfg = GatewayRuntimeConfig(
+            maxRetriesPerModel=0,
+            taskRoutes={
+                "homepage_composition": TaskRouteConfig(
+                    primaryModel="gemini-3.5-flash-lite",
+                    fallbackModels=["gemini-3.8-flash"],
+                    timeoutSec=10.0,
+                    maxConcurrency=1,
+                )
+            },
+        )
+        gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+
+        class _FakeClock:
+            def __init__(self, start: float) -> None:
+                self.t = start
+
+            def monotonic(self) -> float:
+                return self.t
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(time, name)
+
+        clock = _FakeClock(100.0)
+        monkeypatch.setattr(gw_service, "time", clock)
+
+        def slow_admit(model: str, feature: str, *, background: bool) -> bool:
+            # Consume 18s of the 22s wall budget during usage admission
+            clock.t += 18.0
+            return True
+
+        monkeypatch.setattr(gw, "admit_attempt", slow_admit)
+
+        real_wait_for = asyncio.wait_for
+        wait_timeouts: List[float] = []
+
+        async def tracking_wait_for(coro, timeout):
+            wait_timeouts.append(timeout)
+            # Shorten only the actual asyncio sleep wait for the provider call
+            if provider_started.is_set() or (timeout is not None and timeout <= 5.0):
+                clock.t += 4.5
+                return await real_wait_for(coro, timeout=0.02)
+            return await real_wait_for(coro, timeout=timeout)
+
+        monkeypatch.setattr(gw_service.asyncio, "wait_for", tracking_wait_for)
+        with pytest.raises(GatewayError) as exc_info:
+            await gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                response_schema_model=_StructuredContract,
+            )
+        assert exc_info.value.kind == GatewayErrorKind.TIMEOUT
+        assert len(adapter.calls) == 1
+        # Recomputed timeout after 18s spent in admit_attempt must be ~4.0s (< route timeoutSec=10.0s)
+        assert adapter.calls[0]["timeout_sec"] == pytest.approx(4.0, abs=0.1)
+        # Semaphore must be released even after timeout
+        sem = gw._get_semaphore("task:homepage_composition", 1)
+        assert not sem.locked()
+
+    asyncio.run(_run_admit_and_provider_budget())
+
+
+def test_gateway_counts_adapter_raised_schema_mismatch_toward_cap():
+    async def adapter_schema_err_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+        raise GatewayError(
+            GatewayErrorKind.SCHEMA_MISMATCH,
+            "Upstream returned malformed JSON response.",
+            retryable=False,
+            model=model,
+            provider="google_gemini",
+        )
+
+    adapter = _RecordingAdapter(handler=adapter_schema_err_handler)
+    cfg = GatewayRuntimeConfig(
+        maxRetriesPerModel=0,
+        taskRoutes={
+            "homepage_composition": TaskRouteConfig(
+                primaryModel="gemini-3.5-flash-lite",
+                fallbackModels=["gemini-3.8-flash", "gemini-3-flash-preview", "gemini-3.6-flash"],
+                timeoutSec=12.0,
+            )
+        },
+    )
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+    with pytest.raises(GatewayError) as exc_info:
+        asyncio.run(
+            gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                response_schema_model=_StructuredContract,
+            )
+        )
+    assert exc_info.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
+    assert [c["model"] for c in adapter.calls] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def test_gateway_mixed_adapter_and_validation_schema_mismatch_capped_at_two():
+    async def mixed_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+        if model == "gemini-3.5-flash-lite":
+            raise GatewayError(
+                GatewayErrorKind.SCHEMA_MISMATCH,
+                "Malformed JSON body.",
+                retryable=False,
+                model=model,
+                provider="google_gemini",
+            )
+        return {
+            "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [{"id": ""}]})}]}}],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10},
+        }
+
+    adapter = _RecordingAdapter(handler=mixed_handler)
+    cfg = GatewayRuntimeConfig(
+        maxRetriesPerModel=0,
+        taskRoutes={
+            "homepage_composition": TaskRouteConfig(
+                primaryModel="gemini-3.5-flash-lite",
+                fallbackModels=["gemini-3.8-flash", "gemini-3-flash-preview", "gemini-3.6-flash"],
+                timeoutSec=12.0,
+            )
+        },
+    )
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+    with pytest.raises(GatewayError) as exc_info:
+        asyncio.run(
+            gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                response_schema_model=_StructuredContract,
+            )
+        )
+    assert exc_info.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
+    assert [c["model"] for c in adapter.calls] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def test_ei_v3_cross_worker_dirty_profile_persistence_and_clean_shortcut(tmp_path):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_workers.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:cross_worker"
+        now_ms = int(time.time() * 1000)
+
+        clean_prof = UserUnderstandingProfileV3(
+            scopeKey=scope,
+            consentActive=True,
+            dirty=False,
+            dirtySignalCount=0,
+            lastSignalAtMs=now_ms - 120_000,
+            lastSynthesizedAtMs=now_ms - 60_000,
+            updatedAtMs=now_ms - 60_000,
+        )
+        worker_a.save_profile(scope, clean_prof)
+        # Warm Worker B's local cache with the clean profile before Worker A ingests an event
+        cached_b = worker_b.get_profile(scope)
+        assert cached_b is not None and cached_b.dirty is False
+
+        ev = EiV3Event(
+            eventId="evt_cross_worker_001",
+            signalType="TITLE_LIKE",
+            targetKey="moviebox:movie:42",
+            createdAtMs=now_ms - 1_000,
+        )
+        accepted, _, _, _, prof_a = worker_a.ingest_events(scope, [ev])
+        assert accepted == ["evt_cross_worker_001"]
+        assert prof_a.dirty is True
+        assert prof_a.dirtySignalCount == 1
+
+        # Durable profile in DB MUST be dirty (not skipped by in-place cache mutation)
+        durable = worker_b.get_profile(scope, bypass_cache=True)
+        assert durable is not None
+        assert durable.dirty is True
+        assert durable.dirtySignalCount == 1
+
+        # Worker B running synthesis with a warm clean cache MUST bypass shortcut and scan events
+        scanned: List[int] = []
+        orig_list = worker_b.list_recent_events
+
+        def spy_list_recent(sk: str, limit: int = 120):
+            res = orig_list(sk, limit=limit)
+            scanned.append(len(res))
+            return res
+
+        worker_b.list_recent_events = spy_list_recent  # type: ignore[method-assign]
+        with patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b):
+            gw_mock = MagicMock()
+            gw_mock.get_policy.return_value = MagicMock(
+                globalPaused=True,
+                eiV3Enabled=True,
+                userUnderstandingRefreshIntervalSec=3600,
+            )
+            with patch("ei.v3_understanding.get_model_gateway", return_value=gw_mock):
+                asyncio.run(synthesize_user_understanding_v3(scope, force_cloud=False))
+        assert scanned and scanned[0] >= 1
+
+        # A clean profile whose lastSignalAtMs > lastSynthesizedAtMs must NOT take the shortcut
+        skewed_repo = MagicMock()
+        skewed_repo.get_consent.return_value = MagicMock(cloudPersonalizationConsent=True)
+        skewed_repo.get_profile.return_value = UserUnderstandingProfileV3(
+            scopeKey="user:skew",
+            consentActive=True,
+            dirty=False,
+            dirtySignalCount=0,
+            lastSignalAtMs=now_ms - 5_000,
+            lastSynthesizedAtMs=now_ms - 60_000,
+            updatedAtMs=now_ms - 60_000,
+        )
+        skewed_repo.list_recent_events.return_value = []
+        skewed_repo.save_profile.side_effect = lambda sk, p: p
+        with patch("ei.v3_understanding.get_ei_v3_repository", return_value=skewed_repo):
+            gw_mock = MagicMock()
+            gw_mock.get_policy.return_value = MagicMock(
+                globalPaused=True,
+                eiV3Enabled=True,
+                userUnderstandingRefreshIntervalSec=3600,
+            )
+            with patch("ei.v3_understanding.get_model_gateway", return_value=gw_mock):
+                asyncio.run(synthesize_user_understanding_v3("user:skew", force_cloud=False))
+        skewed_repo.list_recent_events.assert_called_once()
+    finally:
+        db.close()
+
+
+def test_composer_plan_preserves_positional_reason_alignment():
+    plan = _GeminiHomepagePlan.model_validate(
+        {
+            "rails": [_GeminiRailPlan(title="Picks", mediaKeys=["m1"]).model_dump()],
+            "tonightsThreeKeys": ["A", "B", "C"],
+            "tonightsThreeReasons": [None, "Reason for B", None],
+            "tonightsBackupKeys": [None, "X", "X", "Y"],
+            "tonightsBackupReasons": ["Dropped", "Reason for X", "Dup X", "Reason for Y"],
+        }
+    )
+    assert plan.tonightsThreeKeys == ["A", "B", "C"]
+    assert plan.tonightsThreeReasons == ["", "Reason for B", ""]
+    assert plan.tonightsBackupKeys == ["X", "Y"]
+    assert plan.tonightsBackupReasons == ["Reason for X", "Reason for Y"]
+
+
+def test_gateway_schema_contract_handles_freeform_dicts_and_typed_inferred_facets():
+    from ei.user_understanding import _CloudProfileSynthesisOutput
+    from gateway.service import _build_compact_json_schema_contract
+
+    class _FreeformModel(BaseModel):
+        items: List[Dict[str, Any]] = Field(default_factory=list)
+        label: str = ""
+
+    freeform_contract = _build_compact_json_schema_contract(_FreeformModel)
+    assert "[{}]" not in freeform_contract
+    assert '"<object>"' in freeform_contract
+    assert "matching these exact keys and types" not in freeform_contract
+    assert "inner keys specified in the prompt" in freeform_contract
+
+    synth_contract = _build_compact_json_schema_contract(_CloudProfileSynthesisOutput)
+    assert '"inferredFacets":[{"facetKey"' in synth_contract
+    assert '"sourceEventIds"' in synth_contract
+
+    parsed = _CloudProfileSynthesisOutput.model_validate(
+        {
+            "inferredFacets": [
+                {
+                    "facetKey": "slow_burn",
+                    "facetType": "PACING_PREFERENCE",
+                    "surfaceScope": "MOVIES",
+                    "displayLabel": "Slow burn",
+                    "score": 1.2,
+                    "confidence": 0.8,
+                    "evidenceSummary": "Watched slow-burn thrillers.",
+                    "sourceEventIds": ["ev1"],
+                }
+            ]
+        }
+    )
+    assert len(parsed.inferredFacets) == 1
+    assert parsed.inferredFacets[0].facetKey == "slow_burn"
+
+
+def test_non_finite_confidence_defaults_instead_of_clamping_to_max():
+    synth = _GeminiUserSynthesisV3.model_validate(
+        {
+            "explorationAppetite": float("inf"),
+            "confidence": float("nan"),
+            "sessionIntentConfidence": float("-inf"),
+        }
+    )
+    assert synth.explorationAppetite == 0.5
+    assert synth.confidence == 0.65
+    assert synth.sessionIntentConfidence == 0.4
+
+    assert _sanitize_map({"good": 1.5, "nan_k": float("nan"), "inf_k": float("inf")}) == {"good": 1.5}
+
+    enrich_nan = _CatalogEnrichmentOutput.model_validate({"confidence": float("nan")})
+    enrich_inf = _CatalogEnrichmentOutput.model_validate({"confidence": float("inf")})
+    enrich_ninf = _CatalogEnrichmentOutput.model_validate({"confidence": float("-inf")})
+    assert enrich_nan.confidence == 0.75
+    assert enrich_inf.confidence == 0.75
+    assert enrich_ninf.confidence == 0.75
+
+
+def test_notifications_missing_policy_version_does_not_collide_with_explicit_unspecified():
+    from pydantic import ValidationError
+
+    from notifications_intel.repository import MISSING_POLICY_VERSION_KEY
+
+    now_ms = int(datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    with pytest.raises(ValidationError):
+        NotificationEventInput(
+            eventId="evt_pv_bad_sentinel",
+            installId="inst_pv_1",
+            domain="movies_tv",
+            category="movies_resume",
+            tier=3,
+            outcome="posted",
+            policyVersion=MISSING_POLICY_VERSION_KEY,
+            timestampMs=now_ms,
+        )
+
+    repo = InMemoryNotificationsRepository()
+    repo.ingest_events(
+        [
+            NotificationEventInput(
+                eventId="evt_pv_explicit_unspec",
+                installId="inst_pv_1",
+                domain="movies_tv",
+                category="movies_resume",
+                tier=3,
+                outcome="posted",
+                policyVersion="unspecified",
+                timestampMs=now_ms,
+            ),
+            NotificationEventInput(
+                eventId="evt_pv_missing_1",
+                installId="inst_pv_1",
+                domain="movies_tv",
+                category="movies_resume",
+                tier=3,
+                outcome="posted",
+                policyVersion=None,
+                timestampMs=now_ms,
+            ),
+            NotificationEventInput(
+                eventId="evt_pv_missing_2",
+                installId="inst_pv_1",
+                domain="movies_tv",
+                category="movies_resume",
+                tier=3,
+                outcome="posted",
+                policyVersion=None,
+                timestampMs=now_ms,
+            ),
+        ],
+        now_ms=now_ms,
+    )
+    ov = repo.get_overview(range_key="7d", now_ms=now_ms)
+    rows = ov["byPolicyVersion"]
+    explicit_rows = [r for r in rows if r["policyVersion"] == "unspecified" and r["policyVersionSpecified"] is True]
+    missing_rows = [r for r in rows if r["policyVersion"] == "unspecified" and r["policyVersionSpecified"] is False]
+    assert len(explicit_rows) == 1
+    assert len(missing_rows) == 1
+    assert explicit_rows[0]["postedToOs"] == 1
+    assert missing_rows[0]["postedToOs"] == 2
+    assert sum(r["postedToOs"] for r in rows) == 3

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import math
 import os
 import random
 import threading
@@ -66,7 +67,8 @@ class _CatalogEnrichmentOutput(BaseModel):
             else:
                 out[sf] = str(out[sf]).strip()[:lim]
         try:
-            out["confidence"] = max(0.0, min(1.0, float(out.get("confidence", 0.75))))
+            conf = float(out.get("confidence", 0.75))
+            out["confidence"] = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.75
         except (TypeError, ValueError):
             out["confidence"] = 0.75
         return out

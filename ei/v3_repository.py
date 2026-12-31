@@ -507,6 +507,7 @@ class EiV3Repository:
         # In-memory state (used directly in tests/offline dev and as bounded cache mirror)
         self._consent_by_scope: Dict[str, ConsentStateV3] = {}
         self._profiles_by_scope: Dict[str, UserUnderstandingProfileV3] = {}
+        self._persisted_profile_dumps: Dict[str, Dict[str, Any]] = {}
         self._snapshots_by_scope: Dict[str, HomepageCompositionV3] = {}
         self._leases_by_scope: Dict[str, Dict[str, Any]] = {}
         self._events_by_scope: Dict[str, Dict[str, EiV3Event]] = {}
@@ -669,6 +670,7 @@ class EiV3Repository:
                 self._snapshot_cache_exp.pop(sk, None)
                 self._consent_by_scope.pop(sk, None)
                 self._profiles_by_scope.pop(sk, None)
+                self._persisted_profile_dumps.pop(sk, None)
                 self._snapshots_by_scope.pop(sk, None)
                 self._events_by_scope.pop(sk, None)
                 self._feedback_by_scope.pop(sk, None)
@@ -687,14 +689,14 @@ class EiV3Repository:
     # Consent & User State Doc (1 Firestore read for consent + profile + lease)
     # ------------------------------------------------------------------
 
-    def _load_user_doc_cached(self, scope_key: str) -> Optional[Dict[str, Any]]:
+    def _load_user_doc_cached(self, scope_key: str, *, bypass_cache: bool = False) -> Optional[Dict[str, Any]]:
         db = self._require_db()
         if db is None:
             return None
         now = time.monotonic()
         with self._lock:
             exp = self._user_cache_exp.get(scope_key, 0.0)
-            if now < exp and (scope_key in self._consent_by_scope or scope_key in self._profiles_by_scope):
+            if not bypass_cache and now < exp and (scope_key in self._consent_by_scope or scope_key in self._profiles_by_scope):
                 self._cache_hits += 1
                 from firestore_telemetry import record_firestore_op
                 record_firestore_op(repository="ei_v3", collection="ei_v3_users", op_type="cache_hit", cache_status="hit")
@@ -730,9 +732,13 @@ class EiV3Repository:
                     }
                     self._consent_by_scope[scope_key] = ConsentStateV3.model_validate(consent_payload)
                 if isinstance(data.get("profile"), dict):
-                    self._profiles_by_scope[scope_key] = UserUnderstandingProfileV3.model_validate(
+                    loaded_prof = UserUnderstandingProfileV3.model_validate(
                         {**data["profile"], "scopeKey": scope_key}
                     )
+                    self._profiles_by_scope[scope_key] = loaded_prof
+                    self._persisted_profile_dumps[scope_key] = loaded_prof.model_dump(mode="json")
+                else:
+                    self._persisted_profile_dumps.pop(scope_key, None)
                 if isinstance(data.get("lease"), dict):
                     self._leases_by_scope[scope_key] = dict(data["lease"])
                 return data
@@ -788,26 +794,36 @@ class EiV3Repository:
             self._consent_by_scope[scope_key] = updated.model_copy(deep=True)
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
             if scope_key in self._profiles_by_scope:
-                self._profiles_by_scope[scope_key].consentActive = True
+                self._profiles_by_scope[scope_key] = self._profiles_by_scope[scope_key].model_copy(
+                    update={"consentActive": True}
+                )
         return updated.model_copy(deep=True), snapshot_invalidated
 
-    def get_profile(self, scope_key: str) -> Optional[UserUnderstandingProfileV3]:
-        self._load_user_doc_cached(scope_key)
+    def get_profile(self, scope_key: str, *, bypass_cache: bool = False) -> Optional[UserUnderstandingProfileV3]:
+        self._load_user_doc_cached(scope_key, bypass_cache=bypass_cache)
         with self._lock:
             prof = self._profiles_by_scope.get(scope_key)
             return prof.model_copy(deep=True) if prof else None
 
-    def save_profile(self, scope_key: str, profile: UserUnderstandingProfileV3) -> UserUnderstandingProfileV3:
+    def save_profile(
+        self,
+        scope_key: str,
+        profile: UserUnderstandingProfileV3,
+        *,
+        force_persist: bool = False,
+    ) -> UserUnderstandingProfileV3:
         stored = profile.model_copy(deep=True)
         stored.scopeKey = scope_key
         if len(stored.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
             stored.processedEventIds = stored.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
         new_dump = stored.model_dump(mode="json")
-        with self._lock:
-            existing_cached = self._profiles_by_scope.get(scope_key)
-            if existing_cached is not None and existing_cached.model_dump(mode="json") == new_dump:
-                self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
-                return stored.model_copy(deep=True)
+        if not force_persist:
+            with self._lock:
+                persisted_dump = self._persisted_profile_dumps.get(scope_key)
+                if persisted_dump is not None and persisted_dump == new_dump:
+                    self._profiles_by_scope[scope_key] = stored.model_copy(deep=True)
+                    self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                    return stored.model_copy(deep=True)
         db = self._require_db()
         if db is not None:
             try:
@@ -822,6 +838,7 @@ class EiV3Repository:
                 raise EiPersistenceError(f"Firestore save_profile failed ({type(exc).__name__})") from exc
         with self._lock:
             self._profiles_by_scope[scope_key] = stored.model_copy(deep=True)
+            self._persisted_profile_dumps[scope_key] = new_dump
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
         return stored.model_copy(deep=True)
 
@@ -929,7 +946,7 @@ class EiV3Repository:
 
             prof_opt = self._profiles_by_scope.get(scope_key)
             prof: UserUnderstandingProfileV3 = (
-                prof_opt
+                prof_opt.model_copy(deep=True)
                 if prof_opt is not None
                 else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
             )
@@ -941,13 +958,14 @@ class EiV3Repository:
                 prof.totalSignalsProcessed += len(newly_accepted)
                 prof.lastSignalAtMs = max(prof.lastSignalAtMs, max_ts)
                 prof.updatedAtMs = _utc_now_ms()
-            self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
+            else:
+                self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
 
         if newly_accepted:
             with self._lock:
                 for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
                     self._recent_events_cache.pop(ck, None)
-            self.save_profile(scope_key, prof)
+            prof = self.save_profile(scope_key, prof, force_persist=True)
             _sig_to_reaction = {
                 "TITLE_LIKE": "explicit_like",
                 "TITLE_DISLIKE": "explicit_dislike",
@@ -3788,6 +3806,7 @@ class EiV3Repository:
                 deleted_snapshots = 1
             if self._profiles_by_scope.pop(scope_key, None) is not None and deleted_profiles == 0:
                 deleted_profiles = 1
+            self._persisted_profile_dumps.pop(scope_key, None)
             self._consent_by_scope.pop(scope_key, None)
             self._leases_by_scope.pop(scope_key, None)
             self._metrics_by_scope.pop(scope_key, None)

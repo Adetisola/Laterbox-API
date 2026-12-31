@@ -133,7 +133,8 @@ class _GeminiUserSynthesisV3(BaseModel):
                 out[sf] = str(out[sf]).strip()[:lim]
         for ff, default in (("explorationAppetite", 0.5), ("confidence", 0.65), ("sessionIntentConfidence", 0.4)):
             try:
-                out[ff] = _clamp(float(out.get(ff, default)), 0.0, 1.0)
+                val = float(out.get(ff, default))
+                out[ff] = _clamp(val, 0.0, 1.0) if math.isfinite(val) else default
             except (TypeError, ValueError):
                 out[ff] = default
         if isinstance(out.get("emergingInterests"), list):
@@ -150,6 +151,8 @@ def _sanitize_map(raw: Dict[str, float], *, lo: float = -3.0, hi: float = 5.0, l
         try:
             fv = float(v)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv):
             continue
         out[ck] = round(_clamp(fv, lo, hi), 3)
     return out
@@ -822,15 +825,29 @@ async def synthesize_user_understanding_v3(
     age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
 
     # Fast-path: avoid scanning up to 120 recent events when the profile is already clean,
-    # recently synthesized, and no forced cloud reconstruction was requested.
-    if (
-        not force_cloud
-        and existing.lastSynthesizedAtMs > 0
-        and not existing.dirty
-        and existing.dirtySignalCount == 0
-        and age_sec < policy.userUnderstandingRefreshIntervalSec
-    ):
-        return existing, False
+    # recently synthesized, has a consistent persisted watermark, and no forced cloud reconstruction was requested.
+    def _is_clean_and_fresh(prof: UserUnderstandingProfileV3, age: float) -> bool:
+        return (
+            prof.lastSynthesizedAtMs > 0
+            and not prof.dirty
+            and prof.dirtySignalCount == 0
+            and prof.lastSignalAtMs <= prof.lastSynthesizedAtMs
+            and prof.updatedAtMs >= prof.lastSynthesizedAtMs
+            and age < policy.userUnderstandingRefreshIntervalSec
+        )
+
+    if not force_cloud and _is_clean_and_fresh(existing, age_sec):
+        # Verify against durable persisted profile state so a sibling worker's dirty flag
+        # write is never masked by a warm local cache.
+        try:
+            fresh_profile = repo.get_profile(scope_key, bypass_cache=True)
+        except TypeError:
+            fresh_profile = existing
+        if fresh_profile is not None:
+            existing = fresh_profile
+            age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
+        if _is_clean_and_fresh(existing, age_sec):
+            return existing, False
 
     recent_events = repo.list_recent_events(scope_key, limit=120)
     meta_by_key = _collect_event_alias_metadata(recent_events)

@@ -296,6 +296,19 @@ def apply_deterministic_signals(
     return updated
 
 
+class _InferredFacetOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    facetKey: str = ""
+    facetType: str = "ENDURING_INTEREST"
+    surfaceScope: str = ""
+    displayLabel: str = ""
+    score: float = 0.5
+    confidence: float = 0.55
+    evidenceSummary: str = ""
+    sourceEventIds: List[str] = Field(default_factory=list)
+
+
 class _CloudProfileSynthesisOutput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -306,7 +319,7 @@ class _CloudProfileSynthesisOutput(BaseModel):
     settingPreferences: Dict[str, float] = Field(default_factory=dict)
     regionalPreferences: Dict[str, float] = Field(default_factory=dict)
     avoidancePreferences: Dict[str, float] = Field(default_factory=dict)
-    inferredFacets: List[Dict[str, Any]] = Field(default_factory=list, max_length=16)
+    inferredFacets: List[_InferredFacetOutput] = Field(default_factory=list, max_length=16)
     summaryNarrative: str = Field(default="", max_length=700)
 
 
@@ -464,7 +477,8 @@ async def synthesize_user_understanding(
                 "TONAL_PREFERENCE", "NARRATIVE_PREFERENCE", "CHARACTER_PREFERENCE",
                 "PACING_PREFERENCE", "SETTING_PREFERENCE", "REGIONAL_PREFERENCE", "AVOIDANCE",
             }
-            for raw_f in parsed.inferredFacets[:12]:
+            for raw_item in parsed.inferredFacets[:12]:
+                raw_f = raw_item.model_dump() if isinstance(raw_item, BaseModel) else raw_item
                 if not isinstance(raw_f, dict):
                     continue
                 fkey = _normalize_topic(str(raw_f.get("facetKey") or "")).replace(" ", "_")
