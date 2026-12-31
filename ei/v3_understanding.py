@@ -15,7 +15,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ei.v3_models import (
     MAX_PROCESSED_EVENT_IDS,
@@ -87,6 +87,14 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+def _coerce_emerging_interest_value(raw: Any, upper: float) -> float:
+    try:
+        value = float(raw or 0.5)
+    except (TypeError, ValueError, OverflowError):
+        return 0.5
+    return _clamp(value, 0.0, upper) if math.isfinite(value) else 0.5
+
+
 def _decay_map(weights: Dict[str, float], factor: float) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for k, v in weights.items():
@@ -120,6 +128,27 @@ class _GeminiUserSynthesisV3(BaseModel):
     sessionIntentClassification: str = Field(default="UNKNOWN", max_length=48)
     sessionIntentConfidence: float = Field(default=0.4, ge=0.0, le=1.0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_synthesis_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for sf, lim in (("summaryNarrative", 900), ("sessionIntentLabel", 160), ("sessionIntentClassification", 48)):
+            if out.get(sf) is None:
+                out[sf] = "" if sf != "sessionIntentClassification" else "UNKNOWN"
+            else:
+                out[sf] = str(out[sf]).strip()[:lim]
+        for ff, default in (("explorationAppetite", 0.5), ("confidence", 0.65), ("sessionIntentConfidence", 0.4)):
+            try:
+                val = float(out.get(ff, default))
+                out[ff] = _clamp(val, 0.0, 1.0) if math.isfinite(val) else default
+            except (TypeError, ValueError):
+                out[ff] = default
+        if isinstance(out.get("emergingInterests"), list):
+            out["emergingInterests"] = [x for x in out["emergingInterests"] if isinstance(x, dict)][:12]
+        return out
+
 
 def _sanitize_map(raw: Dict[str, float], *, lo: float = -3.0, hi: float = 5.0, limit: int = 20) -> Dict[str, float]:
     out: Dict[str, float] = {}
@@ -130,6 +159,8 @@ def _sanitize_map(raw: Dict[str, float], *, lo: float = -3.0, hi: float = 5.0, l
         try:
             fv = float(v)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv):
             continue
         out[ck] = round(_clamp(fv, lo, hi), 3)
     return out
@@ -185,9 +216,12 @@ def _merge_regional_map_from_llm(
         if not ck or ck not in out:
             continue
         try:
-            fv = _clamp(float(raw_v), -3.0, 6.0)
+            fv = float(raw_v)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(fv):
+            continue
+        fv = _clamp(fv, -3.0, 6.0)
         entry = out[ck]
         if entry.evidenceCount > 0:
             # Blend evidence-based deterministic weight with Gemini synthesis
@@ -786,17 +820,54 @@ async def synthesize_user_understanding_v3(
     Never invents assumptions without behavioural evidence and never destroys valid profiles on Gemini failure.
     """
     repo = get_ei_v3_repository()
+    # Always revalidate durable profile state (and warm consent) so forced refreshes
+    # and dirty cached profiles never act on deleted data from a sibling worker.
+    try:
+        durable_existing = repo.get_profile(scope_key, bypass_cache=True)
+    except TypeError:
+        durable_existing = repo.get_profile(scope_key)
     consent = repo.get_consent(scope_key)
-    existing = repo.get_profile(scope_key) or UserUnderstandingProfileV3(
-        scopeKey=scope_key,
-        consentActive=consent.cloudPersonalizationConsent,
+    had_existing_profile = durable_existing is not None
+    existing = (
+        durable_existing
+        if durable_existing is not None
+        else UserUnderstandingProfileV3(
+            scopeKey=scope_key,
+            consentActive=consent.cloudPersonalizationConsent,
+        )
     )
+    base_profile = existing.model_copy(deep=True)
     if not consent.cloudPersonalizationConsent:
         existing.consentActive = False
         existing.dirty = False
         return existing, False
 
-    recent_events = repo.list_recent_events(scope_key, limit=120)
+    gw = get_model_gateway()
+    policy = gw.get_policy()
+    now_ms = int(time.time() * 1000)
+    age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
+
+    # Fast-path: avoid scanning up to 120 recent events when the durable profile is clean,
+    # recently synthesized, has a consistent persisted watermark, and no forced cloud reconstruction was requested.
+    def _is_clean_and_fresh(prof: UserUnderstandingProfileV3, age: float) -> bool:
+        return (
+            prof.lastSynthesizedAtMs > 0
+            and not prof.dirty
+            and prof.dirtySignalCount == 0
+            and prof.lastSignalAtMs <= prof.lastSynthesizedAtMs
+            and prof.updatedAtMs >= prof.lastSynthesizedAtMs
+            and age < policy.userUnderstandingRefreshIntervalSec
+        )
+
+    if not force_cloud and _is_clean_and_fresh(existing, age_sec):
+        return existing, False
+
+    # Bypass the in-memory recent-events cache so synthesis always sees events
+    # ingested on sibling workers up to the durable watermark before clearing dirty.
+    try:
+        recent_events = repo.list_recent_events(scope_key, limit=120, bypass_cache=True)
+    except TypeError:
+        recent_events = repo.list_recent_events(scope_key, limit=120)
     meta_by_key = _collect_event_alias_metadata(recent_events)
     lookup_keys = [ev.targetKey for ev in recent_events if ev.targetKey]
     try:
@@ -809,18 +880,44 @@ async def synthesize_user_understanding_v3(
         catalog_by_key=catalog_by_key,
     )
 
-    gw = get_model_gateway()
-    policy = gw.get_policy()
-    if policy.globalPaused or not policy.eiV3Enabled:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+    from ei.v3_repository import EiProfileDeletedError
 
-    now_ms = int(time.time() * 1000)
+    def _empty_deleted_profile() -> UserUnderstandingProfileV3:
+        _CLOUD_SYNTH_BACKOFF_UNTIL.pop(scope_key, None)
+        return UserUnderstandingProfileV3(
+            scopeKey=scope_key,
+            consentActive=consent.cloudPersonalizationConsent,
+        )
+
+    def _persist_synthesis_profile(
+        prof: UserUnderstandingProfileV3,
+        *,
+        clear_dirty: bool,
+    ) -> Tuple[Optional[UserUnderstandingProfileV3], bool]:
+        try:
+            saved_prof = repo.save_profile(
+                scope_key,
+                prof,
+                base_profile=base_profile,
+                base_existed=had_existing_profile,
+                clear_dirty=clear_dirty,
+                abort_if_deleted=True,
+            )
+            return saved_prof, False
+        except EiProfileDeletedError:
+            return None, True
+        except TypeError:
+            return repo.save_profile(scope_key, prof), False
+
+    if policy.globalPaused or not policy.eiV3Enabled:
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+
     now_mono = time.monotonic()
     backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
     if not force_cloud and backoff_until > now_mono:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
 
     age_sec = (now_ms - updated.lastSynthesizedAtMs) / 1000.0 if updated.lastSynthesizedAtMs > 0 else 1e9
     should_call_gemini = force_cloud or (
@@ -832,8 +929,8 @@ async def synthesize_user_understanding_v3(
         )
     )
     if not should_call_gemini:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
 
     eval_metrics = repo.get_evaluation_metrics(scope_key)
 
@@ -908,7 +1005,11 @@ async def synthesize_user_understanding_v3(
         "(selectedAudioLanguage). Never infer an English-original cinema preference just because the user selected an English dub track. "
         "Distinguish long-term tastes from recent emerging interests, casual exploration, strong viewing intent, and abandonment. "
         "A single search or quick abandonment must NOT create a strong long-term preference. Connect thematic patterns across genres, "
-        "pacing, mood, storytelling style, creators, franchises, and verified regional origins. Output JSON matching _GeminiUserSynthesisV3 only."
+        "pacing, mood, storytelling style, creators, franchises, and verified regional origins. Return valid JSON with keys: "
+        "summaryNarrative, explorationAppetite, confidence, longTermInterests, recentInterests, inferredPreferences, "
+        "negativePreferences, storytellingStyles, pacingPreferences, moodPreferences, creatorAffinities, franchiseAffinities, "
+        "languagePreferences, originalLanguagePreferences, productionCountryPreferences, cinemaIndustryPreferences, "
+        "emergingInterests, sessionIntentLabel, sessionIntentClassification, sessionIntentConfidence."
     )
 
     try:
@@ -981,12 +1082,14 @@ async def synthesize_user_understanding_v3(
             emerging: List[EmergingInterestV3] = []
             for raw_em in parsed.emergingInterests[:12]:
                 if isinstance(raw_em, dict) and str(raw_em.get("label") or "").strip():
+                    strength = _coerce_emerging_interest_value(raw_em.get("strength"), 5.0)
+                    confidence = _coerce_emerging_interest_value(raw_em.get("confidence"), 1.0)
                     emerging.append(
                         EmergingInterestV3(
                             label=str(raw_em["label"])[:96],
                             kind=str(raw_em.get("kind") or "theme")[:48],
-                            strength=_clamp(float(raw_em.get("strength") or 0.5), 0.0, 5.0),
-                            confidence=_clamp(float(raw_em.get("confidence") or 0.5), 0.0, 1.0),
+                            strength=strength,
+                            confidence=confidence,
                             firstSeenAtMs=now_ms,
                             lastSeenAtMs=now_ms,
                         )
@@ -1013,8 +1116,10 @@ async def synthesize_user_understanding_v3(
             updated.profileVersion += 1
             updated.lastSynthesizedAtMs = now_ms
             updated.updatedAtMs = now_ms
+            saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=True)
+            if was_deleted or saved is None:
+                return _empty_deleted_profile(), False
             _CLOUD_SYNTH_BACKOFF_UNTIL.pop(scope_key, None)
-            saved = repo.save_profile(scope_key, updated)
             return saved, True
     except GatewayError as exc:
         if exc.kind.value in ("QUOTA_EXHAUSTED", "BUDGET_EXCEEDED", "GATEWAY_PAUSED"):
@@ -1030,5 +1135,5 @@ async def synthesize_user_understanding_v3(
     except Exception as exc:
         logger.debug("Cloud v3 user understanding fallback (%s): %s", scope_key, type(exc).__name__)
 
-    saved = repo.save_profile(scope_key, updated)
-    return saved, False
+    saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+    return (_empty_deleted_profile() if was_deleted or saved is None else saved), False

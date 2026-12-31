@@ -61,6 +61,10 @@ MAX_FEEDBACK_PER_USER = 400
 _INDEX_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 
 
+class EiProfileDeletedError(EiPersistenceError):
+    """Raised when a profile that existed at synthesis start was deleted before commit."""
+
+
 class CatalogIndexEntry:
     """Memory-compact scoring projection (~1 KB/title) for full-catalog SQLite retrieval.
 
@@ -507,6 +511,7 @@ class EiV3Repository:
         # In-memory state (used directly in tests/offline dev and as bounded cache mirror)
         self._consent_by_scope: Dict[str, ConsentStateV3] = {}
         self._profiles_by_scope: Dict[str, UserUnderstandingProfileV3] = {}
+        self._persisted_profile_dumps: Dict[str, Dict[str, Any]] = {}
         self._snapshots_by_scope: Dict[str, HomepageCompositionV3] = {}
         self._leases_by_scope: Dict[str, Dict[str, Any]] = {}
         self._events_by_scope: Dict[str, Dict[str, EiV3Event]] = {}
@@ -669,6 +674,7 @@ class EiV3Repository:
                 self._snapshot_cache_exp.pop(sk, None)
                 self._consent_by_scope.pop(sk, None)
                 self._profiles_by_scope.pop(sk, None)
+                self._persisted_profile_dumps.pop(sk, None)
                 self._snapshots_by_scope.pop(sk, None)
                 self._events_by_scope.pop(sk, None)
                 self._feedback_by_scope.pop(sk, None)
@@ -687,14 +693,14 @@ class EiV3Repository:
     # Consent & User State Doc (1 Firestore read for consent + profile + lease)
     # ------------------------------------------------------------------
 
-    def _load_user_doc_cached(self, scope_key: str) -> Optional[Dict[str, Any]]:
+    def _load_user_doc_cached(self, scope_key: str, *, bypass_cache: bool = False) -> Optional[Dict[str, Any]]:
         db = self._require_db()
         if db is None:
             return None
         now = time.monotonic()
         with self._lock:
             exp = self._user_cache_exp.get(scope_key, 0.0)
-            if now < exp and (scope_key in self._consent_by_scope or scope_key in self._profiles_by_scope):
+            if not bypass_cache and now < exp and (scope_key in self._consent_by_scope or scope_key in self._profiles_by_scope):
                 self._cache_hits += 1
                 from firestore_telemetry import record_firestore_op
                 record_firestore_op(repository="ei_v3", collection="ei_v3_users", op_type="cache_hit", cache_status="hit")
@@ -711,6 +717,11 @@ class EiV3Repository:
                 self._evict_if_needed_locked()
                 self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
                 if not getattr(snap, "exists", False):
+                    self._profiles_by_scope.pop(scope_key, None)
+                    self._persisted_profile_dumps.pop(scope_key, None)
+                    self._events_by_scope.pop(scope_key, None)
+                    for ck in [k for k in self._recent_events_cache if k[0] == scope_key]:
+                        self._recent_events_cache.pop(ck, None)
                     self._consent_by_scope.setdefault(
                         scope_key,
                         ConsentStateV3(
@@ -730,9 +741,14 @@ class EiV3Repository:
                     }
                     self._consent_by_scope[scope_key] = ConsentStateV3.model_validate(consent_payload)
                 if isinstance(data.get("profile"), dict):
-                    self._profiles_by_scope[scope_key] = UserUnderstandingProfileV3.model_validate(
+                    loaded_prof = UserUnderstandingProfileV3.model_validate(
                         {**data["profile"], "scopeKey": scope_key}
                     )
+                    self._profiles_by_scope[scope_key] = loaded_prof
+                    self._persisted_profile_dumps[scope_key] = loaded_prof.model_dump(mode="json")
+                else:
+                    self._profiles_by_scope.pop(scope_key, None)
+                    self._persisted_profile_dumps.pop(scope_key, None)
                 if isinstance(data.get("lease"), dict):
                     self._leases_by_scope[scope_key] = dict(data["lease"])
                 return data
@@ -788,27 +804,211 @@ class EiV3Repository:
             self._consent_by_scope[scope_key] = updated.model_copy(deep=True)
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
             if scope_key in self._profiles_by_scope:
-                self._profiles_by_scope[scope_key].consentActive = True
+                self._profiles_by_scope[scope_key] = self._profiles_by_scope[scope_key].model_copy(
+                    update={"consentActive": True}
+                )
         return updated.model_copy(deep=True), snapshot_invalidated
 
-    def get_profile(self, scope_key: str) -> Optional[UserUnderstandingProfileV3]:
-        self._load_user_doc_cached(scope_key)
+    def get_profile(self, scope_key: str, *, bypass_cache: bool = False) -> Optional[UserUnderstandingProfileV3]:
+        self._load_user_doc_cached(scope_key, bypass_cache=bypass_cache)
         with self._lock:
             prof = self._profiles_by_scope.get(scope_key)
             return prof.model_copy(deep=True) if prof else None
 
-    def save_profile(self, scope_key: str, profile: UserUnderstandingProfileV3) -> UserUnderstandingProfileV3:
+    @staticmethod
+    def _merge_synthesis_profile(
+        candidate: UserUnderstandingProfileV3,
+        durable: Optional[UserUnderstandingProfileV3],
+        *,
+        base_profile: UserUnderstandingProfileV3,
+        clear_dirty: bool,
+    ) -> UserUnderstandingProfileV3:
+        """Merges concurrent signals/feedback written to durable storage while synthesis ran."""
+        if durable is None:
+            return candidate.model_copy(deep=True)
+
+        synthesis_advanced = durable.lastSynthesizedAtMs > base_profile.lastSynthesizedAtMs
+        if synthesis_advanced and not clear_dirty:
+            merged = durable.model_copy(deep=True)
+            extra_signals = candidate.totalSignalsProcessed - durable.totalSignalsProcessed
+            if candidate.lastSignalAtMs > durable.lastSignalAtMs or extra_signals > 0:
+                merged.dirty = True
+                merged.dirtySignalCount += max(extra_signals, 1)
+                merged.lastSignalAtMs = max(merged.lastSignalAtMs, candidate.lastSignalAtMs)
+                merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, candidate.totalSignalsProcessed)
+                merged.updatedAtMs = max(merged.updatedAtMs, candidate.updatedAtMs)
+            return merged
+
+        merged = candidate.model_copy(deep=True)
+        newer_signal_ts = durable.lastSignalAtMs > base_profile.lastSignalAtMs
+        newer_dirty_count = durable.dirtySignalCount > base_profile.dirtySignalCount
+        signal_delta = durable.totalSignalsProcessed - base_profile.totalSignalsProcessed
+        newer_dirty_reopened = (not base_profile.dirty) and durable.dirty
+        newer_updated_dirty = durable.dirty and durable.updatedAtMs > base_profile.updatedAtMs
+        concurrent_signals = (
+            newer_signal_ts
+            or newer_dirty_count
+            or signal_delta > 0
+            or newer_dirty_reopened
+            or newer_updated_dirty
+        )
+
+        if concurrent_signals:
+            merged.dirty = True
+            if clear_dirty:
+                if synthesis_advanced:
+                    delta_dirty = max(durable.dirtySignalCount, signal_delta, 0)
+                else:
+                    delta_dirty = max(durable.dirtySignalCount - base_profile.dirtySignalCount, signal_delta, 1)
+                merged.dirtySignalCount = delta_dirty
+            else:
+                merged.dirtySignalCount = max(merged.dirtySignalCount, durable.dirtySignalCount)
+            merged.lastSignalAtMs = max(merged.lastSignalAtMs, durable.lastSignalAtMs)
+            merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, durable.totalSignalsProcessed)
+            merged.updatedAtMs = max(merged.updatedAtMs, durable.updatedAtMs)
+            merged.profileVersion = max(merged.profileVersion, durable.profileVersion + (1 if clear_dirty else 0))
+        elif durable.updatedAtMs > base_profile.updatedAtMs:
+            merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, durable.totalSignalsProcessed)
+            merged.profileVersion = max(merged.profileVersion, durable.profileVersion + (1 if clear_dirty else 0))
+        return merged
+
+    def _evict_deleted_profile_cache(self, scope_key: str) -> None:
+        with self._lock:
+            self._profiles_by_scope.pop(scope_key, None)
+            self._persisted_profile_dumps.pop(scope_key, None)
+            self._user_cache_exp.pop(scope_key, None)
+
+    def save_profile(
+        self,
+        scope_key: str,
+        profile: UserUnderstandingProfileV3,
+        *,
+        force_persist: bool = False,
+        base_profile: Optional[UserUnderstandingProfileV3] = None,
+        base_existed: Optional[bool] = None,
+        clear_dirty: bool = False,
+        abort_if_deleted: bool = False,
+    ) -> UserUnderstandingProfileV3:
         stored = profile.model_copy(deep=True)
         stored.scopeKey = scope_key
         if len(stored.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
             stored.processedEventIds = stored.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
-        new_dump = stored.model_dump(mode="json")
-        with self._lock:
-            existing_cached = self._profiles_by_scope.get(scope_key)
-            if existing_cached is not None and existing_cached.model_dump(mode="json") == new_dump:
-                self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
-                return stored.model_copy(deep=True)
+
+        guarded = base_profile is not None or (abort_if_deleted and base_existed is not None)
         db = self._require_db()
+        if guarded:
+            if db is not None:
+                fb_fs = _get_fb_firestore()
+                user_ref = self._user_doc(db, scope_key)
+
+                def _resolve_and_apply(data: Optional[Dict[str, Any]], doc_exists: bool) -> Tuple[Optional[UserUnderstandingProfileV3], Optional[Dict[str, Any]], bool]:
+                    raw_prof = data.get("profile") if (doc_exists and isinstance(data, dict)) else None
+                    has_durable_prof = isinstance(raw_prof, dict)
+                    if abort_if_deleted and base_existed and not has_durable_prof:
+                        return None, None, True
+                    durable_prof = (
+                        UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": scope_key})
+                        if has_durable_prof
+                        else None
+                    )
+                    if base_profile is not None:
+                        merged = self._merge_synthesis_profile(
+                            stored,
+                            durable_prof,
+                            base_profile=base_profile,
+                            clear_dirty=clear_dirty,
+                        )
+                    else:
+                        merged = stored.model_copy(deep=True)
+                    if len(merged.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
+                        merged.processedEventIds = merged.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
+                    return merged, merged.model_dump(mode="json"), False
+
+                deleted = False
+                final_prof: Optional[UserUnderstandingProfileV3] = None
+                final_dump: Optional[Dict[str, Any]] = None
+                if hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+                    @fb_fs.transactional
+                    def _txn_save_profile(transaction: Any) -> Tuple[Optional[UserUnderstandingProfileV3], Optional[Dict[str, Any]], bool]:
+                        snap = user_ref.get(transaction=transaction)
+                        exists = bool(getattr(snap, "exists", False))
+                        data = snap.to_dict() if exists else None
+                        merged, dump, was_deleted = _resolve_and_apply(data, exists)
+                        if was_deleted or merged is None or dump is None:
+                            return None, None, True
+                        transaction.set(user_ref, {"scopeKey": scope_key, "profile": dump}, merge=True)
+                        return merged, dump, False
+
+                    try:
+                        final_prof, final_dump, deleted = _txn_save_profile(db.transaction())
+                        with self._lock:
+                            self._fs_reads += 1
+                            if not deleted:
+                                self._fs_writes += 1
+                        record_firestore_op(repository="ei_v3", collection="users", op_type="write", count=0 if deleted else 1)
+                    except EiPersistenceError:
+                        raise
+                    except Exception as exc:
+                        raise EiPersistenceError(f"Firestore save_profile transaction failed ({type(exc).__name__})") from exc
+                else:
+                    try:
+                        snap = user_ref.get()
+                        exists = bool(getattr(snap, "exists", False))
+                        data = snap.to_dict() if exists else None
+                        with self._lock:
+                            self._fs_reads += 1
+                        final_prof, final_dump, deleted = _resolve_and_apply(data, exists)
+                        if not deleted and final_prof is not None and final_dump is not None:
+                            user_ref.set({"scopeKey": scope_key, "profile": final_dump}, merge=True)
+                            with self._lock:
+                                self._fs_writes += 1
+                            record_firestore_op(repository="ei_v3", collection="users", op_type="write", count=1)
+                    except EiPersistenceError:
+                        raise
+                    except Exception as exc:
+                        raise EiPersistenceError(f"Firestore save_profile failed ({type(exc).__name__})") from exc
+
+                if deleted or final_prof is None or final_dump is None:
+                    self._evict_deleted_profile_cache(scope_key)
+                    raise EiProfileDeletedError(f"Profile for scope {scope_key} was deleted during synthesis.")
+                with self._lock:
+                    self._profiles_by_scope[scope_key] = final_prof.model_copy(deep=True)
+                    self._persisted_profile_dumps[scope_key] = final_dump
+                    self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                return final_prof.model_copy(deep=True)
+
+            # In-memory guarded save
+            with self._lock:
+                cur_prof = self._profiles_by_scope.get(scope_key)
+                if abort_if_deleted and base_existed and cur_prof is None:
+                    self._persisted_profile_dumps.pop(scope_key, None)
+                    self._user_cache_exp.pop(scope_key, None)
+                    raise EiProfileDeletedError(f"Profile for scope {scope_key} was deleted during synthesis.")
+                if base_profile is not None:
+                    merged = self._merge_synthesis_profile(
+                        stored,
+                        cur_prof,
+                        base_profile=base_profile,
+                        clear_dirty=clear_dirty,
+                    )
+                else:
+                    merged = stored.model_copy(deep=True)
+                if len(merged.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
+                    merged.processedEventIds = merged.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
+                merged_dump = merged.model_dump(mode="json")
+                self._profiles_by_scope[scope_key] = merged.model_copy(deep=True)
+                self._persisted_profile_dumps[scope_key] = merged_dump
+                self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                return merged.model_copy(deep=True)
+
+        new_dump = stored.model_dump(mode="json")
+        if not force_persist:
+            with self._lock:
+                persisted_dump = self._persisted_profile_dumps.get(scope_key)
+                if persisted_dump is not None and persisted_dump == new_dump:
+                    self._profiles_by_scope[scope_key] = stored.model_copy(deep=True)
+                    self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                    return stored.model_copy(deep=True)
         if db is not None:
             try:
                 self._user_doc(db, scope_key).set(
@@ -822,6 +1022,7 @@ class EiV3Repository:
                 raise EiPersistenceError(f"Firestore save_profile failed ({type(exc).__name__})") from exc
         with self._lock:
             self._profiles_by_scope[scope_key] = stored.model_copy(deep=True)
+            self._persisted_profile_dumps[scope_key] = new_dump
             self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
         return stored.model_copy(deep=True)
 
@@ -857,49 +1058,103 @@ class EiV3Repository:
             candidates.append(ev)
 
         newly_accepted: List[EiV3Event] = []
+        db_deduped_events: List[EiV3Event] = []
+        committed_profile: Optional[UserUnderstandingProfileV3] = None
+        committed_profile_dump: Optional[Dict[str, Any]] = None
         db = self._require_db()
+        fb_fs = _get_fb_firestore()
         if db is not None and candidates:
-            # Skip Firestore dedupe reads for eventIds already committed in this warm instance
-            with self._lock:
-                local_seen = self._events_by_scope.get(scope_key, {})
-                remote_candidates: List[EiV3Event] = []
-                for ev in candidates:
-                    if ev.eventId in local_seen:
-                        deduped_ids.append(ev.eventId)
-                    else:
-                        remote_candidates.append(ev)
+            # A sibling worker may have deleted events that are still cached locally.
             col = self._events_col(db, scope_key)
             try:
-                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in remote_candidates]
-                snaps = self._batch_get(db, refs) if refs else []
-                if refs:
-                    with self._lock:
-                        self._fs_reads += len(refs)
-                    record_firestore_op(
-                        repository="ei_v3",
-                        collection="ei_v3_events",
-                        op_type="batch_read",
-                        count=len(refs),
-                    )
+                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in candidates]
+                snaps = self._batch_get(db, refs)
                 existing_docs = {getattr(s, "id", "") for s in snaps if getattr(s, "exists", False)}
+                with self._lock:
+                    self._fs_reads += len(refs)
+                    local_seen = self._events_by_scope.get(scope_key, {})
+                    stale_events = any(
+                        ev.eventId in local_seen and ref.id not in existing_docs
+                        for ev, ref in zip(candidates, refs)
+                    )
+                record_firestore_op(
+                    repository="ei_v3",
+                    collection="ei_v3_events",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
+                if stale_events:
+                    self._load_user_doc_cached(scope_key, bypass_cache=True)
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
-                for ev, ref in zip(remote_candidates, refs):
-                    if _safe_doc_id(ev.eventId) in existing_docs:
+                for ev, ref in zip(candidates, refs):
+                    if ref.id in existing_docs:
                         deduped_ids.append(ev.eventId)
+                        db_deduped_events.append(ev)
                         continue
                     writes.append((ref, ev.model_dump(mode="json"), False))
                     accepted_ids.append(ev.eventId)
                     newly_accepted.append(ev.model_copy(deep=True))
                 if writes:
-                    wcount = self._batch_set(db, writes)
-                    with self._lock:
-                        self._fs_writes += wcount
-                    record_firestore_op(
-                        repository="ei_v3",
-                        collection="ei_v3_events",
-                        op_type="write",
-                        count=wcount,
-                    )
+                    max_ts = max(ev.createdAtMs for ev in newly_accepted)
+                    if (
+                        len(writes) <= 399
+                        and hasattr(db, "transaction")
+                        and fb_fs is not None
+                        and hasattr(fb_fs, "transactional")
+                    ):
+                        user_ref = self._user_doc(db, scope_key)
+
+                        @fb_fs.transactional
+                        def _txn_ingest(transaction: Any) -> Tuple[UserUnderstandingProfileV3, Dict[str, Any]]:
+                            # All reads precede writes for Firestore transaction compatibility.
+                            user_snap = user_ref.get(transaction=transaction)
+                            user_data = user_snap.to_dict() or {} if getattr(user_snap, "exists", False) else {}
+                            raw_prof = user_data.get("profile")
+                            tx_prof = (
+                                UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": scope_key})
+                                if isinstance(raw_prof, dict)
+                                else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
+                            )
+                            tx_prof.consentActive = True
+                            tx_prof.dirty = True
+                            tx_prof.dirtySignalCount += len(newly_accepted)
+                            tx_prof.totalSignalsProcessed += len(newly_accepted)
+                            tx_prof.lastSignalAtMs = max(tx_prof.lastSignalAtMs, max_ts)
+                            tx_prof.updatedAtMs = _utc_now_ms()
+                            if len(tx_prof.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
+                                tx_prof.processedEventIds = tx_prof.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
+                            tx_dump = tx_prof.model_dump(mode="json")
+                            for ref, ev_data, _merge in writes:
+                                transaction.set(ref, ev_data, merge=False)
+                            transaction.set(user_ref, {"scopeKey": scope_key, "profile": tx_dump}, merge=True)
+                            return tx_prof, tx_dump
+
+                        committed_profile, committed_profile_dump = _txn_ingest(db.transaction())
+                        with self._lock:
+                            self._fs_reads += 1
+                            self._fs_writes += len(writes) + 1
+                        record_firestore_op(
+                            repository="ei_v3",
+                            collection="ei_v3_events",
+                            op_type="write",
+                            count=len(writes),
+                        )
+                        record_firestore_op(
+                            repository="ei_v3",
+                            collection="users",
+                            op_type="write",
+                            count=1,
+                        )
+                    else:
+                        wcount = self._batch_set(db, writes)
+                        with self._lock:
+                            self._fs_writes += wcount
+                        record_firestore_op(
+                            repository="ei_v3",
+                            collection="ei_v3_events",
+                            op_type="write",
+                            count=wcount,
+                        )
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore ingest_events failed ({type(exc).__name__})") from exc
         else:
@@ -908,6 +1163,7 @@ class EiV3Repository:
                 for ev in candidates:
                     if ev.eventId in bucket:
                         deduped_ids.append(ev.eventId)
+                        db_deduped_events.append(ev)
                         continue
                     bucket[ev.eventId] = ev.model_copy(deep=True)
                     accepted_ids.append(ev.eventId)
@@ -916,6 +1172,99 @@ class EiV3Repository:
                     old_keys = sorted(bucket.keys(), key=lambda k: bucket[k].createdAtMs)[:-MAX_EVENTS_PER_USER]
                     for ok in old_keys:
                         bucket.pop(ok, None)
+
+        repaired_profile: Optional[UserUnderstandingProfileV3] = None
+        if not newly_accepted and db_deduped_events:
+            max_dedup_ts = max(ev.createdAtMs for ev in db_deduped_events)
+            if max_dedup_ts > 0:
+                with self._lock:
+                    cached_prof = self._profiles_by_scope.get(scope_key)
+                needs_check = (
+                    cached_prof is None
+                    or cached_prof.lastSignalAtMs < max_dedup_ts
+                    or (not cached_prof.dirty and cached_prof.lastSynthesizedAtMs < max_dedup_ts)
+                )
+                if needs_check:
+                    if db is not None:
+                        user_ref = self._user_doc(db, scope_key)
+                        if hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+                            @fb_fs.transactional
+                            def _txn_repair_dirty(transaction: Any) -> Tuple[Optional[UserUnderstandingProfileV3], Optional[Dict[str, Any]], bool]:
+                                user_snap = user_ref.get(transaction=transaction)
+                                user_data = user_snap.to_dict() or {} if getattr(user_snap, "exists", False) else {}
+                                raw_prof = user_data.get("profile")
+                                cur = (
+                                    UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": scope_key})
+                                    if isinstance(raw_prof, dict)
+                                    else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
+                                )
+                                if cur.lastSignalAtMs < max_dedup_ts:
+                                    missing_cnt = max(1, sum(1 for ev in db_deduped_events if ev.createdAtMs > cur.lastSignalAtMs))
+                                    cur.consentActive = True
+                                    cur.dirty = True
+                                    cur.dirtySignalCount += missing_cnt
+                                    cur.totalSignalsProcessed += missing_cnt
+                                    cur.lastSignalAtMs = max(cur.lastSignalAtMs, max_dedup_ts)
+                                    cur.updatedAtMs = _utc_now_ms()
+                                    dump = cur.model_dump(mode="json")
+                                    transaction.set(user_ref, {"scopeKey": scope_key, "profile": dump}, merge=True)
+                                    return cur, dump, True
+                                return cur, cur.model_dump(mode="json"), False
+
+                            try:
+                                r_prof, r_dump, did_repair = _txn_repair_dirty(db.transaction())
+                                with self._lock:
+                                    self._fs_reads += 1
+                                    if did_repair:
+                                        self._fs_writes += 1
+                                        for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
+                                            self._recent_events_cache.pop(ck, None)
+                                    if r_prof is not None and r_dump is not None:
+                                        self._profiles_by_scope[scope_key] = r_prof.model_copy(deep=True)
+                                        self._persisted_profile_dumps[scope_key] = r_dump
+                                        self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                                        if did_repair:
+                                            repaired_profile = r_prof
+                            except Exception as exc:
+                                raise EiPersistenceError(f"Firestore ingest_events watermark repair failed ({type(exc).__name__})") from exc
+                        else:
+                            durable_data = self._load_user_doc_cached(scope_key, bypass_cache=True) or {}
+                            raw_prof = durable_data.get("profile")
+                            cur = (
+                                UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": scope_key})
+                                if isinstance(raw_prof, dict)
+                                else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
+                            )
+                            if cur.lastSignalAtMs < max_dedup_ts:
+                                missing_cnt = max(1, sum(1 for ev in db_deduped_events if ev.createdAtMs > cur.lastSignalAtMs))
+                                cur.consentActive = True
+                                cur.dirty = True
+                                cur.dirtySignalCount += missing_cnt
+                                cur.totalSignalsProcessed += missing_cnt
+                                cur.lastSignalAtMs = max(cur.lastSignalAtMs, max_dedup_ts)
+                                cur.updatedAtMs = _utc_now_ms()
+                                with self._lock:
+                                    for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
+                                        self._recent_events_cache.pop(ck, None)
+                                repaired_profile = self.save_profile(scope_key, cur, force_persist=True)
+                    else:
+                        with self._lock:
+                            cur_opt = self._profiles_by_scope.get(scope_key)
+                            cur = (
+                                cur_opt.model_copy(deep=True)
+                                if cur_opt is not None
+                                else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
+                            )
+                            if cur.lastSignalAtMs < max_dedup_ts:
+                                missing_cnt = max(1, sum(1 for ev in db_deduped_events if ev.createdAtMs > cur.lastSignalAtMs))
+                                cur.consentActive = True
+                                cur.dirty = True
+                                cur.dirtySignalCount += missing_cnt
+                                cur.totalSignalsProcessed += missing_cnt
+                                cur.lastSignalAtMs = max(cur.lastSignalAtMs, max_dedup_ts)
+                                cur.updatedAtMs = _utc_now_ms()
+                                self._profiles_by_scope[scope_key] = cur.model_copy(deep=True)
+                                repaired_profile = cur
 
         with self._lock:
             if db is not None:
@@ -927,27 +1276,37 @@ class EiV3Repository:
                     for ok in old_keys:
                         bucket.pop(ok, None)
 
-            prof_opt = self._profiles_by_scope.get(scope_key)
-            prof: UserUnderstandingProfileV3 = (
-                prof_opt
-                if prof_opt is not None
-                else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
-            )
-            prof.consentActive = True
-            if newly_accepted:
-                max_ts = max(ev.createdAtMs for ev in newly_accepted)
-                prof.dirty = True
-                prof.dirtySignalCount += len(newly_accepted)
-                prof.totalSignalsProcessed += len(newly_accepted)
-                prof.lastSignalAtMs = max(prof.lastSignalAtMs, max_ts)
-                prof.updatedAtMs = _utc_now_ms()
-            self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
+            if committed_profile is not None and committed_profile_dump is not None:
+                prof = committed_profile.model_copy(deep=True)
+                self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
+                self._persisted_profile_dumps[scope_key] = committed_profile_dump
+                self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+            elif repaired_profile is not None:
+                prof = repaired_profile.model_copy(deep=True)
+            else:
+                prof_opt = self._profiles_by_scope.get(scope_key)
+                prof = (
+                    prof_opt.model_copy(deep=True)
+                    if prof_opt is not None
+                    else UserUnderstandingProfileV3(scopeKey=scope_key, consentActive=True)
+                )
+                prof.consentActive = True
+                if newly_accepted:
+                    max_ts = max(ev.createdAtMs for ev in newly_accepted)
+                    prof.dirty = True
+                    prof.dirtySignalCount += len(newly_accepted)
+                    prof.totalSignalsProcessed += len(newly_accepted)
+                    prof.lastSignalAtMs = max(prof.lastSignalAtMs, max_ts)
+                    prof.updatedAtMs = _utc_now_ms()
+                else:
+                    self._profiles_by_scope[scope_key] = prof.model_copy(deep=True)
 
         if newly_accepted:
             with self._lock:
                 for ck in [k for k in self._recent_events_cache.keys() if k[0] == scope_key]:
                     self._recent_events_cache.pop(ck, None)
-            self.save_profile(scope_key, prof)
+            if committed_profile is None:
+                prof = self.save_profile(scope_key, prof, force_persist=True)
             _sig_to_reaction = {
                 "TITLE_LIKE": "explicit_like",
                 "TITLE_DISLIKE": "explicit_dislike",
@@ -960,22 +1319,29 @@ class EiV3Repository:
                     self.record_daily_reaction_rollup(scope_key, action=mapped_action, now_ms=ev.createdAtMs)
         return accepted_ids, deduped_ids, rejected, newly_accepted, prof.model_copy(deep=True)
 
-    def list_recent_events(self, scope_key: str, limit: int = 120) -> List[EiV3Event]:
+    def list_recent_events(
+        self,
+        scope_key: str,
+        limit: int = 120,
+        *,
+        bypass_cache: bool = False,
+    ) -> List[EiV3Event]:
         db = self._require_db()
         if db is not None:
             cache_key = (scope_key, limit)
-            now = time.monotonic()
-            with self._lock:
-                cached = self._recent_events_cache.get(cache_key)
-                if cached is not None and cached[1] > now:
-                    self._cache_hits += 1
-                    record_firestore_op(
-                        repository="ei_v3",
-                        collection="ei_v3_events",
-                        op_type="cache_hit",
-                        cache_status="hit",
-                    )
-                    return [e.model_copy(deep=True) for e in cached[0]]
+            if not bypass_cache:
+                now = time.monotonic()
+                with self._lock:
+                    cached = self._recent_events_cache.get(cache_key)
+                    if cached is not None and cached[1] > now:
+                        self._cache_hits += 1
+                        record_firestore_op(
+                            repository="ei_v3",
+                            collection="ei_v3_events",
+                            op_type="cache_hit",
+                            cache_status="hit",
+                        )
+                        return [e.model_copy(deep=True) for e in cached[0]]
             try:
                 col = self._events_col(db, scope_key)
                 fb_fs = _get_fb_firestore()
@@ -3788,6 +4154,7 @@ class EiV3Repository:
                 deleted_snapshots = 1
             if self._profiles_by_scope.pop(scope_key, None) is not None and deleted_profiles == 0:
                 deleted_profiles = 1
+            self._persisted_profile_dumps.pop(scope_key, None)
             self._consent_by_scope.pop(scope_key, None)
             self._leases_by_scope.pop(scope_key, None)
             self._metrics_by_scope.pop(scope_key, None)

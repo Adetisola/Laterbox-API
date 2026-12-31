@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import math
 import os
 import random
 import threading
@@ -14,7 +15,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import metadata_enrichment
 from ei import v3_catalog, v3_regional
@@ -43,6 +44,34 @@ class _CatalogEnrichmentOutput(BaseModel):
     productionCountries: List[str] = Field(default_factory=list, max_length=6)
     cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=4)
     confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_enrichment_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for lf, lim in (
+            ("themes", 10),
+            ("narrativeCharacteristics", 10),
+            ("keywords", 14),
+            ("productionCountries", 6),
+            ("cinemaIndustryClusters", 4),
+        ):
+            raw_list = out.get(lf)
+            if isinstance(raw_list, list):
+                out[lf] = [str(x).strip() for x in raw_list if x is not None and str(x).strip()][:lim]
+        for sf, lim in (("franchiseStem", 96), ("briefSummary", 600), ("originalLanguage", 48)):
+            if out.get(sf) is None:
+                out[sf] = ""
+            else:
+                out[sf] = str(out[sf]).strip()[:lim]
+        try:
+            conf = float(out.get("confidence", 0.75))
+            out["confidence"] = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.75
+        except (TypeError, ValueError):
+            out["confidence"] = 0.75
+        return out
 
 
 CATALOG_SWEEP_SLICES: Tuple[Dict[str, Any], ...] = (
@@ -549,7 +578,13 @@ async def enrich_catalog_records_selective(
                     useGoogleSearchGrounding=use_grounding,
                 ),
                 contents=[{"role": "user", "parts": [{"text": prompt}]}],
-                system_instruction="You are a concise structured film and TV metadata analyst.",
+                system_instruction=(
+                    "You are a concise structured film and TV metadata analyst. Return valid JSON with keys: "
+                    "themes (list of strings), narrativeCharacteristics (list of strings), keywords (list of strings), "
+                    "franchiseStem (string), briefSummary (string), originalLanguage (string), "
+                    "productionCountries (list of ISO-3166-1 alpha-2 codes), cinemaIndustryClusters (list of strings), "
+                    "confidence (number 0..1)."
+                ),
                 response_schema_model=_CatalogEnrichmentOutput,
                 temperature=0.15,
                 max_output_tokens=480,

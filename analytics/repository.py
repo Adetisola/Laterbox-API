@@ -2260,6 +2260,13 @@ class InMemoryAnalyticsRepository:
         )
 
 
+def _is_recent_prune(last_pruned_at_ms: Optional[int], now_ms: int) -> bool:
+    if last_pruned_at_ms is None or last_pruned_at_ms <= 0:
+        return False
+    age_ms = now_ms - last_pruned_at_ms
+    return -5 * 60 * 1000 <= age_ms <= 48 * 60 * 60 * 1000
+
+
 def _format_overview_response(
     *,
     range_key: AnalyticsRange,
@@ -2293,6 +2300,8 @@ def _format_overview_response(
     new_installs_7d: Optional[int] = None,
     geo_activity: Optional[Dict[str, Any]] = None,
     data_quality: Optional[Dict[str, Any]] = None,
+    storage_backend: Optional[str] = None,
+    last_pruned_at_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -2379,6 +2388,51 @@ def _format_overview_response(
         "otherVersionsCount": other_versions_count,
         "otherVersionsSharePercent": other_versions_share,
     }
+    is_sqlite_backend = str(storage_backend or "").strip().lower() == "sqlite"
+    valid_last_prune_ms: Optional[int] = None
+    if is_sqlite_backend and last_pruned_at_ms is not None:
+        try:
+            parsed_prune = int(last_pruned_at_ms)
+            if parsed_prune > 0:
+                valid_last_prune_ms = parsed_prune
+        except (TypeError, ValueError):
+            valid_last_prune_ms = None
+    ttl_policy_confirmed = _is_recent_prune(valid_last_prune_ms, int(now_dt.timestamp() * 1000))
+    if is_sqlite_backend:
+        if ttl_policy_confirmed and valid_last_prune_ms is not None:
+            last_prune_iso = (
+                datetime.fromtimestamp(valid_last_prune_ms / 1000.0, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            ttl_policy_note = (
+                f"Expiring analytics records (documents with {RETENTION_DAYS}-day expireAt timestamps) are "
+                f"excluded on read/ingestion and automatically pruned on the local SQLite WAL store "
+                f"(last completed prune: {last_prune_iso}). Retained daily aggregate documents are kept separately."
+            )
+        elif valid_last_prune_ms is not None:
+            last_prune_iso = (
+                datetime.fromtimestamp(valid_last_prune_ms / 1000.0, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            ttl_policy_note = (
+                f"Expiring analytics records (documents with {RETENTION_DAYS}-day expireAt timestamps) are "
+                f"excluded on read/ingestion on the local SQLite WAL store, but automatic pruning is not "
+                f"currently confirmed (last completed prune: {last_prune_iso}). Retained daily aggregate documents are kept separately."
+            )
+        else:
+            ttl_policy_note = (
+                f"Expiring analytics records (documents with {RETENTION_DAYS}-day expireAt timestamps) are "
+                f"excluded on read/ingestion on the local SQLite WAL store; automatic pruning is scheduled "
+                f"via status ticks, but no completed prune run has been recorded yet. Retained daily aggregate documents are kept separately."
+            )
+    else:
+        ttl_policy_note = (
+            f"Expiring analytics records (documents with {RETENTION_DAYS}-day expireAt timestamps) are "
+            f"excluded on read and ingestion, but automatic Firestore server-side deletion is not confirmed "
+            f"unless Blaze billing and Firestore TTL policies are enabled. Retained daily aggregate documents are kept separately."
+        )
     return {
         "range": range_key,
         "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
@@ -2386,12 +2440,8 @@ def _format_overview_response(
         "pausedReason": "",
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60000,
         "retentionDays": RETENTION_DAYS,
-        "ttlPolicyConfirmed": False,
-        "ttlPolicyNote": (
-            f"Analytics records carry {RETENTION_DAYS}-day expiration timestamps and records older than "
-            f"{RETENTION_DAYS} days are excluded on read and ingestion, but automatic Firestore server-side "
-            "deletion is not confirmed unless Blaze billing and Firestore TTL policies are enabled."
-        ),
+        "ttlPolicyConfirmed": ttl_policy_confirmed,
+        "ttlPolicyNote": ttl_policy_note,
         "missingVersionInstallCount": missing_version_install_count,
         "otherVersionsCount": other_versions_count,
         "otherVersionsSharePercent": other_versions_share,
@@ -4025,7 +4075,7 @@ class FirestoreAnalyticsRepository:
             qos_rows=loaded["qos_rows"],
             ei_rows=loaded["ei_rows"],
             last_pruned_at_ms=loaded["last_pruned"],
-            ttl_policy_confirmed=(loaded["backend"] == "sqlite"),
+            ttl_policy_confirmed=loaded["backend"] == "sqlite" and _is_recent_prune(loaded["last_pruned"], current_ms),
             min_qualified_return_day=loaded.get("min_qualified_return_day"),
         )
 
@@ -4635,6 +4685,18 @@ class FirestoreAnalyticsRepository:
                 truncated=(live_read_count >= 500),
             )
 
+            from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+            sqlite_enabled = is_sqlite_backend_enabled()
+            last_pruned_at_ms: Optional[int] = None
+            if sqlite_enabled:
+                try:
+                    from storage.sqlite_firestore import get_sqlite_firestore_client
+
+                    last_pruned_at_ms = get_sqlite_firestore_client().get_last_pruned_at_ms()
+                except Exception:
+                    last_pruned_at_ms = None
+
             result = _format_overview_response(
                 range_key=range_key,
                 now_dt=now_dt,
@@ -4665,6 +4727,8 @@ class FirestoreAnalyticsRepository:
                 missing_version_install_count=missing_version_install_count,
                 trend=trend,
                 geo_activity=fs_geo_activity,
+                storage_backend="sqlite" if sqlite_enabled else "firestore",
+                last_pruned_at_ms=last_pruned_at_ms,
                 data_quality={
                     "cacheStatus": "bypass" if (force_refresh or now_ms is not None) else "miss",
                     "windowSemantics": "rolling_24h_hourly" if range_key == "24h" else "utc_calendar_days",

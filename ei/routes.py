@@ -593,16 +593,17 @@ def get_admin_ei_overview(
     merged_td = max(title_dislikes, int(durable_reactions.get("titleDislikes") or 0))
     merged_el = max(episode_likes, int(durable_reactions.get("episodeLikes") or 0))
     merged_ed = max(episode_dislikes, int(durable_reactions.get("episodeDislikes") or 0))
+    merged_dismissals = int(durable_reactions.get("dismissals") or 0)
     merged_scopes = max(scopes_with_reactions, int(durable_reactions.get("scopesWithReactions") or 0))
     ei_v3_stats["reactionCounts"] = {
         "titleLikes": merged_tl,
         "titleDislikes": merged_td,
         "episodeLikes": merged_el,
         "episodeDislikes": merged_ed,
-        "dismissals": int(durable_reactions.get("dismissals") or 0),
+        "dismissals": merged_dismissals,
         "unhides": int(durable_reactions.get("unhides") or 0),
         "reactionsCleared": int(durable_reactions.get("reactionsCleared") or 0),
-        "total": merged_tl + merged_td + merged_el + merged_ed,
+        "total": merged_tl + merged_td + merged_el + merged_ed + merged_dismissals,
         "scopesWithReactions": merged_scopes,
     }
     payload = {

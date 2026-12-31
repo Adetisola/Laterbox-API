@@ -201,7 +201,13 @@ def _execute_locked_refresh(*, range_key: StatusRange, force: bool) -> Dict[str,
 
             sqlite_prune = get_sqlite_firestore_client().prune_expired_docs()
     except Exception as prune_exc:
-        logger.debug("SQLite prune during status tick skipped: %s", type(prune_exc).__name__)
+        logger.warning("SQLite prune during status tick failed: %s", type(prune_exc).__name__)
+        sqlite_prune = {
+            "pruned": False,
+            "skipped": False,
+            "reason": "error",
+            "errorType": type(prune_exc).__name__,
+        }
     return {
         "refreshed": True,
         "skippedReason": None,

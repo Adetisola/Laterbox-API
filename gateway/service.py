@@ -80,6 +80,81 @@ def _strip_json_fences(raw: str) -> str:
     return clean
 
 
+def _summarize_json_schema_node(
+    node: Dict[str, Any],
+    defs: Dict[str, Any],
+    depth: int = 0,
+    visited_refs: frozenset[str] = frozenset(),
+) -> Any:
+    if depth > 4 or not isinstance(node, dict):
+        return "any"
+    if "$ref" in node and isinstance(node["$ref"], str):
+        ref_name = node["$ref"].rsplit("/", 1)[-1]
+        if ref_name in visited_refs:
+            return "any"
+        target = defs.get(ref_name)
+        if isinstance(target, dict):
+            return _summarize_json_schema_node(target, defs, depth, visited_refs | {ref_name})
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        non_null = [sub for sub in node["anyOf"] if not (isinstance(sub, dict) and sub.get("type") == "null")]
+        if len(non_null) == 1 and isinstance(non_null[0], dict):
+            inner = _summarize_json_schema_node(non_null[0], defs, depth, visited_refs)
+            return f"{inner} | null" if isinstance(inner, str) else inner
+        return "any"
+    typ = node.get("type")
+    if typ == "object":
+        props = node.get("properties")
+        if isinstance(props, dict) and props:
+            return {
+                k: _summarize_json_schema_node(v, defs, depth + 1, visited_refs)
+                for k, v in props.items()
+            }
+        addl = node.get("additionalProperties")
+        if isinstance(addl, dict):
+            val_t = _summarize_json_schema_node(addl, defs, depth + 1, visited_refs)
+            return {"<key>": val_t}
+        return "<object>"
+    if typ == "array":
+        items = node.get("items")
+        inner = _summarize_json_schema_node(items, defs, depth + 1, visited_refs) if isinstance(items, dict) else "any"
+        return [inner]
+    if typ in ("string", "number", "integer", "boolean"):
+        return typ
+    return "any"
+
+
+def _contains_open_object_placeholder(node: Any) -> bool:
+    if node == "<object>":
+        return True
+    if isinstance(node, dict):
+        if "<key>" in node:
+            return True
+        return any(_contains_open_object_placeholder(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_contains_open_object_placeholder(v) for v in node)
+    return False
+
+
+def _build_compact_json_schema_contract(schema_model: Type[BaseModel]) -> str:
+    try:
+        schema = schema_model.model_json_schema()
+        defs = schema.get("$defs") if isinstance(schema.get("$defs"), dict) else {}
+        shape = _summarize_json_schema_node(schema, defs, 0)
+        compact = json.dumps(shape, ensure_ascii=False, separators=(",", ":"))
+        if _contains_open_object_placeholder(shape):
+            return (
+                "Return ONLY a single valid JSON object (no markdown fences or commentary) "
+                'following this schema (for fields marked "<object>" or {"<key>":...}, '
+                f"use the inner keys specified in the prompt): {compact}"
+            )
+        return (
+            "Return ONLY a single valid JSON object (no markdown fences or commentary) "
+            f"matching these exact keys and types: {compact}"
+        )
+    except Exception:
+        return "Return ONLY a single valid JSON object (no markdown fences or commentary)."
+
+
 class ModelGateway:
     """Thread- and async-safe central orchestration gateway across Laterbox AI and EI 2.0 workloads."""
 
@@ -565,17 +640,73 @@ class ModelGateway:
                     "contents": contents,
                     "generationConfig": gen_cfg,
                 }
-                if system_instruction:
-                    payload["system_instruction"] = {"parts": [{"text": system_instruction}]}
+                effective_system_instruction = (system_instruction or "").strip()
+                if response_schema_model is not None:
+                    schema_contract = _build_compact_json_schema_contract(response_schema_model)
+                    if effective_system_instruction:
+                        effective_system_instruction = f"{effective_system_instruction}\n\n{schema_contract}"
+                    else:
+                        effective_system_instruction = schema_contract
+                if effective_system_instruction:
+                    payload["system_instruction"] = {"parts": [{"text": effective_system_instruction}]}
                 if getattr(options, "useGoogleSearchGrounding", False) and policy.catalogWebSearchGroundingEnabled:
                     payload["tools"] = [{"google_search": {}}]
 
                 last_err: Optional[GatewayError] = None
                 primary_attempted = models[0]
                 attempt_errors: List[str] = []
-                async with sem:
+                schema_mismatch_count = 0
+                wall_deadline_mono = (
+                    time.monotonic() + max(route.timeoutSec * 2.2, 22.0)
+                    if options.priority == TaskPriority.USER_FACING
+                    else None
+                )
+
+                def _wall_timeout_error() -> GatewayError:
+                    return GatewayError(
+                        GatewayErrorKind.TIMEOUT,
+                        "User-facing gateway wall-clock budget exhausted.",
+                        retryable=False,
+                        provider=provider_id,
+                    )
+
+                def _wall_expired_on_timeout(started: float, call_timeout: float) -> bool:
+                    if wall_deadline_mono is None:
+                        return False
+                    now = time.monotonic()
+                    budget_truncated = call_timeout < route.timeoutSec
+                    return wall_deadline_mono - now < 1.5 or (
+                        budget_truncated and now - started >= max(0.0, call_timeout - 0.5)
+                    )
+
+                acquired_sem = False
+                if wall_deadline_mono is not None:
+                    sem_wait_budget = wall_deadline_mono - time.monotonic()
+                    if sem_wait_budget <= 0:
+                        err = _wall_timeout_error()
+                        self._record_failure(None, err, policy, task=options.task)
+                        raise err
+                    try:
+                        await asyncio.wait_for(sem.acquire(), timeout=sem_wait_budget)
+                        acquired_sem = True
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        err = _wall_timeout_error()
+                        self._record_failure(None, err, policy, task=options.task)
+                        raise err from exc
+                else:
+                    await sem.acquire()
+                    acquired_sem = True
+
+                wall_budget_exhausted = False
+                try:
                     for idx, model in enumerate(models):
                         now_loop = time.monotonic()
+                        if wall_deadline_mono is not None and (wall_deadline_mono - now_loop) < 1.5:
+                            if last_err is None:
+                                last_err = _wall_timeout_error()
+                                self._record_failure(None, last_err, policy, task=options.task)
+                            attempt_errors.append(f"{model}:WALL_BUDGET_EXHAUSTED")
+                            break
                         if now_loop < self._project_quota_open_until:
                             wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
                             last_err = GatewayError(
@@ -606,22 +737,73 @@ class ModelGateway:
 
                         attempts = 1 + max(0, policy.maxRetriesPerModel)
                         for attempt in range(attempts):
-                            if not await asyncio.to_thread(
-                                self.admit_attempt, model, options.task,
-                                background=options.priority > TaskPriority.USER_FACING,
-                            ):
+                            if wall_deadline_mono is not None:
+                                remaining_before_admit = wall_deadline_mono - time.monotonic()
+                                if remaining_before_admit < 1.5:
+                                    if last_err is None:
+                                        last_err = _wall_timeout_error()
+                                        self._record_failure(None, last_err, policy, task=options.task)
+                                    attempt_errors.append(f"{model}:WALL_BUDGET_EXHAUSTED")
+                                    wall_budget_exhausted = True
+                                    break
+                                try:
+                                    admitted = await asyncio.wait_for(
+                                        asyncio.to_thread(
+                                            self.admit_attempt,
+                                            model,
+                                            options.task,
+                                            background=options.priority > TaskPriority.USER_FACING,
+                                        ),
+                                        timeout=remaining_before_admit,
+                                    )
+                                except (asyncio.TimeoutError, TimeoutError):
+                                    timeout_err = _wall_timeout_error()
+                                    self._record_failure(None, timeout_err, policy, task=options.task)
+                                    last_err = timeout_err
+                                    attempt_errors.append(f"{model}:WALL_BUDGET_EXHAUSTED")
+                                    wall_budget_exhausted = True
+                                    break
+                            else:
+                                admitted = await asyncio.to_thread(
+                                    self.admit_attempt,
+                                    model,
+                                    options.task,
+                                    background=options.priority > TaskPriority.USER_FACING,
+                                )
+                            if not admitted:
                                 last_err = GatewayError(
                                     GatewayErrorKind.RATE_LIMITED, "Background capacity reserved for interactive requests.",
                                     status_code=429, model=model,
                                 )
                                 break
+                            call_timeout = route.timeoutSec
+                            if wall_deadline_mono is not None:
+                                remaining_after_admit = wall_deadline_mono - time.monotonic()
+                                if remaining_after_admit < 1.5:
+                                    if last_err is None:
+                                        last_err = _wall_timeout_error()
+                                        self._record_failure(None, last_err, policy, task=options.task)
+                                    attempt_errors.append(f"{model}:WALL_BUDGET_EXHAUSTED")
+                                    wall_budget_exhausted = True
+                                    break
+                                call_timeout = min(route.timeoutSec, remaining_after_admit)
                             started = time.monotonic()
                             try:
-                                raw = await adapter.generate_content(
-                                    model=model,
-                                    payload=model_payload,
-                                    timeout_sec=route.timeoutSec,
-                                )
+                                if wall_deadline_mono is not None:
+                                    raw = await asyncio.wait_for(
+                                        adapter.generate_content(
+                                            model=model,
+                                            payload=model_payload,
+                                            timeout_sec=call_timeout,
+                                        ),
+                                        timeout=call_timeout,
+                                    )
+                                else:
+                                    raw = await adapter.generate_content(
+                                        model=model,
+                                        payload=model_payload,
+                                        timeout_sec=call_timeout,
+                                    )
                                 latency_ms = int((time.monotonic() - started) * 1000)
                                 text = _extract_gemini_text(raw)
                                 in_tok, out_tok, cached_tok = _extract_gemini_usage(raw)
@@ -650,6 +832,7 @@ class ModelGateway:
                                         self._record_failure(model, schema_err, policy, task=options.task)
                                         last_err = schema_err
                                         attempt_errors.append(f"{model}:SCHEMA_MISMATCH")
+                                        schema_mismatch_count += 1
                                         break
 
                                 used_fallback = idx > 0
@@ -687,7 +870,78 @@ class ModelGateway:
 
                             except asyncio.CancelledError:
                                 raise
+                            except (asyncio.TimeoutError, TimeoutError):
+                                wall_expired = _wall_expired_on_timeout(started, call_timeout)
+                                timeout_err = GatewayError(
+                                    GatewayErrorKind.TIMEOUT,
+                                    (
+                                        "User-facing gateway wall-clock budget exhausted."
+                                        if wall_expired
+                                        else f"Upstream model timed out after {round(call_timeout, 2)}s."
+                                    ),
+                                    retryable=not wall_expired,
+                                    model=model,
+                                    provider=provider_id,
+                                )
+                                failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
+                                self._record_failure(failure_model, timeout_err, policy, task=options.task)
+                                last_err = timeout_err
+                                attempt_errors.append(
+                                    f"{model}:{'WALL_BUDGET_EXHAUSTED' if wall_expired else timeout_err.kind.value}"
+                                )
+                                if wall_expired:
+                                    wall_budget_exhausted = True
+                                    break
+                                if timeout_err.retryable and attempt + 1 < attempts:
+                                    base_delay = 0.35 * (2**attempt)
+                                    sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
+                                    if wall_deadline_mono is not None:
+                                        remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                        if remaining_before_sleep < 1.5:
+                                            wall_budget_exhausted = True
+                                            break
+                                        if remaining_before_sleep <= sleep_sec + 1.5:
+                                            # Skip same-model retry delay; let the fallback cascade proceed.
+                                            break
+                                    await asyncio.sleep(sleep_sec)
+                                    continue
+                                break
                             except GatewayError as exc:
+                                if exc.kind == GatewayErrorKind.TIMEOUT:
+                                    wall_expired = _wall_expired_on_timeout(started, call_timeout)
+                                    failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
+                                    err_to_record = (
+                                        GatewayError(
+                                            GatewayErrorKind.TIMEOUT,
+                                            "User-facing gateway wall-clock budget exhausted.",
+                                            retryable=False,
+                                            model=model,
+                                            provider=provider_id,
+                                        )
+                                        if wall_expired
+                                        else exc
+                                    )
+                                    self._record_failure(failure_model, err_to_record, policy, task=options.task)
+                                    last_err = err_to_record
+                                    attempt_errors.append(
+                                        f"{model}:{'WALL_BUDGET_EXHAUSTED' if wall_expired else err_to_record.kind.value}"
+                                    )
+                                    if wall_expired:
+                                        wall_budget_exhausted = True
+                                        break
+                                    if err_to_record.retryable and attempt + 1 < attempts:
+                                        base_delay = err_to_record.retry_after_sec or (0.35 * (2**attempt))
+                                        sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
+                                        if wall_deadline_mono is not None:
+                                            remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                            if remaining_before_sleep < 1.5:
+                                                wall_budget_exhausted = True
+                                                break
+                                            if remaining_before_sleep <= sleep_sec + 1.5:
+                                                break
+                                        await asyncio.sleep(sleep_sec)
+                                        continue
+                                    break
                                 self._record_failure(model, exc, policy, task=options.task)
                                 last_err = exc
                                 attempt_errors.append(f"{model}:{exc.kind.value}")
@@ -702,14 +956,33 @@ class ModelGateway:
                                     GatewayErrorKind.NOT_CONFIGURED,
                                 ):
                                     raise exc
+                                if exc.kind == GatewayErrorKind.SCHEMA_MISMATCH:
+                                    schema_mismatch_count += 1
+                                    break
                                 if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
                                     # Break out of same-model retries so configured fallbackModels (if any) can run
                                     break
                                 if exc.retryable and attempt + 1 < attempts:
                                     base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
-                                    await asyncio.sleep(min(4.0, base_delay + random.uniform(0.05, 0.25)))
+                                    sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
+                                    if wall_deadline_mono is not None:
+                                        remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                        if remaining_before_sleep < 1.5:
+                                            wall_budget_exhausted = True
+                                            break
+                                        if remaining_before_sleep <= sleep_sec + 1.5:
+                                            # Skip same-model retry delay; let the fallback cascade proceed.
+                                            break
+                                    await asyncio.sleep(sleep_sec)
                                     continue
                                 break
+                        # Cap schema-mismatch fallbacks so malformed responses never cascade through
+                        # every fallback model, burning tokens and tripping quota breakers.
+                        if wall_budget_exhausted or schema_mismatch_count >= 2:
+                            break
+                finally:
+                    if acquired_sem:
+                        sem.release()
 
                 if last_err is not None:
                     raise last_err
