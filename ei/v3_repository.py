@@ -3369,6 +3369,63 @@ class EiV3Repository:
                 return True
         return False
 
+    def _resolve_catalog_redirect_chains(
+        self,
+        db: Any,
+        start_ids: Iterable[str],
+        *,
+        max_hops: int = 16,
+    ) -> Tuple[Dict[str, str], Dict[str, str], Set[str], int]:
+        """Boundedly resolves catalog redirect chains (cycle-safe, max_hops cap) using _lookup_catalog_redirects."""
+        starts = list(dict.fromkeys(str(s).strip() for s in start_ids if s and str(s).strip()))
+        if not starts:
+            return {}, {}, set(), 0
+        rmap: Dict[str, str] = {}
+        queried: Set[str] = set()
+        frontier = list(starts)
+        total_reads = 0
+        for _ in range(max_hops + 1):
+            if not frontier:
+                break
+            queried.update(frontier)
+            fetched, r_reads = self._lookup_catalog_redirects(db, frontier)
+            total_reads += r_reads
+            if not fetched:
+                break
+            rmap.update(fetched)
+            next_frontier = [t for t in fetched.values() if t and t not in queried]
+            frontier = list(dict.fromkeys(next_frontier))
+        targets: Dict[str, str] = {}
+        unresolved: Set[str] = set()
+        for s in starts:
+            cur = s
+            visited: Set[str] = {cur}
+            hit_problem = False
+            reached_terminal = False
+            for _ in range(max_hops):
+                nxt = str(rmap.get(cur) or "").strip()
+                if not nxt or nxt == cur:
+                    if cur in queried:
+                        reached_terminal = True
+                    else:
+                        hit_problem = True
+                    break
+                if nxt in visited:
+                    hit_problem = True
+                    break
+                visited.add(nxt)
+                cur = nxt
+            if not reached_terminal and not hit_problem:
+                nxt = str(rmap.get(cur) or "").strip()
+                if cur in queried and (not nxt or nxt == cur):
+                    reached_terminal = True
+                else:
+                    hit_problem = True
+            targets[s] = cur
+            if hit_problem or not reached_terminal:
+                unresolved.add(s)
+        return rmap, targets, unresolved, total_reads
+
     def _lookup_catalog_redirects(
         self,
         db: Any,
@@ -4410,24 +4467,40 @@ class EiV3Repository:
 
     def migrate_legacy_catalog_shards(self, *, max_shards: int = CATALOG_SHARD_COUNT) -> Dict[str, Any]:
         """Idempotently migrates legacy monolithic shard docs with inline records into per-title Firestore docs."""
+        with self._catalog_write_lock:
+            return self._migrate_legacy_catalog_shards_serialized(max_shards=max_shards)
+
+    def _migrate_legacy_catalog_shards_serialized(self, *, max_shards: int = CATALOG_SHARD_COUNT) -> Dict[str, Any]:
         db = self._require_db()
         if db is None:
             return {"migratedShards": 0, "migratedRecords": 0, "perRecordStorageActive": True}
 
-        migrated_shards = 0
-        migrated_records = 0
         sample_doc = self._catalog_col(db).document("shard_00")
         if not hasattr(sample_doc, "collection"):
             return {"migratedShards": 0, "migratedRecords": 0, "perRecordStorageActive": False}
+
+        fb_fs = _get_fb_firestore()
+        supports_tx = (
+            hasattr(db, "transaction")
+            and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
+        )
 
         refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
         snaps = self._batch_get(db, refs)
         with self._lock:
             self._fs_reads += len(refs)
 
+        migrated_shards = 0
+        processed_shards = 0
+        migrated_records = 0
+        touched_shards: Set[str] = set()
+        migrated_source_shards: Set[str] = set()
+        retained_inline_by_shard: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        processed_inline_keys_by_shard: Dict[str, Set[str]] = {}
         now_ms = _utc_now_ms()
+
         for snap in snaps:
-            if migrated_shards >= max_shards:
+            if processed_shards >= max_shards:
                 break
             if not getattr(snap, "exists", False):
                 continue
@@ -4442,72 +4515,298 @@ class EiV3Repository:
             if not inline_records and raw.get("migratedToPerRecordDocs"):
                 continue
 
+            processed_shards += 1
             shard_obj = CatalogShardV3.model_validate(raw)
             cand_keys = self._collect_inline_redirect_keys(shard_obj.records)
-            redir_map, redir_reads = self._lookup_catalog_redirects(db, cand_keys)
+            _redir_map, resolved_targets, unresolved_keys, redir_reads = self._resolve_catalog_redirect_chains(
+                db, cand_keys, max_hops=16
+            )
             with self._lock:
                 self._fs_reads += redir_reads
-            writes: List[Tuple[Any, Dict[str, Any], bool]] = []
-            migrated_shard_records: Dict[str, CatalogRecordV3] = {}
+
+            direct_candidates: List[Tuple[str, str, CatalogRecordV3]] = []
             alias_rescues: List[Tuple[str, str, CatalogRecordV3]] = []
             direct_write_targets: Set[Tuple[str, str]] = set()
+            retained_inline: Dict[str, Dict[str, Any]] = {}
+
             for cid, rec in shard_obj.records.items():
-                if self._is_inline_entry_redirected(cid, rec, redir_map):
-                    continue
-                rec_dict = rec.model_dump(mode="json")
                 rec_cid = (rec.canonicalId or rec.mediaKey or cid).strip()
-                key_target = str(redir_map.get(cid) or "").strip()
+                rec_mk = (rec.mediaKey or "").strip()
+                idents = [x for x in (cid, rec_cid, rec_mk) if x]
+                if any(x in unresolved_keys for x in idents):
+                    raw_entry = inline_records.get(cid)
+                    retained_inline[cid] = (
+                        dict(raw_entry) if isinstance(raw_entry, dict) else rec.model_dump(mode="json")
+                    )
+                    continue
+                rec_cid_tgt = resolved_targets.get(rec_cid, rec_cid)
+                rec_mk_tgt = resolved_targets.get(rec_mk, rec_mk) if rec_mk else ""
+                if rec_cid_tgt and rec_cid_tgt != rec_cid:
+                    continue
+                if rec_mk and rec_mk_tgt and rec_mk_tgt != rec_mk and rec_mk_tgt != rec_cid:
+                    continue
+                key_target = resolved_targets.get(cid, cid)
                 if key_target and key_target != cid:
                     if key_target != rec_cid:
                         continue
                     dest_sid = _shard_id_for_media_key(key_target)
                     alias_rescues.append((dest_sid, key_target, rec))
                     continue
-                writes.append((self._catalog_record_doc(db, sid, cid), rec_dict, False))
-                migrated_shard_records[cid] = rec
+                direct_candidates.append((sid, cid, rec))
                 direct_write_targets.add((sid, cid))
-                migrated_records += 1
 
-            # Rescue inline entries keyed by an alias that redirects to the entry's own canonicalId
-            # only when no per-record document already exists at the canonical destination.
-            if alias_rescues:
-                candidate_rescues: List[Tuple[str, str, CatalogRecordV3]] = []
-                seen_rescue_targets: Set[Tuple[str, str]] = set()
-                for dest_sid, dest_cid, rec in alias_rescues:
-                    target_key = (dest_sid, dest_cid)
-                    if target_key in direct_write_targets or target_key in seen_rescue_targets:
-                        continue
-                    seen_rescue_targets.add(target_key)
-                    candidate_rescues.append((dest_sid, dest_cid, rec))
-                if candidate_rescues:
-                    dest_refs = [self._catalog_record_doc(db, ds, dc) for ds, dc, _r in candidate_rescues]
-                    dest_snaps = self._batch_get(db, dest_refs)
-                    with self._lock:
-                        self._fs_reads += len(dest_refs)
-                    for (dest_sid, dest_cid, rec), dest_ref, dest_snap in zip(candidate_rescues, dest_refs, dest_snaps):
-                        if getattr(dest_snap, "exists", False):
+            write_candidates: List[Tuple[str, str, CatalogRecordV3]] = []
+            seen_targets: Set[Tuple[str, str]] = set()
+            for dest_sid, dest_cid, rec in direct_candidates:
+                tkey = (dest_sid, dest_cid)
+                if tkey in seen_targets:
+                    continue
+                seen_targets.add(tkey)
+                write_candidates.append((dest_sid, dest_cid, rec))
+            for dest_sid, dest_cid, rec in alias_rescues:
+                tkey = (dest_sid, dest_cid)
+                if tkey in direct_write_targets or tkey in seen_targets:
+                    continue
+                seen_targets.add(tkey)
+                write_candidates.append((dest_sid, dest_cid, rec))
+
+            touched_shards.add(sid)
+            migrated_source_shards.add(sid)
+            retained_inline_by_shard[sid] = retained_inline
+            processed_inline_keys_by_shard[sid] = set(shard_obj.records.keys())
+            for dest_sid, _dest_cid, _rec in write_candidates:
+                touched_shards.add(dest_sid)
+
+            # Transactional create-if-absent: never overwrite an existing per-record document.
+            if write_candidates:
+                if supports_tx:
+                    for start in range(0, len(write_candidates), 150):
+                        chunk = write_candidates[start : start + 150]
+
+                        def _tx_create_if_absent(
+                            tx: Any,
+                            _chunk: List[Tuple[str, str, CatalogRecordV3]] = chunk,
+                        ) -> Tuple[int, int, int]:
+                            tx_items = [
+                                (ds, dc, r, self._catalog_record_doc(db, ds, dc))
+                                for ds, dc, r in _chunk
+                            ]
+                            # Firestore requires all reads to precede writes inside a transaction.
+                            tx_snaps = [self._tx_get(db, tx, dref) for _ds, _dc, _r, dref in tx_items]
+                            tx_reads = len(tx_items)
+                            tx_writes = 0
+                            created = 0
+                            for (_ds, _dc, rec, dref), dsnap in zip(tx_items, tx_snaps):
+                                if getattr(dsnap, "exists", False):
+                                    continue
+                                tx.set(dref, rec.model_dump(mode="json"), merge=False)
+                                tx_writes += 1
+                                created += 1
+                            return created, tx_reads, tx_writes
+
+                        c_count, tx_r, tx_w = self._run_db_tx(db, fb_fs, _tx_create_if_absent)
+                        migrated_records += c_count
+                        with self._lock:
+                            self._fs_reads += tx_r
+                            self._fs_writes += tx_w
+                else:
+                    cand_refs = [self._catalog_record_doc(db, ds, dc) for ds, dc, _r in write_candidates]
+                    cand_snaps = self._batch_get(db, cand_refs)
+                    writes_ntx: List[Tuple[Any, Dict[str, Any], bool]] = []
+                    for (_ds, _dc, rec), dref, dsnap in zip(write_candidates, cand_refs, cand_snaps):
+                        if getattr(dsnap, "exists", False):
                             continue
-                        writes.append((dest_ref, rec.model_dump(mode="json"), False))
-                        if dest_sid == sid:
-                            migrated_shard_records[dest_cid] = rec
-                        migrated_records += 1
+                        writes_ntx.append((dref, rec.model_dump(mode="json"), False))
+                    wcount = self._batch_set(db, writes_ntx)
+                    migrated_records += wcount
+                    with self._lock:
+                        self._fs_reads += len(cand_refs)
+                        self._fs_writes += wcount
 
-            migrated_shard_obj = shard_obj.model_copy(
-                update={
-                    "records": migrated_shard_records,
-                    "recordCount": len(migrated_shard_records),
-                    "version": shard_obj.version + 1,
-                    "updatedAtMs": now_ms,
-                }
-            )
-            writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(migrated_shard_obj), False))
-            wcount = self._batch_set(db, writes)
+            if not retained_inline:
+                migrated_shards += 1
+
+        if touched_shards:
+            new_gen: Optional[int] = None
+            new_shard_gens: Dict[str, int] = {}
+            if supports_tx:
+                _prev_gen, new_gen, new_shard_gens = self._bump_catalog_publish_generation(
+                    db, fb_fs, touched_shards
+                )
+                with self._lock:
+                    self._fs_reads += 1
+                    self._fs_writes += 1
+
+            any_manifest_written = False
+            for tsid in sorted(touched_shards):
+                sub_records: Dict[str, CatalogRecordV3] = {}
+                sub_cids: Set[str] = set()
+                sub_media_keys: Set[str] = set()
+                sub_col = self._catalog_records_col(db, tsid)
+                if hasattr(sub_col, "stream"):
+                    rec_snaps = list(sub_col.stream())
+                    with self._lock:
+                        self._fs_reads += len(rec_snaps)
+                    for rsnap in rec_snaps:
+                        rref = getattr(rsnap, "reference", None)
+                        rsnap_id = str(getattr(rref, "id", "") or getattr(rsnap, "id", "") or "").strip()
+                        if rsnap_id:
+                            sub_cids.add(rsnap_id)
+                        rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
+                        if isinstance(rdata, dict):
+                            try:
+                                rec_obj = CatalogRecordV3.model_validate(rdata)
+                            except Exception as rec_exc:
+                                logger.warning(
+                                    "Skipping corrupt durable catalog record in %s: %s",
+                                    tsid,
+                                    type(rec_exc).__name__,
+                                )
+                                continue
+                            cid_val = (rec_obj.canonicalId or rec_obj.mediaKey or rsnap_id).strip()
+                            if cid_val:
+                                sub_records[cid_val] = rec_obj
+                                sub_cids.add(cid_val)
+                                if rec_obj.canonicalId and rec_obj.canonicalId.strip():
+                                    sub_cids.add(rec_obj.canonicalId.strip())
+                                if rec_obj.mediaKey and rec_obj.mediaKey.strip():
+                                    sub_media_keys.add(rec_obj.mediaKey.strip())
+
+                base_shard = CatalogShardV3(
+                    shardId=tsid,
+                    records=sub_records,
+                    recordCount=len(sub_records),
+                    canonicalIds=list(sub_records.keys()),
+                    updatedAtMs=now_ms,
+                )
+                manifest_dict = self._shard_manifest_dict(base_shard)
+                manifest_ref = self._catalog_col(db).document(tsid)
+                is_mig_src = tsid in migrated_source_shards
+                retained_for_sid = retained_inline_by_shard.get(tsid, {})
+                processed_for_sid = processed_inline_keys_by_shard.get(tsid, set())
+
+                def _build_manifest_payload(sdata: Any) -> Optional[Dict[str, Any]]:
+                    cur_version = 0
+                    cur_pub_gen = 0
+                    live_inline: Any = {}
+                    if isinstance(sdata, dict):
+                        cur_version = int(sdata.get("version") or 0)
+                        cur_pub_gen = int(sdata.get("publishGeneration") or 0)
+                        if isinstance(sdata.get("records"), dict):
+                            live_inline = sdata.get("records")
+                    if supports_tx and new_gen is not None:
+                        sid_gen = new_shard_gens.get(tsid, new_gen)
+                        if sid_gen <= cur_pub_gen:
+                            return None
+                    else:
+                        sid_gen = None
+
+                    if is_mig_src:
+                        remaining_inline: Dict[str, Dict[str, Any]] = dict(retained_for_sid)
+                        if isinstance(live_inline, dict) and live_inline:
+                            concurrent_new = {
+                                ik: iv
+                                for ik, iv in live_inline.items()
+                                if ik not in processed_for_sid and isinstance(iv, dict)
+                            }
+                            if concurrent_new:
+                                filtered_new = self._filter_remaining_inline_records(
+                                    concurrent_new,
+                                    migrated_cids=sub_cids,
+                                    removed_cids=set(),
+                                    migrated_media_keys=sub_media_keys,
+                                )
+                                for ik, iv in filtered_new.items():
+                                    remaining_inline.setdefault(ik, iv)
+                    else:
+                        remaining_inline = self._filter_remaining_inline_records(
+                            live_inline,
+                            migrated_cids=sub_cids,
+                            removed_cids=set(),
+                            migrated_media_keys=sub_media_keys,
+                        )
+                    final_md = self._apply_remaining_inline_to_manifest(manifest_dict, remaining_inline)
+                    final_md["version"] = cur_version + 1
+                    final_md["updatedAtMs"] = now_ms
+                    if sid_gen is not None:
+                        final_md["publishGeneration"] = sid_gen
+                    return final_md
+
+                if supports_tx:
+                    def _tx_update_manifest(
+                        tx: Any,
+                        _mref: Any = manifest_ref,
+                        _builder: Callable[[Any], Optional[Dict[str, Any]]] = _build_manifest_payload,
+                    ) -> Tuple[bool, int]:
+                        msnap = self._tx_get(db, tx, _mref)
+                        sdata = msnap.to_dict() if getattr(msnap, "exists", False) and hasattr(msnap, "to_dict") else None
+                        final_md = _builder(sdata)
+                        if final_md is None:
+                            return False, 1
+                        tx.set(_mref, final_md, merge=False)
+                        return True, 1
+
+                    did_write, tx_r = self._run_db_tx(db, fb_fs, _tx_update_manifest)
+                    with self._lock:
+                        self._fs_reads += tx_r
+                        if did_write:
+                            self._fs_writes += 1
+                    if did_write:
+                        any_manifest_written = True
+                else:
+                    msnap = manifest_ref.get()
+                    sdata = msnap.to_dict() if getattr(msnap, "exists", False) and hasattr(msnap, "to_dict") else None
+                    final_md = _build_manifest_payload(sdata)
+                    with self._lock:
+                        self._fs_reads += 1
+                    if final_md is not None:
+                        manifest_ref.set(final_md, merge=False)
+                        with self._lock:
+                            self._fs_writes += 1
+                        any_manifest_written = True
+
+            # Rebuild serving_pool when present so cross-shard rescued records are immediately discoverable.
+            pool_ref = self._catalog_col(db).document("serving_pool")
+            pool_snap = pool_ref.get()
             with self._lock:
-                self._fs_writes += wcount
-            migrated_shards += 1
+                self._fs_reads += 1
+            if getattr(pool_snap, "exists", False) and any_manifest_written:
+                pub_shards, dur_reads = self._load_durable_catalog_shards_from_db(db)
+                with self._lock:
+                    self._fs_reads += dur_reads
+                _pool_recs, pool_payload = self._build_serving_pool_payload(pub_shards)
+                if supports_tx and new_gen is not None:
+                    pool_payload["publishGeneration"] = new_gen
 
-        if migrated_shards > 0:
+                    def _tx_pub_pool(
+                        tx: Any,
+                        _pref: Any = pool_ref,
+                        _payload: Dict[str, Any] = pool_payload,
+                        _g: int = new_gen,
+                    ) -> Tuple[bool, int]:
+                        psnap = self._tx_get(db, tx, _pref)
+                        cur_g = 0
+                        if getattr(psnap, "exists", False):
+                            pdata = psnap.to_dict() if hasattr(psnap, "to_dict") else None
+                            if isinstance(pdata, dict):
+                                cur_g = int(pdata.get("publishGeneration") or 0)
+                        if _g <= cur_g:
+                            return False, 1
+                        tx.set(_pref, _payload, merge=False)
+                        return True, 1
+
+                    did_pool_write, p_reads = self._run_db_tx(db, fb_fs, _tx_pub_pool)
+                    with self._lock:
+                        self._fs_reads += p_reads
+                        if did_pool_write:
+                            self._fs_writes += 1
+                else:
+                    pool_ref.set(pool_payload, merge=False)
+                    with self._lock:
+                        self._fs_writes += 1
+
             self.invalidate_catalog_cache()
+
         return {
             "migratedShards": migrated_shards,
             "migratedRecords": migrated_records,
@@ -5347,6 +5646,25 @@ class EiV3Repository:
                     def _cache_if_not_redirected(key: str, rec_obj: CatalogRecordV3) -> None:
                         if not key or key in rmap or key in cycled_keys:
                             return
+                        key_tgt = resolved_targets.get(key, key)
+                        if key_tgt and key_tgt != key:
+                            return
+                        rec_cid = (rec_obj.canonicalId or "").strip()
+                        if rec_cid:
+                            if rec_cid in rmap or rec_cid in cycled_keys:
+                                return
+                            rec_cid_tgt = resolved_targets.get(rec_cid, rec_cid)
+                            if rec_cid_tgt and rec_cid_tgt != rec_cid:
+                                return
+                        rec_mk = (rec_obj.mediaKey or "").strip()
+                        if rec_mk:
+                            if rec_mk in cycled_keys:
+                                return
+                            if rec_mk in rmap and rec_mk not in resolved_targets:
+                                return
+                            rec_mk_tgt = resolved_targets.get(rec_mk, rec_mk)
+                            if rec_mk_tgt and rec_mk_tgt != rec_mk and rec_mk_tgt != rec_cid:
+                                return
                         cache_to_write.append((key, rec_obj))
 
                     active_missing = [cid for cid in missing if cid not in cycled_keys]
@@ -5392,34 +5710,42 @@ class EiV3Repository:
 
                     _fetch_per_record_batch(target_ids)
 
-                    # Boundedly resolve redirects on canonicalIds of fetched per-record docs (including replacements).
+                    # Boundedly resolve redirects on BOTH canonicalId and mediaKey of fetched per-record docs.
                     max_pr_hops = 16
                     for _hop in range(max_pr_hops + 1):
-                        pending_cids: List[str] = []
+                        pending_ids: List[str] = []
                         for pr_rec in list(per_record_docs_by_id.values()):
                             pr_cid = (pr_rec.canonicalId or "").strip()
+                            pr_mk = (pr_rec.mediaKey or "").strip()
                             if pr_cid and pr_cid not in resolved_targets and pr_cid not in cycled_keys:
-                                pending_cids.append(pr_cid)
-                        pending_cids = list(dict.fromkeys(pending_cids))
-                        if not pending_cids:
+                                pending_ids.append(pr_cid)
+                            if pr_mk and pr_mk not in resolved_targets and pr_mk not in cycled_keys:
+                                pending_ids.append(pr_mk)
+                        pending_ids = list(dict.fromkeys(pending_ids))
+                        if not pending_ids:
                             break
-                        e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, pending_cids, max_hops=max_pr_hops)
+                        e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, pending_ids, max_hops=max_pr_hops)
                         rmap.update(e_rmap)
                         resolved_targets.update(e_targets)
                         cycled_keys.update(e_cycled)
                         next_targets = list(dict.fromkeys(
                             t
-                            for cid in pending_cids
-                            if cid not in cycled_keys
-                            for t in (resolved_targets.get(cid, cid),)
-                            if t and t != cid and not _has_per_record(t)
+                            for ident in pending_ids
+                            if ident not in cycled_keys
+                            for t in (resolved_targets.get(ident, ident),)
+                            if t and t != ident and not _has_per_record(t)
                         ))
                         if not next_targets:
                             break
                         _fetch_per_record_batch(next_targets)
 
                     def _follow_verified_per_record(req_cid: str) -> Tuple[Optional[CatalogRecordV3], bool, Optional[str]]:
-                        """Validates a per-record doc chain up to max_pr_hops; returns (rec, blocked, inline_fallback_target)."""
+                        """Validates a per-record doc chain (canonicalId AND mediaKey) up to max_pr_hops."""
+                        if req_cid and req_cid not in resolved_targets and req_cid not in cycled_keys:
+                            e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, [req_cid], max_hops=max_pr_hops)
+                            rmap.update(e_rmap)
+                            resolved_targets.update(e_targets)
+                            cycled_keys.update(e_cycled)
                         cur_target = resolved_targets.get(req_cid, req_cid)
                         if not cur_target or req_cid in cycled_keys or cur_target in cycled_keys:
                             return None, True, None
@@ -5432,31 +5758,46 @@ class EiV3Repository:
                             if pr_rec is None:
                                 return None, True, None
                             pr_cid = (pr_rec.canonicalId or "").strip()
-                            if not pr_cid:
+                            pr_mk = (pr_rec.mediaKey or "").strip()
+                            if not pr_cid and not pr_mk:
                                 return pr_rec, False, None
-                            if pr_cid in cycled_keys:
-                                return None, True, None
-                            if pr_cid not in resolved_targets:
-                                e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, [pr_cid], max_hops=max_pr_hops)
+                            missing_idents = [
+                                ident
+                                for ident in dict.fromkeys(x for x in (pr_cid, pr_mk) if x)
+                                if ident not in resolved_targets and ident not in cycled_keys
+                            ]
+                            if missing_idents:
+                                e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, missing_idents, max_hops=max_pr_hops)
                                 rmap.update(e_rmap)
                                 resolved_targets.update(e_targets)
                                 cycled_keys.update(e_cycled)
-                                if pr_cid in cycled_keys:
-                                    return None, True, None
-                            pr_tgt = resolved_targets.get(pr_cid, pr_cid)
-                            if not pr_tgt or pr_tgt in cycled_keys:
+                            if (pr_cid and pr_cid in cycled_keys) or (pr_mk and pr_mk in cycled_keys):
                                 return None, True, None
-                            if pr_tgt == pr_cid:
+                            cid_tgt = resolved_targets.get(pr_cid, pr_cid) if pr_cid else ""
+                            mk_tgt = resolved_targets.get(pr_mk, pr_mk) if pr_mk else ""
+                            cid_redir = bool(pr_cid and cid_tgt and cid_tgt != pr_cid)
+                            mk_redir = bool(pr_mk and mk_tgt and mk_tgt != pr_mk and mk_tgt != pr_cid)
+                            if (pr_cid and not cid_tgt) or (pr_mk and not mk_tgt):
+                                return None, True, None
+                            if not cid_redir and not mk_redir:
                                 return pr_rec, False, None
-                            if pr_tgt in visited_ids or _hop >= max_pr_hops:
+                            if cid_redir and mk_redir and cid_tgt != mk_tgt:
                                 return None, True, None
-                            visited_ids.add(pr_cid)
-                            visited_ids.add(pr_tgt)
-                            if not _has_per_record(pr_tgt):
-                                _fetch_per_record_batch([pr_tgt])
-                            if not _has_per_record(pr_tgt):
-                                return None, True, pr_tgt
-                            cur_target = pr_tgt
+                            next_tgt = cid_tgt if cid_redir else mk_tgt
+                            if not next_tgt or next_tgt in cycled_keys:
+                                return None, True, None
+                            if next_tgt in visited_ids or _hop >= max_pr_hops:
+                                return None, True, None
+                            if pr_cid:
+                                visited_ids.add(pr_cid)
+                            if pr_mk:
+                                visited_ids.add(pr_mk)
+                            visited_ids.add(next_tgt)
+                            if not _has_per_record(next_tgt):
+                                _fetch_per_record_batch([next_tgt])
+                            if not _has_per_record(next_tgt):
+                                return None, True, next_tgt
+                            cur_target = next_tgt
                         return None, True, None
 
                     # Populate found/cache only from verified non-redirected per-record targets.
@@ -5623,27 +5964,43 @@ class EiV3Repository:
                                         ).fetchall()
                                         _record_per_record_row(prows)
 
-                            def _resolve_inline_target(target_id: str) -> Optional[CatalogRecordV3]:
-                                if not target_id or target_id in cycled_keys:
+                            def _resolve_inline_target(
+                                target_id: str,
+                                _seen: Optional[Set[str]] = None,
+                            ) -> Optional[CatalogRecordV3]:
+                                seen_targets = set(_seen) if _seen else set()
+                                if not target_id or target_id in seen_targets or len(seen_targets) > max_pr_hops:
                                     return None
-                                pr = _lookup_per_record(target_id)
-                                if pr is not None:
-                                    pr_cid = (pr.canonicalId or "").strip()
-                                    if not pr_cid:
-                                        return pr
-                                    if pr_cid in cycled_keys:
-                                        return None
-                                    if pr_cid not in resolved_targets:
-                                        e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, [pr_cid], max_hops=max_pr_hops)
-                                        rmap.update(e_rmap)
-                                        resolved_targets.update(e_targets)
-                                        cycled_keys.update(e_cycled)
-                                    if pr_cid in cycled_keys or resolved_targets.get(pr_cid, pr_cid) != pr_cid:
-                                        return None
-                                    return pr
+                                seen_targets.add(target_id)
+                                if target_id not in resolved_targets and target_id not in cycled_keys:
+                                    e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, [target_id], max_hops=max_pr_hops)
+                                    rmap.update(e_rmap)
+                                    resolved_targets.update(e_targets)
+                                    cycled_keys.update(e_cycled)
+                                if target_id in cycled_keys:
+                                    return None
+                                if not _has_per_record(target_id):
+                                    _fetch_per_record_batch([target_id])
+                                if _has_per_record(target_id):
+                                    pr_rec, blocked, inline_tgt = _follow_verified_per_record(target_id)
+                                    if pr_rec is not None:
+                                        return pr_rec
+                                    if blocked and inline_tgt and inline_tgt not in seen_targets:
+                                        return _resolve_inline_target(inline_tgt, seen_targets)
+                                    return None
                                 for tidx in inline_by_ident.get(target_id, ()):
                                     _tikey, tival, traw, tcid, tmk = all_inline_entries[tidx]
                                     tidents = tuple(c for c in (traw, tcid, tmk) if c)
+                                    unres_tidents = [
+                                        c for c in tidents if c not in resolved_targets and c not in cycled_keys
+                                    ]
+                                    if unres_tidents:
+                                        e_rmap, e_targets, e_cycled = _resolve_chains_sql(
+                                            conn, unres_tidents, max_hops=max_pr_hops
+                                        )
+                                        rmap.update(e_rmap)
+                                        resolved_targets.update(e_targets)
+                                        cycled_keys.update(e_cycled)
                                     t_invalid = False
                                     for cand in tidents:
                                         if cand in cycled_keys:
@@ -5655,23 +6012,16 @@ class EiV3Repository:
                                             break
                                     if t_invalid:
                                         continue
-                                    t_has_pr = False
-                                    t_pr: Optional[CatalogRecordV3] = None
-                                    for cand in tidents:
-                                        if _has_per_record(cand):
-                                            t_has_pr = True
-                                        cpr = _lookup_per_record(cand)
-                                        if cpr is not None and t_pr is None:
-                                            t_pr = cpr
-                                    if t_has_pr:
-                                        if t_pr is not None:
-                                            t_pr_cid = (t_pr.canonicalId or "").strip()
-                                            if t_pr_cid and (
-                                                t_pr_cid in cycled_keys
-                                                or resolved_targets.get(t_pr_cid, t_pr_cid) != t_pr_cid
-                                            ):
-                                                continue
-                                            return t_pr
+                                    pr_cands = [cand for cand in tidents if _has_per_record(cand)]
+                                    if pr_cands:
+                                        for cand in pr_cands:
+                                            pr_rec, blocked, inline_tgt = _follow_verified_per_record(cand)
+                                            if pr_rec is not None:
+                                                return pr_rec
+                                            if blocked and inline_tgt and inline_tgt not in seen_targets:
+                                                fb_rec = _resolve_inline_target(inline_tgt, seen_targets)
+                                                if fb_rec is not None:
+                                                    return fb_rec
                                         continue
                                     try:
                                         return CatalogRecordV3.model_validate(tival)
@@ -5730,23 +6080,26 @@ class EiV3Repository:
                                             _cache_if_not_redirected(redir_target_rec.canonicalId, redir_target_rec)
                                     continue
 
-                                existing_pr: Optional[CatalogRecordV3] = None
-                                has_any_pr = False
-                                for cand in idents:
-                                    if _has_per_record(cand):
-                                        has_any_pr = True
-                                    pr = _lookup_per_record(cand)
-                                    if pr is not None and existing_pr is None:
-                                        existing_pr = pr
-
-                                if has_any_pr:
-                                    if existing_pr is not None:
+                                pr_cands = [cand for cand in idents if _has_per_record(cand)]
+                                if pr_cands:
+                                    verified_pr: Optional[CatalogRecordV3] = None
+                                    for cand in pr_cands:
+                                        pr_rec, blocked, inline_tgt = _follow_verified_per_record(cand)
+                                        if pr_rec is not None:
+                                            verified_pr = pr_rec
+                                            break
+                                        if blocked and inline_tgt:
+                                            fb_rec = _resolve_inline_target(inline_tgt)
+                                            if fb_rec is not None:
+                                                verified_pr = fb_rec
+                                                break
+                                    if verified_pr is not None:
                                         for mc in dict.fromkeys(matched_cids):
                                             if mc not in found:
-                                                found[mc] = existing_pr
-                                        if existing_pr.canonicalId:
-                                            found.setdefault(existing_pr.canonicalId, existing_pr)
-                                            _cache_if_not_redirected(existing_pr.canonicalId, existing_pr)
+                                                found[mc] = verified_pr
+                                        if verified_pr.canonicalId:
+                                            found.setdefault(verified_pr.canonicalId, verified_pr)
+                                            _cache_if_not_redirected(verified_pr.canonicalId, verified_pr)
                                     continue
 
                                 try:
