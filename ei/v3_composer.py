@@ -1451,7 +1451,7 @@ async def compose_homepage_v3(
                 gen_res = await gw.generate_structured(
                     options=GatewayRequestOptions(
                         task="homepage_composition",
-                        priority=TaskPriority.USER_FACING,
+                        priority=TaskPriority.USER_UNDERSTANDING,
                         cacheKey=comp_cache_key,
                         cacheTtlSec=min(300.0, float(policy.homepageCompositionTtlSec)),
                     ),
@@ -1803,7 +1803,7 @@ async def compose_homepage_v3(
                 d1_res = await gw.decide(
                     options=GatewayRequestOptions(
                         task="decision_validation",
-                        priority=TaskPriority.USER_FACING,
+                        priority=TaskPriority.USER_UNDERSTANDING,
                         cacheKey=d1_cache_key,
                         cacheTtlSec=180.0,
                     ),

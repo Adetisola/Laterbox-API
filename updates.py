@@ -152,7 +152,7 @@ _state_lock = threading.Lock()
 
 _installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}
 _release_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
-_recommendation_cache: Dict[str, Tuple[float, Optional[Tuple[int, str]]]] = {}
+_recommendation_cache: Dict[str, Tuple[float, Optional[Tuple[int, str]], float, Optional[Tuple[int, str]]]] = {}
 _catalogue_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
 _manifest_cache: Dict[int, Dict[str, Any]] = {}  # {asset_id: {manifest, fetched_at}}
 _apk_version_cache: Dict[int, Optional[int]] = {}  # {asset_id: versionCode}
@@ -1493,7 +1493,10 @@ def get_latest_production_recommendation() -> Optional[Tuple[int, str]]:
             cached = _recommendation_cache.get(repo)
         if cached and now < cached[0]:
             return cached[1]
+        last_good_at = cached[2] if cached else 0.0
+        last_good = cached[3] if cached else None
         recommendation = None
+        upstream_failed = False
         try:
             release, _ = _get_latest_release_cached(repo)
             tag = release["tag_name"]
@@ -1502,11 +1505,23 @@ def get_latest_production_recommendation() -> Optional[Tuple[int, str]]:
                 code = _resolve_release_version_code(repo, release)
                 if code and 0 < code <= 1_000_000:
                     recommendation = (code, tag)
+                else:
+                    upstream_failed = True
         except _UpdateUpstreamError:
-            pass
+            upstream_failed = True
+        if recommendation is not None:
+            with _state_lock:
+                _recommendation_cache[repo] = (now + 60.0, recommendation, now, recommendation)
+            return recommendation
+        if upstream_failed and last_good is not None and (now - last_good_at) < 3600.0:
+            # Preserve last-known-good recommendation across transient GitHub/CDN errors
+            with _state_lock:
+                _recommendation_cache[repo] = (now + 30.0, last_good, last_good_at, last_good)
+            return last_good
+        neg_ttl = 10.0 if upstream_failed else 60.0
         with _state_lock:
-            _recommendation_cache[repo] = (time.monotonic() + 60, recommendation)
-        return recommendation
+            _recommendation_cache[repo] = (now + neg_ttl, None, last_good_at, last_good)
+        return None
 
     return _single_flight.do(f"recommend_latest:{repo}", load)
 

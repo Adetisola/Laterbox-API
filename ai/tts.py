@@ -421,6 +421,19 @@ async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
         logger.warning("Assistant TTS unavailable: GEMINI_API_KEY not configured")
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
+    try:
+        from gateway import GatewayError, GatewayRequestOptions, TaskPriority, get_model_gateway
+        gw = get_model_gateway()
+        gw._check_gate_and_budget(
+            GatewayRequestOptions(task="assistant_tts", priority=TaskPriority.USER_FACING),
+            gw.get_policy(),
+        )
+    except GatewayError as exc:
+        status_code = 429 if exc.status_code == 429 else 503
+        return JSONResponse(status_code=status_code, content={"error": "tts_unavailable"})
+    except Exception:
+        pass
+
     tagged_text = insert_contextual_expressive_tag(normalized_text)
     if speed >= 1.12:
         tts_prompt_text = f"Speak at a brisk, natural pace (~{speed:.2f}x): {tagged_text}"

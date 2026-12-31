@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -483,10 +484,17 @@ def get_admin_model_usage(
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
     usage = get_model_gateway().usage
-    rows = usage.breakdown(limit + 1, offset)
+    try:
+        rows = usage.breakdown(limit + 1, offset)
+        today = usage.summary()
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "usage_ledger_unavailable", "message": "Model usage ledger is temporarily locked."},
+        ) from exc
     return {
         "scope": "deployment", "timeZone": "America/Los_Angeles",
-        "today": usage.summary(), "rows": rows[:limit],
+        "today": today, "rows": rows[:limit],
         "nextOffset": offset + limit if len(rows) > limit else None,
     }
 

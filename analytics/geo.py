@@ -132,6 +132,17 @@ class GeoContext:
 UNMAPPED_GEO = GeoContext(kind="unmapped", state_code=None)
 
 
+def resolve_active_geo_location_source() -> str:
+    """Return the geo resolution provider active in the current deployment environment."""
+    if is_trusted_vercel_request({}):
+        return GEO_LOCATION_SOURCE
+    if is_trusted_cloudflare_request():
+        return GEO_LOCATION_SOURCE_CLOUDFLARE
+    if _get_mmdb_reader() is not None:
+        return GEO_LOCATION_SOURCE_MMDB
+    return "unconfigured"
+
+
 def is_trusted_vercel_request(headers: Mapping[str, str]) -> bool:
     """Only trust `x-vercel-ip-*` headers when explicitly running inside Vercel (`VERCEL=1`)."""
     del headers  # Never trust self-asserted `x-vercel-id` headers behind non-Vercel proxies.
@@ -616,7 +627,7 @@ def build_geo_activity_payload(
 
     return {
         "generatedAt": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "locationSource": GEO_LOCATION_SOURCE,
+        "locationSource": resolve_active_geo_location_source(),
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60_000,
         "supportedStatesCount": len(NIGERIA_STATES),
         "isStale": bool(is_stale),

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import hashlib
 import json
 import logging
@@ -447,6 +448,12 @@ class ModelGateway:
             ms["cachedTokens"] += cached_tokens
             ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
 
+    def _seconds_until_pacific_midnight(self) -> float:
+        la = ZoneInfo("America/Los_Angeles")
+        now_la = datetime.now(la)
+        next_midnight = (now_la + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return max(3600.0, min(86400.0, (next_midnight - now_la).total_seconds()))
+
     def _record_failure(
         self,
         model: Optional[str],
@@ -455,6 +462,20 @@ class ModelGateway:
         task: Optional[str] = None,
     ) -> None:
         now = time.monotonic()
+        daily_exhausted_cooldown = 0.0
+        if err.kind == GatewayErrorKind.QUOTA_EXHAUSTED and model:
+            try:
+                bucket = "gemini-3.5-flash-lite" if model == "gemini-flash-lite-latest" else model
+                usage_entry = self.usage.summary().get(bucket)
+                if (
+                    isinstance(usage_entry, dict)
+                    and isinstance(usage_entry.get("dailyLimit"), int)
+                    and usage_entry["dailyLimit"] > 0
+                    and int(usage_entry.get("attempts") or 0) >= usage_entry["dailyLimit"]
+                ):
+                    daily_exhausted_cooldown = self._seconds_until_pacific_midnight()
+            except sqlite3.Error:
+                pass
         with self._lock:
             self._roll_periods_if_needed_locked()
             key = err.kind.value
@@ -486,9 +507,12 @@ class ModelGateway:
                         self._quota_streaks[model] = streak
                     else:
                         streak = max(1, self._quota_streaks.get(model, 1))
-                    # Escalate sustained quota exhaustion (up to 15 min) so free-tier/daily quota limits
-                    # don't get hammered every 20s across all 4-5 fallback models.
-                    escalated = min(900.0, max(base_cooldown, 120.0 * (2 ** min(streak - 1, 3))))
+                    # Escalate sustained quota exhaustion (up to 15 min) or until Pacific midnight
+                    # when the local ledger confirms daily RPD exhaustion so models stop being re-probed.
+                    escalated = max(
+                        daily_exhausted_cooldown,
+                        min(900.0, max(base_cooldown, 120.0 * (2 ** min(streak - 1, 3)))),
+                    )
                     self._model_open_until[model] = max(self._model_open_until.get(model, 0.0), now + escalated)
                     # A quota response tied to a model says nothing about siblings.
                     # Only an explicitly unscoped quota failure may pause the project.
@@ -1364,6 +1388,10 @@ class ModelGateway:
         policy = self.get_policy()
         now = time.monotonic()
         disabled_set = set(policy.disabledModels or [])
+        try:
+            model_usage_today = self.usage.summary()
+        except sqlite3.Error:
+            model_usage_today = {}
         with self._lock:
             self._roll_periods_if_needed_locked()
             expired_keys = [k for k, (exp, _val) in self._cache.items() if now >= exp]
@@ -1395,7 +1423,7 @@ class ModelGateway:
             return {
                 "providerConfigured": self._adapters["google_gemini"].is_configured(),
                 "telemetryScope": "worker_process",
-                "modelUsageToday": self.usage.summary(),
+                "modelUsageToday": model_usage_today,
                 "costIsEstimated": True,
                 "globalPaused": policy.globalPaused,
                 "pausedReason": policy.pausedReason,

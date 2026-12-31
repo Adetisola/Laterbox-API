@@ -1531,6 +1531,7 @@ async def retrieve_candidates_for_user(
                         text=q_text,
                         options=GatewayRequestOptions(
                             task="semantic_embedding",
+                            priority=TaskPriority.USER_UNDERSTANDING,
                             cacheKey=f"qemb:{sig}",
                             cacheTtlSec=900,
                         ),

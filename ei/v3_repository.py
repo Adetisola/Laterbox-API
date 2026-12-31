@@ -9,6 +9,7 @@ Preserves strict Firestore read/write quota discipline:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -539,7 +540,7 @@ class EiV3Repository:
         # Bounded caches with TTL (profile/consent doc vs snapshot doc tracked separately)
         self._user_cache_exp: Dict[str, float] = {}
         self._snapshot_cache_exp: Dict[str, float] = {}
-        self._recent_events_cache: Dict[Tuple[str, int], Tuple[List[EiV3Event], float]] = {}
+        self._recent_events_cache: "OrderedDict[Tuple[str, int], Tuple[List[EiV3Event], float]]" = OrderedDict()
         self._catalog_cache_exp: float = 0.0
         self._catalog_quota_backoff_until: float = 0.0
         self._index_cache_exp: float = 0.0
@@ -1426,6 +1427,7 @@ class EiV3Repository:
                 with self._lock:
                     cached = self._recent_events_cache.get(cache_key)
                     if cached is not None and cached[1] > now:
+                        self._recent_events_cache.move_to_end(cache_key)
                         self._cache_hits += 1
                         record_firestore_op(
                             repository="ei_v3",
@@ -1453,12 +1455,13 @@ class EiV3Repository:
                 events = [EiV3Event.model_validate(s.to_dict()) for s in snaps if isinstance(s.to_dict(), dict)]
                 events.sort(key=lambda e: e.createdAtMs)
                 with self._lock:
-                    if len(self._recent_events_cache) >= 64:
-                        self._recent_events_cache.clear()
                     self._recent_events_cache[cache_key] = (
                         [e.model_copy(deep=True) for e in events],
                         time.monotonic() + USER_STATE_CACHE_TTL_SEC,
                     )
+                    self._recent_events_cache.move_to_end(cache_key)
+                    while len(self._recent_events_cache) > 512:
+                        self._recent_events_cache.popitem(last=False)
                 return events
             except Exception as exc:
                 raise EiPersistenceError(f"Firestore list_recent_events failed ({type(exc).__name__})") from exc

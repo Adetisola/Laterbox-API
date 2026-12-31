@@ -34,7 +34,7 @@ try:
 except Exception:
     _orjson = None
     _DefaultJSONResponse = JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import inbox_resolver
 import proxy_config
@@ -478,17 +478,14 @@ class _LaterboxRequestMiddleware:
                     )
                     total_ms = max(0.0, (time.monotonic_ns() - req_start_ns) / 1_000_000.0)
                     latency_ms = ttfb_ms if (is_sse and ttfb_ms is not None) else total_ms
-                    final_status = (
-                        captured_status
-                        if captured_status is not None
-                        else (499 if client_cancelled else 500)
-                    )
-                    _get_traffic_record_fn()(
-                        method=method,
-                        path=path,
-                        status_code=final_status,
-                        latency_ms=latency_ms,
-                    )
+                    if not (client_cancelled and captured_status is None):
+                        final_status = captured_status if captured_status is not None else 500
+                        _get_traffic_record_fn()(
+                            method=method,
+                            path=path,
+                            status_code=final_status,
+                            latency_ms=latency_ms,
+                        )
                 except Exception:
                     pass
             if diag_enabled:
@@ -6152,15 +6149,56 @@ def search_suggest(response: Response, q: str = Query(..., min_length=1, max_len
 
 
 class MovieRuntimeLookupItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     subject_id: str = Field(min_length=1, max_length=120)
     title: Optional[str] = Field(default=None, max_length=300)
-    release_year: Optional[int] = Field(default=None, ge=1888, le=2100)
+    release_year: Optional[int] = Field(default=None)
     imdb_id: Optional[str] = Field(default=None, max_length=32)
-    tmdb_id: Optional[int] = Field(default=None, ge=1)
-    subject_type: Optional[int] = Field(default=None, ge=1, le=20)
+    tmdb_id: Optional[int] = Field(default=None)
+    subject_type: Optional[int] = Field(default=None)
     kind: str = Field(default="movie", max_length=32)
+
+    @field_validator("release_year", mode="before")
+    @classmethod
+    def _coerce_release_year(cls, v: Any) -> Optional[int]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            year = int(v)
+        except (TypeError, ValueError):
+            return None
+        return year if 1888 <= year <= 2100 else None
+
+    @field_validator("tmdb_id", mode="before")
+    @classmethod
+    def _coerce_tmdb_id(cls, v: Any) -> Optional[int]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            val = int(v)
+        except (TypeError, ValueError):
+            return None
+        return val if val >= 1 else None
+
+    @field_validator("subject_type", mode="before")
+    @classmethod
+    def _coerce_subject_type(cls, v: Any) -> Optional[int]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            val = int(v)
+        except (TypeError, ValueError):
+            return None
+        return val if 1 <= val <= 20 else None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _truncate_title(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s[:300] if s else None
 
 
 class MovieRuntimeBatchRequest(BaseModel):

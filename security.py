@@ -151,6 +151,15 @@ GUEST_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
     ("GET", "/watch-party/v1/rooms/{invite_token}/reactions/stream"): "watch_party_react",
 }
 
+# Additional routes allowed for verified non-anonymous Firebase user accounts
+# authenticating via X-Laterbox-User-Token fallback (kept closed to anonymous guests).
+ACCOUNT_ALLOWED_ROUTES: Dict[Tuple[str, str], str] = {
+    **GUEST_ALLOWED_ROUTES,
+    ("POST", "/ai/v1/titles/generate"): "chat",
+    ("POST", "/ai/v1/chat/action-result"): "chat",
+    ("POST", "/ai/v1/capabilities/evaluate"): "ai_manifest",
+}
+
 # (max_requests_per_uid, max_requests_per_ip, window_seconds)
 _GUEST_CATEGORY_LIMITS: Dict[str, Tuple[int, int, float]] = {
     "config": (30, 60, 60.0),
@@ -1575,7 +1584,7 @@ def require_api_auth(request: Request, response: Response) -> None:
             raise
         uid = _attach_verified_user_claims(request, response, claims)
         route_path = _resolve_request_route_template(request)
-        category = GUEST_ALLOWED_ROUTES.get((request.method.upper(), route_path))
+        category = ACCOUNT_ALLOWED_ROUTES.get((request.method.upper(), route_path))
         if category is None:
             if require_appcheck:
                 raise HTTPException(

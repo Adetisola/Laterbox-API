@@ -1,9 +1,9 @@
 [Unit]
-Description=Run Laterbox system status tick hourly
+Description=Run Laterbox system status tick every 15 minutes
 
 [Timer]
-OnCalendar=hourly
-RandomizedDelaySec=120
+OnCalendar=*:0/15:00
+RandomizedDelaySec=30
 Persistent=true
 
 [Install]

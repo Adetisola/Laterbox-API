@@ -862,6 +862,12 @@ async def synthesize_user_understanding_v3(
     if not force_cloud and _is_clean_and_fresh(existing, age_sec):
         return existing, False
 
+    now_mono = time.monotonic()
+    backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
+    if not force_cloud and (policy.globalPaused or not policy.eiV3Enabled or backoff_until > now_mono):
+        if existing.updatedAtMs > 0 and existing.lastSignalAtMs <= existing.updatedAtMs:
+            return existing, False
+
     # Bypass the in-memory recent-events cache so synthesis always sees events
     # ingested on sibling workers up to the durable watermark before clearing dirty.
     try:
@@ -878,6 +884,9 @@ async def synthesize_user_understanding_v3(
         existing,
         recent_events[-40:] if recent_events else [],
         catalog_by_key=catalog_by_key,
+    )
+    has_deterministic_change = (
+        updated.model_dump(exclude={"updatedAtMs"}) != existing.model_dump(exclude={"updatedAtMs"})
     )
 
     from ei.v3_repository import EiProfileDeletedError
@@ -910,14 +919,16 @@ async def synthesize_user_understanding_v3(
             return repo.save_profile(scope_key, prof), False
 
     if policy.globalPaused or not policy.eiV3Enabled:
-        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
-        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        if has_deterministic_change:
+            saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+            return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        return updated, False
 
-    now_mono = time.monotonic()
-    backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
     if not force_cloud and backoff_until > now_mono:
-        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
-        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        if has_deterministic_change:
+            saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+            return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        return updated, False
 
     age_sec = (now_ms - updated.lastSynthesizedAtMs) / 1000.0 if updated.lastSynthesizedAtMs > 0 else 1e9
     should_call_gemini = force_cloud or (
@@ -929,8 +940,10 @@ async def synthesize_user_understanding_v3(
         )
     )
     if not should_call_gemini:
-        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
-        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        if has_deterministic_change:
+            saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+            return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
+        return updated, False
 
     eval_metrics = repo.get_evaluation_metrics(scope_key)
 

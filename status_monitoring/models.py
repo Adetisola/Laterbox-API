@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
@@ -18,7 +19,20 @@ PlatformStatus = Literal[
 StatusRange = Literal["24h", "7d", "30d"]
 ServiceCriticality = Literal["critical", "primary", "secondary"]
 
-MONITORING_INTERVAL_MS = 5 * 60 * 1000  # 5 minutes
+MONITORING_INTERVAL_MS = 15 * 60 * 1000  # 15 minutes (matches production cron cadence)
+STALE_GRACE_MS = 2 * 60 * 1000  # 2 minute scheduling jitter grace buffer
+
+
+def get_monitoring_interval_ms() -> int:
+    raw = os.getenv("LATERBOX_STATUS_MONITORING_INTERVAL_SEC", "").strip()
+    if raw:
+        try:
+            sec = int(raw)
+            if 60 <= sec <= 3600:
+                return sec * 1000
+        except ValueError:
+            pass
+    return MONITORING_INTERVAL_MS
 RETENTION_DAYS = 30
 FIRESTORE_TTL_DAYS = 35
 MIN_REFRESH_COOLDOWN_MS = 60 * 1000  # 60s global cooldown between automatic checks

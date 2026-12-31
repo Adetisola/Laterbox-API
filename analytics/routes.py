@@ -7,8 +7,15 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import security
+from pydantic import ValidationError
+
 from analytics.geo import extract_trusted_geo_context
-from analytics.models import AnalyticsIngestRequest, AnalyticsRange, InstallHistoryRange
+from analytics.models import (
+    AnalyticsEventInput,
+    AnalyticsIngestRequest,
+    AnalyticsRange,
+    InstallHistoryRange,
+)
 from analytics.repository import get_analytics_repository
 from config import auth as config_auth
 from config import service as config_service
@@ -68,12 +75,32 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
             "paused": True,
             "collectionEnabled": False,
         }
+    valid_events = []
+    rejected_errors = []
+    for idx, raw_ev in enumerate(body.events):
+        try:
+            valid_events.append(AnalyticsEventInput.model_validate(raw_ev))
+        except ValidationError as exc:
+            rejected_errors.append({"index": idx, "errors": exc.errors(include_context=False, include_url=False)})
+    if not valid_events:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_analytics_events",
+                "message": "All events in the analytics batch failed validation.",
+                "rejectedCount": len(rejected_errors),
+                "errors": rejected_errors[:5],
+            },
+        )
     repo = get_analytics_repository()
     peer_ip = request.client.host if request.client else None
     client_ip = security.resolve_trusted_client_ip(request)
     geo_context = extract_trusted_geo_context(request.headers, client_ip=client_ip, peer_ip=peer_ip)
     try:
-        return repo.ingest_events(body.events, geo_context=geo_context)
+        result = repo.ingest_events(valid_events, geo_context=geo_context)
+        if rejected_errors and isinstance(result, dict):
+            result = {**result, "rejectedCount": len(rejected_errors)}
+        return result
     except HTTPException:
         raise
     except Exception as exc:

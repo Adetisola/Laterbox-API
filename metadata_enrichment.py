@@ -1177,8 +1177,10 @@ def _score_extract_credit_matches(
     return len(matched_titles), len(strong_titles)
 
 
-def _wikidata_has_screen_occupation(claims: Dict[str, Any]) -> bool:
-    for claim in claims.get("P106", []):
+def _wikidata_has_screen_occupation(claims: Any) -> bool:
+    if not isinstance(claims, dict):
+        return False
+    for claim in claims.get("P106") or []:
         if not isinstance(claim, dict) or claim.get("rank") == "deprecated":
             continue
         val = claim.get("value")
@@ -1198,10 +1200,12 @@ def _wikimedia_json(client: Any, url: str, *, params: Optional[Dict[str, Any]] =
     return response.json()
 
 
-def _wikidata_claim(claims: Dict[str, Any], property_id: str) -> Any:
+def _wikidata_claim(claims: Any, property_id: str) -> Any:
+    if not isinstance(claims, dict):
+        return None
     for rank in ("preferred", "normal"):
         values = []
-        for claim in claims.get(property_id, []):
+        for claim in claims.get(property_id) or []:
             if not isinstance(claim, dict) or claim.get("rank") != rank:
                 continue
             val = claim.get("value")
@@ -1377,6 +1381,7 @@ def _wikimedia_person_metadata(
     chosen_page = None
     chosen_claims: Dict[str, Any] = {}
     chosen_verified = False
+    unverified_candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
     # Inspect top candidates (exact/highest-ranked first) and verify screen occupation + identity
     for strong_cnt, match_cnt, _occ_score, page in candidates[:3]:
@@ -1386,7 +1391,8 @@ def _wikimedia_person_metadata(
         claims: Dict[str, Any] = {}
         if item_id and _WIKIDATA_ID_RE.fullmatch(item_id):
             try:
-                claims = _wikimedia_json(client, f"{_WIKIDATA_ITEMS_BASE}/{item_id}/statements", timeout=2.5) or {}
+                raw_claims = _wikimedia_json(client, f"{_WIKIDATA_ITEMS_BASE}/{item_id}/statements", timeout=2.5)
+                claims = raw_claims if isinstance(raw_claims, dict) else {}
             except (http_error, ValueError):
                 claims = {}
         if not has_screen_occ and _wikidata_has_screen_occupation(claims):
@@ -1399,18 +1405,25 @@ def _wikimedia_person_metadata(
             chosen_claims = claims
             chosen_verified = True
             break
-        # Keep first screen-occupation candidate only for optional TVmaze TV fallback
-        if chosen_page is None:
-            chosen_page = page
-            chosen_claims = claims
+        # Keep up to 3 screen-occupation candidates for optional TVmaze TV fallback
+        unverified_candidates.append((page, claims))
 
-    if chosen_page is None:
-        return {}
-
-    birthday = _wikidata_date(_wikidata_claim(chosen_claims, "P569"))
-    if not chosen_verified:
+    birthday = None
+    if chosen_page is not None:
+        birthday = _wikidata_date(_wikidata_claim(chosen_claims, "P569"))
+    else:
         tv_credits = {(t, y) for t, y, k in credits if k == "tv"}
-        if not birthday or not tv_credits or not _tvmaze_confirms_person(client, name, birthday, credits):
+        if not tv_credits:
+            return {}
+        for cand_page, cand_claims in unverified_candidates:
+            cand_birthday = _wikidata_date(_wikidata_claim(cand_claims, "P569"))
+            if cand_birthday and _tvmaze_confirms_person(client, name, cand_birthday, credits):
+                chosen_page = cand_page
+                chosen_claims = cand_claims
+                chosen_verified = True
+                birthday = cand_birthday
+                break
+        if chosen_page is None:
             return {}
 
     biography = str(chosen_page.get("extract") or "").strip()
