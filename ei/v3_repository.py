@@ -4735,9 +4735,44 @@ class EiV3Repository:
         *,
         changed_src_keys: Optional[Iterable[str]] = None,
         rollback_redirected: bool = False,
+        mark_same_shard_pending: bool = False,
+        now_ms: Optional[int] = None,
         chunk_size: int = 50,
     ) -> Tuple[int, Set[Tuple[str, str]]]:
         """Safely deletes untouched legacy-migration docs whose source inline entries disappeared, changed, or redirected."""
+        total_deleted, deleted_targets, _aborted = self._rollback_orphaned_migration_docs_with_status(
+            db,
+            fb_fs,
+            supports_tx,
+            sid,
+            targets_by_src_key,
+            missing_src_keys,
+            expected_shard_pub_gen,
+            changed_src_keys=changed_src_keys,
+            rollback_redirected=rollback_redirected,
+            mark_same_shard_pending=mark_same_shard_pending,
+            now_ms=now_ms,
+            chunk_size=chunk_size,
+        )
+        return total_deleted, deleted_targets
+
+    def _rollback_orphaned_migration_docs_with_status(
+        self,
+        db: Any,
+        fb_fs: Any,
+        supports_tx: bool,
+        sid: str,
+        targets_by_src_key: Dict[str, List[Tuple[str, str]]],
+        missing_src_keys: Iterable[str],
+        expected_shard_pub_gen: int,
+        *,
+        changed_src_keys: Optional[Iterable[str]] = None,
+        rollback_redirected: bool = False,
+        mark_same_shard_pending: bool = False,
+        now_ms: Optional[int] = None,
+        chunk_size: int = 50,
+    ) -> Tuple[int, Set[Tuple[str, str]], bool]:
+        """Safely deletes untouched legacy-migration docs and reports whether a shard-gen mismatch aborted rollback."""
         missing_set = {str(k) for k in missing_src_keys if k}
         changed_set = {str(k) for k in (changed_src_keys or ()) if k}
         candidates: List[Tuple[str, str, str]] = []
@@ -4749,8 +4784,9 @@ class EiV3Repository:
                     seen.add(entry)
                     candidates.append(entry)
         if not candidates:
-            return 0, set()
+            return 0, set(), False
 
+        eff_now_ms = _utc_now_ms() if now_ms is None else now_ms
         max_redir_hops = 16
 
         def _is_redirected(
@@ -4779,6 +4815,7 @@ class EiV3Repository:
         manifest_ref = self._catalog_col(db).document(sid)
         total_deleted = 0
         deleted_targets: Set[Tuple[str, str]] = set()
+        aborted_due_to_shard_gen = False
 
         for start in range(0, len(candidates), chunk_size):
             chunk = candidates[start : start + chunk_size]
@@ -4790,8 +4827,10 @@ class EiV3Repository:
                     _changed: Set[str] = changed_set,
                     _rollback_redir: bool = rollback_redirected,
                     _expected_gen: int = expected_shard_pub_gen,
-                ) -> Tuple[int, int, Set[Tuple[str, str]]]:
-                    # ALL _tx_get reads strictly precede ANY tx.delete.
+                    _mark_same: bool = mark_same_shard_pending,
+                    _now_ms: int = eff_now_ms,
+                ) -> Tuple[int, int, Set[Tuple[str, str]], int, bool]:
+                    # ALL _tx_get reads strictly precede ANY tx.delete / tx.set.
                     tx_pm_snap = self._tx_get(db, tx, pub_meta_ref)
                     tx_msnap = self._tx_get(db, tx, manifest_ref)
                     tx_items = [
@@ -4801,9 +4840,11 @@ class EiV3Repository:
                     tx_snaps = [self._tx_get(db, tx, dref) for _sk, _ds, _dc, dref in tx_items]
                     tx_reads = 2 + len(tx_items)
 
-                    _live_g, live_sgs = self._parse_publish_state(tx_pm_snap)
-                    if live_sgs.get(sid, 0) != _expected_gen:
-                        return 0, tx_reads, set()
+                    live_global_gen, live_shard_gens, _live_pool, live_pending_dest = (
+                        self._parse_publish_meta(tx_pm_snap)
+                    )
+                    if live_shard_gens.get(sid, 0) != _expected_gen:
+                        return 0, tx_reads, set(), 0, True
 
                     mdata = (
                         tx_msnap.to_dict()
@@ -4899,21 +4940,45 @@ class EiV3Repository:
                             tx.delete(dref)
                             deleted += 1
                             del_tgts.add((ds, dc))
-                    return deleted, tx_reads, del_tgts
+                    pm_writes = 0
+                    if del_tgts:
+                        affected_sids = {ds for ds, _dc in del_tgts if ds != sid or _mark_same}
+                        if affected_sids:
+                            # Atomically mark affected shards pending in the same tx as tx.delete,
+                            # preserving live_shard_gens[sid] so multi-chunk rollbacks don't abort themselves.
+                            tx.set(
+                                pub_meta_ref,
+                                {
+                                    "generation": live_global_gen + 1,
+                                    "shardGenerations": dict(live_shard_gens),
+                                    "servingPoolRebuildNeeded": True,
+                                    "pendingDestManifestShards": sorted(live_pending_dest | affected_sids),
+                                    "updatedAtMs": _now_ms,
+                                },
+                                merge=False,
+                            )
+                            pm_writes = 1
+                    return deleted, tx_reads, del_tgts, pm_writes, False
 
-                d_count, tx_r, d_tgts = self._run_db_tx(db, fb_fs, _tx_rollback)
+                d_count, tx_r, d_tgts, pm_w, tx_aborted = self._run_db_tx(db, fb_fs, _tx_rollback)
                 with self._lock:
                     self._fs_reads += tx_r
-                    self._fs_writes += d_count
+                    self._fs_writes += d_count + pm_w
+                if tx_aborted:
+                    aborted_due_to_shard_gen = True
+                    break
                 total_deleted += d_count
                 deleted_targets.update(d_tgts)
             else:
                 pm_snap = pub_meta_ref.get()
                 msnap = manifest_ref.get()
-                _live_g, live_sgs = self._parse_publish_state(pm_snap)
-                if live_sgs.get(sid, 0) != expected_shard_pub_gen:
+                live_global_gen_ntx, live_shard_gens_ntx, _live_pool_ntx, live_pending_dest_ntx = (
+                    self._parse_publish_meta(pm_snap)
+                )
+                if live_shard_gens_ntx.get(sid, 0) != expected_shard_pub_gen:
                     with self._lock:
                         self._fs_reads += 2
+                    aborted_due_to_shard_gen = True
                     break
                 mdata = (
                     msnap.to_dict()
@@ -5024,6 +5089,7 @@ class EiV3Repository:
                             break
                         frontier_ntx = list(dict.fromkeys(next_frontier))
                 del_refs: List[Any] = []
+                chunk_del_tgts: Set[Tuple[str, str]] = set()
                 for sk, ds, dc, dref in tx_items:
                     dkey = self._doc_ref_key(dref)
                     dsnap = snap_by_key.get(dkey)
@@ -5046,14 +5112,31 @@ class EiV3Repository:
                             should_delete = True
                     if should_delete:
                         del_refs.append(dref)
-                        deleted_targets.add((ds, dc))
-                d_count = self._batch_delete(db, del_refs)
+                        chunk_del_tgts.add((ds, dc))
                 with self._lock:
                     self._fs_reads += 2 + len(cand_refs) + redir_read_count
+                affected_sids_ntx = {ds for ds, _dc in chunk_del_tgts if ds != sid or mark_same_shard_pending}
+                if del_refs and affected_sids_ntx:
+                    # Write-ahead: durably record affected destination shards strictly BEFORE deleting docs.
+                    pub_meta_ref.set(
+                        {
+                            "generation": live_global_gen_ntx + 1,
+                            "shardGenerations": dict(live_shard_gens_ntx),
+                            "servingPoolRebuildNeeded": True,
+                            "pendingDestManifestShards": sorted(live_pending_dest_ntx | affected_sids_ntx),
+                            "updatedAtMs": eff_now_ms,
+                        },
+                        merge=False,
+                    )
+                    with self._lock:
+                        self._fs_writes += 1
+                d_count = self._batch_delete(db, del_refs)
+                with self._lock:
                     self._fs_writes += d_count
                 total_deleted += d_count
+                deleted_targets.update(chunk_del_tgts)
 
-        return total_deleted, deleted_targets
+        return total_deleted, deleted_targets, aborted_due_to_shard_gen
 
     @staticmethod
     def _redirect_snap_target(rsnap: Any) -> str:
@@ -5106,6 +5189,7 @@ class EiV3Repository:
         )
 
         valid_sids = [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
+        valid_sids_set = set(valid_sids)
         start_idx = 0
         if start_after_shard is not None:
             clean_cursor = str(start_after_shard).strip()
@@ -5114,13 +5198,13 @@ class EiV3Repository:
 
         requested_sids = valid_sids[start_idx:]
         refs = [self._catalog_col(db).document(s) for s in requested_sids]
+        snap_by_sid: Dict[str, Any] = {}
         ordered_snaps: List[Tuple[str, Any]] = []
         if refs:
             snaps = self._batch_get(db, refs)
             with self._lock:
                 self._fs_reads += len(refs)
 
-            snap_by_sid: Dict[str, Any] = {}
             for s in snaps:
                 sref = getattr(s, "reference", None)
                 sraw = s.to_dict() if getattr(s, "exists", False) and hasattr(s, "to_dict") else None
@@ -5148,6 +5232,7 @@ class EiV3Repository:
         migrated_records = 0
         unresolved_shards: Set[str] = set()
         unresolved_dest_shards: Set[str] = set()
+        unresolved_journal_shards: Set[str] = set()
         finalized_src_shards: Set[str] = set()
         dest_only_shards: Set[str] = set()
         any_manifest_written = False
@@ -5163,6 +5248,159 @@ class EiV3Repository:
                 return False
             sinline = sraw.get("records") if isinstance(sraw.get("records"), dict) else {}
             return bool(sinline) or not bool(sraw.get("migratedToPerRecordDocs"))
+
+        # Batch-read all migration journal docs in a single _batch_get call.
+        journal_refs = [self._global_meta_doc(db, f"catalog_migration_journal_{s}") for s in valid_sids]
+        journal_snaps = self._batch_get(db, journal_refs)
+        with self._lock:
+            self._fs_reads += len(journal_refs)
+        journals_by_sid: Dict[str, Dict[str, List[Tuple[str, str]]]] = {}
+        j_sid_by_ref_key: Dict[str, str] = {}
+        for s, jref in zip(valid_sids, journal_refs):
+            j_sid_by_ref_key[self._doc_ref_key(jref)] = s
+            j_sid_by_ref_key[str(getattr(jref, "id", "") or "")] = s
+        for jsnap in journal_snaps:
+            jref = getattr(jsnap, "reference", None)
+            jkey = self._doc_ref_key(jref)
+            jid = str(getattr(jref, "id", "") or getattr(jsnap, "id", "") or "").strip()
+            jsid = j_sid_by_ref_key.get(jkey) or j_sid_by_ref_key.get(jid) or ""
+            if not jsid and jid.startswith("catalog_migration_journal_"):
+                jsid = jid[len("catalog_migration_journal_") :]
+            if jsid in valid_sids_set:
+                parsed_j = self._parse_migration_journal(jsnap)
+                if parsed_j:
+                    journals_by_sid[jsid] = parsed_j
+
+        # Recover orphaned migration journals even when source manifest is deleted or already
+        # migrated, outside max_shards and start_after_shard pagination.
+        for jsid in valid_sids:
+            j_targets = journals_by_sid.get(jsid)
+            if not j_targets:
+                continue
+            jsnap = snap_by_sid.get(jsid)
+            j_manifest_ref = self._catalog_col(db).document(jsid)
+            if jsnap is None:
+                jsnap = j_manifest_ref.get()
+                with self._lock:
+                    self._fs_reads += 1
+                snap_by_sid[jsid] = jsnap
+            if _snap_needs_migration(jsnap):
+                continue
+            j_journal_ref = self._global_meta_doc(db, f"catalog_migration_journal_{jsid}")
+            j_working_targets: Dict[str, List[Tuple[str, str]]] = {
+                sk: list(tgts) for sk, tgts in j_targets.items()
+            }
+            j_recovered = False
+            for _j_attempt in range(max_manifest_attempts):
+                if not j_working_targets:
+                    j_recovered = True
+                    break
+                tracked_keys = list(j_working_targets.keys())
+                _j_pg, _j_psgs = self._read_catalog_publish_state(db)
+                _j_del_n, j_del_tgts, j_aborted = self._rollback_orphaned_migration_docs_with_status(
+                    db,
+                    fb_fs,
+                    supports_tx,
+                    jsid,
+                    j_working_targets,
+                    tracked_keys,
+                    _j_psgs.get(jsid, 0),
+                    changed_src_keys=tracked_keys,
+                    rollback_redirected=True,
+                    mark_same_shard_pending=bool(getattr(jsnap, "exists", False)),
+                    now_ms=now_ms,
+                    chunk_size=tx_chunk_size,
+                )
+                for ds_rb, _dc_rb in j_del_tgts:
+                    if ds_rb != jsid or getattr(jsnap, "exists", False):
+                        dest_only_shards.add(ds_rb)
+                if j_del_tgts:
+                    for sk_w in list(j_working_targets.keys()):
+                        kept_w = [t for t in j_working_targets[sk_w] if t not in j_del_tgts]
+                        if kept_w:
+                            j_working_targets[sk_w] = kept_w
+                        else:
+                            j_working_targets.pop(sk_w, None)
+                if j_aborted:
+                    if j_del_tgts:
+                        self._prune_migration_journal(db, fb_fs, supports_tx, jsid, j_del_tgts, now_ms)
+                    j_live_snap = j_manifest_ref.get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    jsnap = j_live_snap
+                    if _snap_needs_migration(jsnap):
+                        journals_by_sid[jsid] = j_working_targets
+                        snap_by_sid[jsid] = jsnap
+                        j_recovered = True
+                        break
+                    continue
+                if supports_tx:
+                    def _tx_finalize_orphan_journal(
+                        tx: Any,
+                        _mref: Any = j_manifest_ref,
+                        _jref: Any = j_journal_ref,
+                        _removed: Set[Tuple[str, str]] = j_del_tgts,
+                    ) -> Tuple[str, int, int]:
+                        tx_ms = self._tx_get(db, tx, _mref)
+                        tx_js = self._tx_get(db, tx, _jref)
+                        tx_r = 2
+                        if not getattr(tx_js, "exists", False):
+                            return "done", tx_r, 0
+                        if _snap_needs_migration(tx_ms):
+                            if not _removed:
+                                return "repopulated", tx_r, 0
+                            cur_jm = self._parse_migration_journal(tx_js)
+                            pruned_jm: Dict[str, List[Tuple[str, str]]] = {}
+                            changed_jm = False
+                            for sk_j, tgts_j in cur_jm.items():
+                                kept_j = [t for t in tgts_j if t not in _removed]
+                                if len(kept_j) != len(tgts_j):
+                                    changed_jm = True
+                                if kept_j:
+                                    pruned_jm[sk_j] = kept_j
+                            if not changed_jm:
+                                return "repopulated", tx_r, 0
+                            if pruned_jm:
+                                tx.set(_jref, self._serialize_migration_journal(pruned_jm, now_ms), merge=False)
+                            else:
+                                tx.delete(_jref)
+                            return "repopulated", tx_r, 1
+                        tx.delete(_jref)
+                        return "deleted", tx_r, 1
+
+                    j_fin_status, j_tx_r, j_tx_w = self._run_db_tx(db, fb_fs, _tx_finalize_orphan_journal)
+                    with self._lock:
+                        self._fs_reads += j_tx_r
+                        self._fs_writes += j_tx_w
+                    if j_fin_status == "repopulated":
+                        journals_by_sid[jsid] = j_working_targets
+                    else:
+                        journals_by_sid.pop(jsid, None)
+                    j_recovered = True
+                    break
+                else:
+                    j_live_snap_ntx = j_manifest_ref.get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    if _snap_needs_migration(j_live_snap_ntx):
+                        if j_del_tgts:
+                            self._prune_migration_journal(db, fb_fs, False, jsid, j_del_tgts, now_ms)
+                        journals_by_sid[jsid] = j_working_targets
+                        j_recovered = True
+                        break
+                    j_j_snap_ntx = j_journal_ref.get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    if getattr(j_j_snap_ntx, "exists", False):
+                        j_journal_ref.delete()
+                        with self._lock:
+                            self._fs_writes += 1
+                    journals_by_sid.pop(jsid, None)
+                    j_recovered = True
+                    break
+            if not j_recovered:
+                unresolved_shards.add(jsid)
+                unresolved_journal_shards.add(jsid)
 
         def _record_targets(
             store: Dict[str, List[Tuple[str, str]]],
@@ -5229,7 +5467,7 @@ class EiV3Repository:
             last_examined_sid = sid
             manifest_ref = self._catalog_col(db).document(sid)
             journal_ref = self._global_meta_doc(db, f"catalog_migration_journal_{sid}")
-            persisted_journal = self._read_migration_journal(db, sid)
+            persisted_journal = journals_by_sid.get(sid, {})
             hydrated_from_journal = bool(persisted_journal)
 
             # Track all created/touched migration targets across chunks & attempts of sid so
@@ -5681,6 +5919,8 @@ class EiV3Repository:
                 manifest_start_redirect_gen = self._parse_redirect_generation(manifest_rm_snap)
                 manifest_start_global_pub_gen, manifest_start_shard_pub_gens = self._read_catalog_publish_state(db)
                 manifest_start_shard_gen = manifest_start_shard_pub_gens.get(sid, 0)
+                manifest_start_doc_pub_gen = int(raw.get("publishGeneration") or 0) if isinstance(raw, dict) else 0
+                manifest_baseline_gen = max(manifest_start_shard_gen, manifest_start_doc_pub_gen)
 
                 sub_records, sub_cids, sub_media_keys, sub_cid_by_doc_id = _stream_shard_durable_state(sid)
                 base_shard = CatalogShardV3(
@@ -5776,6 +6016,7 @@ class EiV3Repository:
                         _start_redir_gen: int = manifest_start_redirect_gen,
                         _start_global_gen: int = manifest_start_global_pub_gen,
                         _start_shard_gen: int = manifest_start_shard_gen,
+                        _baseline_gen: int = manifest_baseline_gen,
                         _snap_canon: Dict[str, str] = snapshot_inline_canon,
                         _can_retry: bool = can_retry_inline,
                     ) -> Tuple[str, int, int, bool, Set[Tuple[str, str]], int, List[str], List[str]]:
@@ -5804,7 +6045,7 @@ class EiV3Repository:
                             else None
                         )
                         cur_pub_gen = int(sdata.get("publishGeneration") or 0) if isinstance(sdata, dict) else 0
-                        if cur_pub_gen > _start_shard_gen:
+                        if cur_pub_gen > _baseline_gen:
                             return "publish_gen_mismatch", tx_reads, 0, False, set(), 0, [], []
 
                         live_inline = (
@@ -5869,8 +6110,8 @@ class EiV3Repository:
                                         rolled_back_local_cids.add(dc)
                                         rolled_back_local_cids.add(_safe_doc_id(dc))
 
-                        new_global_gen = live_global_gen + 1
                         new_shard_gen = max(live_shard_gen, cur_pub_gen) + 1
+                        new_global_gen = max(live_global_gen + 1, new_shard_gen)
                         new_shard_gens = dict(live_shard_gens)
                         new_shard_gens[sid] = new_shard_gen
                         src_dest_sids = {
@@ -5879,7 +6120,8 @@ class EiV3Repository:
                             for ds, _dc in tgts
                             if ds != sid
                         }
-                        next_pending_dest = (live_pending_dest - {sid}) | src_dest_sids
+                        rb_dest_sids = {ds for ds, _dc in rolled_back_targets if ds != sid}
+                        next_pending_dest = (live_pending_dest - {sid}) | src_dest_sids | rb_dest_sids
 
                         final_md = _assemble_src_manifest(
                             sdata,
@@ -6039,7 +6281,7 @@ class EiV3Repository:
                     if (
                         live_global_gen_ntx != manifest_start_global_pub_gen
                         or live_shard_gens_ntx.get(sid, 0) != manifest_start_shard_gen
-                        or cur_pub_gen_ntx > manifest_start_shard_gen
+                        or cur_pub_gen_ntx > manifest_baseline_gen
                     ):
                         if attempt == max_shard_attempts - 1:
                             if shard_created_targets_by_src_key:
@@ -6113,8 +6355,8 @@ class EiV3Repository:
                             if ds_rb == sid:
                                 rb_local_ntx.add(dc_rb)
                                 rb_local_ntx.add(_safe_doc_id(dc_rb))
-                    new_global_gen_ntx = live_global_gen_ntx + 1
                     new_shard_gen_ntx = max(live_shard_gens_ntx.get(sid, 0), cur_pub_gen_ntx) + 1
+                    new_global_gen_ntx = max(live_global_gen_ntx + 1, new_shard_gen_ntx)
                     new_shard_gens_ntx = dict(live_shard_gens_ntx)
                     new_shard_gens_ntx[sid] = new_shard_gen_ntx
                     src_dest_sids_ntx = {
@@ -6123,10 +6365,11 @@ class EiV3Repository:
                         for ds, _dc in tgts
                         if ds != sid
                     }
+                    rb_dest_sids_ntx = {ds for ds, _dc in rolled_back_ntx_set if ds != sid}
                     # Write-ahead: persist added pendingDestManifestShards / servingPoolRebuildNeeded=True
                     # BEFORE writing the finalized manifest, while keeping sid pending (if it already was)
                     # until AFTER manifest_ref.set succeeds.
-                    pre_pending_dest_ntx = live_pending_dest_ntx | src_dest_sids_ntx
+                    pre_pending_dest_ntx = live_pending_dest_ntx | src_dest_sids_ntx | rb_dest_sids_ntx
                     final_md = _assemble_src_manifest(
                         sdata,
                         rb_local_ntx,
@@ -6253,6 +6496,18 @@ class EiV3Repository:
                     dest_start_redirect_gen = self._parse_redirect_generation(dest_rm_snap)
                     dest_start_global_pub_gen, dest_start_shard_pub_gens = self._read_catalog_publish_state(db)
                     dest_start_shard_gen = dest_start_shard_pub_gens.get(tsid, 0)
+                    pre_dest_snap = dest_ref.get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    pre_sdata = (
+                        pre_dest_snap.to_dict()
+                        if getattr(pre_dest_snap, "exists", False) and hasattr(pre_dest_snap, "to_dict")
+                        else None
+                    )
+                    dest_start_doc_pub_gen = (
+                        int(pre_sdata.get("publishGeneration") or 0) if isinstance(pre_sdata, dict) else 0
+                    )
+                    dest_baseline_gen = max(dest_start_shard_gen, dest_start_doc_pub_gen)
 
                     sub_records, _sub_cids, _sub_media_keys, _sub_cid_map = _stream_shard_durable_state(tsid)
                     base_shard = CatalogShardV3(
@@ -6297,6 +6552,7 @@ class EiV3Repository:
                             _start_redir_gen: int = dest_start_redirect_gen,
                             _start_global_gen: int = dest_start_global_pub_gen,
                             _start_shard_gen: int = dest_start_shard_gen,
+                            _baseline_gen: int = dest_baseline_gen,
                             _builder: Callable[..., Dict[str, Any]] = _build_dest_manifest_payload,
                         ) -> Tuple[str, int]:
                             # ALL _tx_get reads strictly precede ANY tx.set.
@@ -6320,10 +6576,10 @@ class EiV3Repository:
                                 else None
                             )
                             cur_pub_gen = int(sdata.get("publishGeneration") or 0) if isinstance(sdata, dict) else 0
-                            if cur_pub_gen > _start_shard_gen:
+                            if cur_pub_gen > _baseline_gen:
                                 return "publish_gen_mismatch", tx_reads
-                            new_global_gen = live_global_gen + 1
                             new_dest_gen = max(live_shard_gen, cur_pub_gen) + 1
+                            new_global_gen = max(live_global_gen + 1, new_dest_gen)
                             new_shard_gens = dict(live_shard_gens)
                             new_shard_gens[_tsid] = new_dest_gen
                             next_pending_dest = live_pending_dest - {_tsid}
@@ -6370,11 +6626,11 @@ class EiV3Repository:
                         if (
                             live_global_gen_ntx != dest_start_global_pub_gen
                             or live_shard_gens_ntx.get(tsid, 0) != dest_start_shard_gen
-                            or cur_pub_gen_ntx > dest_start_shard_gen
+                            or cur_pub_gen_ntx > dest_baseline_gen
                         ):
                             continue
-                        new_global_gen_ntx = live_global_gen_ntx + 1
                         new_dest_gen_ntx = max(live_shard_gens_ntx.get(tsid, 0), cur_pub_gen_ntx) + 1
+                        new_global_gen_ntx = max(live_global_gen_ntx + 1, new_dest_gen_ntx)
                         new_shard_gens_ntx = dict(live_shard_gens_ntx)
                         new_shard_gens_ntx[tsid] = new_dest_gen_ntx
                         next_pending_dest_ntx = live_pending_dest_ntx - {tsid}
@@ -6478,7 +6734,7 @@ class EiV3Repository:
                 pub_state_dict = pm_check_data if isinstance(pm_check_data, dict) else {}
                 live_global_pub_gen, _ = self._parse_publish_state(pm_check_snap)
                 should_rebuild_pool = bool(pub_state_dict.get("servingPoolRebuildNeeded")) or (
-                    cur_pool_pub_gen < live_global_pub_gen
+                    cur_pool_pub_gen != live_global_pub_gen
                 )
             if should_rebuild_pool:
                 for _p_attempt in range(max_manifest_attempts):
@@ -6487,6 +6743,21 @@ class EiV3Repository:
                         self._fs_reads += 1
                     pool_start_redirect_gen = self._parse_redirect_generation(pool_rm_snap)
                     pool_start_global_pub_gen, pool_start_shard_pub_gens = self._read_catalog_publish_state(db)
+                    if _p_attempt == 0:
+                        pool_snap_pre = pool_snap
+                    else:
+                        pool_snap_pre = pool_ref.get()
+                        with self._lock:
+                            self._fs_reads += 1
+                    pdata_pre = (
+                        pool_snap_pre.to_dict()
+                        if getattr(pool_snap_pre, "exists", False) and hasattr(pool_snap_pre, "to_dict")
+                        else None
+                    )
+                    pool_start_doc_pub_gen = (
+                        int(pdata_pre.get("publishGeneration") or 0) if isinstance(pdata_pre, dict) else 0
+                    )
+                    pool_baseline_gen = max(pool_start_global_pub_gen, pool_start_doc_pub_gen)
 
                     pub_shards, dur_reads = self._load_durable_catalog_shards_from_db(db)
                     with self._lock:
@@ -6500,6 +6771,7 @@ class EiV3Repository:
                             _start_redir_gen: int = pool_start_redirect_gen,
                             _start_global_gen: int = pool_start_global_pub_gen,
                             _start_shard_gens: Dict[str, int] = pool_start_shard_pub_gens,
+                            _baseline_gen: int = pool_baseline_gen,
                         ) -> Tuple[str, int]:
                             # ALL _tx_get reads strictly precede ANY tx.set.
                             tx_rm_snap = self._tx_get(db, tx, redir_meta_ref)
@@ -6523,9 +6795,9 @@ class EiV3Repository:
                                 pdata = psnap.to_dict() if hasattr(psnap, "to_dict") else None
                                 if isinstance(pdata, dict):
                                     cur_g = int(pdata.get("publishGeneration") or 0)
-                            if cur_g > _start_global_gen:
+                            if cur_g > _baseline_gen:
                                 return "publish_gen_mismatch", tx_reads
-                            new_global_gen = live_global_gen + 1
+                            new_global_gen = max(live_global_gen, cur_g) + 1
                             new_payload = dict(_payload)
                             new_payload["publishGeneration"] = new_global_gen
                             tx.set(
@@ -6568,10 +6840,10 @@ class EiV3Repository:
                         if (
                             live_global_gen_ntx != pool_start_global_pub_gen
                             or live_shard_gens_ntx != pool_start_shard_pub_gens
-                            or cur_g_ntx > pool_start_global_pub_gen
+                            or cur_g_ntx > pool_baseline_gen
                         ):
                             continue
-                        new_global_gen_ntx = live_global_gen_ntx + 1
+                        new_global_gen_ntx = max(live_global_gen_ntx, cur_g_ntx) + 1
                         new_payload_ntx = dict(pool_payload)
                         new_payload_ntx["publishGeneration"] = new_global_gen_ntx
                         # Crash-safe ordering: write serving_pool FIRST; only clear
@@ -6607,8 +6879,18 @@ class EiV3Repository:
             "servingPoolUpdated": bool(serving_pool_written),
             "servingPoolRebuildFailed": bool(serving_pool_rebuild_failed),
             "nextCursor": last_examined_sid if more_remaining else None,
-            "hasMore": bool(more_remaining or serving_pool_rebuild_failed or unresolved_dest_shards),
-            "retryable": bool(more_remaining or unresolved_shards or serving_pool_rebuild_failed),
+            "hasMore": bool(
+                more_remaining
+                or serving_pool_rebuild_failed
+                or unresolved_dest_shards
+                or unresolved_journal_shards
+            ),
+            "retryable": bool(
+                more_remaining
+                or unresolved_shards
+                or serving_pool_rebuild_failed
+                or unresolved_journal_shards
+            ),
         }
 
     def record_provider_stream_outcome(
