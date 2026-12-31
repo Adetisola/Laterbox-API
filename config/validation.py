@@ -212,6 +212,12 @@ def validate_config_payload(raw_payload: Dict[str, Any]) -> Tuple[Optional[Confi
     if "enforcementMode" not in raw_vp:
         vp.enforcementMode = "enforce" if vp.enforcementEnabled else "disabled"
 
+    if vp.enforcementMode != "monitor":
+        vp.recommendLatestRelease = False
+    if vp.recommendLatestRelease:
+        vp.recommendedVersionCode = 0
+        vp.recommendedTag = ""
+
     if vp.enforcementMode == "disabled":
         vp.enforcementEnabled = False
         vp.minimumSupportedVersionCode = 0
@@ -585,6 +591,7 @@ def compute_config_diff(previous: ConfigPayload, candidate: ConfigPayload) -> Li
             "versionPolicy: "
             f"min={previous.versionPolicy.minimumSupportedVersionCode}->{candidate.versionPolicy.minimumSupportedVersionCode}, "
             f"rec={previous.versionPolicy.recommendedVersionCode}->{candidate.versionPolicy.recommendedVersionCode}, "
+            f"auto={previous.versionPolicy.recommendLatestRelease}->{candidate.versionPolicy.recommendLatestRelease}, "
             f"mode={previous.versionPolicy.enforcementMode}->{candidate.versionPolicy.enforcementMode}"
         )
     if previous.analytics != candidate.analytics:

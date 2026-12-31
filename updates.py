@@ -152,6 +152,7 @@ _state_lock = threading.Lock()
 
 _installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}
 _release_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
+_recommendation_cache: Dict[str, Tuple[float, Optional[Tuple[int, str]]]] = {}
 _catalogue_cache: Dict[str, Any] = {}  # {repo: {etag, payload, fetched_at, last_upstream_check_at}}
 _manifest_cache: Dict[int, Dict[str, Any]] = {}  # {asset_id: {manifest, fetched_at}}
 _apk_version_cache: Dict[int, Optional[int]] = {}  # {asset_id: versionCode}
@@ -164,6 +165,7 @@ def reset_update_caches() -> None:
         _installation_token_cache.clear()
         _release_cache.clear()
         _catalogue_cache.clear()
+        _recommendation_cache.clear()
         _manifest_cache.clear()
         _apk_version_cache.clear()
         _rate_limit_until_by_repo.clear()
@@ -1389,6 +1391,37 @@ def _resolve_release_version_code(
     if preferred_apk:
         return _probe_apk_version_code(repo, int(preferred_apk["id"]))
     return None
+
+
+def get_latest_production_recommendation() -> Optional[Tuple[int, str]]:
+    """Resolve the stable public release with the same version-code rules as the release catalogue."""
+    try:
+        repo = _get_repo_slug("public")
+    except _UpdateUpstreamError:
+        return None
+
+    def load() -> Optional[Tuple[int, str]]:
+        now = time.monotonic()
+        with _state_lock:
+            cached = _recommendation_cache.get(repo)
+        if cached and now < cached[0]:
+            return cached[1]
+        recommendation = None
+        try:
+            release, _ = _get_latest_release_cached(repo)
+            tag = release["tag_name"]
+            has_apk = any(asset["name"].lower().endswith(".apk") for asset in release["assets"])
+            if has_apk and not release["draft"] and not release["prerelease"] and _RELEASE_TAG_RE.fullmatch(tag):
+                code = _resolve_release_version_code(repo, release)
+                if code and 0 < code <= 1_000_000:
+                    recommendation = (code, tag)
+        except _UpdateUpstreamError:
+            pass
+        with _state_lock:
+            _recommendation_cache[repo] = (time.monotonic() + 60, recommendation)
+        return recommendation
+
+    return _single_flight.do(f"recommend_latest:{repo}", load)
 
 
 def get_latest_release_hint_from_cache() -> Dict[str, Any]:

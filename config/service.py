@@ -462,7 +462,16 @@ def build_client_published_payload(
     )
     time_bucket = int(time.time() // 5) if has_schedule else 0
     cap_key = frozenset(client_capabilities) if client_capabilities else None
-    payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket)
+    vp = cfg_obj.versionPolicy
+    auto_recommendation = vp.recommendLatestRelease and vp.enforcementMode == "monitor"
+    recommended_release = None
+    if auto_recommendation:
+        from updates import get_latest_production_recommendation
+
+        recommended_release = get_latest_production_recommendation()
+        if recommended_release and recommended_release[0] < vp.minimumSupportedVersionCode:
+            recommended_release = None
+    payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket, recommended_release)
     if not force_refresh:
         with _state_lock:
             cached_payload = _client_payload_cache.get(payload_key)
@@ -476,6 +485,11 @@ def build_client_published_payload(
         client_version_code=client_version_code,
         client_capabilities=client_capabilities,
     )
+    client_version_policy = filtered_cfg["versionPolicy"]
+    client_version_policy.pop("recommendLatestRelease", None)
+    if auto_recommendation:
+        code, tag = recommended_release or (0, "")
+        client_version_policy.update(recommendedVersionCode=code, recommendedTag=tag, updateMessage="")
     response_body: Dict[str, Any] = {
         "schemaVersion": record.schemaVersion,
         "revision": record.revision,

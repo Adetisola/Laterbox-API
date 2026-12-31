@@ -1520,3 +1520,64 @@ def test_festive_experience_publish_readback_diff_and_rollback():
         assert any("festiveExperience.enabled: True->False" in d for d in diff_back)
     finally:
         config_service.set_config_repository_for_testing(None)
+
+
+def test_auto_recommendation_updates_payload_and_etag_without_republishing(monkeypatch):
+    import updates
+
+    _reset_env()
+    config = default_config_payload().model_dump(mode="json")
+    config["versionPolicy"].update(
+        enforcementMode="monitor", minimumSupportedVersionCode=199,
+        recommendLatestRelease=True, recommendedVersionCode=200,
+        recommendedTag="v1.0", updateMessage="Manual message",
+    )
+    published = config_service.publish_draft(
+        expected_base_revision=0, summary="Follow latest stable release",
+        actor=AdminPrincipal(uid="admin-1"), raw_config=config,
+    )
+    latest = [(201, "v1.1")]
+    monkeypatch.setattr(updates, "get_latest_production_recommendation", lambda: latest[0])
+    first, first_etag, _ = config_service.build_client_published_payload(client_version_code=200)
+    assert first["versionPolicy"]["recommendedVersionCode"] == 201
+    assert first["versionPolicy"]["updateMessage"] == ""
+    latest[0] = (202, "v1.2")
+    second, second_etag, _ = config_service.build_client_published_payload(client_version_code=200)
+    assert second_etag != first_etag
+    assert second["revision"] == published.revision
+    assert second["versionPolicy"]["recommendedTag"] == "v1.2"
+    assert second["versionPolicy"]["minimumSupportedVersionCode"] == 199
+    assert published.config.versionPolicy.updateMessage == "Manual message"
+
+    latest[0] = None
+    unavailable, _, _ = config_service.build_client_published_payload(client_version_code=200)
+    assert unavailable["versionPolicy"]["recommendedVersionCode"] == 0
+
+
+def test_latest_production_recommendation_requires_stable_release_with_apk(monkeypatch):
+    import updates
+
+    release = {
+        "tag_name": "v1.2", "draft": False, "prerelease": False,
+        "assets": [{"name": "Laterbox-Universal.apk", "id": 123}],
+    }
+
+    def get_latest(repo):
+        assert repo == "Adetisola/Laterbox"
+        return release, "miss"
+
+    monkeypatch.delenv("LATERBOX_GITHUB_REPO", raising=False)
+    monkeypatch.setattr(updates, "_get_latest_release_cached", get_latest)
+    monkeypatch.setattr(updates, "_resolve_release_version_code", lambda repo, rel: 202)
+    try:
+        for overrides, expected in (
+            ({}, (202, "v1.2")),
+            ({"prerelease": True}, None),
+            ({"prerelease": False, "draft": True}, None),
+            ({"draft": False, "assets": []}, None),
+        ):
+            updates.reset_update_caches()
+            release.update(overrides)
+            assert updates.get_latest_production_recommendation() == expected
+    finally:
+        updates.reset_update_caches()

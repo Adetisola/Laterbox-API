@@ -284,6 +284,7 @@ class VersionPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     minimumSupportedVersionCode: int = Field(default=0, ge=0, le=1000000)
+    recommendLatestRelease: bool = False
     recommendedVersionCode: int = Field(default=0, ge=0, le=1000000)
     enforcementEnabled: bool = False
     enforcementMode: VersionEnforcementMode = "disabled"
