@@ -7296,3 +7296,110 @@ def test_pass16_orphan_journal_recovery_when_manifest_deleted_or_migrated():
     dest_b_after = repo_b._catalog_col(db_b).document(dest_b).get().to_dict()
     assert orphan_cross_b not in dest_b_after["canonicalIds"]
     assert repo_b._global_meta_doc(db_b, f"catalog_migration_journal_{src_b}").get().exists is False
+
+
+def test_pass17_nontx_finalized_manifest_crash_or_journal_delete_failure_preserves_migrated_records(monkeypatch):
+    """Pass 17 Critical: Orphan recovery never deletes records committed by a finalized non-tx manifest."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    class _NoTxDbWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name in ("transaction", "sql_transaction"):
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    for mode in ("crash_before_journal_delete", "caught_journal_delete_error"):
+        db = SqliteFirestoreClient(":memory:")
+        repo1 = EiV3Repository(prefix=f"pass17_j_{mode}", db_override=db)
+        src_sid = "shard_02"
+        dest_sid = "shard_05"
+        same_cid = _pick_cid_for(src_sid, 9996000)
+        cross_mk = ""
+        for n in range(9996200, 9996900):
+            cand = f"moviebox:p17_mk_{n}"
+            if _shard_id_for_media_key(cand) == src_sid:
+                cross_mk = cand
+                break
+        assert cross_mk
+        cross_cid = _pick_cid_for(dest_sid, 9996500)
+
+        same_rec = CatalogRecordV3(canonicalId=same_cid, mediaKey="moviebox:p17_same", title="Same Migrated", available=True)
+        cross_rec = CatalogRecordV3(canonicalId=cross_cid, mediaKey=cross_mk, title="Cross Migrated", available=True)
+        repo1._catalog_col(db).document(src_sid).set({
+            "shardId": src_sid,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "records": {
+                same_cid: same_rec.model_dump(mode="json"),
+                cross_mk: cross_rec.model_dump(mode="json"),
+            },
+        })
+
+        no_tx = _NoTxDbWrapper(db)
+        monkeypatch.setattr(repo1, "_require_db", lambda _ntx=no_tx: _ntx)
+        journal_doc_id = f"catalog_migration_journal_{src_sid}"
+        orig_global_meta = repo1._global_meta_doc
+
+        class _FailingDeleteJournalRef:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def delete(self):
+                raise RuntimeError("simulated journal delete failure")
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def _patched_global_meta(db_, doc_name, _orig=orig_global_meta, _jid=journal_doc_id, _mode=mode):
+            ref = _orig(db_, doc_name)
+            if doc_name == _jid:
+                return _FailingDeleteJournalRef(ref)
+            return ref
+
+        monkeypatch.setattr(repo1, "_global_meta_doc", _patched_global_meta)
+        if mode == "crash_before_journal_delete":
+            # Simulate hard crash right after manifest_ref.set(final_md) by raising BaseException.
+            class _HardCrashJournalRef(_FailingDeleteJournalRef):
+                def delete(self):
+                    raise BaseException("hard crash before journal delete")
+
+            def _patched_global_meta_crash(db_, doc_name, _orig=orig_global_meta, _jid=journal_doc_id):
+                ref = _orig(db_, doc_name)
+                if doc_name == _jid:
+                    return _HardCrashJournalRef(ref)
+                return ref
+
+            monkeypatch.setattr(repo1, "_global_meta_doc", _patched_global_meta_crash)
+            with pytest.raises(BaseException, match="hard crash before journal delete"):
+                repo1.migrate_legacy_catalog_shards(max_shards=1)
+        else:
+            res1 = repo1.migrate_legacy_catalog_shards(max_shards=1)
+            assert res1["unresolvedShards"] == []
+
+        # Finalized manifest is migrated & inline records are gone, while stale journal still exists.
+        m_mid = repo1._catalog_col(db).document(src_sid).get().to_dict()
+        assert m_mid["migratedToPerRecordDocs"] is True
+        assert m_mid["records"] == {}
+        assert orig_global_meta(db, journal_doc_id).get().exists is True
+
+        # Retry on fresh repo MUST preserve both migrated records and delete the stale journal.
+        repo2 = EiV3Repository(prefix=f"pass17_j_{mode}", db_override=db)
+        monkeypatch.setattr(repo2, "_require_db", lambda _ntx=no_tx: _ntx)
+        res2 = repo2.migrate_legacy_catalog_shards(max_shards=0, start_after_shard="shard_07")
+        assert res2["unresolvedShards"] == []
+        assert res2["hasMore"] is False
+        assert res2["retryable"] is False
+        assert repo2._catalog_record_doc(db, src_sid, same_cid).get().exists is True
+        assert repo2._catalog_record_doc(db, src_sid, cross_mk).get().exists is True
+        assert repo2._global_meta_doc(db, journal_doc_id).get().exists is False

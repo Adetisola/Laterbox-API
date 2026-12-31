@@ -4624,6 +4624,22 @@ class EiV3Repository:
         return merged
 
     @staticmethod
+    def _parse_committed_migration_targets(raw: Any) -> Set[Tuple[str, str]]:
+        if not isinstance(raw, dict):
+            return set()
+        items = raw.get("committedMigrationTargets")
+        if not isinstance(items, list):
+            return set()
+        out: Set[Tuple[str, str]] = set()
+        for pair in items:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                ds = str(pair[0] or "").strip()
+                dc = str(pair[1] or "").strip()
+                if ds and dc:
+                    out.add((ds, dc))
+        return out
+
+    @staticmethod
     def _serialize_migration_journal(
         targets: Dict[str, List[Tuple[str, str]]],
         now_ms: int,
@@ -5287,30 +5303,36 @@ class EiV3Repository:
             if _snap_needs_migration(jsnap):
                 continue
             j_journal_ref = self._global_meta_doc(db, f"catalog_migration_journal_{jsid}")
-            j_working_targets: Dict[str, List[Tuple[str, str]]] = {
-                sk: list(tgts) for sk, tgts in j_targets.items()
-            }
+            j_committed_set = self._parse_committed_migration_targets(
+                jsnap.to_dict() if getattr(jsnap, "exists", False) and hasattr(jsnap, "to_dict") else None
+            )
+            j_working_targets: Dict[str, List[Tuple[str, str]]] = {}
+            for sk, tgts in j_targets.items():
+                uncommitted = [t for t in tgts if t not in j_committed_set]
+                if uncommitted:
+                    j_working_targets[sk] = uncommitted
             j_recovered = False
             for _j_attempt in range(max_manifest_attempts):
-                if not j_working_targets:
-                    j_recovered = True
-                    break
-                tracked_keys = list(j_working_targets.keys())
-                _j_pg, _j_psgs = self._read_catalog_publish_state(db)
-                _j_del_n, j_del_tgts, j_aborted = self._rollback_orphaned_migration_docs_with_status(
-                    db,
-                    fb_fs,
-                    supports_tx,
-                    jsid,
-                    j_working_targets,
-                    tracked_keys,
-                    _j_psgs.get(jsid, 0),
-                    changed_src_keys=tracked_keys,
-                    rollback_redirected=True,
-                    mark_same_shard_pending=bool(getattr(jsnap, "exists", False)),
-                    now_ms=now_ms,
-                    chunk_size=tx_chunk_size,
-                )
+                if j_working_targets:
+                    tracked_keys = list(j_working_targets.keys())
+                    _j_pg, _j_psgs = self._read_catalog_publish_state(db)
+                    _j_del_n, j_del_tgts, j_aborted = self._rollback_orphaned_migration_docs_with_status(
+                        db,
+                        fb_fs,
+                        supports_tx,
+                        jsid,
+                        j_working_targets,
+                        tracked_keys,
+                        _j_psgs.get(jsid, 0),
+                        changed_src_keys=tracked_keys,
+                        rollback_redirected=True,
+                        mark_same_shard_pending=bool(getattr(jsnap, "exists", False)),
+                        now_ms=now_ms,
+                        chunk_size=tx_chunk_size,
+                    )
+                else:
+                    j_del_tgts = set()
+                    j_aborted = False
                 for ds_rb, _dc_rb in j_del_tgts:
                     if ds_rb != jsid or getattr(jsnap, "exists", False):
                         dest_only_shards.add(ds_rb)
@@ -5468,6 +5490,20 @@ class EiV3Repository:
             manifest_ref = self._catalog_col(db).document(sid)
             journal_ref = self._global_meta_doc(db, f"catalog_migration_journal_{sid}")
             persisted_journal = journals_by_sid.get(sid, {})
+            committed_on_manifest = self._parse_committed_migration_targets(raw_initial)
+            if persisted_journal and committed_on_manifest:
+                filtered_journal: Dict[str, List[Tuple[str, str]]] = {}
+                pruned_committed: Set[Tuple[str, str]] = set()
+                for sk_j, tgts_j in persisted_journal.items():
+                    kept_j = [t for t in tgts_j if t not in committed_on_manifest]
+                    for t in tgts_j:
+                        if t in committed_on_manifest:
+                            pruned_committed.add(t)
+                    if kept_j:
+                        filtered_journal[sk_j] = kept_j
+                persisted_journal = filtered_journal
+                if pruned_committed:
+                    self._prune_migration_journal(db, fb_fs, supports_tx, sid, pruned_committed, now_ms)
             hydrated_from_journal = bool(persisted_journal)
 
             # Track all created/touched migration targets across chunks & attempts of sid so
@@ -6375,6 +6411,22 @@ class EiV3Repository:
                         rb_local_ntx,
                         new_shard_gen=new_shard_gen_ntx,
                     )
+                    remaining_inline_ntx = (
+                        final_md.get("records")
+                        if isinstance(final_md.get("records"), dict)
+                        else {}
+                    )
+                    committed_ntx = self._parse_committed_migration_targets(sdata) | {
+                        (ds, dc)
+                        for sk, tgts in shard_created_targets_by_src_key.items()
+                        if sk not in remaining_inline_ntx
+                        for ds, dc in tgts
+                        if (ds, dc) not in rolled_back_ntx_set
+                    }
+                    if committed_ntx:
+                        final_md["committedMigrationTargets"] = [
+                            [ds, dc] for ds, dc in sorted(committed_ntx)
+                        ]
                     pub_meta_ref.set(
                         {
                             "generation": new_global_gen_ntx,
@@ -6419,11 +6471,6 @@ class EiV3Repository:
                                 sid,
                                 type(pm_clr_exc).__name__,
                             )
-                    remaining_inline_ntx = (
-                        final_md.get("records")
-                        if isinstance(final_md.get("records"), dict)
-                        else {}
-                    )
                     try:
                         j_snap_ntx = journal_ref.get()
                         with self._lock:
