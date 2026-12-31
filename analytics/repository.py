@@ -2260,6 +2260,13 @@ class InMemoryAnalyticsRepository:
         )
 
 
+def _is_recent_prune(last_pruned_at_ms: Optional[int], now_ms: int) -> bool:
+    if last_pruned_at_ms is None or last_pruned_at_ms <= 0:
+        return False
+    age_ms = now_ms - last_pruned_at_ms
+    return -5 * 60 * 1000 <= age_ms <= 48 * 60 * 60 * 1000
+
+
 def _format_overview_response(
     *,
     range_key: AnalyticsRange,
@@ -2390,11 +2397,7 @@ def _format_overview_response(
                 valid_last_prune_ms = parsed_prune
         except (TypeError, ValueError):
             valid_last_prune_ms = None
-    has_recent_prune = False
-    if valid_last_prune_ms is not None:
-        age_ms = int(now_dt.timestamp() * 1000) - valid_last_prune_ms
-        has_recent_prune = age_ms <= (48 * 60 * 60 * 1000)
-    ttl_policy_confirmed = bool(is_sqlite_backend and has_recent_prune)
+    ttl_policy_confirmed = _is_recent_prune(valid_last_prune_ms, int(now_dt.timestamp() * 1000))
     if is_sqlite_backend:
         if ttl_policy_confirmed and valid_last_prune_ms is not None:
             last_prune_iso = (
@@ -4072,7 +4075,7 @@ class FirestoreAnalyticsRepository:
             qos_rows=loaded["qos_rows"],
             ei_rows=loaded["ei_rows"],
             last_pruned_at_ms=loaded["last_pruned"],
-            ttl_policy_confirmed=(loaded["backend"] == "sqlite"),
+            ttl_policy_confirmed=loaded["backend"] == "sqlite" and _is_recent_prune(loaded["last_pruned"], current_ms),
             min_qualified_return_day=loaded.get("min_qualified_return_day"),
         )
 

@@ -8,7 +8,7 @@ import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from ei.models import (
     CloudUserProfile,
@@ -308,6 +308,11 @@ class _InferredFacetOutput(BaseModel):
     evidenceSummary: str = ""
     sourceEventIds: List[str] = Field(default_factory=list)
 
+    @field_validator("score", "confidence")
+    @classmethod
+    def _default_non_finite(cls, value: float, info: ValidationInfo) -> float:
+        return value if math.isfinite(value) else cls.model_fields[info.field_name].default
+
 
 class _CloudProfileSynthesisOutput(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -332,6 +337,8 @@ def _sanitize_weight_map(raw: Dict[str, float], limit: int = 12) -> Dict[str, fl
         try:
             fval = float(v)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fval):
             continue
         out[clean_k] = round(_clamp(fval, -3.0, 3.0), 3)
     return out
@@ -477,24 +484,21 @@ async def synthesize_user_understanding(
                 "TONAL_PREFERENCE", "NARRATIVE_PREFERENCE", "CHARACTER_PREFERENCE",
                 "PACING_PREFERENCE", "SETTING_PREFERENCE", "REGIONAL_PREFERENCE", "AVOIDANCE",
             }
-            for raw_item in parsed.inferredFacets[:12]:
-                raw_f = raw_item.model_dump() if isinstance(raw_item, BaseModel) else raw_item
-                if not isinstance(raw_f, dict):
-                    continue
-                fkey = _normalize_topic(str(raw_f.get("facetKey") or "")).replace(" ", "_")
-                label = str(raw_f.get("displayLabel") or fkey).strip()[:120]
+            for facet in parsed.inferredFacets[:12]:
+                fkey = _normalize_topic(facet.facetKey).replace(" ", "_")
+                label = (facet.displayLabel or fkey).strip()[:120]
                 if not fkey or not label:
                     continue
                 if fkey.startswith("explicit:"):
                     continue
-                ftype = str(raw_f.get("facetType") or "ENDURING_INTEREST").upper()
+                ftype = facet.facetType.upper()
                 if ftype not in valid_types:
                     ftype = "ENDURING_INTEREST"
-                fscore = _clamp(float(raw_f.get("score") or 0.5), -3.0, 4.0)
-                fconf = _clamp(float(raw_f.get("confidence") or 0.55), 0.1, 0.92)
-                src_ids = [str(x)[:120] for x in (raw_f.get("sourceEventIds") or []) if str(x).strip()][:12]
+                fscore = _clamp(facet.score or 0.5, -3.0, 4.0)
+                fconf = _clamp(facet.confidence or 0.55, 0.1, 0.92)
+                src_ids = [event_id[:120] for event_id in facet.sourceEventIds if event_id.strip()][:12]
                 src_scopes = {signal_scope_by_id[eid] for eid in src_ids if eid in signal_scope_by_id}
-                declared_scope = str(raw_f.get("surfaceScope") or "").strip().upper()
+                declared_scope = facet.surfaceScope.strip().upper()
                 if src_scopes == {"LIBRARY"}:
                     inferred_scope = "LIBRARY"
                 elif src_scopes == {"MOVIES"}:
@@ -524,7 +528,7 @@ async def synthesize_user_understanding(
                     score=round(fscore, 3),
                     confidence=round(fconf, 3),
                     provenance=f"cloud_model:{res.model}",
-                    evidenceSummary=str(raw_f.get("evidenceSummary") or "")[:300],
+                    evidenceSummary=facet.evidenceSummary[:300],
                     evidenceCount=max(1, len(src_ids)),
                     evidenceTypes=["CLOUD_SYNTHESIS"],
                     sourceEventIds=src_ids,

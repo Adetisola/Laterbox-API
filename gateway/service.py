@@ -80,18 +80,25 @@ def _strip_json_fences(raw: str) -> str:
     return clean
 
 
-def _summarize_json_schema_node(node: Dict[str, Any], defs: Dict[str, Any], depth: int = 0) -> Any:
+def _summarize_json_schema_node(
+    node: Dict[str, Any],
+    defs: Dict[str, Any],
+    depth: int = 0,
+    visited_refs: frozenset[str] = frozenset(),
+) -> Any:
     if depth > 4 or not isinstance(node, dict):
         return "any"
     if "$ref" in node and isinstance(node["$ref"], str):
         ref_name = node["$ref"].rsplit("/", 1)[-1]
+        if ref_name in visited_refs:
+            return "any"
         target = defs.get(ref_name)
         if isinstance(target, dict):
-            return _summarize_json_schema_node(target, defs, depth + 1)
+            return _summarize_json_schema_node(target, defs, depth, visited_refs | {ref_name})
     if "anyOf" in node and isinstance(node["anyOf"], list):
         non_null = [sub for sub in node["anyOf"] if not (isinstance(sub, dict) and sub.get("type") == "null")]
         if len(non_null) == 1 and isinstance(non_null[0], dict):
-            inner = _summarize_json_schema_node(non_null[0], defs, depth + 1)
+            inner = _summarize_json_schema_node(non_null[0], defs, depth, visited_refs)
             return f"{inner} | null" if isinstance(inner, str) else inner
         return "any"
     typ = node.get("type")
@@ -99,17 +106,17 @@ def _summarize_json_schema_node(node: Dict[str, Any], defs: Dict[str, Any], dept
         props = node.get("properties")
         if isinstance(props, dict) and props:
             return {
-                k: _summarize_json_schema_node(v, defs, depth + 1)
+                k: _summarize_json_schema_node(v, defs, depth + 1, visited_refs)
                 for k, v in props.items()
             }
         addl = node.get("additionalProperties")
         if isinstance(addl, dict):
-            val_t = _summarize_json_schema_node(addl, defs, depth + 1)
+            val_t = _summarize_json_schema_node(addl, defs, depth + 1, visited_refs)
             return {"<key>": val_t}
         return "<object>"
     if typ == "array":
         items = node.get("items")
-        inner = _summarize_json_schema_node(items, defs, depth + 1) if isinstance(items, dict) else "any"
+        inner = _summarize_json_schema_node(items, defs, depth + 1, visited_refs) if isinstance(items, dict) else "any"
         return [inner]
     if typ in ("string", "number", "integer", "boolean"):
         return typ
@@ -867,7 +874,8 @@ class ModelGateway:
                                     model=model,
                                     provider=provider_id,
                                 )
-                                self._record_failure(model, timeout_err, policy, task=options.task)
+                                failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
+                                self._record_failure(failure_model, timeout_err, policy, task=options.task)
                                 last_err = timeout_err
                                 attempt_errors.append(
                                     f"{model}:{'WALL_BUDGET_EXHAUSTED' if wall_expired else timeout_err.kind.value}"

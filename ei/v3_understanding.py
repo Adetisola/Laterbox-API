@@ -87,6 +87,14 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+def _coerce_emerging_interest_value(raw: Any, upper: float) -> float:
+    try:
+        value = float(raw or 0.5)
+    except (TypeError, ValueError, OverflowError):
+        return 0.5
+    return _clamp(value, 0.0, upper) if math.isfinite(value) else 0.5
+
+
 def _decay_map(weights: Dict[str, float], factor: float) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for k, v in weights.items():
@@ -208,9 +216,12 @@ def _merge_regional_map_from_llm(
         if not ck or ck not in out:
             continue
         try:
-            fv = _clamp(float(raw_v), -3.0, 6.0)
+            fv = float(raw_v)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(fv):
+            continue
+        fv = _clamp(fv, -3.0, 6.0)
         entry = out[ck]
         if entry.evidenceCount > 0:
             # Blend evidence-based deterministic weight with Gemini synthesis
@@ -846,8 +857,13 @@ async def synthesize_user_understanding_v3(
         if fresh_profile is not None:
             existing = fresh_profile
             age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
-        if _is_clean_and_fresh(existing, age_sec):
-            return existing, False
+            if _is_clean_and_fresh(fresh_profile, age_sec):
+                return fresh_profile, False
+        else:
+            existing = UserUnderstandingProfileV3(
+                scopeKey=scope_key,
+                consentActive=consent.cloudPersonalizationConsent,
+            )
 
     recent_events = repo.list_recent_events(scope_key, limit=120)
     meta_by_key = _collect_event_alias_metadata(recent_events)
@@ -1035,12 +1051,14 @@ async def synthesize_user_understanding_v3(
             emerging: List[EmergingInterestV3] = []
             for raw_em in parsed.emergingInterests[:12]:
                 if isinstance(raw_em, dict) and str(raw_em.get("label") or "").strip():
+                    strength = _coerce_emerging_interest_value(raw_em.get("strength"), 5.0)
+                    confidence = _coerce_emerging_interest_value(raw_em.get("confidence"), 1.0)
                     emerging.append(
                         EmergingInterestV3(
                             label=str(raw_em["label"])[:96],
                             kind=str(raw_em.get("kind") or "theme")[:48],
-                            strength=_clamp(float(raw_em.get("strength") or 0.5), 0.0, 5.0),
-                            confidence=_clamp(float(raw_em.get("confidence") or 0.5), 0.0, 1.0),
+                            strength=strength,
+                            confidence=confidence,
                             firstSeenAtMs=now_ms,
                             lastSeenAtMs=now_ms,
                         )

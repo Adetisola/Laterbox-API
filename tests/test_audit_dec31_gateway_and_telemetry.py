@@ -7,7 +7,7 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import BaseModel, Field
@@ -243,6 +243,14 @@ def test_analytics_overview_reports_confirmed_ttl_for_sqlite_backend():
     assert "Retained daily aggregate" in sqlite_confirmed["ttlPolicyNote"]
     assert "2026-12-30T23:45:00Z" in sqlite_confirmed["ttlPolicyNote"]
 
+    sqlite_future = _format_overview_response(
+        **common,
+        storage_backend="sqlite",
+        last_pruned_at_ms=now_ms + 5 * 60 * 1000 + 1,
+    )
+    assert sqlite_future["ttlPolicyConfirmed"] is False
+    assert "not currently confirmed" in sqlite_future["ttlPolicyNote"]
+
     fs_res = _format_overview_response(**common, storage_backend="firestore")
     assert fs_res["ttlPolicyConfirmed"] is False
     assert "Firestore" in fs_res["ttlPolicyNote"]
@@ -439,6 +447,7 @@ def test_gateway_enforces_wall_clock_budget_across_queue_admit_and_provider(monk
         assert len(adapter.calls) == 1
         # Recomputed timeout after 18s spent in admit_attempt must be ~4.0s (< route timeoutSec=10.0s)
         assert adapter.calls[0]["timeout_sec"] == pytest.approx(4.0, abs=0.1)
+        assert gw._model_failures.get(adapter.calls[0]["model"], 0) == 0
         # Semaphore must be released even after timeout
         sem = gw._get_semaphore("task:homepage_composition", 1)
         assert not sem.locked()
@@ -642,7 +651,14 @@ def test_gateway_schema_contract_handles_freeform_dicts_and_typed_inferred_facet
 
     synth_contract = _build_compact_json_schema_contract(_CloudProfileSynthesisOutput)
     assert '"inferredFacets":[{"facetKey"' in synth_contract
-    assert '"sourceEventIds"' in synth_contract
+    synth_shape = json.loads(synth_contract.split(": ", 1)[1])
+    assert synth_shape["inferredFacets"][0]["sourceEventIds"] == ["string"]
+    assert synth_shape["inferredFacets"][0]["confidence"] == "number"
+
+    homepage_contract = _build_compact_json_schema_contract(_GeminiHomepagePlan)
+    homepage_shape = json.loads(homepage_contract.split(": ", 1)[1])
+    assert homepage_shape["rails"][0]["anchorMediaKey"] == "string | null"
+    assert homepage_shape["rails"][0]["mediaKeys"] == ["string"]
 
     parsed = _CloudProfileSynthesisOutput.model_validate(
         {
@@ -749,3 +765,195 @@ def test_notifications_missing_policy_version_does_not_collide_with_explicit_uns
     assert explicit_rows[0]["postedToOs"] == 1
     assert missing_rows[0]["postedToOs"] == 2
     assert sum(r["postedToOs"] for r in rows) == 3
+
+
+def test_gateway_schema_contract_stops_recursive_refs_without_hiding_siblings():
+    from gateway.service import _summarize_json_schema_node
+
+    ref = {"$ref": "#/$defs/Node"}
+    defs = {
+        "Node": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}, "child": ref},
+        },
+    }
+    summary = _summarize_json_schema_node(
+        {"type": "object", "properties": {"left": ref, "right": ref}},
+        defs,
+    )
+    assert summary == {
+        "left": {"label": "string", "child": "any"},
+        "right": {"label": "string", "child": "any"},
+    }
+
+
+@pytest.mark.parametrize("delete_document", [True, False], ids=["deleted-document", "missing-profile"])
+def test_ei_v3_missing_profile_evicts_warm_cache_and_scans_events(tmp_path, delete_document):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_missing_profile.db"))
+    try:
+        writer = EiV3Repository(db_override=db, prefix="test_ei")
+        reader = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:missing_profile"
+        now_ms = int(time.time() * 1000)
+        profile = writer.save_profile(
+            scope,
+            UserUnderstandingProfileV3(
+                scopeKey=scope,
+                dirty=False,
+                lastSynthesizedAtMs=now_ms,
+                updatedAtMs=now_ms,
+                summaryNarrative="Previously cached profile",
+            ),
+        )
+        assert reader.get_profile(scope) == profile
+        assert scope in reader._persisted_profile_dumps
+
+        user_doc = writer._user_doc(db, scope)
+        if delete_document:
+            user_doc.delete()
+        else:
+            user_doc.set({"scopeKey": scope})
+        assert reader.get_profile(scope) == profile
+
+        gateway = MagicMock()
+        gateway.get_policy.return_value = GatewayRuntimeConfig(
+            globalPaused=True, userUnderstandingRefreshIntervalSec=3600,
+        )
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=reader),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+            patch.object(reader, "list_recent_events", wraps=reader.list_recent_events) as scan,
+            patch.object(reader, "save_profile", side_effect=lambda _, updated: updated),
+        ):
+            updated, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope))
+        scan.assert_called_once_with(scope, limit=120)
+        assert used_cloud is False
+        assert updated.summaryNarrative == ""
+        assert reader.get_profile(scope, bypass_cache=True) is None
+        assert scope not in reader._profiles_by_scope
+        assert scope not in reader._persisted_profile_dumps
+    finally:
+        db.close()
+
+
+def test_ei_v3_synthesis_ignores_non_finite_emerging_and_regional_scores():
+    from ei.v3_models import EvaluationMetricsV3, RegionalPreferenceEntryV3
+
+    scope = "user:finite_v3_scores"
+    observed = RegionalPreferenceEntryV3(weight=2.0, evidenceCount=1, provenance=["watch"])
+    repo = MagicMock()
+    repo.get_consent.return_value.cloudPersonalizationConsent = True
+    repo.get_profile.return_value = UserUnderstandingProfileV3(
+        scopeKey=scope,
+        originalLanguagePreferences={"en": observed, "fr": observed, "es": observed},
+    )
+    repo.list_recent_events.return_value = []
+    repo.get_evaluation_metrics.return_value = EvaluationMetricsV3()
+    repo.save_profile.side_effect = lambda _, profile: profile
+    gateway = MagicMock()
+    gateway.get_policy.return_value = GatewayRuntimeConfig()
+    gateway.make_cache_key.return_value = "test_user_synthesis_v3"
+    gateway.generate_structured = AsyncMock(return_value=MagicMock(
+        model="gemini-test",
+        fallbackUsed=False,
+        parsedJson={
+            "emergingInterests": [
+                {"label": "Mystery", "strength": float("nan"), "confidence": float("inf")},
+                {"label": "Drama", "strength": float("-inf"), "confidence": 0.8},
+            ],
+            "originalLanguagePreferences": {"en": float("inf"), "fr": float("nan"), "es": 3.0},
+        },
+    ))
+    with (
+        patch("ei.v3_understanding.get_ei_v3_repository", return_value=repo),
+        patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+    ):
+        updated, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope, force_cloud=True))
+    assert used_cloud is True
+    assert [(item.strength, item.confidence) for item in updated.emergingInterests] == [(0.5, 0.5), (0.5, 0.8)]
+    assert updated.originalLanguagePreferences["en"] == observed
+    assert updated.originalLanguagePreferences["fr"] == observed
+    assert updated.originalLanguagePreferences["es"].weight == pytest.approx(2.3)
+
+
+def test_cloud_profile_synthesis_ignores_non_finite_facet_and_map_scores():
+    from ei.models import EiSignalEvent
+    from ei.user_understanding import _InferredFacetOutput, synthesize_user_understanding
+
+    facet = _InferredFacetOutput.model_validate({"score": float("nan"), "confidence": float("inf")})
+    assert (facet.score, facet.confidence) == (0.5, 0.55)
+
+    repo = MagicMock()
+    repo.get_profile.return_value = None
+    repo.list_recent_signals.return_value = [
+        EiSignalEvent(eventId=event_id, signalType="TITLE_LIKE", createdAtMs=0)
+        for event_id in ("event1", "event2")
+    ]
+    repo.save_profile.side_effect = lambda _, profile: profile
+    gateway = MagicMock()
+    gateway.get_policy.return_value = GatewayRuntimeConfig()
+    gateway.make_cache_key.return_value = "test_user_synthesis"
+    gateway.generate_structured = AsyncMock(return_value=MagicMock(
+        model="gemini-test",
+        parsedJson={
+            "narrativePreferences": {"drama": 1.5, "invalid": float("nan"), "overflow": float("inf")},
+            "inferredFacets": [{"facetKey": "drama", "score": float("-inf"), "confidence": float("nan")}],
+        },
+    ))
+    with (
+        patch("ei.user_understanding.get_ei_repository", return_value=repo),
+        patch("ei.user_understanding.get_model_gateway", return_value=gateway),
+    ):
+        updated, used_cloud = asyncio.run(synthesize_user_understanding("user:finite_facet_scores"))
+    assert used_cloud is True
+    assert updated.narrativePreferences == {"drama": 1.5}
+    assert [(facet.score, facet.confidence) for facet in updated.facets] == [(0.5, 0.55)]
+
+
+def test_composer_plan_accepts_explicit_null_keys_and_reasons():
+    plan = _GeminiHomepagePlan.model_validate({
+        "tonightsThreeKeys": ["A", None, "A", "B"],
+        "tonightsThreeReasons": None,
+        "tonightsBackupKeys": None,
+        "tonightsBackupReasons": None,
+    })
+    assert plan.tonightsThreeKeys == ["A", "B"]
+    assert plan.tonightsThreeReasons == ["", ""]
+    assert plan.tonightsBackupKeys == plan.tonightsBackupReasons == []
+
+    plan = _GeminiHomepagePlan.model_validate({
+        "tonightsThreeKeys": None,
+        "tonightsBackupReasons": None,
+    })
+    assert plan.tonightsThreeKeys == plan.tonightsThreeReasons == []
+    assert plan.tonightsBackupKeys == plan.tonightsBackupReasons == []
+
+
+@pytest.mark.parametrize(
+    ("prune_offset_ms", "confirmed"),
+    [(None, False), (-48 * 60 * 60 * 1000 - 1, False), (-48 * 60 * 60 * 1000, True),
+     (5 * 60 * 1000, True), (5 * 60 * 1000 + 1, False)],
+    ids=["no-prune", "stale", "recent", "clock-skew-tolerated", "future-skewed"],
+)
+def test_watch_retention_overview_requires_recent_sqlite_prune(tmp_path, monkeypatch, prune_offset_ms, confirmed):
+    from analytics.repository import FirestoreAnalyticsRepository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    now_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
+    last_pruned_at_ms = now_ms + prune_offset_ms if prune_offset_ms is not None else None
+    monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
+    db = SqliteFirestoreClient(str(tmp_path / "watch_retention.db"))
+    try:
+        repo = FirestoreAnalyticsRepository(prefix="test_analytics")
+        monkeypatch.setattr(repo, "_db", lambda: db)
+        if last_pruned_at_ms is not None:
+            db.prune_expired_docs(now_ms=last_pruned_at_ms, force=True)
+        data_quality = repo.get_watch_retention_overview(now_ms=now_ms)["dataQuality"]
+        assert data_quality["storageBackend"] == "sqlite"
+        assert data_quality["lastPrunedAtMs"] == last_pruned_at_ms
+        assert data_quality["ttlPolicyConfirmed"] is confirmed
+    finally:
+        db.close()

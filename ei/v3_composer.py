@@ -209,6 +209,10 @@ class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
         ):
             raw_keys = out.get(keys_field)
             raw_reasons = out.get(reasons_field)
+            if keys_field in out and raw_keys is None:
+                out[keys_field] = []
+            if reasons_field in out and raw_reasons is None:
+                out[reasons_field] = []
             has_keys = isinstance(raw_keys, list)
             has_reasons = isinstance(raw_reasons, list)
             if has_keys or has_reasons:
@@ -234,6 +238,8 @@ class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
                     out[keys_field] = norm_keys
                     if has_reasons:
                         out[reasons_field] = norm_reasons
+                    elif reasons_field in out and raw_reasons is None:
+                        out[reasons_field] = [""] * len(norm_keys)
                 else:
                     out[reasons_field] = [
                         "" if x is None else str(x).strip()[:220]

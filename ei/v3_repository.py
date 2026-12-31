@@ -713,6 +713,8 @@ class EiV3Repository:
                 self._evict_if_needed_locked()
                 self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
                 if not getattr(snap, "exists", False):
+                    self._profiles_by_scope.pop(scope_key, None)
+                    self._persisted_profile_dumps.pop(scope_key, None)
                     self._consent_by_scope.setdefault(
                         scope_key,
                         ConsentStateV3(
@@ -738,6 +740,7 @@ class EiV3Repository:
                     self._profiles_by_scope[scope_key] = loaded_prof
                     self._persisted_profile_dumps[scope_key] = loaded_prof.model_dump(mode="json")
                 else:
+                    self._profiles_by_scope.pop(scope_key, None)
                     self._persisted_profile_dumps.pop(scope_key, None)
                 if isinstance(data.get("lease"), dict):
                     self._leases_by_scope[scope_key] = dict(data["lease"])
