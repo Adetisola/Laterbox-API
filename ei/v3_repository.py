@@ -3994,17 +3994,25 @@ class EiV3Repository:
                         # Publish manifests and serving_pool from durable records (never stale shard cache)
                         # with monotonic generation + redirectGeneration guards so older/unchecked snapshots
                         # never overwrite newer publications or republish concurrently redirected aliases.
-                        _prev_gen, new_gen, new_shard_gens = self._bump_catalog_publish_generation(db, fb_fs, dirty_shards)
-                        reads_done += 1
-                        writes_done += 1
-                        published_gen = new_gen
                         redir_meta_ref = self._catalog_redirect_meta_doc(db)
                         publish_ok = False
+                        did_publish_pool = False
+                        published_gen = None
                         pub_shards: Dict[str, CatalogShardV3] = {}
+                        pool_records: List[CatalogRecordV3] = []
                         max_redirect_retries = 3
                         sorted_dirty_shards = sorted(dirty_shards)
 
                         for _redir_attempt in range(max_redirect_retries):
+                            # Allocate a fresh monotonic publishGeneration on every attempt so retries
+                            # rewrite already-published manifests (e.g. shard A) instead of skipping them.
+                            _prev_gen, new_gen, new_shard_gens = self._bump_catalog_publish_generation(
+                                db, fb_fs, dirty_shards
+                            )
+                            reads_done += 1
+                            writes_done += 1
+                            published_gen = new_gen
+
                             start_redir_snap = redir_meta_ref.get()
                             reads_done += 1
                             start_redirect_gen = self._parse_redirect_generation(start_redir_snap)
@@ -4167,35 +4175,53 @@ class EiV3Repository:
                                     pub_shards[sid].recordCount = len(pub_shards[sid].records)
                                     pub_shards[sid].canonicalIds = list(pub_shards[sid].records.keys())
 
-                            if not redirect_gen_mismatch:
-                                publish_ok = True
-                                break
+                            if redirect_gen_mismatch:
+                                continue
 
-                        if not publish_ok:
-                            did_publish_pool = False
-                            published_gen = None
-                        else:
-                            shards_snapshot = pub_shards
                             pool_records, pool_payload = self._build_serving_pool_payload(pub_shards)
                             pool_payload["publishGeneration"] = new_gen
                             pool_ref = self._catalog_col(db).document("serving_pool")
 
-                            def _tx_pub_pool(tx: Any) -> bool:
-                                snap = self._tx_get(db, tx, pool_ref)
+                            def _tx_pub_pool(
+                                tx: Any,
+                                _pool_ref: Any = pool_ref,
+                                _pool_payload: Dict[str, Any] = pool_payload,
+                                _g: int = new_gen,
+                                _start_redir_gen: int = start_redirect_gen,
+                            ) -> Tuple[str, int]:
+                                # Verify redirectGeneration FIRST before reading/writing serving_pool.
+                                tx_rm_snap = self._tx_get(db, tx, redir_meta_ref)
+                                tx_reads = 1
+                                tx_redirect_gen = self._parse_redirect_generation(tx_rm_snap)
+                                if tx_redirect_gen != _start_redir_gen:
+                                    return "redirect_stale", tx_reads
+
+                                snap = self._tx_get(db, tx, _pool_ref)
+                                tx_reads += 1
                                 cur_g = 0
                                 if getattr(snap, "exists", False):
                                     sdata = snap.to_dict() if hasattr(snap, "to_dict") else None
                                     if isinstance(sdata, dict):
                                         cur_g = int(sdata.get("publishGeneration") or 0)
-                                if new_gen <= cur_g:
-                                    return False
-                                tx.set(pool_ref, pool_payload, merge=False)
-                                return True
+                                if _g <= cur_g:
+                                    return "stale_gen", tx_reads
+                                tx.set(_pool_ref, _pool_payload, merge=False)
+                                return "written", tx_reads
 
-                            did_publish_pool = self._run_db_tx(db, fb_fs, _tx_pub_pool)
-                            reads_done += 1
+                            pool_status, pool_tx_reads = self._run_db_tx(db, fb_fs, _tx_pub_pool)
+                            reads_done += pool_tx_reads
+                            if pool_status == "redirect_stale":
+                                continue
+                            did_publish_pool = pool_status == "written"
                             if did_publish_pool:
                                 writes_done += 1
+                                shards_snapshot = pub_shards
+                            publish_ok = True
+                            break
+
+                        if not publish_ok:
+                            did_publish_pool = False
+                            published_gen = None
                     else:
                         for (sid, cid), mrec in changed_records.items():
                             writes.append((self._catalog_record_doc(db, sid, cid), mrec.model_dump(mode="json"), False))
@@ -5227,6 +5253,8 @@ class EiV3Repository:
                                 [catalog_col_name, *shard_ids],
                             ).fetchall()
                             still_missing_set = set(still_missing)
+                            all_inline_entries: List[Tuple[str, Dict[str, Any], str, str, str]] = []
+                            inline_by_ident: Dict[str, List[int]] = {}
                             matched_inline: List[Tuple[str, Dict[str, Any], str, str, str, List[str]]] = []
                             check_redirect_keys: Set[str] = set(still_missing_set)
                             for _m_doc_id, m_dj in manifest_rows:
@@ -5241,6 +5269,10 @@ class EiV3Repository:
                                     if not isinstance(ival, dict):
                                         continue
                                     raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, ival)
+                                    entry_idx = len(all_inline_entries)
+                                    all_inline_entries.append((ikey, ival, raw_key, rec_cid, rec_mk))
+                                    for cand in dict.fromkeys(c for c in (raw_key, rec_cid, rec_mk) if c):
+                                        inline_by_ident.setdefault(cand, []).append(entry_idx)
                                     matched_cids = [
                                         cand
                                         for cand in (raw_key, rec_cid, rec_mk)
@@ -5253,13 +5285,53 @@ class EiV3Repository:
                                         if cand:
                                             check_redirect_keys.add(cand)
 
-                            _rmap, resolved_targets, cycled_keys = _resolve_chains_sql(conn, check_redirect_keys)
+                            rmap, resolved_targets, cycled_keys = _resolve_chains_sql(conn, check_redirect_keys)
+
+                            # Discover any inline-only redirect targets and resolve redirects on their
+                            # identities within the same SQLite read snapshot.
+                            target_inline_indices: Set[int] = set()
+                            extra_redirect_keys: Set[str] = set()
+                            for req_cid in still_missing:
+                                if req_cid in cycled_keys:
+                                    continue
+                                tgt = resolved_targets.get(req_cid, req_cid)
+                                if tgt and tgt != req_cid:
+                                    for tidx in inline_by_ident.get(tgt, ()):
+                                        if tidx not in target_inline_indices:
+                                            target_inline_indices.add(tidx)
+                                            _tikey, _tival, traw, tcid, tmk = all_inline_entries[tidx]
+                                            for tcand in (traw, tcid, tmk):
+                                                if tcand and tcand not in resolved_targets and tcand not in cycled_keys:
+                                                    extra_redirect_keys.add(tcand)
+                            for _ikey, _ival, raw_key, rec_cid, rec_mk, _mcids in matched_inline:
+                                for cand in (raw_key, rec_cid, rec_mk):
+                                    if cand and cand not in cycled_keys:
+                                        tgt = resolved_targets.get(cand, cand)
+                                        if tgt and tgt != cand and tgt != rec_cid:
+                                            for tidx in inline_by_ident.get(tgt, ()):
+                                                if tidx not in target_inline_indices:
+                                                    target_inline_indices.add(tidx)
+                                                    _tikey, _tival, traw, tcid, tmk = all_inline_entries[tidx]
+                                                    for tcand in (traw, tcid, tmk):
+                                                        if tcand and tcand not in resolved_targets and tcand not in cycled_keys:
+                                                            extra_redirect_keys.add(tcand)
+                            if extra_redirect_keys:
+                                e_rmap, e_targets, e_cycled = _resolve_chains_sql(conn, extra_redirect_keys)
+                                rmap.update(e_rmap)
+                                resolved_targets.update(e_targets)
+                                cycled_keys.update(e_cycled)
 
                             # Check whether a per-record doc already exists for ANY identity of any matched
-                            # inline record OR any resolved redirect target (same snapshot).
+                            # inline record, any inline redirect target, OR any resolved redirect target
+                            # (same snapshot).
                             per_record_probe_ids: Set[str] = set()
                             for _ikey, _ival, raw_key, rec_cid, rec_mk, _mcids in matched_inline:
                                 for cand in (raw_key, rec_cid, rec_mk):
+                                    if cand:
+                                        per_record_probe_ids.add(cand)
+                            for tidx in target_inline_indices:
+                                _tikey, _tival, traw, tcid, tmk = all_inline_entries[tidx]
+                                for cand in (traw, tcid, tmk):
                                     if cand:
                                         per_record_probe_ids.add(cand)
                             for req_cid in still_missing:
@@ -5313,22 +5385,93 @@ class EiV3Repository:
                                     ident in per_record_raw_ids or _safe_doc_id(ident) in per_record_raw_ids
                                 )
 
-                            # First satisfy any requested ID whose redirect resolves to an existing per-record doc.
+                            def _resolve_inline_target(target_id: str) -> Optional[CatalogRecordV3]:
+                                if not target_id or target_id in cycled_keys:
+                                    return None
+                                pr = _lookup_per_record(target_id)
+                                if pr is not None:
+                                    return pr
+                                for tidx in inline_by_ident.get(target_id, ()):
+                                    _tikey, tival, traw, tcid, tmk = all_inline_entries[tidx]
+                                    tidents = tuple(c for c in (traw, tcid, tmk) if c)
+                                    t_invalid = False
+                                    for cand in tidents:
+                                        if cand in cycled_keys:
+                                            t_invalid = True
+                                            break
+                                        ctgt = resolved_targets.get(cand, cand)
+                                        if ctgt and ctgt != cand and ctgt != tcid:
+                                            t_invalid = True
+                                            break
+                                    if t_invalid:
+                                        continue
+                                    t_has_pr = False
+                                    t_pr: Optional[CatalogRecordV3] = None
+                                    for cand in tidents:
+                                        if _has_per_record(cand):
+                                            t_has_pr = True
+                                        cpr = _lookup_per_record(cand)
+                                        if cpr is not None and t_pr is None:
+                                            t_pr = cpr
+                                    if t_has_pr:
+                                        if t_pr is not None:
+                                            return t_pr
+                                        continue
+                                    try:
+                                        return CatalogRecordV3.model_validate(tival)
+                                    except Exception:
+                                        continue
+                                return None
+
+                            def _cache_if_not_redirected(key: str, rec_obj: CatalogRecordV3) -> None:
+                                if not key or key in rmap or key in cycled_keys:
+                                    return
+                                cache_to_write.append((key, rec_obj))
+
+                            # First satisfy any requested ID whose redirect resolves to an existing
+                            # per-record doc (preferred) or valid inline-only record.
                             for req_cid in still_missing:
                                 if req_cid in cycled_keys:
                                     continue
                                 tgt = resolved_targets.get(req_cid, req_cid)
                                 if tgt and tgt != req_cid:
-                                    tgt_rec = _lookup_per_record(tgt)
+                                    tgt_rec = _resolve_inline_target(tgt)
                                     if tgt_rec is not None:
                                         found[req_cid] = tgt_rec
                                         if tgt_rec.canonicalId:
                                             found[tgt_rec.canonicalId] = tgt_rec
-                                            cache_to_write.append((tgt_rec.canonicalId, tgt_rec))
+                                            _cache_if_not_redirected(tgt_rec.canonicalId, tgt_rec)
 
-                            # Evaluate matched inline records: prefer per-record docs and reject redirected/cycled aliases.
+                            # Evaluate matched inline records:
+                            # 1) Validate cycles and redirect targets BEFORE per-record precedence.
+                            # 2) Prefer per-record docs over stale inline entries.
+                            # 3) Never cache under a redirected alias key (only under canonicalId).
                             for _ikey, ival, raw_key, rec_cid, rec_mk, matched_cids in matched_inline:
                                 idents = tuple(c for c in (raw_key, rec_cid, rec_mk) if c)
+                                has_cycle = False
+                                is_redirected = False
+                                redir_target_rec: Optional[CatalogRecordV3] = None
+                                for cand in idents:
+                                    if cand in cycled_keys:
+                                        has_cycle = True
+                                        is_redirected = True
+                                        break
+                                    tgt = resolved_targets.get(cand, cand)
+                                    if tgt and tgt != cand and tgt != rec_cid:
+                                        is_redirected = True
+                                        if redir_target_rec is None:
+                                            redir_target_rec = _resolve_inline_target(tgt)
+
+                                if has_cycle or is_redirected:
+                                    if not has_cycle and redir_target_rec is not None:
+                                        for mc in dict.fromkeys(matched_cids):
+                                            if mc not in found:
+                                                found[mc] = redir_target_rec
+                                        if redir_target_rec.canonicalId:
+                                            found.setdefault(redir_target_rec.canonicalId, redir_target_rec)
+                                            _cache_if_not_redirected(redir_target_rec.canonicalId, redir_target_rec)
+                                    continue
+
                                 existing_pr: Optional[CatalogRecordV3] = None
                                 has_any_pr = False
                                 for cand in idents:
@@ -5345,29 +5488,7 @@ class EiV3Repository:
                                                 found[mc] = existing_pr
                                         if existing_pr.canonicalId:
                                             found.setdefault(existing_pr.canonicalId, existing_pr)
-                                            cache_to_write.append((existing_pr.canonicalId, existing_pr))
-                                    continue
-
-                                is_redirected = False
-                                redir_target_rec: Optional[CatalogRecordV3] = None
-                                for cand in idents:
-                                    if cand in cycled_keys:
-                                        is_redirected = True
-                                        break
-                                    tgt = resolved_targets.get(cand, cand)
-                                    if tgt and tgt != cand and tgt != rec_cid:
-                                        is_redirected = True
-                                        if redir_target_rec is None:
-                                            redir_target_rec = _lookup_per_record(tgt)
-
-                                if is_redirected:
-                                    if redir_target_rec is not None:
-                                        for mc in dict.fromkeys(matched_cids):
-                                            if mc not in found:
-                                                found[mc] = redir_target_rec
-                                        if redir_target_rec.canonicalId:
-                                            found.setdefault(redir_target_rec.canonicalId, redir_target_rec)
-                                            cache_to_write.append((redir_target_rec.canonicalId, redir_target_rec))
+                                            _cache_if_not_redirected(existing_pr.canonicalId, existing_pr)
                                     continue
 
                                 try:
@@ -5377,10 +5498,10 @@ class EiV3Repository:
                                 for matched_cid in dict.fromkeys(matched_cids):
                                     if matched_cid not in found:
                                         found[matched_cid] = rec
-                                        cache_to_write.append((matched_cid, rec))
-                                if rec.canonicalId and rec.canonicalId not in found:
-                                    found[rec.canonicalId] = rec
-                                    cache_to_write.append((rec.canonicalId, rec))
+                                        _cache_if_not_redirected(matched_cid, rec)
+                                if rec.canonicalId:
+                                    found.setdefault(rec.canonicalId, rec)
+                                    _cache_if_not_redirected(rec.canonicalId, rec)
 
                 if cache_to_write:
                     with self._lock:

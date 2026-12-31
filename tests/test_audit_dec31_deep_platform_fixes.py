@@ -3039,3 +3039,399 @@ def test_pass6_per_record_raw_doc_id_deduplicates_inline_entries_across_loaders(
     assert hydrated[inline_stale.canonicalId].canonicalId == per_record_fresh.canonicalId
     assert hydrated[inline_stale.canonicalId].title == "Fresh Per-Record With Different Payload IDs"
     assert inline_stale.canonicalId not in hydrator._point_record_cache
+
+
+def test_pass7_pool_tx_aborts_and_retries_on_redirect_gen_change_and_exhaustion_invalidates_caches(monkeypatch):
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass7_pool_redir_guard"
+    writer_a = EiV3Repository(prefix=prefix, db_override=db)
+    writer_b = EiV3Repository(prefix=prefix, db_override=db)
+
+    sid = _shard_id_for_media_key("imdb:tt9100001")
+    same_shard_ids: List[str] = []
+    for n in range(9100001, 9100500):
+        cand = f"imdb:tt{n}"
+        if _shard_id_for_media_key(cand) == sid:
+            same_shard_ids.append(cand)
+            if len(same_shard_ids) >= 4:
+                break
+    assert len(same_shard_ids) == 4
+    alias_cid, keep_cid, new_cid, target_cid = same_shard_ids
+
+    alias_rec = CatalogRecordV3(canonicalId=alias_cid, mediaKey="moviebox:p7_alias", title="Soon Retired", available=True)
+    keep_rec = CatalogRecordV3(canonicalId=keep_cid, mediaKey="moviebox:p7_keep", title="Keep Me", available=True)
+    writer_b._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [alias_cid, keep_cid],
+        "records": {
+            alias_cid: alias_rec.model_dump(mode="json"),
+            keep_cid: keep_rec.model_dump(mode="json"),
+        },
+    })
+
+    # Inject a redirect + redirectGeneration bump RIGHT after the manifest tx commits
+    # and BEFORE _tx_pub_pool runs.
+    orig_build_pool = writer_b._build_serving_pool_payload
+    build_calls = {"count": 0}
+
+    def build_then_bump_once(shards_map):
+        res = orig_build_pool(shards_map)
+        build_calls["count"] += 1
+        if build_calls["count"] == 1:
+            writer_a._catalog_redirect_doc(db, alias_cid).set({
+                "fromCanonicalId": alias_cid,
+                "redirectTo": target_cid,
+                "canonicalId": target_cid,
+            })
+            writer_a._catalog_redirect_meta_doc(db).set({"redirectGeneration": 1}, merge=False)
+        return res
+
+    monkeypatch.setattr(writer_b, "_build_serving_pool_payload", build_then_bump_once)
+    writer_b.upsert_catalog_records([
+        CatalogRecordV3(canonicalId=new_cid, mediaKey="moviebox:p7_new", title="New Rec", available=True)
+    ])
+
+    assert build_calls["count"] == 2
+    manifest = writer_b._catalog_col(db).document(sid).get().to_dict()
+    assert alias_cid not in manifest["records"]
+    assert alias_cid not in manifest["canonicalIds"]
+    assert manifest["publishGeneration"] == 2
+
+    pool = writer_b._catalog_col(db).document("serving_pool").get().to_dict()
+    pool_ids = {r["canonicalId"] for r in pool["records"]}
+    assert alias_cid not in pool_ids
+    assert {keep_cid, new_cid}.issubset(pool_ids)
+    assert pool["publishGeneration"] == 2
+
+    # Exhausting retries inside _tx_pub_pool must NOT write a stale pool and must invalidate all caches.
+    ex_prefix = "pass7_pool_exhaust"
+    ex_repo = EiV3Repository(prefix=ex_prefix, db_override=db)
+    ex_repo._scoring_index = []
+    ex_repo._scoring_index_exp = 999999999.0
+    ex_repo._catalog_cache_exp = 999999999.0
+    ex_repo._serving_pool_cache_exp = 999999999.0
+
+    orig_ex_build = ex_repo._build_serving_pool_payload
+    ex_calls = {"count": 0}
+
+    def build_then_always_bump(shards_map):
+        res = orig_ex_build(shards_map)
+        ex_calls["count"] += 1
+        ex_repo._catalog_redirect_meta_doc(db).set({"redirectGeneration": 50 + ex_calls["count"]}, merge=False)
+        return res
+
+    monkeypatch.setattr(ex_repo, "_build_serving_pool_payload", build_then_always_bump)
+    ex_repo.upsert_catalog_records([
+        CatalogRecordV3(canonicalId=new_cid, mediaKey="moviebox:p7_ex", title="Ex Rec", available=True)
+    ])
+    assert ex_calls["count"] == 3
+    assert ex_repo._catalog_col(db).document("serving_pool").get().exists is False
+    assert ex_repo._catalog_cache_exp == 0.0
+    assert ex_repo._serving_pool_cache_exp == 0.0
+    assert ex_repo._scoring_index is None
+    assert ex_repo._scoring_index_exp == 0.0
+
+
+def test_pass7_retry_bumps_publish_generation_and_rewrites_already_published_shard_manifest(monkeypatch):
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass7_retry_rewrites_shard_a"
+    writer_a = EiV3Repository(prefix=prefix, db_override=db)
+    writer_b = EiV3Repository(prefix=prefix, db_override=db)
+
+    # Pick two distinct shards A < B and IDs belonging to each.
+    by_shard: Dict[str, List[str]] = {}
+    for n in range(9200001, 9202000):
+        cand = f"imdb:tt{n}"
+        s = _shard_id_for_media_key(cand)
+        by_shard.setdefault(s, [])
+        if len(by_shard[s]) < 3:
+            by_shard[s].append(cand)
+    sorted_sids = sorted(s for s, ids in by_shard.items() if len(ids) >= 3)
+    assert len(sorted_sids) >= 2
+    sid_a, sid_b = sorted_sids[0], sorted_sids[1]
+    a_alias, a_new, a_target = by_shard[sid_a][:3]
+    b_new = by_shard[sid_b][0]
+
+    # Seed shard A with inline a_alias.
+    a_alias_rec = CatalogRecordV3(canonicalId=a_alias, mediaKey="moviebox:p7_a_alias", title="Shard A Alias", available=True)
+    writer_b._catalog_col(db).document(sid_a).set({
+        "shardId": sid_a,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [a_alias],
+        "records": {a_alias: a_alias_rec.model_dump(mode="json")},
+    })
+
+    # Intercept _run_db_tx: right after shard A's manifest tx succeeds on attempt 1,
+    # retire a_alias and bump redirectGeneration so shard B detects redirect_gen_mismatch.
+    orig_run_db_tx = writer_b._run_db_tx
+    injected = {"done": False}
+    shard_a_gens: List[int] = []
+
+    def spy_run_db_tx(db_arg, fb_arg, fn):
+        res = orig_run_db_tx(db_arg, fb_arg, fn)
+        snap_a = writer_b._catalog_col(db).document(sid_a).get()
+        if snap_a.exists:
+            g_a = int((snap_a.to_dict() or {}).get("publishGeneration") or 0)
+            if g_a > 0 and (not shard_a_gens or shard_a_gens[-1] != g_a):
+                shard_a_gens.append(g_a)
+                if not injected["done"]:
+                    injected["done"] = True
+                    # Attempt 1 just wrote shard A with a_alias still present.
+                    assert a_alias in (snap_a.to_dict() or {}).get("records", {})
+                    writer_a._catalog_redirect_doc(db, a_alias).set({
+                        "fromCanonicalId": a_alias,
+                        "redirectTo": a_target,
+                        "canonicalId": a_target,
+                    })
+                    writer_a._catalog_redirect_meta_doc(db).set({"redirectGeneration": 1}, merge=False)
+        return res
+
+    monkeypatch.setattr(writer_b, "_run_db_tx", spy_run_db_tx)
+    writer_b.upsert_catalog_records([
+        CatalogRecordV3(canonicalId=a_new, mediaKey="moviebox:p7_a_new", title="Shard A New", available=True),
+        CatalogRecordV3(canonicalId=b_new, mediaKey="moviebox:p7_b_new", title="Shard B New", available=True),
+    ])
+
+    assert injected["done"] is True
+    assert len(shard_a_gens) == 2
+    assert shard_a_gens[1] > shard_a_gens[0]
+
+    manifest_a = writer_b._catalog_col(db).document(sid_a).get().to_dict()
+    assert a_alias not in manifest_a["records"]
+    assert a_alias not in manifest_a["canonicalIds"]
+    assert a_new in manifest_a["canonicalIds"]
+    assert manifest_a["publishGeneration"] == shard_a_gens[1]
+
+    pool = writer_b._catalog_col(db).document("serving_pool").get().to_dict()
+    pool_ids = {r["canonicalId"] for r in pool["records"]}
+    assert a_alias not in pool_ids
+    assert {a_new, b_new}.issubset(pool_ids)
+
+
+def test_pass7_sqlite_hydration_follows_redirect_to_inline_only_target_and_rejects_stale_chains():
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass7_inline_target"
+    seed = EiV3Repository(prefix=prefix, db_override=db)
+
+    inline_target = CatalogRecordV3(
+        canonicalId="imdb:tt9300001",
+        mediaKey="moviebox:p7_inline_tgt",
+        title="Valid Inline Only Target",
+        available=True,
+    )
+    stale_inline_target = CatalogRecordV3(
+        canonicalId="imdb:tt9300002",
+        mediaKey="moviebox:p7_stale_tgt_mk",
+        title="Inline Target With Redirected MediaKey",
+        available=True,
+    )
+    cycle_inline_target = CatalogRecordV3(
+        canonicalId="imdb:tt9300003",
+        mediaKey="moviebox:p7_cycle_tgt_mk",
+        title="Cycled Inline Target",
+        available=True,
+    )
+    sid = _shard_id_for_media_key(inline_target.canonicalId)
+    seed._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 3,
+        "canonicalIds": [inline_target.canonicalId, stale_inline_target.canonicalId, cycle_inline_target.canonicalId],
+        "records": {
+            inline_target.canonicalId: inline_target.model_dump(mode="json"),
+            stale_inline_target.canonicalId: stale_inline_target.model_dump(mode="json"),
+            cycle_inline_target.canonicalId: cycle_inline_target.model_dump(mode="json"),
+        },
+    })
+
+    # Valid redirect A -> inline_target (no per-record doc exists for inline_target).
+    seed._catalog_redirect_doc(db, "moviebox:p7_req_a").set({
+        "fromCanonicalId": "moviebox:p7_req_a",
+        "redirectTo": inline_target.canonicalId,
+        "canonicalId": inline_target.canonicalId,
+    })
+    # Redirect C -> stale_inline_target, whose mediaKey redirects to missing target.
+    seed._catalog_redirect_doc(db, "moviebox:p7_req_c").set({
+        "fromCanonicalId": "moviebox:p7_req_c",
+        "redirectTo": stale_inline_target.canonicalId,
+        "canonicalId": stale_inline_target.canonicalId,
+    })
+    seed._catalog_redirect_doc(db, stale_inline_target.mediaKey).set({
+        "fromCanonicalId": stale_inline_target.mediaKey,
+        "redirectTo": "imdb:tt9399999",
+        "canonicalId": "imdb:tt9399999",
+    })
+    # Cycled chain E -> cycle_inline_target -> E.
+    seed._catalog_redirect_doc(db, "moviebox:p7_req_e").set({
+        "fromCanonicalId": "moviebox:p7_req_e",
+        "redirectTo": cycle_inline_target.canonicalId,
+        "canonicalId": cycle_inline_target.canonicalId,
+    })
+    seed._catalog_redirect_doc(db, cycle_inline_target.canonicalId).set({
+        "fromCanonicalId": cycle_inline_target.canonicalId,
+        "redirectTo": "moviebox:p7_req_e",
+        "canonicalId": "moviebox:p7_req_e",
+    })
+
+    hydrator = EiV3Repository(prefix=prefix, db_override=db)
+    out = hydrator.get_catalog_records_by_ids(["moviebox:p7_req_a", "moviebox:p7_req_c", "moviebox:p7_req_e"])
+
+    assert out["moviebox:p7_req_a"].canonicalId == inline_target.canonicalId
+    assert out["moviebox:p7_req_a"].title == "Valid Inline Only Target"
+    assert "moviebox:p7_req_a" not in hydrator._point_record_cache
+    assert inline_target.canonicalId in hydrator._point_record_cache
+
+    assert "moviebox:p7_req_c" not in out
+    assert "moviebox:p7_req_e" not in out
+
+
+def test_pass7_sqlite_hydration_does_not_cache_redirected_inline_alias_key():
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass7_no_cache_redir_alias"
+    seed = EiV3Repository(prefix=prefix, db_override=db)
+
+    alias_key = "moviebox:p7_alias_key"
+    rec_b = CatalogRecordV3(
+        canonicalId="imdb:tt9400001",
+        mediaKey="moviebox:p7_b_mk",
+        title="Target B",
+        available=True,
+    )
+    rec_c = CatalogRecordV3(
+        canonicalId="imdb:tt9400002",
+        mediaKey="moviebox:p7_c_mk",
+        title="Retargeted C",
+        available=True,
+    )
+    sid_b = _shard_id_for_media_key(rec_b.canonicalId)
+    seed._catalog_col(db).document(sid_b).set({
+        "shardId": sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [alias_key],
+        "records": {alias_key: rec_b.model_dump(mode="json")},
+    })
+    # Redirect doc maps raw inline key A -> rec_b.canonicalId (B).
+    seed._catalog_redirect_doc(db, alias_key).set({
+        "fromCanonicalId": alias_key,
+        "redirectTo": rec_b.canonicalId,
+        "canonicalId": rec_b.canonicalId,
+    })
+
+    hydrator = EiV3Repository(prefix=prefix, db_override=db)
+    first = hydrator.get_catalog_records_by_ids([alias_key])
+    assert first[alias_key].canonicalId == rec_b.canonicalId
+    assert first[alias_key].title == "Target B"
+    assert alias_key not in hydrator._point_record_cache
+    assert rec_b.canonicalId in hydrator._point_record_cache
+
+    # Retarget A -> C (per-record doc) and confirm requesting A serves C, not stale cached B.
+    sid_c = _shard_id_for_media_key(rec_c.canonicalId)
+    seed._catalog_record_doc(db, sid_c, rec_c.canonicalId).set(rec_c.model_dump(mode="json"))
+    seed._catalog_redirect_doc(db, alias_key).set({
+        "fromCanonicalId": alias_key,
+        "redirectTo": rec_c.canonicalId,
+        "canonicalId": rec_c.canonicalId,
+    })
+    second = hydrator.get_catalog_records_by_ids([alias_key])
+    assert second[alias_key].canonicalId == rec_c.canonicalId
+    assert second[alias_key].title == "Retargeted C"
+    assert alias_key not in hydrator._point_record_cache
+
+
+def test_pass7_sqlite_hydration_rejects_cycle_and_missing_redirect_despite_matching_per_record_doc():
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass7_cycle_missing_vs_pr"
+    seed = EiV3Repository(prefix=prefix, db_override=db)
+
+    inline_cycle = CatalogRecordV3(
+        canonicalId="moviebox:p7_cyc_a",
+        mediaKey="moviebox:p7_cyc_shared_mk",
+        title="Inline Cycled A",
+        available=True,
+    )
+    pr_matching_cycle_mk = CatalogRecordV3(
+        canonicalId="imdb:tt9500001",
+        mediaKey="moviebox:p7_cyc_shared_mk",
+        title="Per-Record Sharing Cycle MediaKey",
+        available=True,
+    )
+    inline_missing_redir = CatalogRecordV3(
+        canonicalId="moviebox:p7_miss_c",
+        mediaKey="moviebox:p7_miss_shared_mk",
+        title="Inline Missing Redir C",
+        available=True,
+    )
+    pr_matching_miss_mk = CatalogRecordV3(
+        canonicalId="imdb:tt9500002",
+        mediaKey="moviebox:p7_miss_shared_mk",
+        title="Per-Record Sharing Missing MediaKey",
+        available=True,
+    )
+
+    sid = _shard_id_for_media_key(inline_cycle.canonicalId)
+    seed._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [inline_cycle.canonicalId, inline_missing_redir.canonicalId],
+        "records": {
+            inline_cycle.canonicalId: inline_cycle.model_dump(mode="json"),
+            inline_missing_redir.canonicalId: inline_missing_redir.model_dump(mode="json"),
+        },
+    })
+    seed._catalog_record_doc(
+        db, _shard_id_for_media_key(pr_matching_cycle_mk.canonicalId), pr_matching_cycle_mk.canonicalId
+    ).set(pr_matching_cycle_mk.model_dump(mode="json"))
+    seed._catalog_record_doc(
+        db, _shard_id_for_media_key(pr_matching_miss_mk.canonicalId), pr_matching_miss_mk.canonicalId
+    ).set(pr_matching_miss_mk.model_dump(mode="json"))
+
+    # Redirect cycle A -> B -> A
+    seed._catalog_redirect_doc(db, inline_cycle.canonicalId).set({
+        "fromCanonicalId": inline_cycle.canonicalId,
+        "redirectTo": "moviebox:p7_cyc_b",
+        "canonicalId": "moviebox:p7_cyc_b",
+    })
+    seed._catalog_redirect_doc(db, "moviebox:p7_cyc_b").set({
+        "fromCanonicalId": "moviebox:p7_cyc_b",
+        "redirectTo": inline_cycle.canonicalId,
+        "canonicalId": inline_cycle.canonicalId,
+    })
+    # Redirect to missing target C -> imdb:tt9599999
+    seed._catalog_redirect_doc(db, inline_missing_redir.canonicalId).set({
+        "fromCanonicalId": inline_missing_redir.canonicalId,
+        "redirectTo": "imdb:tt9599999",
+        "canonicalId": "imdb:tt9599999",
+    })
+
+    hydrator = EiV3Repository(prefix=prefix, db_override=db)
+    out = hydrator.get_catalog_records_by_ids([inline_cycle.canonicalId, inline_missing_redir.canonicalId])
+
+    assert inline_cycle.canonicalId not in out
+    assert inline_cycle.canonicalId not in hydrator._point_record_cache
+    assert inline_missing_redir.canonicalId not in out
+    assert inline_missing_redir.canonicalId not in hydrator._point_record_cache
