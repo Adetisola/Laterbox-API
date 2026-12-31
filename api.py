@@ -6149,7 +6149,7 @@ def search_suggest(response: Response, q: str = Query(..., min_length=1, max_len
 
 
 class MovieRuntimeLookupItem(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     subject_id: str = Field(min_length=1, max_length=120)
     title: Optional[str] = Field(default=None, max_length=300)

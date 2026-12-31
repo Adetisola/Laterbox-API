@@ -448,11 +448,14 @@ class ModelGateway:
             ms["cachedTokens"] += cached_tokens
             ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
 
-    def _seconds_until_pacific_midnight(self) -> float:
+    def _seconds_until_pacific_midnight(self, now_utc: Optional[datetime] = None) -> float:
         la = ZoneInfo("America/Los_Angeles")
-        now_la = datetime.now(la)
-        next_midnight = (now_la + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        return max(3600.0, min(86400.0, (next_midnight - now_la).total_seconds()))
+        current_utc = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+        now_la = current_utc.astimezone(la)
+        next_date = now_la.date() + timedelta(days=1)
+        next_midnight_la = datetime(next_date.year, next_date.month, next_date.day, tzinfo=la)
+        remaining = (next_midnight_la.astimezone(timezone.utc) - current_utc).total_seconds()
+        return max(1.0, remaining)
 
     def _record_failure(
         self,

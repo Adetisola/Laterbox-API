@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 import api
 import metadata_enrichment
 import security
 import updates
 from analytics import geo as analytics_geo
+from analytics import repository as analytics_repository
 from analytics.repository import FirestoreAnalyticsRepository, set_analytics_repository_for_testing
 from config import service as config_service
+from config.models import AnalyticsControlConfig
+from ei.v3_models import UserUnderstandingProfileV3
 from ei.v3_repository import EiV3Repository
+from ei.v3_understanding import synthesize_user_understanding_v3
 from gateway.models import GatewayError, GatewayErrorKind, GatewayRequestOptions, TaskPriority
 from gateway.service import ModelGateway
 from gateway.usage import UsageLedger
 from status_monitoring import models as status_models
 from status_monitoring.models import ServiceCheckResult, StatusCheckRun
 from status_monitoring.repository import _assemble_overview_response
+from storage.sqlite_firestore import SqliteFirestoreClient
 
 
 def test_gateway_daily_exhausted_model_extends_cooldown_and_handles_sqlite_error(monkeypatch):
@@ -33,10 +41,11 @@ def test_gateway_daily_exhausted_model_extends_cooldown_and_handles_sqlite_error
     for _ in range(20):
         gw.usage.admit("gemini-3.8-flash", "homepage_composition", background=False)
 
+    monkeypatch.setattr(gw, "_seconds_until_pacific_midnight", lambda now_utc=None: 900.0)
     err = GatewayError(GatewayErrorKind.QUOTA_EXHAUSTED, "quota exceeded", status_code=429, retryable=True)
     gw._record_failure("gemini-3.8-flash", err, policy, task="homepage_composition")
     rem = gw._model_open_until["gemini-3.8-flash"] - time.monotonic()
-    assert rem >= 3590.0
+    assert 890.0 <= rem <= 905.0
 
     # get_metrics_snapshot must not crash when SQLite usage ledger is locked
     def _boom():
@@ -47,17 +56,92 @@ def test_gateway_daily_exhausted_model_extends_cooldown_and_handles_sqlite_error
     assert snap["modelUsageToday"] == {}
 
 
+def test_gateway_seconds_until_pacific_midnight_near_midnight_and_dst():
+    gw = ModelGateway()
+
+    # Near midnight (< 1h remaining): 2026-12-31 23:45:00 PST -> 2027-01-01 07:45:00 UTC
+    near_midnight_utc = datetime(2027, 1, 1, 7, 45, 0, tzinfo=timezone.utc)
+    assert gw._seconds_until_pacific_midnight(near_midnight_utc) == pytest.approx(900.0)
+
+    # Exact midnight edge clamps to tiny positive floor (1.0s)
+    sub_second_utc = datetime(2027, 1, 1, 7, 59, 59, 500_000, tzinfo=timezone.utc)
+    assert gw._seconds_until_pacific_midnight(sub_second_utc) == pytest.approx(1.0)
+
+    # DST spring-forward: 2026-03-08 00:30:00 PST (08:30 UTC) -> 2026-03-09 00:00:00 PDT (07:00 UTC) = 22.5h
+    spring_forward_utc = datetime(2026, 3, 8, 8, 30, 0, tzinfo=timezone.utc)
+    assert gw._seconds_until_pacific_midnight(spring_forward_utc) == pytest.approx(22.5 * 3600.0)
+
+    # DST fall-back: 2026-11-01 00:30:00 PDT (07:30 UTC) -> 2026-11-02 00:00:00 PST (08:00 UTC) = 24.5h
+    fall_back_utc = datetime(2026, 11, 1, 7, 30, 0, tzinfo=timezone.utc)
+    assert gw._seconds_until_pacific_midnight(fall_back_utc) == pytest.approx(24.5 * 3600.0)
+
+
 def test_ei_recent_events_cache_uses_lru_not_clear():
     repo = EiV3Repository()
     assert hasattr(repo._recent_events_cache, "move_to_end")
 
 
-def test_analytics_ingest_partial_batch_accepts_valid_events(monkeypatch):
+def test_ei_v3_paused_shortcuts_only_clean_profiles():
+    now_ms = int(time.time() * 1000)
+    gw_mock = MagicMock()
+    gw_mock.get_policy.return_value = MagicMock(
+        globalPaused=True,
+        eiV3Enabled=True,
+        userUnderstandingRefreshIntervalSec=3600,
+    )
+
+    dirty_repo = MagicMock()
+    dirty_repo.get_consent.return_value = MagicMock(cloudPersonalizationConsent=True)
+    dirty_repo.get_profile.return_value = UserUnderstandingProfileV3(
+        scopeKey="user:dirty_paused",
+        consentActive=True,
+        dirty=True,
+        dirtySignalCount=1,
+        lastSignalAtMs=now_ms - 10_000,
+        lastSynthesizedAtMs=now_ms - 60_000,
+        updatedAtMs=now_ms - 5_000,
+    )
+    dirty_repo.list_recent_events.return_value = []
+    dirty_repo.save_profile.side_effect = lambda sk, p, **kw: p
+
+    clean_repo = MagicMock()
+    clean_repo.get_consent.return_value = MagicMock(cloudPersonalizationConsent=True)
+    clean_repo.get_profile.return_value = UserUnderstandingProfileV3(
+        scopeKey="user:clean_paused",
+        consentActive=True,
+        dirty=False,
+        dirtySignalCount=0,
+        lastSignalAtMs=now_ms - 10_000,
+        lastSynthesizedAtMs=now_ms - 60_000,
+        updatedAtMs=now_ms - 5_000,
+    )
+
+    with patch("ei.v3_understanding.get_model_gateway", return_value=gw_mock):
+        with patch("ei.v3_understanding.get_ei_v3_repository", return_value=dirty_repo):
+            asyncio.run(synthesize_user_understanding_v3("user:dirty_paused", force_cloud=False))
+        with patch("ei.v3_understanding.get_ei_v3_repository", return_value=clean_repo):
+            asyncio.run(synthesize_user_understanding_v3("user:clean_paused", force_cloud=False))
+
+    dirty_repo.list_recent_events.assert_called_once()
+    clean_repo.list_recent_events.assert_not_called()
+
+
+def test_analytics_ingest_partial_batch_accepts_valid_events(tmp_path, monkeypatch):
+    db = SqliteFirestoreClient(str(tmp_path / "analytics_partial.db"))
     repo = FirestoreAnalyticsRepository(prefix="test")
+    monkeypatch.setattr(repo, "_db", lambda: db)
+    prev_repo = analytics_repository._analytics_repository
+    _sentinel = object()
+    prev_override = api.app.dependency_overrides.get(security.require_api_auth, _sentinel)
     set_analytics_repository_for_testing(repo)
     monkeypatch.setattr(security, "require_api_auth", lambda: None)
     api.app.dependency_overrides[security.require_api_auth] = lambda: None
     monkeypatch.setattr("storage.sqlite_firestore.is_sqlite_backend_enabled", lambda: True)
+    monkeypatch.setattr(
+        config_service,
+        "get_authoritative_analytics_control_for_ingest",
+        lambda: AnalyticsControlConfig(collectionEnabled=True),
+    )
     now_ms = int(time.time() * 1000)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -89,15 +173,30 @@ def test_analytics_ingest_partial_batch_accepts_valid_events(monkeypatch):
                         "localDay": "2020-01-01",
                         "screenId": "movies",
                     },
+                    None,
+                    "not-an-object",
+                    ["nested-list"],
                 ]
             },
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["acceptedCount"] == 1
-        assert body["rejectedCount"] == 1
+        assert body["rejectedCount"] == 4
+
+        all_bad_resp = client.post(
+            "/analytics/v1/ingest",
+            json={"events": [None, "bad", 42]},
+        )
+        assert all_bad_resp.status_code == 422
+        assert all_bad_resp.json()["detail"]["rejectedCount"] == 3
     finally:
-        api.app.dependency_overrides.pop(security.require_api_auth, None)
+        set_analytics_repository_for_testing(prev_repo)
+        if prev_override is _sentinel:
+            api.app.dependency_overrides.pop(security.require_api_auth, None)
+        else:
+            api.app.dependency_overrides[security.require_api_auth] = prev_override
+        db.close()
 
 
 def test_account_allowed_routes_includes_assistant_endpoints_while_guest_excludes_them():
@@ -110,7 +209,7 @@ def test_account_allowed_routes_includes_assistant_endpoints_while_guest_exclude
         assert path not in security.GUEST_ALLOWED_ROUTES
 
 
-def test_movie_runtime_lookup_item_coerces_invalid_year_and_ignores_extra():
+def test_movie_runtime_lookup_item_coerces_invalid_fields_and_forbids_extra():
     item = api.MovieRuntimeLookupItem.model_validate(
         {
             "subject_id": "12345",
@@ -118,7 +217,6 @@ def test_movie_runtime_lookup_item_coerces_invalid_year_and_ignores_extra():
             "release_year": 0,
             "tmdb_id": -5,
             "subject_type": 999,
-            "extra_client_field": "ignored",
         }
     )
     assert item.subject_id == "12345"
@@ -126,6 +224,14 @@ def test_movie_runtime_lookup_item_coerces_invalid_year_and_ignores_extra():
     assert item.release_year is None
     assert item.tmdb_id is None
     assert item.subject_type is None
+
+    with pytest.raises(ValidationError):
+        api.MovieRuntimeLookupItem.model_validate(
+            {
+                "subject_id": "12345",
+                "extra_client_field": "rejected",
+            }
+        )
 
 
 def test_status_monitoring_not_stale_between_15m_cron_ticks():
@@ -227,6 +333,67 @@ def test_notices_payload_does_not_call_github_recommendation(monkeypatch):
     body, _etag, _cache = config_service.build_client_notices_payload(force_refresh=True)
     assert "screenNotices" in body
     assert called["count"] == 0
+
+
+@pytest.mark.parametrize("first_call", ["notices", "published"])
+def test_notices_and_published_payload_do_not_share_cache_when_recommendation_none(monkeypatch, first_call):
+    from config.models import ConfigPayload, PublishedConfigRecord
+
+    doc = ConfigPayload()
+    doc.versionPolicy.enforcementMode = "monitor"
+    doc.versionPolicy.recommendLatestRelease = True
+    doc.versionPolicy.recommendedVersionCode = 999
+    doc.versionPolicy.recommendedTag = "v9.9.9"
+    doc.versionPolicy.updateMessage = "Configured message"
+    rec = PublishedConfigRecord(
+        revision=42,
+        etag='"rev-42"',
+        publishedAt="2026-12-31T00:00:00Z",
+        publishedByEmail="test@laterbox.xyz",
+        config=doc,
+    )
+    monkeypatch.setattr(config_service, "get_published_cached", lambda **kw: (rec, "hit"))
+    rec_calls = {"count": 0}
+
+    def _no_release():
+        rec_calls["count"] += 1
+        return None
+
+    monkeypatch.setattr(updates, "get_latest_production_recommendation", _no_release)
+    with config_service._state_lock:
+        saved_cache = dict(config_service._client_payload_cache)
+        config_service._client_payload_cache.clear()
+    try:
+        if first_call == "notices":
+            notices_body, _etag_n, _ = config_service.build_client_published_payload(
+                include_version_recommendation=False
+            )
+            assert rec_calls["count"] == 0
+            published_body, _etag_p, _ = config_service.build_client_published_payload(
+                include_version_recommendation=True
+            )
+            assert rec_calls["count"] == 1
+        else:
+            published_body, _etag_p, _ = config_service.build_client_published_payload(
+                include_version_recommendation=True
+            )
+            assert rec_calls["count"] == 1
+            notices_body, _etag_n, _ = config_service.build_client_published_payload(
+                include_version_recommendation=False
+            )
+            assert rec_calls["count"] == 1
+
+        assert notices_body["versionPolicy"]["recommendedVersionCode"] == 999
+        assert notices_body["versionPolicy"]["recommendedTag"] == "v9.9.9"
+        assert notices_body["versionPolicy"]["updateMessage"] == "Configured message"
+
+        assert published_body["versionPolicy"]["recommendedVersionCode"] == 0
+        assert published_body["versionPolicy"]["recommendedTag"] == ""
+        assert published_body["versionPolicy"]["updateMessage"] == ""
+    finally:
+        with config_service._state_lock:
+            config_service._client_payload_cache.clear()
+            config_service._client_payload_cache.update(saved_cache)
 
 
 def test_wikidata_helpers_handle_null_claim_lists():

@@ -92,7 +92,7 @@ def generate_conversation_title(
             gateway = get_model_gateway()
             policy = gateway.get_policy()
             gateway._check_gate_and_budget(
-                GatewayRequestOptions(task="title_generation", priority=TaskPriority.BACKGROUND_ENRICHMENT),
+                GatewayRequestOptions(task="title_generation", priority=TaskPriority.CATALOGUE_BACKGROUND),
                 policy,
             )
             if (policy.globalPaused or model in set(policy.disabledModels or [])

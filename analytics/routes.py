@@ -78,6 +78,20 @@ def post_analytics_ingest(body: AnalyticsIngestRequest, request: Request):
     valid_events = []
     rejected_errors = []
     for idx, raw_ev in enumerate(body.events):
+        if not isinstance(raw_ev, dict):
+            rejected_errors.append(
+                {
+                    "index": idx,
+                    "errors": [
+                        {
+                            "type": "dict_type",
+                            "loc": [],
+                            "msg": "Input should be a valid dictionary",
+                        }
+                    ],
+                }
+            )
+            continue
         try:
             valid_events.append(AnalyticsEventInput.model_validate(raw_ev))
         except ValidationError as exc:

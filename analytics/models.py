@@ -419,7 +419,7 @@ class AnalyticsEventInput(BaseModel):
 class AnalyticsIngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    events: List[Dict[str, Any]] = Field(min_length=1, max_length=50)
+    events: List[Any] = Field(min_length=1, max_length=50)
 
 
 AnalyticsRange = Literal["24h", "4d", "7d", "30d"]

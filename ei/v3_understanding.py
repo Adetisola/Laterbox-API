@@ -865,7 +865,12 @@ async def synthesize_user_understanding_v3(
     now_mono = time.monotonic()
     backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
     if not force_cloud and (policy.globalPaused or not policy.eiV3Enabled or backoff_until > now_mono):
-        if existing.updatedAtMs > 0 and existing.lastSignalAtMs <= existing.updatedAtMs:
+        if (
+            not existing.dirty
+            and existing.dirtySignalCount == 0
+            and existing.updatedAtMs > 0
+            and existing.lastSignalAtMs <= existing.updatedAtMs
+        ):
             return existing, False
 
     # Bypass the in-memory recent-events cache so synthesis always sees events

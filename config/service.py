@@ -492,7 +492,15 @@ def build_client_published_payload(
         recommended_release = get_latest_production_recommendation()
         if recommended_release and recommended_release[0] < vp.minimumSupportedVersionCode:
             recommended_release = None
-    payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket, recommended_release)
+    payload_key = (
+        record.revision,
+        record.publishedAt,
+        client_version_code,
+        cap_key,
+        time_bucket,
+        bool(auto_recommendation),
+        recommended_release,
+    )
     if not force_refresh:
         with _state_lock:
             cached_payload = _client_payload_cache.get(payload_key)
