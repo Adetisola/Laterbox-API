@@ -411,6 +411,27 @@ class CatalogRecordV3(BaseModel):
     cinemaIndustryClusters: List[str] = Field(default_factory=list, max_length=6)
     regionalOriginConfidence: float = Field(default=0.0, ge=0.0, le=1.0)
     regionalOriginSources: List[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("productionCountries", mode="before")
+    @classmethod
+    def _clamp_production_countries(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            return list(value)[:8]
+        return value
+
+    @field_validator("cinemaIndustryClusters", mode="before")
+    @classmethod
+    def _clamp_cinema_industry_clusters(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            return list(value)[:6]
+        return value
+
+    @field_validator("regionalOriginSources", mode="before")
+    @classmethod
+    def _clamp_regional_origin_sources(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            return list(value)[:8]
+        return value
     runtimeMinutes: Optional[int] = Field(default=None, ge=0, le=2000)
     format: str = Field(default="", max_length=32)
     contentType: str = Field(default="", max_length=32)

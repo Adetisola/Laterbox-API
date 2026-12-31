@@ -45,12 +45,16 @@ class UsageLedger:
     def __init__(self, path=":memory:", *, staging=False):
         self.staging = staging
         self.lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False, timeout=1)
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=5)
+        if path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS attempts (
                 day TEXT, at REAL, model TEXT, feature TEXT, actor TEXT
             );
             CREATE INDEX IF NOT EXISTS attempts_model ON attempts(model, day, at);
+            CREATE INDEX IF NOT EXISTS attempts_model_at ON attempts(model, at);
             CREATE INDEX IF NOT EXISTS attempts_day ON attempts(day);
         """)
         self.last_cleanup = ""

@@ -501,6 +501,7 @@ class EiV3Repository:
 
     def __init__(self, *, prefix: Optional[str] = None, db_override: Any = None) -> None:
         self._lock = threading.RLock()
+        self._catalog_write_lock = threading.Lock()
         self._prefix = (
             prefix
             or os.environ.get("LATERBOX_FIRESTORE_COLLECTION_PREFIX", "laterbox").strip()
@@ -893,7 +894,6 @@ class EiV3Repository:
         stored.scopeKey = scope_key
         if len(stored.processedEventIds) > MAX_PROCESSED_EVENT_IDS:
             stored.processedEventIds = stored.processedEventIds[-MAX_PROCESSED_EVENT_IDS:]
-
         guarded = base_profile is not None or (abort_if_deleted and base_existed is not None)
         db = self._require_db()
         if guarded:
@@ -1005,7 +1005,8 @@ class EiV3Repository:
         if not force_persist:
             with self._lock:
                 persisted_dump = self._persisted_profile_dumps.get(scope_key)
-                if persisted_dump is not None and persisted_dump == new_dump:
+                cache_exp = self._user_cache_exp.get(scope_key, 0.0)
+                if persisted_dump is not None and time.monotonic() < cache_exp and persisted_dump == new_dump:
                     self._profiles_by_scope[scope_key] = stored.model_copy(deep=True)
                     self._user_cache_exp[scope_key] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
                     return stored.model_copy(deep=True)
@@ -2203,6 +2204,10 @@ class EiV3Repository:
             self._canonical_ids_set.add(cid)
             if rec.mediaKey:
                 self._provider_to_canonical[rec.mediaKey] = cid
+            if rec.imdbId:
+                self._ext_id_to_canonical[f"imdb:{rec.imdbId.strip().lower()}"] = cid
+            if rec.tmdbId:
+                self._ext_id_to_canonical[f"tmdb:{rec.tmdbId.strip().lower()}"] = cid
             for pval in rec.providers.values():
                 if pval.mediaKey:
                     self._provider_to_canonical[pval.mediaKey] = cid
@@ -2416,7 +2421,11 @@ class EiV3Repository:
                         for rsnap in rec_snaps:
                             rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
                             if isinstance(rdata, dict):
-                                rec_obj = CatalogRecordV3.model_validate(rdata)
+                                try:
+                                    rec_obj = CatalogRecordV3.model_validate(rdata)
+                                except Exception as rec_exc:
+                                    logger.warning("Skipping corrupt catalog record in %s: %s", sid, type(rec_exc).__name__)
+                                    continue
                                 cid = rec_obj.canonicalId or rec_obj.mediaKey
                                 if cid:
                                     shard_obj.records[cid] = rec_obj
@@ -2651,12 +2660,19 @@ class EiV3Repository:
                     continue
                 chosen_cid: Optional[str] = None
                 for cand in candidates:
-                    cid = self._provider_to_canonical.get(cand) or self._ext_id_to_canonical.get(cand.lower())
-                    if cid is None and ":" in cand:
-                        cid = cand
+                    cid = (
+                        (cand if cand in self._canonical_ids_set else None)
+                        or self._provider_to_canonical.get(cand)
+                        or self._ext_id_to_canonical.get(cand.lower())
+                    )
                     if cid:
                         chosen_cid = cid
                         break
+                if chosen_cid is None:
+                    for cand in candidates:
+                        if ":" in cand:
+                            chosen_cid = cand
+                            break
                 if not chosen_cid:
                     continue
                 key_to_cid[key] = chosen_cid
@@ -2680,7 +2696,11 @@ class EiV3Repository:
                         if getattr(snap, "exists", False):
                             rdata = snap.to_dict() if hasattr(snap, "to_dict") else None
                             if isinstance(rdata, dict):
-                                rec = CatalogRecordV3.model_validate(rdata)
+                                try:
+                                    rec = CatalogRecordV3.model_validate(rdata)
+                                except Exception as rec_exc:
+                                    logger.warning("Skipping corrupt point catalog record: %s", type(rec_exc).__name__)
+                                    continue
                                 ref = getattr(snap, "reference", None)
                                 snap_id = str(getattr(ref, "id", "") or getattr(snap, "id", "") or "").strip()
                                 cid = (
@@ -2866,17 +2886,17 @@ class EiV3Repository:
 
         merged.productionCountries = normalize_countries(
             [*existing.productionCountries, *incoming.productionCountries]
-        )[:12]
+        )[:8]
         merged.cinemaIndustryClusters = list(
             dict.fromkeys([*existing.cinemaIndustryClusters, *incoming.cinemaIndustryClusters])
-        )[:8]
+        )[:6]
         merged.regionalOriginConfidence = round(
             max(existing.regionalOriginConfidence, incoming.regionalOriginConfidence),
             3,
         )
         merged.regionalOriginSources = list(
             dict.fromkeys([*existing.regionalOriginSources, *incoming.regionalOriginSources])
-        )[:12]
+        )[:8]
         merged.runtimeMinutes = incoming.runtimeMinutes or existing.runtimeMinutes
         merged.franchiseStem = incoming.franchiseStem or existing.franchiseStem
         merged.relatedKeys = list(dict.fromkeys([*existing.relatedKeys, *incoming.relatedKeys]))[:16]
@@ -2987,6 +3007,10 @@ class EiV3Repository:
         """Upserts deduplicated canonical catalog items using per-title docs and lightweight shard manifests without holding lock across DB I/O."""
         if not records:
             return 0
+        with self._catalog_write_lock:
+            return self._upsert_catalog_records_serialized(records)
+
+    def _upsert_catalog_records_serialized(self, records: Sequence[CatalogRecordV3]) -> int:
         shards = self._load_catalog_shards()
         changed_records: Dict[Tuple[str, str], CatalogRecordV3] = {}
         removed_records: Set[Tuple[str, str]] = set()
@@ -3275,6 +3299,24 @@ class EiV3Repository:
         transient: bool = False,
     ) -> Optional[CatalogRecordV3]:
         """Records playback/stream verification outcome on a single record without full catalog scans."""
+        with self._catalog_write_lock:
+            return self._record_provider_stream_outcome_serialized(
+                provider_id,
+                provider_item_id,
+                playable=playable,
+                failure_category=failure_category,
+                transient=transient,
+            )
+
+    def _record_provider_stream_outcome_serialized(
+        self,
+        provider_id: str,
+        provider_item_id: str,
+        *,
+        playable: Optional[bool],
+        failure_category: str = "",
+        transient: bool = False,
+    ) -> Optional[CatalogRecordV3]:
         now_ms = _utc_now_ms()
         pkey = f"{provider_id}:{provider_item_id}"
         rec = self.resolve_catalog_record(pkey)
@@ -3385,6 +3427,16 @@ class EiV3Repository:
                 self._catalog_shards = new_shards
             if self._scoring_index is not None:
                 self._patch_scoring_index_locked([rec_copy])
+            if self._serving_pool_records is not None:
+                updated_pool: List[CatalogRecordV3] = []
+                for pr in self._serving_pool_records:
+                    pr_cid = pr.canonicalId or pr.mediaKey
+                    if pr_cid == cid:
+                        if rec_copy.available:
+                            updated_pool.append(rec_copy)
+                    else:
+                        updated_pool.append(pr)
+                self._serving_pool_records = updated_pool
             return rec_copy
 
     @staticmethod
@@ -3590,6 +3642,7 @@ class EiV3Repository:
             loaded_entries: List[CatalogIndexEntry] = []
             cids_set: Set[str] = set()
             prov_map: Dict[str, str] = {}
+            ext_map: Dict[str, str] = {}
             try:
                 with db.sql_read() as conn:
                     rows = conn.execute(
@@ -3610,6 +3663,12 @@ class EiV3Repository:
                                 prov_map[entry.mediaKey] = entry.canonicalId
                             for pmk in entry.providerMediaKeys:
                                 prov_map[pmk] = entry.canonicalId
+                            raw_imdb = str(raw.get("imdbId") or "").strip().lower()
+                            if raw_imdb:
+                                ext_map[f"imdb:{raw_imdb}"] = entry.canonicalId
+                            raw_tmdb = str(raw.get("tmdbId") or "").strip().lower()
+                            if raw_tmdb:
+                                ext_map[f"tmdb:{raw_tmdb}"] = entry.canonicalId
             except Exception as exc:
                 logger.warning("Failed building SQLite catalog scoring index: %s", type(exc).__name__)
                 return None
@@ -3620,6 +3679,7 @@ class EiV3Repository:
                 self._scoring_index_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 self._canonical_ids_set.update(cids_set)
                 self._provider_to_canonical.update(prov_map)
+                self._ext_id_to_canonical.update(ext_map)
                 self._cache_misses += 1
             return loaded_entries
 
@@ -4039,6 +4099,11 @@ class EiV3Repository:
                 ),
             )
 
+        # Capture pre-ingest profiles so ingest_events() creating an empty account profile
+        # does not mask the fact that the destination account had no prior profile.
+        guest_prof = self.get_profile(guest_scope)
+        had_acc_profile = self.get_profile(account_scope) is not None
+
         guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
         moved_events = 0
         if guest_events:
@@ -4050,7 +4115,9 @@ class EiV3Repository:
         guest_fb: List[FeedbackEventV3] = []
         if db is not None:
             try:
-                fb_snaps = list(self._feedback_col(db, guest_scope).stream())
+                fb_col = self._feedback_col(db, guest_scope)
+                fb_query = fb_col.limit(MAX_FEEDBACK_PER_USER) if hasattr(fb_col, "limit") else fb_col
+                fb_snaps = list(fb_query.stream())
                 with self._lock:
                     self._fs_reads += max(1, len(fb_snaps))
                 for s in fb_snaps:
@@ -4067,13 +4134,16 @@ class EiV3Repository:
             moved_feedback = len(fb_acc)
 
         profile_merged = 0
-        guest_prof = self.get_profile(guest_scope)
         acc_prof = self.get_profile(account_scope)
         if guest_prof is not None:
-            if acc_prof is None:
+            if not had_acc_profile or acc_prof is None:
                 migrated = guest_prof.model_copy(deep=True)
                 migrated.scopeKey = account_scope
                 migrated.dirty = True
+                if acc_prof is not None:
+                    migrated.dirtySignalCount = max(migrated.dirtySignalCount, acc_prof.dirtySignalCount, moved_events)
+                    migrated.totalSignalsProcessed = max(migrated.totalSignalsProcessed, acc_prof.totalSignalsProcessed)
+                    migrated.lastSignalAtMs = max(migrated.lastSignalAtMs, acc_prof.lastSignalAtMs)
                 self.save_profile(account_scope, migrated)
                 profile_merged = 1
             else:
@@ -4104,19 +4174,37 @@ class EiV3Repository:
         db = self._require_db()
         if db is not None:
             try:
-                event_snaps = list(self._events_col(db, scope_key).stream())
-                fb_snaps = list(self._feedback_col(db, scope_key).stream())
-                refs_to_delete: List[Any] = []
-                for s in event_snaps:
-                    d = s.to_dict() or {}
-                    if d.get("signalType") == "SEARCH_QUERY" or d.get("searchQuery"):
-                        deleted_search += 1
-                    refs_to_delete.append(s.reference)
-                    deleted_signals += 1
-                for s in fb_snaps:
-                    refs_to_delete.append(s.reference)
-                    deleted_feedback += 1
+                # Delete events and feedback subcollections in bounded batches to avoid RPC timeouts/OOM
+                ev_col = self._events_col(db, scope_key)
+                while True:
+                    ev_query = ev_col.limit(400) if hasattr(ev_col, "limit") else ev_col
+                    event_snaps = list(ev_query.stream())
+                    if not event_snaps:
+                        break
+                    ev_refs: List[Any] = []
+                    for s in event_snaps:
+                        d = s.to_dict() or {}
+                        if d.get("signalType") == "SEARCH_QUERY" or d.get("searchQuery"):
+                            deleted_search += 1
+                        ev_refs.append(s.reference)
+                        deleted_signals += 1
+                    self._batch_delete(db, ev_refs)
+                    if not hasattr(ev_col, "limit") or len(event_snaps) < 400:
+                        break
 
+                fb_col = self._feedback_col(db, scope_key)
+                while True:
+                    fb_query = fb_col.limit(400) if hasattr(fb_col, "limit") else fb_col
+                    fb_snaps = list(fb_query.stream())
+                    if not fb_snaps:
+                        break
+                    fb_refs = [s.reference for s in fb_snaps]
+                    deleted_feedback += len(fb_refs)
+                    self._batch_delete(db, fb_refs)
+                    if not hasattr(fb_col, "limit") or len(fb_snaps) < 400:
+                        break
+
+                refs_to_delete: List[Any] = []
                 snap_ref = self._meta_doc(db, scope_key, "snapshot")
                 metrics_ref = self._meta_doc(db, scope_key, "metrics")
                 if getattr(snap_ref.get(), "exists", False):
@@ -4133,12 +4221,14 @@ class EiV3Repository:
                 raise EiPersistenceError(f"Firestore delete_account_data failed ({type(exc).__name__})") from exc
 
         # Also clean legacy v2 profile/signals/sync items for this scope so zero active personalization traces remain
+        v2_cleanup_failed = False
         try:
             v2_deleted = get_ei_repository().delete_scope_data(scope_key)
             if v2_deleted and deleted_profiles == 0:
                 deleted_profiles += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            v2_cleanup_failed = True
+            logger.warning("Legacy v2 delete_scope_data failed during v3 deletion: %s", type(exc).__name__)
 
         with self._lock:
             ev_bucket = self._events_by_scope.pop(scope_key, {})
@@ -4167,7 +4257,7 @@ class EiV3Repository:
         status = AccountDataDeletionStatusV3(
             deletionId=deletion_id,
             scopeKey=scope_key,
-            status="COMPLETED",
+            status="PARTIAL" if v2_cleanup_failed else "COMPLETED",
             deletedSignals=deleted_signals,
             deletedProfiles=deleted_profiles,
             deletedSnapshots=deleted_snapshots,

@@ -44,5 +44,8 @@ def get_playback_segments(
         details_fetcher=engine.get_details,
         stream_marker_fetcher=engine.get_playback_markers,
     )
-    response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
+    if getattr(result, "_had_transient_error", False):
+        response.headers["Cache-Control"] = "no-store"
+    else:
+        response.headers["Cache-Control"] = "private, max-age=300, stale-while-revalidate=600"
     return result

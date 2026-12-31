@@ -1550,12 +1550,8 @@ class InMemoryAnalyticsRepository:
     ) -> None:
         clean = str(outcome or "").strip()
         # Serverless: a sleeping daemon flush thread keeps the invocation billed, and the
-        # counter is best-effort. Skip on Vercel unless explicitly enabled or while quota is blown.
+        # counter is best-effort. Skip on Vercel unless explicitly enabled.
         if is_serverless_runtime() and not env_flag("LATERBOX_ENABLE_ENFORCEMENT_TELEMETRY"):
-            return
-        from firestore_telemetry import get_firestore_quota_retry_after as _qra
-
-        if _qra(record_short_circuit=True) > 0:
             return
         if clean not in (
             "supported",
@@ -2550,7 +2546,8 @@ def _format_installs_history_response(
     has_historical_gap = bool(
         (earliest_day and earliest_day > start_str and missing_earlier_installs)
         or (
-            lifetime_installs_exact
+            range_key == "all"
+            and lifetime_installs_exact
             and lifetime_installs is not None
             and lifetime_installs > tracked_total
         )
@@ -2795,7 +2792,9 @@ class FirestoreAnalyticsRepository:
                 if not self._pending_enforcement:
                     self._enforcement_flush_inflight = False
                     return
-                if get_firestore_quota_retry_after(record_short_circuit=True) > 0:
+                from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+                if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after(record_short_circuit=True) > 0:
                     # Quota breaker is open; drop best-effort enforcement telemetry instead of hammering Firestore.
                     self._pending_enforcement.clear()
                     self._enforcement_flush_inflight = False
@@ -4023,6 +4022,7 @@ class FirestoreAnalyticsRepository:
         try:
             wr_col = db.collection(f"{self._prefix}_watch_retention_daily")
             day_keys = [(now_dt.date() - timedelta(days=o)).strftime("%Y-%m-%d") for o in range(days)]
+            day_keys.append((now_dt.date() + timedelta(days=1)).strftime("%Y-%m-%d"))
             for snap in self._fs_get_all_with_timeout(db, [wr_col.document(dk) for dk in day_keys]):
                 if getattr(snap, "exists", False):
                     d = snap.to_dict() or {}

@@ -284,6 +284,23 @@ def _cdn_cacheable_path(path: str) -> bool:
     return False
 
 
+_TELEMETRY_ROUTE_RE_LIST = (
+    (re.compile(r"^(/watch-party/v1/rooms/)[^/]+(/.*)?$"), r"\1{invite_token}\2"),
+    (re.compile(r"^(/share/v1/watch-party/)[^/]+$"), r"\1{invite_token}"),
+    (re.compile(r"^(/share/v1/title/)[^/]+$"), r"\1{subject_id}"),
+    (re.compile(r"^(/detail/|/api/stream/|/episodes/|/staff/|/cast/|/person/|/api/segments/)[^/]+(/.*)?$"), r"\1{id}\2"),
+    (re.compile(r"^(/ei/v2/media/profile/|/config/v1/assets/|/updates/laterbox/assets/)[^/]+(/.*)?$"), r"\1{id}\2"),
+)
+
+
+def _normalize_telemetry_route(path: str) -> str:
+    clean = (path or "").strip() or "unmatched"
+    for pattern, repl in _TELEMETRY_ROUTE_RE_LIST:
+        if pattern.match(clean):
+            return pattern.sub(repl, clean)
+    return clean
+
+
 class _LaterboxRequestMiddleware:
     """Single pure-ASGI middleware consolidating request-id, security headers,
     route telemetry context, optional CPU diagnostics, and non-blocking maintenance checks.
@@ -319,7 +336,7 @@ class _LaterboxRequestMiddleware:
         traffic_recorded = False
 
         set_route_ctx, reset_route_ctx = _get_fs_telemetry_funcs()
-        route_token = set_route_ctx(f"{method} {path or 'unmatched'}")
+        route_token = set_route_ctx(f"{method} {_normalize_telemetry_route(path)}")
         ctx_token = _REQUEST_ID_CTX.set(req_id)
         from gateway.usage import request_state
         usage_token = request_state.set(scope.setdefault("state", {}))
@@ -1881,12 +1898,14 @@ class MovieBoxEngine:
             if tok:
                 with self._native_v4_lock:
                     self._native_v4_token = tok
+                    self._native_v4_token_created_at = time.monotonic()
 
     def _v4_visitor_login(
         self,
         force: bool = False,
         rotate_identity: bool = False,
         stale_token: Optional[str] = None,
+        viewer_address_override: Optional[str] = None,
     ) -> str:
         with self._native_v4_lock:
             now = time.monotonic()
@@ -1929,9 +1948,13 @@ class MovieBoxEngine:
             max_retry_after: Optional[float] = None
             start_idx = self._native_v4_host_idx
             viewer_addr = (
-                _NATIVE_V4_WITHHELD_VIEWER_ADDRESS
-                if self._native_v4_prefer_withheld_viewer
-                else None
+                viewer_address_override
+                if viewer_address_override is not None
+                else (
+                    _NATIVE_V4_WITHHELD_VIEWER_ADDRESS
+                    if self._native_v4_prefer_withheld_viewer
+                    else None
+                )
             )
 
             for offset in range(len(NATIVE_HOST_POOL)):
@@ -1962,7 +1985,6 @@ class MovieBoxEngine:
                     logger.warning("v4 visitor-login transport error host=%s err=%s", _sanitized_host(login_url), type(exc).__name__)
                     continue
 
-                self._absorb_v4_x_user(getattr(resp, "headers", None))
                 last_status = resp.status_code
                 if resp.status_code == 429:
                     saw_429 = True
@@ -1972,6 +1994,7 @@ class MovieBoxEngine:
                     continue
                 if resp.status_code != 200:
                     continue
+                self._absorb_v4_x_user(getattr(resp, "headers", None))
                 try:
                     payload = resp.json()
                 except Exception:
@@ -2004,8 +2027,12 @@ class MovieBoxEngine:
         retry_auth: bool = True,
         viewer_address_override: Optional[str] = None,
     ) -> Dict[str, Any]:
-        token = self._v4_visitor_login(force=False, rotate_identity=False)
         with self._native_v4_lock:
+            token = self._v4_visitor_login(
+                force=False,
+                rotate_identity=False,
+                viewer_address_override=viewer_address_override,
+            )
             self._native_v4_request_count += 1
             dev_id = self._native_v4_device_id
             gaid = self._native_v4_gaid
@@ -2098,7 +2125,12 @@ class MovieBoxEngine:
                 if (saw_403 and viewer_addr != _NATIVE_V4_WITHHELD_VIEWER_ADDRESS)
                 else viewer_addr
             )
-            self._v4_visitor_login(force=True, rotate_identity=True, stale_token=token)
+            self._v4_visitor_login(
+                force=True,
+                rotate_identity=True,
+                stale_token=token,
+                viewer_address_override=next_viewer,
+            )
             return self._v4_api_request(
                 method,
                 path_and_query,
@@ -2166,11 +2198,19 @@ class MovieBoxEngine:
             "Authorization": f"Bearer {token}",
         }
         timeout = _upstream_timeout()
-        resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
-        if resp.status_code in (401, 441) or (resp.status_code == 400 and "token" in (getattr(resp, "text", "") or "").lower()):
-            token = self.bootstrap_token(force=True, stale_token=token)
-            headers["Authorization"] = f"Bearer {token}"
+        try:
             resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code in (401, 441) or (resp.status_code == 400 and "token" in (getattr(resp, "text", "") or "").lower()):
+                token = self.bootstrap_token(force=True, stale_token=token)
+                headers["Authorization"] = f"Bearer {token}"
+                resp = self._http_post(url, headers=headers, json=payload, timeout=timeout)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Upstream H5 search transport error ({type(exc).__name__})",
+            ) from exc
         if resp.status_code == 429:
             retry_after = self._parse_retry_after_sec(getattr(resp, "headers", None))
             cooldown = self._record_host_rate_limit(url, retry_after)
@@ -2182,7 +2222,12 @@ class MovieBoxEngine:
             )
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream H5 search returned HTTP {resp.status_code}")
-        data = resp.json().get("data", {})
+        try:
+            parsed_body = resp.json()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Upstream H5 search returned invalid JSON") from exc
+        raw_data = parsed_body.get("data") if isinstance(parsed_body, dict) else None
+        data = raw_data if isinstance(raw_data, dict) else {}
         raw_items = data.get("items", []) or data.get("list", [])
         return self._normalize_search_items(raw_items)
 
@@ -2221,7 +2266,9 @@ class MovieBoxEngine:
                 payload = {"keyword": clean_q, "page": page, "perPage": per_page}
                 url = "/wefeed-mobile-bff/subject-api/search"
                 try:
-                    data = self.api_request("POST", url, body_dict=payload).get("data", {})
+                    resp_obj = self.api_request("POST", url, body_dict=payload)
+                    raw_data = resp_obj.get("data") if isinstance(resp_obj, dict) else None
+                    data = raw_data if isinstance(raw_data, dict) else {}
                     raw_items = data.get("items", []) or data.get("list", [])
                     items = self._normalize_search_items(raw_items)
                 except HTTPException as native_exc:
@@ -3840,7 +3887,11 @@ class MovieBoxEngine:
                     if clean_cookie:
                         native_headers["Cookie"] = clean_cookie
                         sign_key = str(st.get("signHeaderKey") or "").strip()
-                        if sign_key and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS:
+                        if (
+                            sign_key
+                            and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS
+                            and re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", sign_key)
+                        ):
                             native_headers[sign_key] = clean_cookie
 
                     if final_url in seen_urls:
@@ -3850,7 +3901,11 @@ class MovieBoxEngine:
                                     existing_headers = dict(existing.get("headers") or {})
                                     existing_headers.setdefault("Cookie", clean_cookie)
                                     sign_key = str(st.get("signHeaderKey") or "").strip()
-                                    if sign_key and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS:
+                                    if (
+                                        sign_key
+                                        and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS
+                                        and re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", sign_key)
+                                    ):
                                         existing_headers.setdefault(sign_key, clean_cookie)
                                     existing["headers"] = existing_headers
                                     existing["cookie"] = clean_cookie
@@ -4175,21 +4230,24 @@ class MovieBoxEngine:
                         if isinstance(play_v2_err, HTTPException) and play_v2_err.status_code == 429 and not streams:
                             raise play_v2_err
                         if play_v2_err is not None:
-                            if not streams:
-                                raise play_v2_err
                             play_v2_payload = {}
                         native_data = play_v2_payload.get("data", {}) if isinstance(play_v2_payload, dict) else {}
                     except HTTPException as exc:
                         if exc.status_code == 429 and not streams:
                             raise
-                        if not streams:
-                            raise
+                        native_data = {}
                     except Exception:
-                        if not has_progressive_now and not streams:
-                            raise
                         native_data = {}
                 else:
-                    native_data = _call_native_v4("GET", play_v2_path).get("data", {})
+                    try:
+                        play_resp = _call_native_v4("GET", play_v2_path)
+                        native_data = play_resp.get("data", {}) if isinstance(play_resp, dict) else {}
+                    except HTTPException as exc:
+                        if exc.status_code == 429 and not streams:
+                            raise
+                        native_data = {}
+                    except Exception:
+                        native_data = {}
                 if not isinstance(native_data, dict):
                     native_data = {}
                 extracted_native_markers = self._extract_playback_markers(native_data)
@@ -4745,29 +4803,66 @@ class MovieBoxEngine:
             }
 
         episode_entries: List[Dict[str, Any]] = []
+        had_sizes_error_or_timeout = False
         if target_episodes:
-            max_workers = min(_episode_sizes_concurrency(), len(target_episodes))
+            max_workers = max(1, min(_episode_sizes_concurrency(), len(target_episodes)))
             sizes_exec = getattr(self, "_sizes_executor", None) or getattr(self, "_shared_executor", None)
             if sizes_exec is not None:
-                sem = threading.Semaphore(max(1, max_workers))
+                from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
 
-                def _bounded_fetch(ep_num: int) -> Dict[str, Any]:
-                    with sem:
-                        return _fetch_episode_meta(ep_num)
+                entries_by_ep: Dict[int, Dict[str, Any]] = {}
+                pending_eps = list(target_episodes)
+                in_flight: Dict[Any, int] = {}
+                deadline = time.monotonic() + 20.0
 
-                futs = [sizes_exec.submit(_bounded_fetch, ep_num) for ep_num in target_episodes]
-                episode_entries = []
-                for ep_num, f in zip(target_episodes, futs):
-                    try:
-                        episode_entries.append(f.result(timeout=20.0))
-                    except Exception:
-                        episode_entries.append({
-                            "season": season,
-                            "episode": ep_num,
-                            "title": f"Episode {ep_num}",
-                            "qualities": [],
-                            "sizes_mb": {},
-                        })
+                while pending_eps or in_flight:
+                    while pending_eps and len(in_flight) < max_workers:
+                        if time.monotonic() >= deadline:
+                            break
+                        ep_num = pending_eps.pop(0)
+                        in_flight[sizes_exec.submit(_fetch_episode_meta, ep_num)] = ep_num
+                    if not in_flight:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        had_sizes_error_or_timeout = True
+                        for fut in list(in_flight.keys()):
+                            fut.cancel()
+                        break
+                    done, _ = cf_wait(in_flight.keys(), timeout=remaining, return_when=FIRST_COMPLETED)
+                    if not done:
+                        had_sizes_error_or_timeout = True
+                        for fut in list(in_flight.keys()):
+                            fut.cancel()
+                        break
+                    for fut in done:
+                        ep_num = in_flight.pop(fut)
+                        try:
+                            entries_by_ep[ep_num] = fut.result()
+                        except Exception:
+                            had_sizes_error_or_timeout = True
+                            entries_by_ep[ep_num] = {
+                                "season": season,
+                                "episode": ep_num,
+                                "title": f"Episode {ep_num}",
+                                "qualities": [],
+                                "sizes_mb": {},
+                            }
+                if pending_eps:
+                    had_sizes_error_or_timeout = True
+                for ep_num in target_episodes:
+                    episode_entries.append(
+                        entries_by_ep.get(
+                            ep_num,
+                            {
+                                "season": season,
+                                "episode": ep_num,
+                                "title": f"Episode {ep_num}",
+                                "qualities": [],
+                                "sizes_mb": {},
+                            },
+                        )
+                    )
             else:
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
@@ -4790,16 +4885,17 @@ class MovieBoxEngine:
             "available_qualities": all_qualities,
             "episodes": episode_entries,
         }
-        cache_now = time.monotonic()
-        with self._meta_cache_lock:
-            if len(self._sizes_cache) >= 256:
-                expired = [k for k, v in self._sizes_cache.items() if v[0] <= cache_now]
-                for k in expired:
-                    self._sizes_cache.pop(k, None)
+        if all_qualities and not had_sizes_error_or_timeout and rate_limit_exc is None:
+            cache_now = time.monotonic()
+            with self._meta_cache_lock:
                 if len(self._sizes_cache) >= 256:
-                    oldest = min(self._sizes_cache.items(), key=lambda kv: kv[1][0])[0]
-                    self._sizes_cache.pop(oldest, None)
-            self._sizes_cache[cache_key] = (cache_now + self._SIZES_CACHE_TTL_SEC, dict(result))
+                    expired = [k for k, v in self._sizes_cache.items() if v[0] <= cache_now]
+                    for k in expired:
+                        self._sizes_cache.pop(k, None)
+                    if len(self._sizes_cache) >= 256:
+                        oldest = min(self._sizes_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._sizes_cache.pop(oldest, None)
+                self._sizes_cache[cache_key] = (cache_now + self._SIZES_CACHE_TTL_SEC, dict(result))
         return result
 
     @staticmethod
@@ -5183,8 +5279,14 @@ class MovieBoxEngine:
                             f"/wefeed-mobile-bff/subject-api/get-stream-captions?"
                             f"{urlencode({'subjectId': subject_id, 'streamId': resolved_stream_id})}"
                         )
-                        data = self.api_request("GET", url).get("data", {})
-                        caps = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                        resp_obj = self.api_request("GET", url)
+                        data = resp_obj.get("data") if isinstance(resp_obj, dict) else None
+                        if isinstance(data, list):
+                            caps = data
+                        elif isinstance(data, dict):
+                            caps = data.get("extCaptions") or data.get("captions") or []
+                        else:
+                            caps = []
                         return ([s for s in caps if isinstance(s, dict)], False)
                     except Exception:
                         return ([], True)
@@ -5196,8 +5298,14 @@ class MovieBoxEngine:
                             f"/wefeed-mobile-bff/subject-api/get-ext-captions?"
                             f"{urlencode({'subjectId': subject_id, 'resourceId': res_id, 'episode': episode})}"
                         )
-                        data = self.api_request("GET", url).get("data", {})
-                        ext = data if isinstance(data, list) else data.get("extCaptions") or data.get("captions") or []
+                        resp_obj = self.api_request("GET", url)
+                        data = resp_obj.get("data") if isinstance(resp_obj, dict) else None
+                        if isinstance(data, list):
+                            ext = data
+                        elif isinstance(data, dict):
+                            ext = data.get("extCaptions") or data.get("captions") or []
+                        else:
+                            ext = []
                         return ([s for s in ext if isinstance(s, dict)], False)
                     except Exception:
                         return ([], True)
@@ -6053,7 +6161,12 @@ def _apply_detail_runtime(eng: MovieBoxEngine, sid: str, snapshot, minutes: int)
     with eng._meta_cache_lock:
         if snapshot is None or eng._detail_cache.get(sid) is not snapshot:
             return None
-        updated_doc = {**snapshot[1], "runtime_minutes": minutes, "duration": minutes * 60}
+        updated_doc = {
+            **snapshot[1],
+            "runtime_minutes": minutes,
+            "duration": minutes * 60,
+            "duration_sec": minutes * 60,
+        }
         updated = (snapshot[0], updated_doc)
         eng._detail_cache[sid] = updated
         return updated
@@ -7012,7 +7125,7 @@ def _validate_stream_identity(
     # 5. Assign verification tier.
     if policy_extracted:
         tier = "policy_extracted"
-    elif is_dub_fallback:
+    elif is_dub_fallback and (has_explicit_sid_match or has_explicit_se_ep_match):
         tier = "verified_dub"
     elif has_explicit_sid_match or has_explicit_se_ep_match:
         tier = "verified_explicit"

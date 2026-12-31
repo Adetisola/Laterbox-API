@@ -506,6 +506,11 @@ async def stream_watch_party_reactions(
                             yield f"event: room_ended\ndata: {ended_payload}\n\n"
                             break
 
+                        # Drain reaction replay backlogs immediately without waiting for the 15s keepalive timeout
+                        if len(page.events) >= 50 and cursor < page.latest_event_id:
+                            needs_poll = True
+                            continue
+
                 remaining = max(0.1, min(15.0, deadline - loop.time()))
                 try:
                     await asyncio.wait_for(event.wait(), timeout=remaining)

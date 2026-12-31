@@ -454,10 +454,12 @@ def resolve_segments_for_title(
                     return inner_cached[1].model_copy(update={"cached": True})
 
         details: Optional[Dict[str, Any]] = None
+        had_transient_error = False
         if details_fetcher is not None:
             try:
                 details = details_fetcher(clean_id)
             except Exception as exc:
+                had_transient_error = True
                 logger.debug("Details lookup failed for segment resolution subject_id=%s: %s", clean_id, type(exc).__name__)
 
         raw_imdb = imdb_id_override or (details.get("imdb_id") if isinstance(details, dict) else None)
@@ -526,12 +528,18 @@ def resolve_segments_for_title(
 
         if mapping_verified and norm_imdb:
             provider_tasks: List[Tuple[SegmentProvider, str, Callable[..., ProviderFetchResult]]] = []
-            if introdb_enabled and not _circuit_breaker.is_open("introdb"):
-                providers_queried.append("introdb")
-                provider_tasks.append((SegmentProvider.INTRODB, "introdb", introdb_fetcher or fetch_introdb_segments))
-            if skipdb_enabled and not _circuit_breaker.is_open("skipdb"):
-                providers_queried.append("skipdb")
-                provider_tasks.append((SegmentProvider.SKIPDB, "skipdb", skipdb_fetcher or fetch_skipdb_segments))
+            if introdb_enabled:
+                if _circuit_breaker.is_open("introdb"):
+                    had_transient_error = True
+                else:
+                    providers_queried.append("introdb")
+                    provider_tasks.append((SegmentProvider.INTRODB, "introdb", introdb_fetcher or fetch_introdb_segments))
+            if skipdb_enabled:
+                if _circuit_breaker.is_open("skipdb"):
+                    had_transient_error = True
+                else:
+                    providers_queried.append("skipdb")
+                    provider_tasks.append((SegmentProvider.SKIPDB, "skipdb", skipdb_fetcher or fetch_skipdb_segments))
 
             def _run_provider_fetch(fn: Callable[..., ProviderFetchResult]) -> ProviderFetchResult:
                 return fn(
@@ -554,12 +562,15 @@ def resolve_segments_for_title(
                         if ca not in confirmed_absent:
                             confirmed_absent.append(ca)
                 except ProviderRateLimitedError as exc:
+                    had_transient_error = True
                     _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
                     logger.warning("%s rate limited: %s", prov_enum.value, exc)
                 except ProviderTransientError as exc:
+                    had_transient_error = True
                     _circuit_breaker.record_failure(prov_name)
                     logger.warning("%s transient failure: %s", prov_enum.value, exc)
                 except Exception as exc:
+                    had_transient_error = True
                     _circuit_breaker.record_failure(prov_name)
                     logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
             elif len(provider_tasks) > 1:
@@ -577,46 +588,65 @@ def resolve_segments_for_title(
                             if ca not in confirmed_absent:
                                 confirmed_absent.append(ca)
                     except ProviderRateLimitedError as exc:
+                        had_transient_error = True
                         _circuit_breaker.record_failure(prov_name, cooldown_sec=exc.retry_after_sec)
                         logger.warning("%s rate limited: %s", prov_enum.value, exc)
                     except ProviderTransientError as exc:
+                        had_transient_error = True
                         _circuit_breaker.record_failure(prov_name)
                         logger.warning("%s transient failure: %s", prov_enum.value, exc)
                     except Exception as exc:
+                        had_transient_error = True
                         _circuit_breaker.record_failure(prov_name)
                         logger.warning("%s unexpected error: %s", prov_enum.value, type(exc).__name__)
 
-        # Add cached MovieBox markers as low-priority fallback only when external markers do not already cover INTRO+RECAP.
-        covered_types = {m.segmentType for m in raw_markers}
-        needs_mb_fallback = (
-            SegmentType.INTRO not in covered_types or SegmentType.RECAP not in covered_types
-        )
-        cached_stream_markers: Optional[Dict[str, Optional[int]]] = None
-        if stream_marker_fetcher is not None and needs_mb_fallback:
-            try:
-                cached_stream_markers = stream_marker_fetcher(clean_id, norm_season, norm_episode)
-            except Exception:
-                cached_stream_markers = None
-
-        mb_fallback = _extract_moviebox_fallback_markers(
-            details=details,
-            stream_markers=cached_stream_markers,
-            canonical_content_id=canonical_content_id,
-            imdb_id=norm_imdb,
-            media_type=media_type,
-            season=norm_season,
-            episode=norm_episode,
-            stream_duration_ms=effective_duration_ms,
-        )
-        raw_markers.extend(mb_fallback)
-
-        validated: List[SegmentMarker] = []
+        # Validate & reconcile authoritative external provider markers FIRST so noisy MovieBox fallback
+        # markers never degrade verified IntroDB/SkipDB markers and invalid external markers still fall back.
+        validated_external: List[SegmentMarker] = []
         for marker in raw_markers:
             norm = _validate_and_normalize_marker(marker, stream_duration_ms=effective_duration_ms)
             if norm is not None:
-                validated.append(norm)
+                validated_external.append(norm)
 
-        accepted, contributors = _reconcile_provider_markers(validated)
+        accepted, contributors = _reconcile_provider_markers(validated_external)
+
+        accepted_types = {m.segmentType for m in accepted}
+        missing_types = {SegmentType.INTRO, SegmentType.RECAP} - accepted_types - set(confirmed_absent)
+        if missing_types:
+            cached_stream_markers: Optional[Dict[str, Optional[int]]] = None
+            if stream_marker_fetcher is not None:
+                try:
+                    cached_stream_markers = stream_marker_fetcher(clean_id, norm_season, norm_episode)
+                except Exception:
+                    cached_stream_markers = None
+
+            mb_fallback = _extract_moviebox_fallback_markers(
+                details=details,
+                stream_markers=cached_stream_markers,
+                canonical_content_id=canonical_content_id,
+                imdb_id=norm_imdb,
+                media_type=media_type,
+                season=norm_season,
+                episode=norm_episode,
+                stream_duration_ms=effective_duration_ms,
+            )
+            mb_validated: List[SegmentMarker] = []
+            for marker in mb_fallback:
+                if marker.segmentType not in missing_types:
+                    continue
+                norm = _validate_and_normalize_marker(marker, stream_duration_ms=effective_duration_ms)
+                if norm is not None:
+                    mb_validated.append(norm)
+            if mb_validated:
+                mb_accepted, mb_contributors = _reconcile_provider_markers(mb_validated)
+                accepted.extend(mb_accepted)
+                for contrib in mb_contributors:
+                    if contrib not in contributors:
+                        contributors.append(contrib)
+                accepted.sort(key=lambda m: (m.startMs, m.endMs))
+
+        final_accepted_types = {m.segmentType for m in accepted}
+        confirmed_absent = [st for st in confirmed_absent if st not in final_accepted_types]
 
         provider_defaults = {
             SegmentProvider.INTRODB: (
@@ -672,8 +702,10 @@ def resolve_segments_for_title(
             providerAttributions=provider_attributions,
             cached=False,
         )
+        # Attach non-serialized transient-error marker so HTTP route avoids caching degraded empty responses
+        object.__setattr__(response_obj, "_had_transient_error", had_transient_error and not accepted)
 
-        if use_cache:
+        if use_cache and not (had_transient_error and not accepted):
             ttl = _POSITIVE_CACHE_TTL_SEC if accepted else _NEGATIVE_CACHE_TTL_SEC
             with _cache_lock:
                 if len(_segment_cache) >= _CACHE_MAX_ENTRIES:

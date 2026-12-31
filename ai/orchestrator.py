@@ -547,9 +547,16 @@ def _fetch_catalog_context_with_sources(
     conversation_messages: Optional[List[ChatTurnInput]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Safely inspect active catalog items matching a media/action prompt and return (context_block, structured_sources)."""
+    from config.validation import is_notice_active_at
+
     features = dict(remote_config.features) if remote_config and remote_config.features else {}
     maint = remote_config.maintenance if remote_config else None
-    online_maintenance = bool(maint and maint.enabled and maint.mode in ("partial", "full"))
+    online_maintenance = bool(
+        maint
+        and maint.enabled
+        and maint.mode in ("partial", "full")
+        and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
+    )
     services_paused = online_maintenance or (
         runtime_snapshot is not None and runtime_snapshot.onlineServicesPaused is True
     )
@@ -1296,7 +1303,7 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         yield _format_sse_event("text_delta", {"chunk": tail_chunk})
 
                                 # Guard against empty completions (e.g., thinking exhausted tokens or blank candidate)
-                                if sent_display_len == 0 and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
+                                if sent_display_len == 0 and not actions_tag_seen and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
                                     logger.warning(
                                         "Gemini stream (%s) returned empty text (finishReason=%s); falling back to next model",
                                         model,

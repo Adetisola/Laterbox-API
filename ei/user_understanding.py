@@ -350,6 +350,7 @@ async def synthesize_user_understanding(
     new_events: Optional[List[EiSignalEvent]] = None,
     seed_profile: Optional[CloudUserProfile] = None,
     use_cloud_model: bool = True,
+    force_refresh: bool = False,
 ) -> Tuple[CloudUserProfile, bool]:
     """
     Merges newly synced signals + optional seed profile into authoritative CloudUserProfile
@@ -450,13 +451,20 @@ async def synthesize_user_understanding(
     )
 
     try:
-        cache_key = gw.make_cache_key("user_synth", {"scope": scope_key, "ver": updated.profileVersion, "sig": len(recent_signals)})
+        cache_key = (
+            None
+            if force_refresh
+            else gw.make_cache_key(
+                "user_synth",
+                {"scope": scope_key, "ver": updated.profileVersion, "digest": digest_payload},
+            )
+        )
         res = await gw.generate_structured(
             options=GatewayRequestOptions(
                 task="user_understanding",
                 priority=TaskPriority.USER_UNDERSTANDING,
                 cacheKey=cache_key,
-                cacheTtlSec=300.0,
+                cacheTtlSec=0.0 if force_refresh else 300.0,
             ),
             system_instruction=system_inst,
             contents=[{"role": "user", "parts": [{"text": json.dumps(digest_payload, ensure_ascii=False)}]}],

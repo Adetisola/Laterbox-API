@@ -184,6 +184,7 @@ async def post_understanding_refresh(
             new_events=[],
             seed_profile=body.seedProfile,
             use_cloud_model=True,
+            force_refresh=bool(body.forceCloudSynthesis),
         )
     return {
         "scopeKey": identity.scope_key,
@@ -427,13 +428,14 @@ def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
         deleted = get_ei_repository().delete_scope_data(identity.scope_key)
-        try:
-            from ei.v3_repository import get_ei_v3_repository
+        from ei.v3_repository import get_ei_v3_repository
 
-            get_ei_v3_repository().delete_account_data(identity.scope_key)
-        except Exception:
-            pass
-    return {"deleted": deleted, "scopeKey": identity.scope_key}
+        v3_status = get_ei_v3_repository().delete_account_data(identity.scope_key)
+    return {
+        "deleted": deleted and v3_status.status == "COMPLETED",
+        "scopeKey": identity.scope_key,
+        "v3Status": v3_status.status,
+    }
 
 
 @router.post("/assistant/context", dependencies=[Depends(security.require_api_auth)])

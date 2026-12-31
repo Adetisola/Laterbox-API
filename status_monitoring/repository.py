@@ -781,6 +781,8 @@ class FirestoreStatusRepository:
                         return _acquire_in_txn(t)
 
                     ok, reason, r_lock, r_last = _wrapped(txn)
+                elif hasattr(txn, "run") and callable(txn.run):
+                    ok, reason, r_lock, r_last = txn.run(_acquire_in_txn)
                 else:
                     ok, reason, r_lock, r_last = _acquire_in_txn(txn)
                 record_firestore_op(repository="status", collection="system_status_meta", op_type="point_read", count=1)

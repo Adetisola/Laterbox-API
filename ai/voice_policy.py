@@ -60,16 +60,16 @@ Allowed action types (max 4 per reply, exact JSON array, no markdown fences insi
   - OPEN_COLLECTIONS: {"type":"OPEN_COLLECTIONS"}
   - OPEN_SETTINGS: {"type":"OPEN_SETTINGS","route":"settings|settings/appearance_profile|settings/reminders_ai|settings/reading_behavior|settings/capture_shortcuts|settings/media_downloads|settings/movies_tv|settings/app_storage|settings/data_storage|settings/about_privacy"}
   - OPEN_MOVIES_HOME: {"type":"OPEN_MOVIES_HOME"}
-  - SEARCH_MOVIES: {"type":"SEARCH_MOVIES","query":"...","mediaKind":"movie|tv_series|short_drama"}
+  - SEARCH_MOVIES: {"type":"SEARCH_MOVIES","query":"...","kind":"movie|tv_series|short_drama","mediaKind":"movie|tv_series|short_drama"}
   - OPEN_MOVIE_DETAIL: {"type":"OPEN_MOVIE_DETAIL","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","mediaKind":"movie|tv_series"}
   - OPEN_MOVIE_PLAYER: {"type":"OPEN_MOVIE_PLAYER","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","mediaKind":"movie|tv_series","seasonNumber":1,"episodeNumber":1}
 - Reversible local actions (Undo-backed):
   - RETRY_INSPECTION: {"type":"RETRY_INSPECTION","linkId":"<exact id>","title":"..."}
   - RETRY_DOWNLOAD: {"type":"RETRY_DOWNLOAD","taskId":"<exact id>","title":"..."}
   - REFRESH_METADATA: {"type":"REFRESH_METADATA","linkId":"<exact id>","title":"..."}
-  - TOGGLE_MOVIE_WATCHLIST: {"type":"TOGGLE_MOVIE_WATCHLIST","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","mediaKind":"movie|tv_series"}
+  - TOGGLE_MOVIE_WATCHLIST: {"type":"TOGGLE_MOVIE_WATCHLIST","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","add":true,"mediaKind":"movie|tv_series"}
   - ADD_MOVIE_TO_COLLECTION: {"type":"ADD_MOVIE_TO_COLLECTION","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","collectionName":"...","mediaKind":"movie|tv_series"}
-  - MARK_MOVIE_WATCHED: {"type":"MARK_MOVIE_WATCHED","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","mediaKind":"movie|tv_series"}
+  - MARK_MOVIE_WATCHED: {"type":"MARK_MOVIE_WATCHED","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","watched":true,"mediaKind":"movie|tv_series","seasonNumber":1,"episodeNumber":1}
   - SCHEDULE_MOVIE_REMINDER: {"type":"SCHEDULE_MOVIE_REMINDER","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","triggerAtMillis":1790000000000,"note":"...","mediaKind":"movie|tv_series"}
   - MUTE_SERIES_REMINDERS: {"type":"MUTE_SERIES_REMINDERS","providerId":"moviebox|ia","titleId":"<exact id>","title":"...","muted":true}
   - RENAME_CONVERSATION: {"type":"RENAME_CONVERSATION","newTitle":"..."}

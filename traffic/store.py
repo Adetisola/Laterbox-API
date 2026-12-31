@@ -265,6 +265,7 @@ class TrafficStore:
         self._db_init_lock = threading.Lock()
         self._db_ready = False
         self._db_lock = threading.Lock()
+        self._cloud_flush_lock = threading.Lock()
         self._cached_db: Any = None
         self._cached_db_id: Optional[str] = None
         self._bg_started = False
@@ -422,9 +423,12 @@ class TrafficStore:
         """Graceful shutdown flush (best-effort, never raises)."""
         try:
             self._stop_event.set()
+            bg = self._bg_thread
+            if bg is not None and bg.is_alive() and bg is not threading.current_thread():
+                bg.join(timeout=2.0)
             self.flush_local()
             if self._use_firestore():
-                self.flush_cloud_if_leader()
+                self.flush_cloud_if_leader(force=True)
         except Exception:
             pass
 
@@ -752,6 +756,15 @@ class TrafficStore:
     def flush_cloud_if_leader(self, *, force: bool = False) -> bool:
         if not self._use_firestore():
             return False
+        acquired_local = self._cloud_flush_lock.acquire(blocking=force)
+        if not acquired_local:
+            return False
+        try:
+            return self._flush_cloud_if_leader_locked(force=force)
+        finally:
+            self._cloud_flush_lock.release()
+
+    def _flush_cloud_if_leader_locked(self, *, force: bool = False) -> bool:
         from firestore_telemetry import get_firestore_quota_retry_after, is_firestore_quota_error, record_firestore_op, trip_firestore_quota_breaker
 
         if get_firestore_quota_retry_after(record_short_circuit=False) > 0:

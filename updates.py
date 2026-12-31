@@ -693,7 +693,12 @@ def _fetch_delta_manifest_for_asset(
             return cached["manifest"], cached.get("error")
 
     def _load() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        signed_url = _resolve_asset_redirect_url(repo, asset_id)
+        try:
+            signed_url = _resolve_asset_redirect_url(repo, asset_id)
+        except _UpdateUpstreamError as exc:
+            if exc.code == "github_auth_failed":
+                raise
+            return None, exc.message
         # Fetch pre-signed CDN object WITHOUT Authorization header so no GitHub token is ever sent to CDN
         try:
             with _create_github_http_client(follow_redirects=True) as client:
@@ -1264,11 +1269,13 @@ def _parse_axml_version_code(axml: bytes) -> Optional[int]:
         elif ctype == 0x0180 and csize >= hdr_size:
             cnt = (csize - hdr_size) // 4
             res_ids = list(struct.unpack_from(f"<{cnt}I", axml, offset + hdr_size))
-        elif ctype == 0x0102 and offset + 32 <= len(axml):
-            name_idx = struct.unpack_from("<I", axml, offset + 20)[0]
+        elif ctype == 0x0102 and offset + hdr_size + 20 <= len(axml):
+            name_idx = struct.unpack_from("<I", axml, offset + hdr_size + 4)[0]
             if name_idx < len(strings) and strings[name_idx] == "manifest":
-                acnt = struct.unpack_from("<H", axml, offset + 28)[0]
-                apos = offset + hdr_size
+                attr_start, attr_size, acnt = struct.unpack_from("<HHH", axml, offset + hdr_size + 8)
+                if attr_size < 20:
+                    return None
+                apos = offset + hdr_size + attr_start
                 for _ in range(acnt):
                     if apos + 20 > len(axml):
                         break
@@ -1278,7 +1285,7 @@ def _parse_axml_version_code(axml: bytes) -> Optional[int]:
                     sname = strings[aname] if aname < len(strings) else ""
                     if rid == 0x0101021B or sname == "versionCode":
                         return int(aval)
-                    apos += 20
+                    apos += attr_size
                 return None
         if csize <= 0:
             break
@@ -1298,11 +1305,16 @@ def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
         signed_url = _resolve_asset_redirect_url(repo, asset_id)
         with _create_github_http_client(follow_redirects=True) as client:
             head_resp = client.head(signed_url)
+            if head_resp.status_code != 200:
+                return None
             total = int(head_resp.headers.get("Content-Length") or 0)
             if total <= 22:
                 return None
             tail_start = max(0, total - 65536)
-            tail = client.get(signed_url, headers={"Range": f"bytes={tail_start}-{total - 1}"}).content
+            tail_resp = client.get(signed_url, headers={"Range": f"bytes={tail_start}-{total - 1}"})
+            if tail_resp.status_code != 206:
+                return None
+            tail = tail_resp.content
             eocd = tail.rfind(b"PK\x05\x06")
             if eocd < 0 or eocd + 20 > len(tail):
                 return None
@@ -1310,10 +1322,13 @@ def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
             if cd_offset >= tail_start and (cd_offset - tail_start + cd_size) <= len(tail):
                 cd = tail[cd_offset - tail_start : cd_offset - tail_start + cd_size]
             else:
-                cd = client.get(
+                cd_resp = client.get(
                     signed_url,
                     headers={"Range": f"bytes={cd_offset}-{cd_offset + cd_size - 1}"},
-                ).content
+                )
+                if cd_resp.status_code != 206:
+                    return None
+                cd = cd_resp.content
             p = 0
             while p + 46 <= len(cd):
                 if cd[p : p + 4] != b"PK\x01\x02":
@@ -1323,17 +1338,31 @@ def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
                 )
                 fn = cd[p + 46 : p + 46 + fn_len].decode("utf-8", errors="replace")
                 if fn == "AndroidManifest.xml":
-                    blob = client.get(
+                    blob_resp = client.get(
                         signed_url,
                         headers={"Range": f"bytes={lfh_off}-{lfh_off + 30 + fn_len + 512 + comp_size}"},
-                    ).content
+                    )
+                    if blob_resp.status_code != 206 or len(blob_resp.content) < 30:
+                        return None
+                    blob = blob_resp.content
                     lfh_fn_len, lfh_ex_len = struct.unpack_from("<HH", blob, 26)
                     ds = 30 + lfh_fn_len + lfh_ex_len
-                    raw = blob[ds : ds + comp_size]
+                    if ds + comp_size <= len(blob):
+                        raw = blob[ds : ds + comp_size]
+                    else:
+                        data_start = lfh_off + ds
+                        data_resp = client.get(
+                            signed_url,
+                            headers={"Range": f"bytes={data_start}-{data_start + comp_size - 1}"},
+                        )
+                        if data_resp.status_code != 206:
+                            return None
+                        raw = data_resp.content[:comp_size]
                     axml = zlib.decompress(raw, -15) if comp_method == 8 else raw
                     vc = _parse_axml_version_code(axml)
-                    with _state_lock:
-                        _apk_version_cache[asset_id] = vc
+                    if vc is not None and vc > 0:
+                        with _state_lock:
+                            _apk_version_cache[asset_id] = vc
                     return vc
                 p += 46 + fn_len + ex_len + cm_len
     except Exception:
@@ -1500,9 +1529,22 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
                 f"GitHub releases list returned HTTP {resp.status_code}.",
             )
 
+        try:
+            parsed_list = resp.json()
+        except Exception:
+            parsed_list = None
+        if not isinstance(parsed_list, list):
+            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
+                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            raise _UpdateUpstreamError(
+                502,
+                "github_upstream_error",
+                "GitHub releases list returned an invalid payload.",
+            )
+
         raw_releases = [
             r
-            for r in (resp.json() or [])
+            for r in parsed_list
             if isinstance(r, dict)
             and not r.get("draft", False)
             and not r.get("prerelease", False)

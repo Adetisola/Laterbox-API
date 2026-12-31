@@ -434,9 +434,10 @@ def _lookup_tmdb_movie_runtime(
         norm_title = _normalize_match_title(title)
         if not norm_title or release_year is None or not (1888 <= release_year <= 2100):
             return None
+        search_title = _strip_title_suffixes(title) or title.strip()
         search_params = {
             **base_params,
-            "query": title.strip(),
+            "query": search_title,
             "year": str(release_year),
             "include_adult": "false",
         }
@@ -706,7 +707,7 @@ def resolve_tmdb_origin_metadata(
     tmdb_key = (os.getenv("TMDB_API_KEY") or "").strip()
     if not tmdb_key:
         return {}
-    norm_imdb = (imdb_id or "").strip() or None
+    norm_imdb = normalize_imdb_id(imdb_id)
     media_kind = "tv" if str(kind or "").strip().lower() in ("series", "tv", "tv_series", "show") else "movie"
     norm_title = _normalize_match_title(title) if title else ""
     valid_year = release_year if isinstance(release_year, int) and 1880 <= release_year <= 2100 else None
@@ -735,7 +736,8 @@ def resolve_tmdb_origin_metadata(
                     if bucket and isinstance(bucket[0], dict) and isinstance(bucket[0].get("id"), int):
                         resolved_id = bucket[0]["id"]
             if not resolved_id and norm_title:
-                search_params = {**base_params, "query": title.strip()}
+                search_title = _strip_title_suffixes(title) or title.strip()
+                search_params = {**base_params, "query": search_title}
                 if valid_year:
                     search_params["first_air_date_year" if media_kind == "tv" else "primary_release_year"] = valid_year
                 r = client.get(f"{_TMDB_API_BASE}/search/{media_kind}", headers=headers, params=search_params)
