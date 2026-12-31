@@ -820,11 +820,23 @@ async def synthesize_user_understanding_v3(
     Never invents assumptions without behavioural evidence and never destroys valid profiles on Gemini failure.
     """
     repo = get_ei_v3_repository()
+    # Always revalidate durable profile state (and warm consent) so forced refreshes
+    # and dirty cached profiles never act on deleted data from a sibling worker.
+    try:
+        durable_existing = repo.get_profile(scope_key, bypass_cache=True)
+    except TypeError:
+        durable_existing = repo.get_profile(scope_key)
     consent = repo.get_consent(scope_key)
-    existing = repo.get_profile(scope_key) or UserUnderstandingProfileV3(
-        scopeKey=scope_key,
-        consentActive=consent.cloudPersonalizationConsent,
+    had_existing_profile = durable_existing is not None
+    existing = (
+        durable_existing
+        if durable_existing is not None
+        else UserUnderstandingProfileV3(
+            scopeKey=scope_key,
+            consentActive=consent.cloudPersonalizationConsent,
+        )
     )
+    base_profile = existing.model_copy(deep=True)
     if not consent.cloudPersonalizationConsent:
         existing.consentActive = False
         existing.dirty = False
@@ -835,7 +847,7 @@ async def synthesize_user_understanding_v3(
     now_ms = int(time.time() * 1000)
     age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
 
-    # Fast-path: avoid scanning up to 120 recent events when the profile is already clean,
+    # Fast-path: avoid scanning up to 120 recent events when the durable profile is clean,
     # recently synthesized, has a consistent persisted watermark, and no forced cloud reconstruction was requested.
     def _is_clean_and_fresh(prof: UserUnderstandingProfileV3, age: float) -> bool:
         return (
@@ -848,24 +860,14 @@ async def synthesize_user_understanding_v3(
         )
 
     if not force_cloud and _is_clean_and_fresh(existing, age_sec):
-        # Verify against durable persisted profile state so a sibling worker's dirty flag
-        # write is never masked by a warm local cache.
-        try:
-            fresh_profile = repo.get_profile(scope_key, bypass_cache=True)
-        except TypeError:
-            fresh_profile = existing
-        if fresh_profile is not None:
-            existing = fresh_profile
-            age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
-            if _is_clean_and_fresh(fresh_profile, age_sec):
-                return fresh_profile, False
-        else:
-            existing = UserUnderstandingProfileV3(
-                scopeKey=scope_key,
-                consentActive=consent.cloudPersonalizationConsent,
-            )
+        return existing, False
 
-    recent_events = repo.list_recent_events(scope_key, limit=120)
+    # Bypass the in-memory recent-events cache so synthesis always sees events
+    # ingested on sibling workers up to the durable watermark before clearing dirty.
+    try:
+        recent_events = repo.list_recent_events(scope_key, limit=120, bypass_cache=True)
+    except TypeError:
+        recent_events = repo.list_recent_events(scope_key, limit=120)
     meta_by_key = _collect_event_alias_metadata(recent_events)
     lookup_keys = [ev.targetKey for ev in recent_events if ev.targetKey]
     try:
@@ -878,15 +880,44 @@ async def synthesize_user_understanding_v3(
         catalog_by_key=catalog_by_key,
     )
 
+    from ei.v3_repository import EiProfileDeletedError
+
+    def _empty_deleted_profile() -> UserUnderstandingProfileV3:
+        _CLOUD_SYNTH_BACKOFF_UNTIL.pop(scope_key, None)
+        return UserUnderstandingProfileV3(
+            scopeKey=scope_key,
+            consentActive=consent.cloudPersonalizationConsent,
+        )
+
+    def _persist_synthesis_profile(
+        prof: UserUnderstandingProfileV3,
+        *,
+        clear_dirty: bool,
+    ) -> Tuple[Optional[UserUnderstandingProfileV3], bool]:
+        try:
+            saved_prof = repo.save_profile(
+                scope_key,
+                prof,
+                base_profile=base_profile,
+                base_existed=had_existing_profile,
+                clear_dirty=clear_dirty,
+                abort_if_deleted=True,
+            )
+            return saved_prof, False
+        except EiProfileDeletedError:
+            return None, True
+        except TypeError:
+            return repo.save_profile(scope_key, prof), False
+
     if policy.globalPaused or not policy.eiV3Enabled:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
 
     now_mono = time.monotonic()
     backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
     if not force_cloud and backoff_until > now_mono:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
 
     age_sec = (now_ms - updated.lastSynthesizedAtMs) / 1000.0 if updated.lastSynthesizedAtMs > 0 else 1e9
     should_call_gemini = force_cloud or (
@@ -898,8 +929,8 @@ async def synthesize_user_understanding_v3(
         )
     )
     if not should_call_gemini:
-        saved = repo.save_profile(scope_key, updated)
-        return saved, False
+        saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+        return (_empty_deleted_profile() if was_deleted or saved is None else saved), False
 
     eval_metrics = repo.get_evaluation_metrics(scope_key)
 
@@ -1085,8 +1116,10 @@ async def synthesize_user_understanding_v3(
             updated.profileVersion += 1
             updated.lastSynthesizedAtMs = now_ms
             updated.updatedAtMs = now_ms
+            saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=True)
+            if was_deleted or saved is None:
+                return _empty_deleted_profile(), False
             _CLOUD_SYNTH_BACKOFF_UNTIL.pop(scope_key, None)
-            saved = repo.save_profile(scope_key, updated)
             return saved, True
     except GatewayError as exc:
         if exc.kind.value in ("QUOTA_EXHAUSTED", "BUDGET_EXCEEDED", "GATEWAY_PAUSED"):
@@ -1102,5 +1135,5 @@ async def synthesize_user_understanding_v3(
     except Exception as exc:
         logger.debug("Cloud v3 user understanding fallback (%s): %s", scope_key, type(exc).__name__)
 
-    saved = repo.save_profile(scope_key, updated)
-    return saved, False
+    saved, was_deleted = _persist_synthesis_profile(updated, clear_dirty=False)
+    return (_empty_deleted_profile() if was_deleted or saved is None else saved), False

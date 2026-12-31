@@ -862,7 +862,15 @@ class ModelGateway:
                             except asyncio.CancelledError:
                                 raise
                             except (asyncio.TimeoutError, TimeoutError):
-                                wall_expired = wall_deadline_mono is not None and (wall_deadline_mono - time.monotonic()) < 1.5
+                                remaining_wall = (
+                                    (wall_deadline_mono - time.monotonic())
+                                    if wall_deadline_mono is not None
+                                    else None
+                                )
+                                budget_truncated = wall_deadline_mono is not None and call_timeout < route.timeoutSec
+                                wall_expired = wall_deadline_mono is not None and (
+                                    budget_truncated or (remaining_wall is not None and remaining_wall < 1.5)
+                                )
                                 timeout_err = GatewayError(
                                     GatewayErrorKind.TIMEOUT,
                                     (
@@ -874,7 +882,7 @@ class ModelGateway:
                                     model=model,
                                     provider=provider_id,
                                 )
-                                failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
+                                failure_model = None if budget_truncated else model
                                 self._record_failure(failure_model, timeout_err, policy, task=options.task)
                                 last_err = timeout_err
                                 attempt_errors.append(
@@ -886,13 +894,61 @@ class ModelGateway:
                                 if timeout_err.retryable and attempt + 1 < attempts:
                                     base_delay = 0.35 * (2**attempt)
                                     sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
-                                    if wall_deadline_mono is not None and (wall_deadline_mono - time.monotonic()) <= sleep_sec + 1.5:
-                                        wall_budget_exhausted = True
-                                        break
+                                    if wall_deadline_mono is not None:
+                                        remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                        if remaining_before_sleep < 1.5:
+                                            wall_budget_exhausted = True
+                                            break
+                                        if remaining_before_sleep <= sleep_sec + 1.5:
+                                            # Skip same-model retry delay; let the fallback cascade proceed.
+                                            break
                                     await asyncio.sleep(sleep_sec)
                                     continue
                                 break
                             except GatewayError as exc:
+                                if exc.kind == GatewayErrorKind.TIMEOUT:
+                                    remaining_wall = (
+                                        (wall_deadline_mono - time.monotonic())
+                                        if wall_deadline_mono is not None
+                                        else None
+                                    )
+                                    budget_truncated = wall_deadline_mono is not None and call_timeout < route.timeoutSec
+                                    wall_expired = wall_deadline_mono is not None and (
+                                        budget_truncated or (remaining_wall is not None and remaining_wall < 1.5)
+                                    )
+                                    failure_model = None if budget_truncated else model
+                                    err_to_record = (
+                                        GatewayError(
+                                            GatewayErrorKind.TIMEOUT,
+                                            "User-facing gateway wall-clock budget exhausted.",
+                                            retryable=False,
+                                            model=model,
+                                            provider=provider_id,
+                                        )
+                                        if wall_expired
+                                        else exc
+                                    )
+                                    self._record_failure(failure_model, err_to_record, policy, task=options.task)
+                                    last_err = err_to_record
+                                    attempt_errors.append(
+                                        f"{model}:{'WALL_BUDGET_EXHAUSTED' if wall_expired else err_to_record.kind.value}"
+                                    )
+                                    if wall_expired:
+                                        wall_budget_exhausted = True
+                                        break
+                                    if err_to_record.retryable and attempt + 1 < attempts:
+                                        base_delay = err_to_record.retry_after_sec or (0.35 * (2**attempt))
+                                        sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
+                                        if wall_deadline_mono is not None:
+                                            remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                            if remaining_before_sleep < 1.5:
+                                                wall_budget_exhausted = True
+                                                break
+                                            if remaining_before_sleep <= sleep_sec + 1.5:
+                                                break
+                                        await asyncio.sleep(sleep_sec)
+                                        continue
+                                    break
                                 self._record_failure(model, exc, policy, task=options.task)
                                 last_err = exc
                                 attempt_errors.append(f"{model}:{exc.kind.value}")
@@ -916,9 +972,14 @@ class ModelGateway:
                                 if exc.retryable and attempt + 1 < attempts:
                                     base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
                                     sleep_sec = min(4.0, base_delay + random.uniform(0.05, 0.25))
-                                    if wall_deadline_mono is not None and (wall_deadline_mono - time.monotonic()) <= sleep_sec + 1.5:
-                                        wall_budget_exhausted = True
-                                        break
+                                    if wall_deadline_mono is not None:
+                                        remaining_before_sleep = wall_deadline_mono - time.monotonic()
+                                        if remaining_before_sleep < 1.5:
+                                            wall_budget_exhausted = True
+                                            break
+                                        if remaining_before_sleep <= sleep_sec + 1.5:
+                                            # Skip same-model retry delay; let the fallback cascade proceed.
+                                            break
                                     await asyncio.sleep(sleep_sec)
                                     continue
                                 break

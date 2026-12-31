@@ -829,7 +829,7 @@ def test_ei_v3_missing_profile_evicts_warm_cache_and_scans_events(tmp_path, dele
             patch.object(reader, "save_profile", side_effect=lambda _, updated: updated),
         ):
             updated, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope))
-        scan.assert_called_once_with(scope, limit=120)
+        scan.assert_called_once_with(scope, limit=120, bypass_cache=True)
         assert used_cloud is False
         assert updated.summaryNarrative == ""
         assert reader.get_profile(scope, bypass_cache=True) is None
@@ -957,3 +957,473 @@ def test_watch_retention_overview_requires_recent_sqlite_prune(tmp_path, monkeyp
         assert data_quality["ttlPolicyConfirmed"] is confirmed
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Pass 3 Review Regression Tests (Findings 1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_ei_v3_synthesis_bypasses_stale_cross_worker_event_cache(tmp_path):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_stale_events.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:stale_ev_cache"
+        t0 = int(time.time() * 1000) - 60_000
+
+        # Worker A ingests e1 and Worker B warms BOTH profile cache and recent-events cache with [e1]
+        e1 = EiV3Event(eventId="evt_stale_1", signalType="TITLE_LIKE", targetKey="moviebox:movie:1", topics=["sci-fi"], createdAtMs=t0)
+        worker_a.ingest_events(scope, [e1])
+        cached_events_b = worker_b.list_recent_events(scope, limit=120)
+        assert [e.eventId for e in cached_events_b] == ["evt_stale_1"]
+        _ = worker_b.get_profile(scope)
+
+        # Worker A ingests e2 — invalidates Worker A's caches, NOT Worker B's _recent_events_cache
+        e2 = EiV3Event(eventId="evt_stale_2", signalType="TITLE_LIKE", targetKey="moviebox:movie:2", topics=["thriller"], createdAtMs=t0 + 5_000)
+        worker_a.ingest_events(scope, [e2])
+
+        seen_event_ids: List[str] = []
+
+        async def fake_gen_structured(**kwargs):
+            contents_text = kwargs["contents"][0]["parts"][0]["text"]
+            payload = json.loads(contents_text)
+            seen_event_ids.extend(s["id"] for s in payload.get("recentSignals", []))
+            return MagicMock(
+                model="gemini-test",
+                fallbackUsed=False,
+                parsedJson={"summaryNarrative": "Likes sci-fi and thrillers", "confidence": 0.8},
+            )
+
+        gateway = MagicMock()
+        gateway.get_policy.return_value = GatewayRuntimeConfig(userUnderstandingMinSignalsForRefresh=1)
+        gateway.make_cache_key.return_value = "test_stale_ev_cache"
+        gateway.generate_structured = AsyncMock(side_effect=fake_gen_structured)
+
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+        ):
+            saved, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope, force_cloud=False))
+
+        assert used_cloud is True
+        assert saved.dirty is False
+        assert "evt_stale_1" in seen_event_ids
+        assert "evt_stale_2" in seen_event_ids
+    finally:
+        db.close()
+
+
+def test_ei_v3_synthesis_preserves_concurrent_signals_and_dirty_state(tmp_path):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_concurrent_synth.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:concurrent_synth"
+        t0 = int(time.time() * 1000) - 30_000
+
+        worker_a.ingest_events(
+            scope,
+            [
+                EiV3Event(eventId="evt_cs_1", signalType="TITLE_LIKE", targetKey="m:1", topics=["drama"], createdAtMs=t0),
+                EiV3Event(eventId="evt_cs_2", signalType="TITLE_LIKE", targetKey="m:2", topics=["noir"], createdAtMs=t0 + 1_000),
+            ],
+        )
+
+        async def racing_gemini(**kwargs):
+            # Simulate Worker A ingesting a brand-new event while Gemini is running on Worker B
+            worker_a.ingest_events(
+                scope,
+                [EiV3Event(eventId="evt_cs_3", signalType="TITLE_LIKE", targetKey="m:3", topics=["mystery"], createdAtMs=t0 + 10_000)],
+            )
+            return MagicMock(
+                model="gemini-test",
+                fallbackUsed=False,
+                parsedJson={"summaryNarrative": "Synthesized drama and noir", "confidence": 0.78},
+            )
+
+        gateway = MagicMock()
+        gateway.get_policy.return_value = GatewayRuntimeConfig(userUnderstandingMinSignalsForRefresh=1)
+        gateway.make_cache_key.return_value = "test_concurrent_synth"
+        gateway.generate_structured = AsyncMock(side_effect=racing_gemini)
+
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+        ):
+            saved, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope, force_cloud=True))
+
+        assert used_cloud is True
+        assert saved.summaryNarrative == "Synthesized drama and noir"
+        assert saved.dirty is True
+        assert saved.dirtySignalCount == 1
+        assert saved.lastSignalAtMs == t0 + 10_000
+        assert saved.totalSignalsProcessed >= 3
+
+        durable = worker_a.get_profile(scope, bypass_cache=True)
+        assert durable is not None
+        assert durable.dirty is True
+        assert durable.dirtySignalCount == 1
+        assert durable.lastSignalAtMs == t0 + 10_000
+
+        # Also verify concurrent feedback dirtying (updatedAtMs newer, dirty=True) is preserved
+        now_ms = int(time.time() * 1000)
+
+        async def racing_feedback(**kwargs):
+            cur = worker_a.get_profile(scope, bypass_cache=True)
+            assert cur is not None
+            cur.dirty = True
+            cur.updatedAtMs = now_ms + 5_000
+            worker_a.save_profile(scope, cur, force_persist=True)
+            return MagicMock(
+                model="gemini-test",
+                fallbackUsed=False,
+                parsedJson={"summaryNarrative": "Re-synthesized", "confidence": 0.8},
+            )
+
+        gateway.generate_structured = AsyncMock(side_effect=racing_feedback)
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+        ):
+            saved2, used_cloud2 = asyncio.run(synthesize_user_understanding_v3(scope, force_cloud=True))
+        assert used_cloud2 is True
+        assert saved2.dirty is True
+        assert saved2.dirtySignalCount >= 1
+    finally:
+        db.close()
+
+
+def test_ei_v3_synthesis_respects_cross_worker_and_concurrent_deletion_and_creates_new_users(tmp_path):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_deletion_guards.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+
+        # 1. Forced refresh / dirty cached profile must revalidate against durable state after deletion on Worker A
+        scope_dirty = "user:deleted_dirty"
+        worker_a.save_profile(
+            scope_dirty,
+            UserUnderstandingProfileV3(
+                scopeKey=scope_dirty,
+                dirty=True,
+                dirtySignalCount=2,
+                summaryNarrative="Secret deleted taste profile",
+            ),
+        )
+        warm_b = worker_b.get_profile(scope_dirty)
+        assert warm_b is not None and warm_b.summaryNarrative == "Secret deleted taste profile"
+
+        worker_a.delete_account_data(scope_dirty)
+        gateway = MagicMock()
+        gateway.get_policy.return_value = GatewayRuntimeConfig(globalPaused=True)
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway),
+        ):
+            res_dirty, used_cloud = asyncio.run(synthesize_user_understanding_v3(scope_dirty, force_cloud=True))
+        assert used_cloud is False
+        assert res_dirty.summaryNarrative == ""
+
+        # 2. Deletion occurring WHILE Gemini is running must NOT resurrect the deleted profile
+        scope_race = "user:deleted_during_gemini"
+        t0 = int(time.time() * 1000) - 10_000
+        worker_a.save_profile(
+            scope_race,
+            UserUnderstandingProfileV3(
+                scopeKey=scope_race,
+                dirty=True,
+                dirtySignalCount=2,
+                summaryNarrative="Existing before delete",
+                lastSignalAtMs=t0,
+                updatedAtMs=t0,
+            ),
+        )
+
+        async def delete_mid_flight(**kwargs):
+            worker_a.delete_account_data(scope_race)
+            return MagicMock(
+                model="gemini-test",
+                fallbackUsed=False,
+                parsedJson={"summaryNarrative": "MUST NOT RESURRECT", "confidence": 0.9},
+            )
+
+        gateway_cloud = MagicMock()
+        gateway_cloud.get_policy.return_value = GatewayRuntimeConfig(userUnderstandingMinSignalsForRefresh=1)
+        gateway_cloud.make_cache_key.return_value = "test_delete_race"
+        gateway_cloud.generate_structured = AsyncMock(side_effect=delete_mid_flight)
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway_cloud),
+        ):
+            res_race, used_cloud_race = asyncio.run(synthesize_user_understanding_v3(scope_race, force_cloud=True))
+        assert used_cloud_race is False
+        assert res_race.summaryNarrative == ""
+        assert worker_a.get_profile(scope_race, bypass_cache=True) is None
+        assert worker_b.get_profile(scope_race, bypass_cache=True) is None
+
+        # 3. Brand-new user with no profile doc yet STILL persists successfully
+        scope_new = "user:brand_new"
+        gateway_new = MagicMock()
+        gateway_new.get_policy.return_value = GatewayRuntimeConfig(userUnderstandingMinSignalsForRefresh=1)
+        gateway_new.make_cache_key.return_value = "test_brand_new"
+        gateway_new.generate_structured = AsyncMock(
+            return_value=MagicMock(
+                model="gemini-test",
+                fallbackUsed=False,
+                parsedJson={"summaryNarrative": "New user profile", "confidence": 0.72},
+            )
+        )
+        with (
+            patch("ei.v3_understanding.get_ei_v3_repository", return_value=worker_b),
+            patch("ei.v3_understanding.get_model_gateway", return_value=gateway_new),
+        ):
+            res_new, used_cloud_new = asyncio.run(synthesize_user_understanding_v3(scope_new, force_cloud=True))
+        assert used_cloud_new is True
+        assert res_new.summaryNarrative == "New user profile"
+        persisted_new = worker_a.get_profile(scope_new, bypass_cache=True)
+        assert persisted_new is not None and persisted_new.summaryNarrative == "New user profile"
+    finally:
+        db.close()
+
+
+def test_ei_v3_ingest_events_atomic_commit_and_dedup_watermark_repair(tmp_path):
+    from ei.repository import _safe_doc_id
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_ingest_repair.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:ingest_repair"
+        t0 = int(time.time() * 1000) - 60_000
+
+        # Seed a clean durable profile with an older watermark
+        worker_a.save_profile(
+            scope,
+            UserUnderstandingProfileV3(
+                scopeKey=scope,
+                dirty=False,
+                dirtySignalCount=0,
+                lastSignalAtMs=t0,
+                lastSynthesizedAtMs=t0 + 5_000,
+                updatedAtMs=t0 + 5_000,
+            ),
+        )
+
+        # Simulate partial failure where event doc exists in DB while durable profile stayed clean
+        stranded_ev = EiV3Event(
+            eventId="evt_stranded_001",
+            signalType="TITLE_LIKE",
+            targetKey="moviebox:movie:77",
+            createdAtMs=t0 + 10_000,
+        )
+        worker_a._events_col(db, scope).document(_safe_doc_id(stranded_ev.eventId)).set(
+            stranded_ev.model_dump(mode="json")
+        )
+
+        # Retry same batch on Worker B: accepted == 0, deduped == 1, MUST repair durable dirty watermark
+        accepted, deduped, rejected, _, prof_after = worker_b.ingest_events(scope, [stranded_ev])
+        assert accepted == []
+        assert deduped == ["evt_stranded_001"]
+        assert rejected == []
+        assert prof_after.dirty is True
+        assert prof_after.dirtySignalCount >= 1
+        assert prof_after.lastSignalAtMs == t0 + 10_000
+
+        durable = worker_a.get_profile(scope, bypass_cache=True)
+        assert durable is not None
+        assert durable.dirty is True
+        assert durable.dirtySignalCount >= 1
+        assert durable.lastSignalAtMs == t0 + 10_000
+
+        # Normal atomic ingest updates both event doc and dirty watermark together
+        normal_ev = EiV3Event(
+            eventId="evt_atomic_002",
+            signalType="TITLE_LIKE",
+            targetKey="moviebox:movie:88",
+            createdAtMs=t0 + 20_000,
+        )
+        acc2, ded2, _, _, prof2 = worker_a.ingest_events(scope, [normal_ev])
+        assert acc2 == ["evt_atomic_002"]
+        assert ded2 == []
+        assert prof2.dirty is True
+        assert prof2.lastSignalAtMs == t0 + 20_000
+        durable2 = worker_b.get_profile(scope, bypass_cache=True)
+        assert durable2 is not None and durable2.lastSignalAtMs == t0 + 20_000
+
+        # Re-retrying the already-repaired event must NOT spuriously bump dirtySignalCount
+        count_before = durable2.dirtySignalCount
+        acc3, ded3, _, _, prof3 = worker_b.ingest_events(scope, [normal_ev])
+        assert acc3 == []
+        assert ded3 == ["evt_atomic_002"]
+        assert prof3.dirtySignalCount == count_before
+    finally:
+        db.close()
+
+
+def test_gateway_adapter_timeout_under_budget_truncation_protects_model_breaker(monkeypatch):
+    import gateway.service as gw_service
+
+    class _FakeClock:
+        def __init__(self, start: float) -> None:
+            self.t = start
+
+        def monotonic(self) -> float:
+            return self.t
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+    async def _run_truncated_adapter_timeout():
+        clock = _FakeClock(200.0)
+        monkeypatch.setattr(gw_service, "time", clock)
+
+        async def adapter_timeout_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+            # Simulate httpx.TimeoutException mapped by GeminiRestAdapter to GatewayError(TIMEOUT)
+            clock.t += timeout_sec
+            raise GatewayError(
+                GatewayErrorKind.TIMEOUT,
+                f"Upstream model timed out after {timeout_sec}s.",
+                retryable=True,
+                model=model,
+                provider="google_gemini",
+            )
+
+        adapter = _RecordingAdapter(handler=adapter_timeout_handler)
+        cfg = GatewayRuntimeConfig(
+            maxRetriesPerModel=2,
+            taskRoutes={
+                "homepage_composition": TaskRouteConfig(
+                    primaryModel="gemini-3.5-flash-lite",
+                    fallbackModels=["gemini-3.8-flash"],
+                    timeoutSec=10.0,
+                )
+            },
+        )
+        gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+
+        def slow_admit(model: str, feature: str, *, background: bool) -> bool:
+            clock.t += 18.0  # leaves 4.0s < route.timeoutSec (10.0s)
+            return True
+
+        monkeypatch.setattr(gw, "admit_attempt", slow_admit)
+
+        with pytest.raises(GatewayError) as exc_info:
+            await gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                response_schema_model=_StructuredContract,
+            )
+
+        assert exc_info.value.kind == GatewayErrorKind.TIMEOUT
+        assert exc_info.value.retryable is False
+        assert len(adapter.calls) == 1
+        assert adapter.calls[0]["timeout_sec"] == pytest.approx(4.0, abs=0.1)
+        assert gw._model_failures.get("gemini-3.5-flash-lite", 0) == 0
+        assert gw._model_open_until.get("gemini-3.5-flash-lite", 0.0) == 0.0
+
+    asyncio.run(_run_truncated_adapter_timeout())
+
+    # Contrast: full-timeout (non-truncated) adapter TIMEOUT MUST still strike model breaker
+    async def _run_full_timeout():
+        async def full_timeout_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+            raise GatewayError(
+                GatewayErrorKind.TIMEOUT,
+                f"Upstream model timed out after {timeout_sec}s.",
+                retryable=False,
+                model=model,
+                provider="google_gemini",
+            )
+
+        adapter = _RecordingAdapter(handler=full_timeout_handler)
+        cfg = GatewayRuntimeConfig(
+            maxRetriesPerModel=0,
+            taskRoutes={
+                "homepage_composition": TaskRouteConfig(
+                    primaryModel="gemini-3.5-flash-lite",
+                    fallbackModels=[],
+                    timeoutSec=10.0,
+                )
+            },
+        )
+        gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+        with pytest.raises(GatewayError):
+            await gw.generate_structured(
+                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+                response_schema_model=_StructuredContract,
+            )
+        assert gw._model_failures.get("gemini-3.5-flash-lite", 0) == 1
+
+    asyncio.run(_run_full_timeout())
+
+
+def test_gateway_skips_same_model_retry_delay_and_continues_fallback_cascade(monkeypatch):
+    import gateway.service as gw_service
+
+    class _FakeClock:
+        def __init__(self, start: float) -> None:
+            self.t = start
+
+        def monotonic(self) -> float:
+            return self.t
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+    async def _run():
+        clock = _FakeClock(300.0)
+        monkeypatch.setattr(gw_service, "time", clock)
+
+        async def handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+            if model == "gemini-3.5-flash-lite":
+                # Leave 3.0s remaining (< retry_after 4.0s + 1.5s, but >= 1.5s viable for fallback)
+                clock.t += 19.0
+                raise GatewayError(
+                    GatewayErrorKind.RATE_LIMITED,
+                    "Too many requests",
+                    status_code=429,
+                    retryable=True,
+                    retry_after_sec=4.0,
+                    model=model,
+                    provider="google_gemini",
+                )
+            return {
+                "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [], "surpriseMediaKey": None})}]}}],
+                "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 10},
+            }
+
+        adapter = _RecordingAdapter(handler=handler)
+        cfg = GatewayRuntimeConfig(
+            maxRetriesPerModel=2,
+            taskRoutes={
+                "homepage_composition": TaskRouteConfig(
+                    primaryModel="gemini-3.5-flash-lite",
+                    fallbackModels=["gemini-3.8-flash"],
+                    timeoutSec=10.0,
+                )
+            },
+        )
+        gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+        res = await gw.generate_structured(
+            options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+            contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+            response_schema_model=_StructuredContract,
+        )
+        assert res.model == "gemini-3.8-flash"
+        assert res.fallbackUsed is True
+        assert [c["model"] for c in adapter.calls] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+        assert adapter.calls[1]["timeout_sec"] == pytest.approx(3.0, abs=0.1)
+
+    asyncio.run(_run())
