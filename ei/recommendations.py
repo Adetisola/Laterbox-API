@@ -559,7 +559,7 @@ async def compute_recommendations_v2(
                 d1_resp = await gw.decide(
                     options=GatewayRequestOptions(
                         task="decision_validation",
-                        priority=TaskPriority.USER_FACING,
+                        priority=TaskPriority.USER_UNDERSTANDING,
                         cacheKey=d1_cache,
                         cacheTtlSec=180.0,
                     ),
@@ -600,7 +600,8 @@ async def compute_recommendations_v2(
                 gen_res = await gw.generate_structured(
                     options=GatewayRequestOptions(
                         task="recommendation_reasoning",
-                        priority=TaskPriority.USER_FACING,
+                        priority=TaskPriority.USER_UNDERSTANDING,
+                        enforceWallClockDeadline=True,
                         cacheKey=rec_cache,
                         cacheTtlSec=180.0,
                     ),

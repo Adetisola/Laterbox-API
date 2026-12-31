@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -419,7 +419,7 @@ class AnalyticsEventInput(BaseModel):
 class AnalyticsIngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    events: List[AnalyticsEventInput] = Field(min_length=1, max_length=50)
+    events: List[Any] = Field(min_length=1, max_length=50)
 
 
 AnalyticsRange = Literal["24h", "4d", "7d", "30d"]

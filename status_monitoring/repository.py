@@ -24,6 +24,8 @@ from status_monitoring.models import (
     FORCE_REFRESH_COOLDOWN_MS,
     MIN_REFRESH_COOLDOWN_MS,
     MONITORING_INTERVAL_MS,
+    STALE_GRACE_MS,
+    get_monitoring_interval_ms,
     REFRESH_LOCK_LEASE_MS,
     RETENTION_DAYS,
     SERVICE_DEF_BY_ID,
@@ -404,15 +406,16 @@ def _assemble_overview_response(
             }
         )
 
+    interval_ms = get_monitoring_interval_ms()
     last_checked_ms = latest_run.checkedAtMs if latest_run else 0
-    is_stale = latest_run is None or (now_ms - last_checked_ms) > MONITORING_INTERVAL_MS
+    is_stale = latest_run is None or (now_ms - last_checked_ms) > (interval_ms + STALE_GRACE_MS)
     overall_status: PlatformStatus = (
         latest_run.overallStatus
         if latest_run is not None
         else "unknown"
     )
-    if latest_run is not None and (now_ms - last_checked_ms) > (MONITORING_INTERVAL_MS * 6):
-        # Data older than 30 minutes is too stale to assert live operational health
+    if latest_run is not None and (now_ms - last_checked_ms) > max(interval_ms * 3, 45 * 60 * 1000):
+        # Data significantly older than expected cadence is too stale to assert live operational health
         overall_status = "unknown"
 
     ongoing_incidents = [inc for inc in incidents if inc.get("status") == "ongoing"]
@@ -466,7 +469,7 @@ def _assemble_overview_response(
         "lastCheckedAtIso": latest_run.checkedAtIso if latest_run else None,
         "lastCheckedAtMs": last_checked_ms or None,
         "isStale": is_stale,
-        "monitoringIntervalSeconds": MONITORING_INTERVAL_MS // 1000,
+        "monitoringIntervalSeconds": interval_ms // 1000,
         "retentionDays": RETENTION_DAYS,
         "nextRefreshAllowedAtIso": _iso_from_ms(next_allowed_ms),
         "summaryCounts": counts,
@@ -482,7 +485,7 @@ def _assemble_overview_response(
         "alerting": get_alerting_status_summary(),
         "catalogFreshness": catalog_freshness,
         "severityRules": (
-            "Full maintenance -> Maintenance. No verified checks or data >30m stale -> Unknown. "
+            f"Full maintenance -> Maintenance. No verified checks or data >{max(interval_ms * 3, 45 * 60 * 1000) // 60_000}m stale -> Unknown. "
             "Critical service outage (Core API, Firestore, Auth) or 2+ primary outages -> Major Outage. "
             "Single primary outage (Streaming, Catalogue, Search) -> Partial Outage. "
             "Any degraded service or secondary outage -> Degraded. Otherwise -> Operational."

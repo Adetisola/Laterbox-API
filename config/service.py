@@ -454,6 +454,7 @@ def build_client_published_payload(
     client_version_code: Optional[int] = None,
     client_capabilities: Optional[Set[str]] = None,
     force_refresh: bool = False,
+    include_version_recommendation: bool = True,
 ) -> Tuple[Dict[str, Any], str, str]:
     record, cache_status = get_published_cached(
         force_refresh=force_refresh,
@@ -479,7 +480,11 @@ def build_client_published_payload(
     time_bucket = int(time.time() // 5) if has_schedule else 0
     cap_key = frozenset(client_capabilities) if client_capabilities else None
     vp = cfg_obj.versionPolicy
-    auto_recommendation = vp.recommendLatestRelease and vp.enforcementMode == "monitor"
+    auto_recommendation = (
+        include_version_recommendation
+        and vp.recommendLatestRelease
+        and vp.enforcementMode == "monitor"
+    )
     recommended_release = None
     if auto_recommendation:
         from updates import get_latest_production_recommendation
@@ -487,7 +492,15 @@ def build_client_published_payload(
         recommended_release = get_latest_production_recommendation()
         if recommended_release and recommended_release[0] < vp.minimumSupportedVersionCode:
             recommended_release = None
-    payload_key = (record.revision, record.publishedAt, client_version_code, cap_key, time_bucket, recommended_release)
+    payload_key = (
+        record.revision,
+        record.publishedAt,
+        client_version_code,
+        cap_key,
+        time_bucket,
+        bool(auto_recommendation),
+        recommended_release,
+    )
     if not force_refresh:
         with _state_lock:
             cached_payload = _client_payload_cache.get(payload_key)
@@ -556,6 +569,7 @@ def build_client_notices_payload(
         client_version_code=client_version_code,
         client_capabilities=client_capabilities,
         force_refresh=force_refresh,
+        include_version_recommendation=False,
     )
     top_strip = published_body.get("maintenance", {})
     screen_notices = [

@@ -88,9 +88,13 @@ def generate_conversation_title(
     model = get_gemini_title_model()
     if api_key:
         try:
-            from gateway import get_model_gateway
+            from gateway import GatewayRequestOptions, TaskPriority, get_model_gateway
             gateway = get_model_gateway()
             policy = gateway.get_policy()
+            gateway._check_gate_and_budget(
+                GatewayRequestOptions(task="title_generation", priority=TaskPriority.CATALOGUE_BACKGROUND),
+                policy,
+            )
             if (policy.globalPaused or model in set(policy.disabledModels or [])
                     or gateway._is_circuit_open(model)
                     or not gateway.admit_attempt(model, "title_generation", background=True)):
