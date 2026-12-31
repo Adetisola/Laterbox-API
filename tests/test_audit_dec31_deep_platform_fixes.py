@@ -6169,3 +6169,594 @@ def test_pass14_pending_dest_manifest_shards_persisted_and_repaired_on_rerun(mon
     assert target in dest_manifest["canonicalIds"]
     pool_after = repo._catalog_col(db).document("serving_pool").get().to_dict()
     assert target in {r["canonicalId"] for r in pool_after["records"]}
+
+
+# ---------------------------------------------------------------------------
+# Pass 15 Review Fixes (PR #16) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_pass15_global_publish_gen_mismatch_retries_dest_and_source_manifests(monkeypatch):
+    """Pass 15 Finding 1: Both dest-only and source manifest rebuilds (tx & non-tx) retry on global generation bump, and _tx_ensure_pending_dest bumps generation."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    class _NoTxDbWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name in ("transaction", "sql_transaction"):
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    # (A) Destination-only manifest rebuild (tx & non-tx): concurrent migration bumps global
+    # generation and adds a new cross-shard record + keeps tsid in pendingDestManifestShards,
+    # while leaving shardGenerations[tsid] unchanged. Stale stream MUST retry and include new record.
+    for supports_tx in (True, False):
+        db = SqliteFirestoreClient(":memory:")
+        repo = EiV3Repository(prefix=f"pass15_dest_ggen_{int(supports_tx)}", db_override=db)
+        tsid = "shard_05"
+        other_src = "shard_01"
+        rec_existing = _pick_cid_for(tsid, 9981000)
+        rec_concurrent = _pick_cid_for(tsid, 9981100)
+
+        repo._catalog_record_doc(db, tsid, rec_existing).set(
+            CatalogRecordV3(
+                canonicalId=rec_existing,
+                mediaKey="moviebox:p15_dg_1",
+                title="Existing",
+                available=True,
+            ).model_dump(mode="json")
+        )
+        repo._catalog_col(db).document(tsid).set({
+            "shardId": tsid,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": True,
+            "publishGeneration": 1,
+            "recordCount": 0,
+            "canonicalIds": [],
+            "records": {},
+        })
+        repo._global_meta_doc(db, "catalog_publish_state").set({
+            "generation": 10,
+            "shardGenerations": {tsid: 1},
+            "servingPoolRebuildNeeded": True,
+            "pendingDestManifestShards": [tsid],
+        })
+
+        orig_tx = repo._run_db_tx
+        inj = {"done": False, "saw_mismatch": False}
+
+        def _inject_concurrent_dest_bump(db_, *args, **kwargs):
+            # In tx mode we inject inside _run_db_tx for _tx_update_dest_manifest.
+            fn = args[1] if len(args) >= 2 else None
+            if not inj["done"] and getattr(fn, "__name__", "") == "_tx_update_dest_manifest":
+                inj["done"] = True
+                # Write concurrent durable record in tsid and finalize other_src:
+                # bumps global generation (10 -> 11) and shardGenerations[other_src],
+                # while keeping shardGenerations[tsid] == 1 unchanged!
+                repo._catalog_record_doc(db, tsid, rec_concurrent).set(
+                    CatalogRecordV3(
+                        canonicalId=rec_concurrent,
+                        mediaKey="moviebox:p15_dg_2",
+                        title="Concurrent Cross-Shard",
+                        available=True,
+                    ).model_dump(mode="json")
+                )
+                repo._global_meta_doc(db, "catalog_publish_state").set({
+                    "generation": 11,
+                    "shardGenerations": {tsid: 1, other_src: 1},
+                    "servingPoolRebuildNeeded": True,
+                    "pendingDestManifestShards": [tsid],
+                })
+            res_tx = orig_tx(db_, *args, **kwargs)
+            if getattr(fn, "__name__", "") == "_tx_update_dest_manifest" and res_tx[0] == "publish_gen_mismatch":
+                inj["saw_mismatch"] = True
+            return res_tx
+
+        if supports_tx:
+            monkeypatch.setattr(repo, "_run_db_tx", _inject_concurrent_dest_bump)
+        else:
+            monkeypatch.setattr(repo, "_require_db", lambda _db=db: _NoTxDbWrapper(_db))
+            orig_read_ps = repo._read_catalog_publish_state
+            ps_calls = {"n": 0}
+
+            def _inject_nontx_dest_bump(db_, _orig=orig_read_ps, _inj=inj, _c=ps_calls):
+                out = _orig(db_)
+                _c["n"] += 1
+                # Call 1 is dest attempt 0 capturing start_global_pub_gen (10).
+                # Inject concurrent write + global gen bump (10 -> 11) AFTER capture so
+                # dest attempt 0 MUST see publish_gen_mismatch and retry on call 2.
+                if not _inj["done"] and _c["n"] == 1:
+                    _inj["done"] = True
+                    repo._catalog_record_doc(db, tsid, rec_concurrent).set(
+                        CatalogRecordV3(
+                            canonicalId=rec_concurrent,
+                            mediaKey="moviebox:p15_dg_2",
+                            title="Concurrent Cross-Shard",
+                            available=True,
+                        ).model_dump(mode="json")
+                    )
+                    repo._global_meta_doc(db, "catalog_publish_state").set({
+                        "generation": 11,
+                        "shardGenerations": {tsid: 1, other_src: 1},
+                        "servingPoolRebuildNeeded": True,
+                        "pendingDestManifestShards": [tsid],
+                    })
+                elif _c["n"] >= 2:
+                    _inj["saw_mismatch"] = True
+                return out
+
+            monkeypatch.setattr(repo, "_read_catalog_publish_state", _inject_nontx_dest_bump)
+
+        res = repo.migrate_legacy_catalog_shards(start_after_shard="shard_07")
+        assert inj["done"] is True
+        assert inj["saw_mismatch"] is True
+        assert res["unresolvedShards"] == []
+        assert res["hasMore"] is False
+
+        dest_manifest = repo._catalog_col(db).document(tsid).get().to_dict()
+        assert rec_existing in dest_manifest["canonicalIds"]
+        assert rec_concurrent in dest_manifest["canonicalIds"]
+        pm_after = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+        assert (pm_after.get("pendingDestManifestShards") or []) == []
+        assert int(pm_after["generation"]) >= 12
+
+    # (B) Source manifest rebuild (tx & non-tx): global generation bump with unchanged
+    # shardGenerations[src_sid] MUST trigger publish_gen_mismatch and retry cleanly.
+    for supports_tx in (True, False):
+        db_s = SqliteFirestoreClient(":memory:")
+        repo_s = EiV3Repository(prefix=f"pass15_src_ggen_{int(supports_tx)}", db_override=db_s)
+        src_sid = "shard_02"
+        other_sid = "shard_06"
+        src_cid = _pick_cid_for(src_sid, 9982000)
+
+        repo_s._catalog_col(db_s).document(src_sid).set({
+            "shardId": src_sid,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "publishGeneration": 2,
+            "recordCount": 1,
+            "canonicalIds": [src_cid],
+            "records": {
+                src_cid: CatalogRecordV3(
+                    canonicalId=src_cid,
+                    mediaKey="moviebox:p15_sg_1",
+                    title="Src Record",
+                    available=True,
+                ).model_dump(mode="json")
+            },
+        })
+        repo_s._global_meta_doc(db_s, "catalog_publish_state").set({
+            "generation": 20,
+            "shardGenerations": {src_sid: 2},
+            "servingPoolRebuildNeeded": False,
+            "pendingDestManifestShards": [],
+        })
+
+        inj_s = {"done": False, "saw_mismatch": False}
+        if supports_tx:
+            orig_tx_s = repo_s._run_db_tx
+
+            def _inject_src_ggen(db_, fb_fs, fn):
+                if not inj_s["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
+                    inj_s["done"] = True
+                    # Bump ONLY global generation + unrelated shard; leave src_sid at 2!
+                    repo_s._global_meta_doc(db_s, "catalog_publish_state").set({
+                        "generation": 21,
+                        "shardGenerations": {src_sid: 2, other_sid: 1},
+                        "servingPoolRebuildNeeded": True,
+                        "pendingDestManifestShards": [other_sid],
+                    })
+                out_tx = orig_tx_s(db_, fb_fs, fn)
+                if getattr(fn, "__name__", "") == "_tx_update_manifest" and out_tx[0] == "publish_gen_mismatch":
+                    inj_s["saw_mismatch"] = True
+                return out_tx
+
+            monkeypatch.setattr(repo_s, "_run_db_tx", _inject_src_ggen)
+        else:
+            monkeypatch.setattr(repo_s, "_require_db", lambda _db=db_s: _NoTxDbWrapper(_db))
+            orig_read_ps_s = repo_s._read_catalog_publish_state
+            src_ps_calls = {"n": 0}
+
+            def _inject_nontx_src_ggen(db_, _orig=orig_read_ps_s, _inj=inj_s, _c=src_ps_calls):
+                out = _orig(db_)
+                _c["n"] += 1
+                # Call 1 is src_sid attempt 0 capturing start_global_pub_gen (20).
+                # Bump ONLY global generation + unrelated shard AFTER capture so attempt 0
+                # MUST detect publish_gen_mismatch and retry on call 2.
+                if not _inj["done"] and _c["n"] == 1:
+                    _inj["done"] = True
+                    repo_s._global_meta_doc(db_s, "catalog_publish_state").set({
+                        "generation": 21,
+                        "shardGenerations": {src_sid: 2, other_sid: 1},
+                        "servingPoolRebuildNeeded": True,
+                        "pendingDestManifestShards": [other_sid],
+                    })
+                elif _c["n"] >= 2:
+                    _inj["saw_mismatch"] = True
+                return out
+
+            monkeypatch.setattr(repo_s, "_read_catalog_publish_state", _inject_nontx_src_ggen)
+
+        res_s = repo_s.migrate_legacy_catalog_shards(max_shards=1)
+        assert inj_s["done"] is True
+        assert inj_s["saw_mismatch"] is True
+        assert res_s["migratedShards"] == 1
+        assert src_sid not in res_s["unresolvedShards"]
+        pm_s = repo_s._global_meta_doc(db_s, "catalog_publish_state").get().to_dict()
+        assert int(pm_s["generation"]) >= 22
+
+    # (C) _tx_ensure_pending_dest (tx & non-tx) bumps global generation when adding tsid.
+    for supports_tx in (True, False):
+        db_p = SqliteFirestoreClient(":memory:")
+        repo_p = EiV3Repository(prefix=f"pass15_ensure_pdest_{int(supports_tx)}", db_override=db_p)
+        tsid_p = "shard_04"
+        rec_p = _pick_cid_for(tsid_p, 9983000)
+        alias_p = "moviebox:p15_ep_alias"
+        src_p = _shard_id_for_media_key(alias_p)
+        if src_p == tsid_p:
+            alias_p = "moviebox:p15_ep_alias_alt"
+            src_p = _shard_id_for_media_key(alias_p)
+        assert src_p != tsid_p
+
+        repo_p._catalog_redirect_doc(db_p, alias_p).set({
+            "fromCanonicalId": alias_p,
+            "redirectTo": rec_p,
+            "canonicalId": rec_p,
+        })
+        repo_p._catalog_col(db_p).document(src_p).set({
+            "shardId": src_p,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": 1,
+            "canonicalIds": [alias_p],
+            "records": {
+                alias_p: CatalogRecordV3(
+                    canonicalId=rec_p,
+                    mediaKey="moviebox:p15_ep_mk",
+                    title="Ensure Pending",
+                    available=True,
+                ).model_dump(mode="json")
+            },
+        })
+        gen_before_ensure = {"val": None}
+
+        if supports_tx:
+            orig_tx_p = repo_p._run_db_tx
+
+            def _force_dest_fail_tx(db_, fb_fs, fn):
+                if getattr(fn, "__name__", "") == "_tx_update_dest_manifest":
+                    pm_ref = repo_p._global_meta_doc(db_p, "catalog_publish_state")
+                    pm = pm_ref.get().to_dict() or {"generation": 0, "shardGenerations": {}}
+                    # Simulate a state where tsid_p is NOT in pendingDestManifestShards right before
+                    # _tx_ensure_pending_dest runs (so adding it must bump global generation!).
+                    pm_ref.set({
+                        "generation": int(pm.get("generation") or 0) + 1,
+                        "shardGenerations": dict(pm.get("shardGenerations") or {}),
+                        "servingPoolRebuildNeeded": True,
+                        "pendingDestManifestShards": [],
+                    })
+                    gen_before_ensure["val"] = int(pm.get("generation") or 0) + 1
+                return orig_tx_p(db_, fb_fs, fn)
+
+            monkeypatch.setattr(repo_p, "_run_db_tx", _force_dest_fail_tx)
+        else:
+            monkeypatch.setattr(repo_p, "_require_db", lambda _db=db_p: _NoTxDbWrapper(_db))
+            orig_read_ps_p = repo_p._read_catalog_publish_state
+            ps_calls_p = {"n": 0}
+
+            def _force_dest_fail_ntx(db_, _orig=orig_read_ps_p, _c=ps_calls_p, _gb=gen_before_ensure):
+                out = _orig(db_)
+                _c["n"] += 1
+                # Call 1 is src_p manifest start; calls 2..4 are the 3 dest manifest attempts.
+                # Bump global generation and clear pendingDestManifestShards after capturing
+                # dest_start_global_pub_gen so each attempt hits publish_gen_mismatch and then
+                # the ensure_pending fallback adds tsid_p back and bumps generation by +1.
+                if _c["n"] in (2, 3, 4):
+                    pm_ref = repo_p._global_meta_doc(db_p, "catalog_publish_state")
+                    pm = pm_ref.get().to_dict() or {"generation": 0, "shardGenerations": {}}
+                    new_g = int(pm.get("generation") or 0) + 1
+                    pm_ref.set({
+                        "generation": new_g,
+                        "shardGenerations": dict(pm.get("shardGenerations") or {}),
+                        "servingPoolRebuildNeeded": True,
+                        "pendingDestManifestShards": [],
+                    })
+                    _gb["val"] = new_g
+                return out
+
+            monkeypatch.setattr(repo_p, "_read_catalog_publish_state", _force_dest_fail_ntx)
+
+        res_p = repo_p.migrate_legacy_catalog_shards()
+        assert tsid_p in res_p["unresolvedShards"]
+        pm_p_after = repo_p._global_meta_doc(db_p, "catalog_publish_state").get().to_dict()
+        assert tsid_p in (pm_p_after.get("pendingDestManifestShards") or [])
+        assert gen_before_ensure["val"] is not None
+        assert int(pm_p_after["generation"]) == gen_before_ensure["val"] + 1
+
+
+def test_pass15_migration_journal_recovers_and_rolls_back_after_restart(monkeypatch):
+    """Pass 15 Finding 2: Durable per-source-shard migration journal enables crash/restart rollback of obsolete targets and is deleted on finalize."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    alias_a = "moviebox:p15_journal_alias"
+    src_sid = _shard_id_for_media_key(alias_a)
+    target_b = ""
+    target_c = "imdb:tt9984999"
+    keep_cid = ""
+    for n in range(9984000, 9984900):
+        cand = f"imdb:tt{n}"
+        s = _shard_id_for_media_key(cand)
+        if not target_b and s != src_sid:
+            target_b = cand
+        elif not keep_cid and s == src_sid:
+            keep_cid = cand
+        if target_b and keep_cid:
+            break
+    assert target_b and keep_cid
+    dest_sid = _shard_id_for_media_key(target_b)
+
+    # (A) Transactional path: crash right after _tx_create_if_absent commits target B + journal.
+    db = SqliteFirestoreClient(":memory:")
+    repo1 = EiV3Repository(prefix="pass15_journal_tx", db_override=db)
+    rec_b = CatalogRecordV3(canonicalId=target_b, mediaKey="moviebox:p15_j_mk_b", title="Obsolete B", available=True)
+    rec_keep = CatalogRecordV3(canonicalId=keep_cid, mediaKey="moviebox:p15_j_mk_k", title="Keep Local", available=True)
+
+    repo1._catalog_redirect_doc(db, alias_a).set({
+        "fromCanonicalId": alias_a,
+        "redirectTo": target_b,
+        "canonicalId": target_b,
+    })
+    repo1._catalog_col(db).document(src_sid).set({
+        "shardId": src_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [alias_a, keep_cid],
+        "records": {
+            alias_a: rec_b.model_dump(mode="json"),
+            keep_cid: rec_keep.model_dump(mode="json"),
+        },
+    })
+    # Pre-seed dest_sid manifest with stale reference to target_b so we verify rebuild cleans it too.
+    repo1._catalog_col(db).document(dest_sid).set({
+        "shardId": dest_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": True,
+        "recordCount": 1,
+        "canonicalIds": [target_b],
+        "records": {},
+    })
+
+    orig_tx1 = repo1._run_db_tx
+
+    def _crash_before_finalize(db_, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_update_manifest":
+            raise RuntimeError("simulated crash before finalize")
+        return orig_tx1(db_, fb_fs, fn)
+
+    monkeypatch.setattr(repo1, "_run_db_tx", _crash_before_finalize)
+    with pytest.raises(RuntimeError, match="simulated crash before finalize"):
+        repo1.migrate_legacy_catalog_shards()
+
+    # Durable target B AND journal doc exist after crash.
+    assert repo1._catalog_record_doc(db, dest_sid, target_b).get().exists is True
+    j_ref = repo1._global_meta_doc(db, f"catalog_migration_journal_{src_sid}")
+    j_snap = j_ref.get()
+    assert j_snap.exists is True
+    j_data = j_snap.to_dict()
+    assert [dest_sid, target_b] in j_data["targetsBySrcKey"][alias_a]
+
+    # Redirect changes to A -> C before restart.
+    repo1._catalog_redirect_doc(db, alias_a).set({
+        "fromCanonicalId": alias_a,
+        "redirectTo": target_c,
+        "canonicalId": target_c,
+    })
+
+    # Fresh EiV3Repository instance (empty in-memory state!) recovers from journal.
+    repo2 = EiV3Repository(prefix="pass15_journal_tx", db_override=db)
+    res2 = repo2.migrate_legacy_catalog_shards()
+    assert res2["migratedShards"] == 1
+    assert res2["unresolvedShards"] == []
+    # Obsolete B rolled back and removed from dest_sid manifest.
+    assert repo2._catalog_record_doc(db, dest_sid, target_b).get().exists is False
+    dest_after = repo2._catalog_col(db).document(dest_sid).get().to_dict()
+    assert target_b not in dest_after["canonicalIds"]
+    # Valid local record preserved and journal deleted on clean finalization.
+    assert repo2._catalog_record_doc(db, src_sid, keep_cid).get().exists is True
+    assert repo2._global_meta_doc(db, f"catalog_migration_journal_{src_sid}").get().exists is False
+
+    # (B) Non-tx path: write-ahead journal written strictly BEFORE _batch_set, and deleted on finalize.
+    class _NoTxDbWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name in ("transaction", "sql_transaction"):
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    db_n = SqliteFirestoreClient(":memory:")
+    repo_n1 = EiV3Repository(prefix="pass15_journal_ntx", db_override=db_n)
+    repo_n1._catalog_redirect_doc(db_n, alias_a).set({
+        "fromCanonicalId": alias_a,
+        "redirectTo": target_b,
+        "canonicalId": target_b,
+    })
+    repo_n1._catalog_col(db_n).document(src_sid).set({
+        "shardId": src_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [alias_a, keep_cid],
+        "records": {
+            alias_a: rec_b.model_dump(mode="json"),
+            keep_cid: rec_keep.model_dump(mode="json"),
+        },
+    })
+    monkeypatch.setattr(repo_n1, "_require_db", lambda _db=db_n: _NoTxDbWrapper(_db))
+    orig_bset = repo_n1._batch_set
+    journal_existed_before_bset = {"ok": False}
+
+    def _fail_after_writing_b(db_, writes):
+        j_doc_now = repo_n1._global_meta_doc(db_n, f"catalog_migration_journal_{src_sid}").get()
+        journal_existed_before_bset["ok"] = bool(j_doc_now.exists)
+        # Write first record then simulate mid-batch crash.
+        if writes:
+            orig_bset(db_, writes[:1])
+        raise RuntimeError("simulated mid-batch crash")
+
+    monkeypatch.setattr(repo_n1, "_batch_set", _fail_after_writing_b)
+    with pytest.raises(RuntimeError, match="simulated mid-batch crash"):
+        repo_n1.migrate_legacy_catalog_shards()
+
+    assert journal_existed_before_bset["ok"] is True
+    assert repo_n1._global_meta_doc(db_n, f"catalog_migration_journal_{src_sid}").get().exists is True
+
+    # Redirect changes before non-tx restart.
+    repo_n1._catalog_redirect_doc(db_n, alias_a).set({
+        "fromCanonicalId": alias_a,
+        "redirectTo": target_c,
+        "canonicalId": target_c,
+    })
+    repo_n2 = EiV3Repository(prefix="pass15_journal_ntx", db_override=db_n)
+    monkeypatch.setattr(repo_n2, "_require_db", lambda _db=db_n: _NoTxDbWrapper(_db))
+    res_n2 = repo_n2.migrate_legacy_catalog_shards()
+    assert res_n2["migratedShards"] == 1
+    assert repo_n2._catalog_record_doc(db_n, dest_sid, target_b).get().exists is False
+    assert repo_n2._catalog_record_doc(db_n, src_sid, keep_cid).get().exists is True
+    assert repo_n2._global_meta_doc(db_n, f"catalog_migration_journal_{src_sid}").get().exists is False
+
+
+def test_pass15_nontx_dest_and_serving_pool_crash_safe_ordering(monkeypatch):
+    """Pass 15 Finding 3: Non-tx dest & serving_pool repairs write data FIRST and only clear pending flags after success."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    tsid = "shard_05"
+    target = ""
+    for n in range(9985000, 9985900):
+        cand = f"imdb:tt{n}"
+        if _shard_id_for_media_key(cand) == tsid:
+            target = cand
+            break
+    assert target
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass15_nontx_order", db_override=db)
+    repo._catalog_record_doc(db, tsid, target).set(
+        CatalogRecordV3(
+            canonicalId=target,
+            mediaKey="moviebox:p15_ord_mk",
+            title="Order Check Record",
+            available=True,
+        ).model_dump(mode="json")
+    )
+    repo._catalog_col(db).document(tsid).set({
+        "shardId": tsid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": True,
+        "publishGeneration": 1,
+        "recordCount": 0,
+        "canonicalIds": [],
+        "records": {},
+    })
+    repo._catalog_col(db).document("serving_pool").set({"records": [], "publishGeneration": 0})
+    repo._global_meta_doc(db, "catalog_publish_state").set({
+        "generation": 5,
+        "shardGenerations": {tsid: 1},
+        "servingPoolRebuildNeeded": True,
+        "pendingDestManifestShards": [tsid],
+    })
+
+    write_log: List[str] = []
+    fail_target = {"doc": tsid}
+
+    class _InterceptDoc:
+        def __init__(self, inner, doc_id):
+            self._inner = inner
+            self._doc_id = doc_id
+
+        def set(self, data, merge=False):
+            if fail_target["doc"] == self._doc_id:
+                raise RuntimeError(f"boom on {self._doc_id}")
+            write_log.append(self._doc_id)
+            return self._inner.set(data, merge=merge)
+
+        def delete(self):
+            write_log.append(f"del:{self._doc_id}")
+            return self._inner.delete()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _InterceptCol:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def document(self, doc_id):
+            return _InterceptDoc(self._inner.document(doc_id), doc_id)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _NoTxInterceptDb:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def collection(self, name):
+            return _InterceptCol(self._inner.collection(name))
+
+        def __getattr__(self, name):
+            if name in ("transaction", "sql_transaction"):
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(repo, "_require_db", lambda: _NoTxInterceptDb(db))
+
+    # 1. dest_ref.set raises -> tsid MUST remain in pendingDestManifestShards!
+    with pytest.raises(RuntimeError, match=f"boom on {tsid}"):
+        repo.migrate_legacy_catalog_shards(start_after_shard="shard_07")
+    pm_after_dest_fail = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert tsid in (pm_after_dest_fail.get("pendingDestManifestShards") or [])
+    assert pm_after_dest_fail.get("servingPoolRebuildNeeded") is True
+    assert write_log == []
+
+    # 2. dest_ref.set succeeds, pool_ref.set raises -> tsid cleared in dest step,
+    #    dest written BEFORE catalog_publish_state, and servingPoolRebuildNeeded stays True!
+    fail_target["doc"] = "serving_pool"
+    with pytest.raises(RuntimeError, match="boom on serving_pool"):
+        repo.migrate_legacy_catalog_shards(start_after_shard="shard_07")
+    assert write_log[:2] == [tsid, "catalog_publish_state"]
+    pm_after_pool_fail = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert (pm_after_pool_fail.get("pendingDestManifestShards") or []) == []
+    assert pm_after_pool_fail.get("servingPoolRebuildNeeded") is True
+    dest_repaired = repo._catalog_col(db).document(tsid).get().to_dict()
+    assert target in dest_repaired["canonicalIds"]
+
+    # 3. Rerun repairs serving_pool FIRST and clears servingPoolRebuildNeeded AFTER success.
+    write_log.clear()
+    fail_target["doc"] = None
+    res_ok = repo.migrate_legacy_catalog_shards(start_after_shard="shard_07")
+    assert res_ok["servingPoolUpdated"] is True
+    assert res_ok["hasMore"] is False
+    assert write_log == ["serving_pool", "catalog_publish_state"]
+    pm_done = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert pm_done.get("servingPoolRebuildNeeded") is False
+    pool_after = repo._catalog_col(db).document("serving_pool").get().to_dict()
+    assert target in {r["canonicalId"] for r in pool_after["records"]}
