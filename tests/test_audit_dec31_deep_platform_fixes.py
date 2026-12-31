@@ -366,3 +366,63 @@ def test_segments_transient_empty_not_negative_cached_and_confirmed_absent_recon
     )
     assert any(m.segmentType == SegmentType.INTRO for m in res2.segments)
     assert SegmentType.INTRO not in res2.confirmedAbsent
+
+
+def test_watch_cohort_meta_sqlite_reads_all_rows_and_stamps_last_active_at_ms(tmp_path, monkeypatch):
+    """Medium: SQLite _watch_cohort_meta must not silently truncate at 5000 docs and must stamp lastActiveAtMs."""
+    from analytics.models import AnalyticsEventInput
+    from analytics.repository import FirestoreAnalyticsRepository, _hash_install_id
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db_path = tmp_path / "cohort_meta_test.db"
+    db = SqliteFirestoreClient(str(db_path))
+    monkeypatch.setenv("LATERBOX_STORAGE_BACKEND", "sqlite")
+    repo = FirestoreAnalyticsRepository(prefix="test_an")
+
+    # Write a legacy doc (no lastActiveAtMs) AND an ingested event doc (stamps lastActiveAtMs),
+    # verifying both load without hitting a 5000-row cap via stream() rather than _bounded_stream(..., 5000).
+    legacy_ih = "legacy_install_hash_0001"
+    db.collection("test_an_watch_cohort_meta").document(legacy_ih).set(
+        {"activeDays": ["2026-12-20"], "experimentId": "exp_legacy", "experimentArm": "control"}
+    )
+    now_ms = 1_798_675_000_000
+    ev = AnalyticsEventInput(
+        eventId="ev_cohort_meta_1",
+        sessionId="sess_cohort_meta_1",
+        eventType="watch_session_started",
+        installId="inst_active_1",
+        versionName="1.0.65",
+        versionCode=65,
+        timestampMs=now_ms,
+        localDay="2026-12-30",
+        experimentId="exp_live",
+        experimentArm="treatment",
+    )
+    repo._persist_watch_retention_rollups(db, [(ev, now_ms)], now_ms)
+
+    active_ih = _hash_install_id("inst_active_1")
+    active_doc = db.collection("test_an_watch_cohort_meta").document(active_ih).get().to_dict()
+    assert active_doc is not None
+    assert active_doc["lastActiveAtMs"] == now_ms
+    assert "2026-12-30" in active_doc["activeDays"]
+
+    # Ensure _load_watch_retention_data does NOT call _bounded_stream(..., 5000) on SQLite
+    bounded_called = {"called": False}
+
+    def _fail_if_bounded(*args, **kwargs):
+        bounded_called["called"] = True
+        raise AssertionError("SQLite _watch_cohort_meta read must not use 5000-doc cap")
+
+    monkeypatch.setattr(repo, "_bounded_stream", _fail_if_bounded)
+    # Seed legacy cohort row so _load_watch_retention_data merges its legacy meta doc too
+    db._conn.execute(
+        "INSERT OR REPLACE INTO lb_watch_install_cohorts(install_hash, install_day, last_active_day, updated_at_ms) VALUES (?, ?, ?, ?)",
+        (legacy_ih, "2026-12-20", "2026-12-20", now_ms),
+    )
+    db._conn.commit()
+    loaded = repo._load_watch_retention_data(db, days=30, now_ms=now_ms)
+    assert bounded_called["called"] is False
+    by_ih = {row["installHash"]: row for row in loaded["coh_rows"]}
+    assert by_ih[legacy_ih]["experimentId"] == "exp_legacy"
+    assert by_ih[active_ih]["experimentId"] == "exp_live"
+    db.close()

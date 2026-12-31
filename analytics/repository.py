@@ -3638,8 +3638,12 @@ class FirestoreAnalyticsRepository:
                             )
 
                         # Track compact activeDays & experiment assignment in lb_docs cohort meta
-                        mp = meta_patches.setdefault(ih, {"activeDays": set(), "experimentId": "", "experimentArm": ""})
+                        mp = meta_patches.setdefault(
+                            ih,
+                            {"activeDays": set(), "experimentId": "", "experimentArm": "", "lastActiveAtMs": 0},
+                        )
                         mp["activeDays"].add(local_day)
+                        mp["lastActiveAtMs"] = max(int(mp["lastActiveAtMs"]), int(effective_ts))
                         if exp_id:
                             mp["experimentId"] = exp_id
                         if exp_arm:
@@ -3808,6 +3812,7 @@ class FirestoreAnalyticsRepository:
                     for ih, mp in meta_patches.items():
                         patch: Dict[str, Any] = {
                             "activeDays": au(sorted(mp["activeDays"])) if au is not None else sorted(mp["activeDays"]),
+                            "lastActiveAtMs": int(mp["lastActiveAtMs"]),
                         }
                         if mp["experimentId"]:
                             patch["experimentId"] = mp["experimentId"]
@@ -3883,7 +3888,8 @@ class FirestoreAnalyticsRepository:
             if conn is not None and lock is not None:
                 meta_by_ih: Dict[str, Dict[str, Any]] = {}
                 try:
-                    for snap in self._bounded_stream(db.collection(f"{self._prefix}_watch_cohort_meta"), 5000):
+                    meta_col = db.collection(f"{self._prefix}_watch_cohort_meta")
+                    for snap in meta_col.stream():
                         meta_by_ih[str(snap.id)] = snap.to_dict() or {}
                 except Exception:
                     pass
