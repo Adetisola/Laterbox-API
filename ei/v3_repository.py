@@ -719,6 +719,9 @@ class EiV3Repository:
                 if not getattr(snap, "exists", False):
                     self._profiles_by_scope.pop(scope_key, None)
                     self._persisted_profile_dumps.pop(scope_key, None)
+                    self._events_by_scope.pop(scope_key, None)
+                    for ck in [k for k in self._recent_events_cache if k[0] == scope_key]:
+                        self._recent_events_cache.pop(ck, None)
                     self._consent_by_scope.setdefault(
                         scope_key,
                         ConsentStateV3(
@@ -821,19 +824,31 @@ class EiV3Repository:
         clear_dirty: bool,
     ) -> UserUnderstandingProfileV3:
         """Merges concurrent signals/feedback written to durable storage while synthesis ran."""
-        merged = candidate.model_copy(deep=True)
         if durable is None:
+            return candidate.model_copy(deep=True)
+
+        synthesis_advanced = durable.lastSynthesizedAtMs > base_profile.lastSynthesizedAtMs
+        if synthesis_advanced and not clear_dirty:
+            merged = durable.model_copy(deep=True)
+            extra_signals = candidate.totalSignalsProcessed - durable.totalSignalsProcessed
+            if candidate.lastSignalAtMs > durable.lastSignalAtMs or extra_signals > 0:
+                merged.dirty = True
+                merged.dirtySignalCount += max(extra_signals, 1)
+                merged.lastSignalAtMs = max(merged.lastSignalAtMs, candidate.lastSignalAtMs)
+                merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, candidate.totalSignalsProcessed)
+                merged.updatedAtMs = max(merged.updatedAtMs, candidate.updatedAtMs)
             return merged
 
+        merged = candidate.model_copy(deep=True)
         newer_signal_ts = durable.lastSignalAtMs > base_profile.lastSignalAtMs
         newer_dirty_count = durable.dirtySignalCount > base_profile.dirtySignalCount
-        newer_total_signals = durable.totalSignalsProcessed > base_profile.totalSignalsProcessed
+        signal_delta = durable.totalSignalsProcessed - base_profile.totalSignalsProcessed
         newer_dirty_reopened = (not base_profile.dirty) and durable.dirty
         newer_updated_dirty = durable.dirty and durable.updatedAtMs > base_profile.updatedAtMs
         concurrent_signals = (
             newer_signal_ts
             or newer_dirty_count
-            or newer_total_signals
+            or signal_delta > 0
             or newer_dirty_reopened
             or newer_updated_dirty
         )
@@ -841,12 +856,10 @@ class EiV3Repository:
         if concurrent_signals:
             merged.dirty = True
             if clear_dirty:
-                if durable.dirtySignalCount > base_profile.dirtySignalCount:
-                    delta_dirty = durable.dirtySignalCount - base_profile.dirtySignalCount
-                elif newer_signal_ts or newer_dirty_reopened or newer_updated_dirty:
-                    delta_dirty = max(1, durable.dirtySignalCount if not base_profile.dirty else 1)
+                if synthesis_advanced:
+                    delta_dirty = max(durable.dirtySignalCount, signal_delta, 0)
                 else:
-                    delta_dirty = 0
+                    delta_dirty = max(durable.dirtySignalCount - base_profile.dirtySignalCount, signal_delta, 1)
                 merged.dirtySignalCount = delta_dirty
             else:
                 merged.dirtySignalCount = max(merged.dirtySignalCount, durable.dirtySignalCount)
@@ -1051,33 +1064,30 @@ class EiV3Repository:
         db = self._require_db()
         fb_fs = _get_fb_firestore()
         if db is not None and candidates:
-            # Skip Firestore dedupe reads for eventIds already committed in this warm instance
-            with self._lock:
-                local_seen = self._events_by_scope.get(scope_key, {})
-                remote_candidates: List[EiV3Event] = []
-                for ev in candidates:
-                    if ev.eventId in local_seen:
-                        deduped_ids.append(ev.eventId)
-                        db_deduped_events.append(ev)
-                    else:
-                        remote_candidates.append(ev)
+            # A sibling worker may have deleted events that are still cached locally.
             col = self._events_col(db, scope_key)
             try:
-                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in remote_candidates]
-                snaps = self._batch_get(db, refs) if refs else []
-                if refs:
-                    with self._lock:
-                        self._fs_reads += len(refs)
-                    record_firestore_op(
-                        repository="ei_v3",
-                        collection="ei_v3_events",
-                        op_type="batch_read",
-                        count=len(refs),
-                    )
+                refs = [col.document(_safe_doc_id(ev.eventId)) for ev in candidates]
+                snaps = self._batch_get(db, refs)
                 existing_docs = {getattr(s, "id", "") for s in snaps if getattr(s, "exists", False)}
+                with self._lock:
+                    self._fs_reads += len(refs)
+                    local_seen = self._events_by_scope.get(scope_key, {})
+                    stale_events = any(
+                        ev.eventId in local_seen and ref.id not in existing_docs
+                        for ev, ref in zip(candidates, refs)
+                    )
+                record_firestore_op(
+                    repository="ei_v3",
+                    collection="ei_v3_events",
+                    op_type="batch_read",
+                    count=len(refs),
+                )
+                if stale_events:
+                    self._load_user_doc_cached(scope_key, bypass_cache=True)
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
-                for ev, ref in zip(remote_candidates, refs):
-                    if _safe_doc_id(ev.eventId) in existing_docs:
+                for ev, ref in zip(candidates, refs):
+                    if ref.id in existing_docs:
                         deduped_ids.append(ev.eventId)
                         db_deduped_events.append(ev)
                         continue

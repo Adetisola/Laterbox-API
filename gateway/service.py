@@ -670,6 +670,15 @@ class ModelGateway:
                         provider=provider_id,
                     )
 
+                def _wall_expired_on_timeout(started: float, call_timeout: float) -> bool:
+                    if wall_deadline_mono is None:
+                        return False
+                    now = time.monotonic()
+                    budget_truncated = call_timeout < route.timeoutSec
+                    return wall_deadline_mono - now < 1.5 or (
+                        budget_truncated and now - started >= max(0.0, call_timeout - 0.5)
+                    )
+
                 acquired_sem = False
                 if wall_deadline_mono is not None:
                     sem_wait_budget = wall_deadline_mono - time.monotonic()
@@ -862,15 +871,7 @@ class ModelGateway:
                             except asyncio.CancelledError:
                                 raise
                             except (asyncio.TimeoutError, TimeoutError):
-                                remaining_wall = (
-                                    (wall_deadline_mono - time.monotonic())
-                                    if wall_deadline_mono is not None
-                                    else None
-                                )
-                                budget_truncated = wall_deadline_mono is not None and call_timeout < route.timeoutSec
-                                wall_expired = wall_deadline_mono is not None and (
-                                    budget_truncated or (remaining_wall is not None and remaining_wall < 1.5)
-                                )
+                                wall_expired = _wall_expired_on_timeout(started, call_timeout)
                                 timeout_err = GatewayError(
                                     GatewayErrorKind.TIMEOUT,
                                     (
@@ -882,7 +883,7 @@ class ModelGateway:
                                     model=model,
                                     provider=provider_id,
                                 )
-                                failure_model = None if budget_truncated else model
+                                failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
                                 self._record_failure(failure_model, timeout_err, policy, task=options.task)
                                 last_err = timeout_err
                                 attempt_errors.append(
@@ -907,16 +908,8 @@ class ModelGateway:
                                 break
                             except GatewayError as exc:
                                 if exc.kind == GatewayErrorKind.TIMEOUT:
-                                    remaining_wall = (
-                                        (wall_deadline_mono - time.monotonic())
-                                        if wall_deadline_mono is not None
-                                        else None
-                                    )
-                                    budget_truncated = wall_deadline_mono is not None and call_timeout < route.timeoutSec
-                                    wall_expired = wall_deadline_mono is not None and (
-                                        budget_truncated or (remaining_wall is not None and remaining_wall < 1.5)
-                                    )
-                                    failure_model = None if budget_truncated else model
+                                    wall_expired = _wall_expired_on_timeout(started, call_timeout)
+                                    failure_model = None if wall_expired and call_timeout < route.timeoutSec else model
                                     err_to_record = (
                                         GatewayError(
                                             GatewayErrorKind.TIMEOUT,

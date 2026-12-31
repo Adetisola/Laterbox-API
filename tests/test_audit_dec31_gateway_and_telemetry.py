@@ -1427,3 +1427,189 @@ def test_gateway_skips_same_model_retry_delay_and_continues_fallback_cascade(mon
         assert adapter.calls[1]["timeout_sec"] == pytest.approx(3.0, abs=0.1)
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("durable_dirty_count", [0, 3])
+def test_ei_v3_stale_fallback_preserves_newer_cloud_profile(tmp_path, durable_dirty_count):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_sibling_cloud.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:sibling_cloud"
+        base = UserUnderstandingProfileV3(
+            scopeKey=scope,
+            summaryNarrative="Old profile",
+            lastSynthesizedAtMs=1_000,
+            lastSignalAtMs=2_000,
+            updatedAtMs=2_000,
+            totalSignalsProcessed=7,
+            profileVersion=2,
+            dirty=True,
+            dirtySignalCount=7,
+        )
+        worker_b.save_profile(scope, base)
+        durable = base.model_copy(update={
+            "summaryNarrative": "New cloud profile",
+            "longTermInterests": {"noir": 2.5},
+            "lastSynthesizedAtMs": 3_000,
+            "lastSignalAtMs": 4_000 if durable_dirty_count else base.lastSignalAtMs,
+            "updatedAtMs": 4_000,
+            "totalSignalsProcessed": 7 + durable_dirty_count,
+            "profileVersion": 3,
+            "dirty": bool(durable_dirty_count),
+            "dirtySignalCount": durable_dirty_count,
+        })
+        worker_a.save_profile(scope, durable)
+        candidate = base.model_copy(update={"summaryNarrative": "Stale fallback", "updatedAtMs": 5_000})
+
+        saved = worker_b.save_profile(scope, candidate, base_profile=base)
+
+        assert saved == durable
+        assert worker_a.get_profile(scope, bypass_cache=True) == durable
+
+        newer_candidate = candidate.model_copy(update={
+            "lastSignalAtMs": 5_000,
+            "totalSignalsProcessed": durable.totalSignalsProcessed + 1,
+        })
+        saved = worker_b.save_profile(scope, newer_candidate, base_profile=base)
+        assert saved == durable.model_copy(update={
+            "dirty": True,
+            "dirtySignalCount": durable_dirty_count + 1,
+            "lastSignalAtMs": 5_000,
+            "totalSignalsProcessed": durable.totalSignalsProcessed + 1,
+            "updatedAtMs": 5_000,
+        })
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("synthesis_advanced", "durable_dirty_count", "signal_delta", "expected_dirty_count"),
+    [(True, 4, 4, 4), (True, 2, 4, 4), (True, 4, 2, 4), (False, 8, 4, 4), (False, 10, 0, 3)],
+)
+def test_ei_v3_cloud_synthesis_counts_concurrent_signals(
+    synthesis_advanced, durable_dirty_count, signal_delta, expected_dirty_count,
+):
+    from ei.v3_repository import EiV3Repository
+
+    base = UserUnderstandingProfileV3(
+        scopeKey="user:sibling_dirty_reset",
+        lastSynthesizedAtMs=1_000,
+        lastSignalAtMs=2_000,
+        updatedAtMs=2_000,
+        totalSignalsProcessed=7,
+        dirty=True,
+        dirtySignalCount=7,
+    )
+    durable = base.model_copy(update={
+        "lastSynthesizedAtMs": 3_000 if synthesis_advanced else base.lastSynthesizedAtMs,
+        "lastSignalAtMs": 4_000,
+        "updatedAtMs": 4_000,
+        "totalSignalsProcessed": base.totalSignalsProcessed + signal_delta,
+        "dirtySignalCount": durable_dirty_count,
+    })
+    candidate = base.model_copy(update={
+        "lastSynthesizedAtMs": 5_000,
+        "updatedAtMs": 5_000,
+        "dirty": False,
+        "dirtySignalCount": 0,
+    })
+
+    saved = EiV3Repository._merge_synthesis_profile(candidate, durable, base_profile=base, clear_dirty=True)
+
+    assert saved.dirty is True
+    assert saved.dirtySignalCount == expected_dirty_count
+    assert saved.totalSignalsProcessed == durable.totalSignalsProcessed
+    assert saved.lastSignalAtMs == durable.lastSignalAtMs
+
+
+@pytest.mark.parametrize("refresh_before_retry", [False, True])
+def test_ei_v3_retry_after_cross_worker_deletion_persists_event(tmp_path, refresh_before_retry):
+    from ei.v3_repository import EiV3Repository
+    from storage.sqlite_firestore import SqliteFirestoreClient
+
+    db = SqliteFirestoreClient(str(tmp_path / "ei_deleted_event_retry.db"))
+    try:
+        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        scope = "user:deleted_event_retry"
+        now = int(time.time() * 1000)
+        e1 = EiV3Event(eventId="evt_1", signalType="DETAIL_OPEN", targetKey="m:1", createdAtMs=now)
+        e2 = EiV3Event(eventId="evt_2", signalType="DETAIL_OPEN", targetKey="m:2", createdAtMs=now + 1)
+        worker_b.ingest_events(scope, [e1, e2])
+        assert set(worker_b._events_by_scope[scope]) == {e1.eventId, e2.eventId}
+        for limit in (1, 120):
+            assert worker_b.list_recent_events(scope, limit=limit)
+
+        worker_a.delete_account_data(scope)
+        if refresh_before_retry:
+            assert worker_b.get_profile(scope, bypass_cache=True) is None
+            assert scope not in worker_b._events_by_scope
+            assert all(key[0] != scope for key in worker_b._recent_events_cache)
+
+        accepted, deduped, rejected, _, profile = worker_b.ingest_events(scope, [e1])
+
+        assert accepted == [e1.eventId]
+        assert deduped == []
+        assert rejected == []
+        assert profile.dirtySignalCount == profile.totalSignalsProcessed == 1
+        assert profile.lastSignalAtMs == e1.createdAtMs
+        assert worker_a.get_profile(scope, bypass_cache=True) == profile
+        assert set(worker_b._events_by_scope[scope]) == {e1.eventId}
+        assert all(key[0] != scope for key in worker_b._recent_events_cache)
+        assert worker_a.list_recent_events(scope, bypass_cache=True) == [e1]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("adapter_maps_timeout", [True, False])
+def test_gateway_fast_timeout_with_truncated_budget_continues_cascade(monkeypatch, adapter_maps_timeout):
+    import gateway.service as gw_service
+
+    primary = "gemini-3.5-flash-lite"
+    second = "gemini-3.8-flash"
+    third = "gemini-3-pro"
+    now = 400.0
+    clock = MagicMock(wraps=time)
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(gw_service, "time", clock)
+
+    async def handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+        nonlocal now
+        if model == primary:
+            now += 12.5
+            raise GatewayError(GatewayErrorKind.SERVER_ERROR, "Upstream failure", retryable=False)
+        if model == second:
+            now += 0.2
+            if adapter_maps_timeout:
+                raise GatewayError(GatewayErrorKind.TIMEOUT, "Upstream timeout", retryable=False)
+            raise TimeoutError("Upstream timeout")
+        return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+    adapter = _RecordingAdapter(handler=handler)
+    cfg = GatewayRuntimeConfig(
+        maxRetriesPerModel=0,
+        taskRoutes={
+            "homepage_composition": TaskRouteConfig(
+                primaryModel=primary,
+                fallbackModels=[second, third],
+                timeoutSec=10.0,
+            )
+        },
+    )
+    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
+    result = asyncio.run(gw.generate_structured(
+        options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
+        contents=[{"role": "user", "parts": [{"text": "{}"}]}],
+        response_schema_model=_StructuredContract,
+    ))
+
+    assert result.model == third
+    assert result.fallbackUsed is True
+    assert result.attemptErrors == [f"{primary}:SERVER_ERROR", f"{second}:TIMEOUT"]
+    assert [call["model"] for call in adapter.calls] == [primary, second, third]
+    assert [call["timeout_sec"] for call in adapter.calls] == pytest.approx([10.0, 9.5, 9.3])
+    assert gw._model_failures[second] == 1
