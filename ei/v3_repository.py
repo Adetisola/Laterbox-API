@@ -4470,12 +4470,14 @@ class EiV3Repository:
         *,
         max_shards: int = CATALOG_SHARD_COUNT,
         start_after_shard: Optional[str] = None,
+        rebuild_serving_pool: bool = False,
     ) -> Dict[str, Any]:
         """Idempotently migrates legacy monolithic shard docs with inline records into per-title Firestore docs."""
         with self._catalog_write_lock:
             return self._migrate_legacy_catalog_shards_serialized(
                 max_shards=max_shards,
                 start_after_shard=start_after_shard,
+                rebuild_serving_pool=rebuild_serving_pool,
             )
 
     @staticmethod
@@ -4496,6 +4498,12 @@ class EiV3Repository:
         if str(meta.get("sourceShard") or "").strip() != sid:
             return None
         if str(meta.get("sourceKey") or "").strip() != src_key:
+            return None
+        stored_payload_canon = meta.get("payloadCanon")
+        if not isinstance(stored_payload_canon, str) or not stored_payload_canon:
+            return None
+        body_without_meta = {k: v for k, v in existing_data.items() if k != "_legacyMigrationMeta"}
+        if EiV3Repository._canon_json(body_without_meta) != stored_payload_canon:
             return None
         return meta
 
@@ -4533,11 +4541,12 @@ class EiV3Repository:
         expected_shard_pub_gen: int,
         *,
         changed_src_keys: Optional[Iterable[str]] = None,
+        rollback_redirected: bool = False,
         chunk_size: int = 50,
     ) -> Tuple[int, Set[Tuple[str, str]]]:
-        """Safely deletes untouched legacy-migration docs whose source inline entries disappeared or changed."""
+        """Safely deletes untouched legacy-migration docs whose source inline entries disappeared, changed, or redirected."""
         missing_set = {str(k) for k in missing_src_keys if k}
-        changed_set = {str(k) for k in (changed_src_keys or ()) if k and k not in missing_set}
+        changed_set = {str(k) for k in (changed_src_keys or ()) if k}
         candidates: List[Tuple[str, str, str]] = []
         seen: Set[Tuple[str, str, str]] = set()
         for sk in missing_set | changed_set:
@@ -4548,6 +4557,18 @@ class EiV3Repository:
                     candidates.append(entry)
         if not candidates:
             return 0, set()
+
+        def _is_redirected(dc_val: str, rec_cid: str, rec_mk: str, redir_snaps: Dict[str, Any]) -> bool:
+            dc_tgt = self._redirect_snap_target(redir_snaps.get(_safe_doc_id(dc_val))) if dc_val else ""
+            if dc_tgt and dc_tgt != dc_val:
+                return True
+            rec_cid_tgt = self._redirect_snap_target(redir_snaps.get(_safe_doc_id(rec_cid))) if rec_cid else ""
+            if rec_cid_tgt and rec_cid_tgt != rec_cid:
+                return True
+            rec_mk_tgt = self._redirect_snap_target(redir_snaps.get(_safe_doc_id(rec_mk))) if rec_mk else ""
+            if rec_mk and rec_mk_tgt and rec_mk_tgt not in (rec_mk, rec_cid):
+                return True
+            return False
 
         pub_meta_ref = self._global_meta_doc(db, "catalog_publish_state")
         manifest_ref = self._catalog_col(db).document(sid)
@@ -4562,6 +4583,7 @@ class EiV3Repository:
                     _chunk: List[Tuple[str, str, str]] = chunk,
                     _missing: Set[str] = missing_set,
                     _changed: Set[str] = changed_set,
+                    _rollback_redir: bool = rollback_redirected,
                     _expected_gen: int = expected_shard_pub_gen,
                 ) -> Tuple[int, int, Set[Tuple[str, str]]]:
                     # ALL _tx_get reads strictly precede ANY tx.delete.
@@ -4589,6 +4611,41 @@ class EiV3Repository:
                         else {}
                     )
 
+                    redir_snaps: Dict[str, Any] = {}
+                    item_identities: Dict[Tuple[str, str, str], Tuple[str, str, str]] = {}
+                    if _rollback_redir:
+                        redir_check_keys: List[str] = []
+                        seen_redir_dids: Set[str] = set()
+                        for (sk, ds, dc, _dref), dsnap in zip(tx_items, tx_snaps):
+                            if not getattr(dsnap, "exists", False):
+                                continue
+                            existing_data = dsnap.to_dict() if hasattr(dsnap, "to_dict") else None
+                            meta = self._legacy_migration_meta_matches(existing_data, sid, sk)
+                            if meta is None or not isinstance(existing_data, dict):
+                                continue
+                            in_live = sk in live_inline and isinstance(live_inline.get(sk), dict)
+                            if sk in _missing and not in_live:
+                                continue
+                            if (
+                                sk in _changed
+                                and in_live
+                                and self._canon_json(live_inline[sk]) != str(meta.get("sourceCanon") or "")
+                            ):
+                                continue
+                            rec_cid = str(existing_data.get("canonicalId") or existing_data.get("mediaKey") or dc).strip()
+                            rec_mk = str(existing_data.get("mediaKey") or "").strip()
+                            item_identities[(sk, ds, dc)] = (dc, rec_cid, rec_mk)
+                            for ck in (dc, rec_cid, rec_mk):
+                                if ck:
+                                    did = _safe_doc_id(ck)
+                                    if did not in seen_redir_dids:
+                                        seen_redir_dids.add(did)
+                                        redir_check_keys.append(ck)
+                        for ck in redir_check_keys:
+                            rsnap = self._tx_get(db, tx, self._catalog_redirect_doc(db, ck))
+                            tx_reads += 1
+                            redir_snaps[_safe_doc_id(ck)] = rsnap
+
                     deleted = 0
                     del_tgts: Set[Tuple[str, str]] = set()
                     for (sk, ds, dc, dref), dsnap in zip(tx_items, tx_snaps):
@@ -4604,6 +4661,10 @@ class EiV3Repository:
                             should_delete = True
                         elif sk in _changed and in_live:
                             if self._canon_json(live_inline[sk]) != str(meta.get("sourceCanon") or ""):
+                                should_delete = True
+                        if not should_delete and _rollback_redir:
+                            dc_val, rec_cid, rec_mk = item_identities.get((sk, ds, dc), (dc, dc, ""))
+                            if _is_redirected(dc_val, rec_cid, rec_mk, redir_snaps):
                                 should_delete = True
                         if should_delete:
                             tx.delete(dref)
@@ -4648,6 +4709,52 @@ class EiV3Repository:
                         snap_by_key[ckey] = cs
                     elif getattr(cs, "id", None):
                         snap_by_key[str(cs.id).strip()] = cs
+                redir_snaps_ntx: Dict[str, Any] = {}
+                item_identities_ntx: Dict[Tuple[str, str, str], Tuple[str, str, str]] = {}
+                redir_read_count = 0
+                if rollback_redirected:
+                    redir_check_keys_ntx: List[str] = []
+                    seen_redir_dids_ntx: Set[str] = set()
+                    for sk, ds, dc, dref in tx_items:
+                        dsnap = snap_by_key.get(self._doc_ref_key(dref))
+                        if dsnap is None or not getattr(dsnap, "exists", False):
+                            continue
+                        existing_data = dsnap.to_dict() if hasattr(dsnap, "to_dict") else None
+                        meta = self._legacy_migration_meta_matches(existing_data, sid, sk)
+                        if meta is None or not isinstance(existing_data, dict):
+                            continue
+                        in_live = sk in live_inline and isinstance(live_inline.get(sk), dict)
+                        if sk in missing_set and not in_live:
+                            continue
+                        if (
+                            sk in changed_set
+                            and in_live
+                            and self._canon_json(live_inline[sk]) != str(meta.get("sourceCanon") or "")
+                        ):
+                            continue
+                        rec_cid = str(existing_data.get("canonicalId") or existing_data.get("mediaKey") or dc).strip()
+                        rec_mk = str(existing_data.get("mediaKey") or "").strip()
+                        item_identities_ntx[(sk, ds, dc)] = (dc, rec_cid, rec_mk)
+                        for ck in (dc, rec_cid, rec_mk):
+                            if ck:
+                                did = _safe_doc_id(ck)
+                                if did not in seen_redir_dids_ntx:
+                                    seen_redir_dids_ntx.add(did)
+                                    redir_check_keys_ntx.append(ck)
+                    if redir_check_keys_ntx:
+                        redir_refs_ntx: List[Any] = []
+                        did_by_ref_key: Dict[str, str] = {}
+                        for ck in redir_check_keys_ntx:
+                            rref = self._catalog_redirect_doc(db, ck)
+                            redir_refs_ntx.append(rref)
+                            did_by_ref_key[self._doc_ref_key(rref)] = _safe_doc_id(ck)
+                        raw_rsnaps = self._batch_get(db, redir_refs_ntx)
+                        redir_read_count = len(redir_refs_ntx)
+                        for rs in raw_rsnaps:
+                            rkey = self._doc_ref_key(getattr(rs, "reference", None))
+                            did = did_by_ref_key.get(rkey) or str(getattr(rs, "id", "") or "").strip()
+                            if did:
+                                redir_snaps_ntx[did] = rs
                 del_refs: List[Any] = []
                 for sk, ds, dc, dref in tx_items:
                     dkey = self._doc_ref_key(dref)
@@ -4665,12 +4772,16 @@ class EiV3Repository:
                     elif sk in changed_set and in_live:
                         if self._canon_json(live_inline[sk]) != str(meta.get("sourceCanon") or ""):
                             should_delete = True
+                    if not should_delete and rollback_redirected:
+                        dc_val, rec_cid, rec_mk = item_identities_ntx.get((sk, ds, dc), (dc, dc, ""))
+                        if _is_redirected(dc_val, rec_cid, rec_mk, redir_snaps_ntx):
+                            should_delete = True
                     if should_delete:
                         del_refs.append(dref)
                         deleted_targets.add((ds, dc))
                 d_count = self._batch_delete(db, del_refs)
                 with self._lock:
-                    self._fs_reads += 2 + len(cand_refs)
+                    self._fs_reads += 2 + len(cand_refs) + redir_read_count
                     self._fs_writes += d_count
                 total_deleted += d_count
 
@@ -4690,6 +4801,7 @@ class EiV3Repository:
         *,
         max_shards: int = CATALOG_SHARD_COUNT,
         start_after_shard: Optional[str] = None,
+        rebuild_serving_pool: bool = False,
     ) -> Dict[str, Any]:
         db = self._require_db()
         if db is None:
@@ -4698,8 +4810,11 @@ class EiV3Repository:
                 "migratedRecords": 0,
                 "perRecordStorageActive": True,
                 "unresolvedShards": [],
+                "servingPoolUpdated": False,
+                "servingPoolRebuildFailed": False,
                 "nextCursor": None,
                 "hasMore": False,
+                "retryable": False,
             }
 
         sample_doc = self._catalog_col(db).document("shard_00")
@@ -4709,8 +4824,11 @@ class EiV3Repository:
                 "migratedRecords": 0,
                 "perRecordStorageActive": False,
                 "unresolvedShards": [],
+                "servingPoolUpdated": False,
+                "servingPoolRebuildFailed": False,
                 "nextCursor": None,
                 "hasMore": False,
+                "retryable": False,
             }
 
         fb_fs = _get_fb_firestore()
@@ -4728,35 +4846,27 @@ class EiV3Repository:
 
         requested_sids = valid_sids[start_idx:]
         refs = [self._catalog_col(db).document(s) for s in requested_sids]
-        if not refs:
-            return {
-                "migratedShards": 0,
-                "migratedRecords": 0,
-                "perRecordStorageActive": True,
-                "unresolvedShards": [],
-                "nextCursor": None,
-                "hasMore": False,
-            }
+        ordered_snaps: List[Tuple[str, Any]] = []
+        if refs:
+            snaps = self._batch_get(db, refs)
+            with self._lock:
+                self._fs_reads += len(refs)
 
-        snaps = self._batch_get(db, refs)
-        with self._lock:
-            self._fs_reads += len(refs)
-
-        snap_by_sid: Dict[str, Any] = {}
-        for s in snaps:
-            sref = getattr(s, "reference", None)
-            sraw = s.to_dict() if getattr(s, "exists", False) and hasattr(s, "to_dict") else None
-            ssid = str(
-                getattr(sref, "id", "")
-                or getattr(s, "id", "")
-                or (sraw.get("shardId") if isinstance(sraw, dict) else "")
-                or ""
-            ).strip()
-            if ssid:
-                snap_by_sid[ssid] = s
-        ordered_snaps: List[Tuple[str, Any]] = [
-            (s_id, snap_by_sid[s_id]) for s_id in requested_sids if s_id in snap_by_sid
-        ]
+            snap_by_sid: Dict[str, Any] = {}
+            for s in snaps:
+                sref = getattr(s, "reference", None)
+                sraw = s.to_dict() if getattr(s, "exists", False) and hasattr(s, "to_dict") else None
+                ssid = str(
+                    getattr(sref, "id", "")
+                    or getattr(s, "id", "")
+                    or (sraw.get("shardId") if isinstance(sraw, dict) else "")
+                    or ""
+                ).strip()
+                if ssid:
+                    snap_by_sid[ssid] = s
+            ordered_snaps = [
+                (s_id, snap_by_sid[s_id]) for s_id in requested_sids if s_id in snap_by_sid
+            ]
 
         redir_meta_ref = self._catalog_redirect_meta_doc(db)
         pub_meta_ref = self._global_meta_doc(db, "catalog_publish_state")
@@ -5097,10 +5207,12 @@ class EiV3Repository:
                                 for (src_key, ds, dc, rec, dref), dsnap in zip(tx_items, tx_snaps):
                                     src_canon = _snap_canon[src_key]
                                     payload = rec.model_dump(mode="json")
+                                    payload_canon = self._canon_json(payload)
                                     payload["_legacyMigrationMeta"] = {
                                         "sourceShard": _sid,
                                         "sourceKey": src_key,
                                         "sourceCanon": src_canon,
+                                        "payloadCanon": payload_canon,
                                     }
                                     if getattr(dsnap, "exists", False):
                                         existing_data = dsnap.to_dict() if hasattr(dsnap, "to_dict") else None
@@ -5184,10 +5296,12 @@ class EiV3Repository:
                                 dsnap = cand_snap_by_key.get(self._doc_ref_key(dref))
                                 src_canon = snapshot_inline_canon[src_key]
                                 payload = rec.model_dump(mode="json")
+                                payload_canon = self._canon_json(payload)
                                 payload["_legacyMigrationMeta"] = {
                                     "sourceShard": sid,
                                     "sourceKey": src_key,
                                     "sourceCanon": src_canon,
+                                    "payloadCanon": payload_canon,
                                 }
                                 if dsnap is not None and getattr(dsnap, "exists", False):
                                     existing_data = dsnap.to_dict() if hasattr(dsnap, "to_dict") else None
@@ -5219,7 +5333,8 @@ class EiV3Repository:
 
                 if redirect_aborted or inline_aborted:
                     if attempt == max_shard_attempts - 1:
-                        if inline_aborted and shard_created_targets_by_src_key:
+                        if shard_created_targets_by_src_key:
+                            tracked_keys = list(shard_created_targets_by_src_key.keys())
                             _pg, _psgs = self._read_catalog_publish_state(db)
                             _del_n, _del_tgts = self._rollback_orphaned_migration_docs(
                                 db,
@@ -5227,8 +5342,10 @@ class EiV3Repository:
                                 supports_tx,
                                 sid,
                                 shard_created_targets_by_src_key,
-                                list(shard_created_targets_by_src_key.keys()),
+                                tracked_keys,
                                 _psgs.get(sid, 0),
+                                changed_src_keys=tracked_keys,
+                                rollback_redirected=redirect_aborted,
                                 chunk_size=tx_chunk_size,
                             )
                             _account_rolled_back(_del_tgts)
@@ -5453,6 +5570,7 @@ class EiV3Repository:
                             {
                                 "generation": new_global_gen,
                                 "shardGenerations": new_shard_gens,
+                                "servingPoolRebuildNeeded": True,
                                 "updatedAtMs": now_ms,
                             },
                             merge=False,
@@ -5511,6 +5629,25 @@ class EiV3Repository:
                         break
                     if m_status in ("redirect_gen_mismatch", "publish_gen_mismatch", "inline_changed"):
                         if attempt == max_shard_attempts - 1:
+                            if (
+                                m_status in ("redirect_gen_mismatch", "publish_gen_mismatch")
+                                and shard_created_targets_by_src_key
+                            ):
+                                tracked_keys = list(shard_created_targets_by_src_key.keys())
+                                _pg, _psgs = self._read_catalog_publish_state(db)
+                                _dn, _dt = self._rollback_orphaned_migration_docs(
+                                    db,
+                                    fb_fs,
+                                    supports_tx,
+                                    sid,
+                                    shard_created_targets_by_src_key,
+                                    tracked_keys,
+                                    _psgs.get(sid, 0),
+                                    changed_src_keys=tracked_keys,
+                                    rollback_redirected=(m_status == "redirect_gen_mismatch"),
+                                    chunk_size=tx_chunk_size,
+                                )
+                                _account_rolled_back(_dt)
                             shard_exhausted_unresolved = True
                         continue
                     if m_status == "written":
@@ -5540,6 +5677,22 @@ class EiV3Repository:
                         or cur_pub_gen_ntx > manifest_start_shard_gen
                     ):
                         if attempt == max_shard_attempts - 1:
+                            if shard_created_targets_by_src_key:
+                                tracked_keys = list(shard_created_targets_by_src_key.keys())
+                                _pg, _psgs = self._read_catalog_publish_state(db)
+                                _dn, _dt = self._rollback_orphaned_migration_docs(
+                                    db,
+                                    fb_fs,
+                                    False,
+                                    sid,
+                                    shard_created_targets_by_src_key,
+                                    tracked_keys,
+                                    _psgs.get(sid, 0),
+                                    changed_src_keys=tracked_keys,
+                                    rollback_redirected=False,
+                                    chunk_size=tx_chunk_size,
+                                )
+                                _account_rolled_back(_dt)
                             shard_exhausted_unresolved = True
                         continue
                     live_inline_ntx = (
@@ -5600,6 +5753,7 @@ class EiV3Repository:
                         {
                             "generation": new_global_gen_ntx,
                             "shardGenerations": new_shard_gens_ntx,
+                            "servingPoolRebuildNeeded": True,
                             "updatedAtMs": now_ms,
                         },
                         merge=False,
@@ -5709,6 +5863,7 @@ class EiV3Repository:
                                 {
                                     "generation": new_global_gen,
                                     "shardGenerations": new_shard_gens,
+                                    "servingPoolRebuildNeeded": True,
                                     "updatedAtMs": now_ms,
                                 },
                                 merge=False,
@@ -5753,6 +5908,7 @@ class EiV3Repository:
                             {
                                 "generation": new_global_gen_ntx,
                                 "shardGenerations": new_shard_gens_ntx,
+                                "servingPoolRebuildNeeded": True,
                                 "updatedAtMs": now_ms,
                             },
                             merge=False,
@@ -5766,13 +5922,32 @@ class EiV3Repository:
                 if not dest_written_or_done:
                     unresolved_shards.add(tsid)
 
-        # Rebuild serving_pool when present so cross-shard rescued records are immediately discoverable.
-        if any_manifest_written:
-            pool_ref = self._catalog_col(db).document("serving_pool")
-            pool_snap = pool_ref.get()
-            with self._lock:
-                self._fs_reads += 1
-            if getattr(pool_snap, "exists", False):
+        # Rebuild serving_pool when present and needed so rescued records are discoverable and repairable on rerun.
+        pool_ref = self._catalog_col(db).document("serving_pool")
+        pool_snap = pool_ref.get()
+        with self._lock:
+            self._fs_reads += 1
+        serving_pool_written = False
+        serving_pool_rebuild_failed = False
+        if getattr(pool_snap, "exists", False):
+            pdata_init = pool_snap.to_dict() if hasattr(pool_snap, "to_dict") else None
+            cur_pool_pub_gen = int(pdata_init.get("publishGeneration") or 0) if isinstance(pdata_init, dict) else 0
+            should_rebuild_pool = any_manifest_written or rebuild_serving_pool
+            if not should_rebuild_pool:
+                pm_check_snap = pub_meta_ref.get()
+                with self._lock:
+                    self._fs_reads += 1
+                pm_check_data = (
+                    pm_check_snap.to_dict()
+                    if getattr(pm_check_snap, "exists", False) and hasattr(pm_check_snap, "to_dict")
+                    else None
+                )
+                pub_state_dict = pm_check_data if isinstance(pm_check_data, dict) else {}
+                live_global_pub_gen, _ = self._parse_publish_state(pm_check_snap)
+                should_rebuild_pool = bool(pub_state_dict.get("servingPoolRebuildNeeded")) or (
+                    cur_pool_pub_gen < live_global_pub_gen
+                )
+            if should_rebuild_pool:
                 for _p_attempt in range(max_manifest_attempts):
                     pool_rm_snap = redir_meta_ref.get()
                     with self._lock:
@@ -5823,6 +5998,7 @@ class EiV3Repository:
                                 {
                                     "generation": new_global_gen,
                                     "shardGenerations": dict(live_shard_gens),
+                                    "servingPoolRebuildNeeded": False,
                                     "updatedAtMs": now_ms,
                                 },
                                 merge=False,
@@ -5837,6 +6013,8 @@ class EiV3Repository:
                                 self._fs_writes += 2
                         if p_status in ("redirect_gen_mismatch", "publish_gen_mismatch"):
                             continue
+                        if p_status == "written":
+                            serving_pool_written = True
                         break
                     else:
                         pm_snap_ntx = pub_meta_ref.get()
@@ -5862,6 +6040,7 @@ class EiV3Repository:
                             {
                                 "generation": new_global_gen_ntx,
                                 "shardGenerations": dict(live_shard_gens_ntx),
+                                "servingPoolRebuildNeeded": False,
                                 "updatedAtMs": now_ms,
                             },
                             merge=False,
@@ -5869,8 +6048,12 @@ class EiV3Repository:
                         pool_ref.set(new_payload_ntx, merge=False)
                         with self._lock:
                             self._fs_writes += 2
+                        serving_pool_written = True
                         break
+                if not serving_pool_written:
+                    serving_pool_rebuild_failed = True
 
+        if any_manifest_written or serving_pool_written:
             self.invalidate_catalog_cache()
 
         return {
@@ -5878,8 +6061,11 @@ class EiV3Repository:
             "migratedRecords": migrated_records,
             "perRecordStorageActive": True,
             "unresolvedShards": sorted(unresolved_shards),
+            "servingPoolUpdated": bool(serving_pool_written),
+            "servingPoolRebuildFailed": bool(serving_pool_rebuild_failed),
             "nextCursor": last_examined_sid if more_remaining else None,
-            "hasMore": bool(more_remaining),
+            "hasMore": bool(more_remaining or serving_pool_rebuild_failed),
+            "retryable": bool(more_remaining or unresolved_shards or serving_pool_rebuild_failed),
         }
 
     def record_provider_stream_outcome(

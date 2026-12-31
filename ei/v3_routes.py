@@ -423,6 +423,7 @@ def get_admin_catalog_status_v3(
 def post_admin_catalog_migrate_v3(
     maxShards: int = 8,
     startAfterShard: Optional[str] = None,
+    rebuildServingPool: bool = False,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
     """Idempotently migrates legacy inline catalog shards to scalable per-title Firestore documents."""
@@ -430,4 +431,5 @@ def post_admin_catalog_migrate_v3(
         return get_ei_v3_repository().migrate_legacy_catalog_shards(
             max_shards=max(1, min(8, maxShards)),
             start_after_shard=startAfterShard,
+            rebuild_serving_pool=rebuildServingPool,
         )
