@@ -2293,6 +2293,7 @@ def _format_overview_response(
     new_installs_7d: Optional[int] = None,
     geo_activity: Optional[Dict[str, Any]] = None,
     data_quality: Optional[Dict[str, Any]] = None,
+    storage_backend: Optional[str] = None,
 ) -> Dict[str, Any]:
     top_screens = [
         {"id": sid, "label": ALLOWED_SCREEN_IDS.get(sid, sid), "count": cnt}
@@ -2379,6 +2380,18 @@ def _format_overview_response(
         "otherVersionsCount": other_versions_count,
         "otherVersionsSharePercent": other_versions_share,
     }
+    is_sqlite_backend = str(storage_backend or "").strip().lower() == "sqlite"
+    ttl_policy_confirmed = is_sqlite_backend
+    ttl_policy_note = (
+        f"Analytics records carry {RETENTION_DAYS}-day expiration timestamps and expired rows are "
+        f"excluded on read/ingestion and pruned automatically on the local SQLite WAL store."
+        if is_sqlite_backend
+        else (
+            f"Analytics records carry {RETENTION_DAYS}-day expiration timestamps and records older than "
+            f"{RETENTION_DAYS} days are excluded on read and ingestion, but automatic Firestore server-side "
+            "deletion is not confirmed unless Blaze billing and Firestore TTL policies are enabled."
+        )
+    )
     return {
         "range": range_key,
         "generatedAt": now_dt.isoformat().replace("+00:00", "Z"),
@@ -2386,12 +2399,8 @@ def _format_overview_response(
         "pausedReason": "",
         "liveWindowMinutes": LIVE_SESSION_WINDOW_MS // 60000,
         "retentionDays": RETENTION_DAYS,
-        "ttlPolicyConfirmed": False,
-        "ttlPolicyNote": (
-            f"Analytics records carry {RETENTION_DAYS}-day expiration timestamps and records older than "
-            f"{RETENTION_DAYS} days are excluded on read and ingestion, but automatic Firestore server-side "
-            "deletion is not confirmed unless Blaze billing and Firestore TTL policies are enabled."
-        ),
+        "ttlPolicyConfirmed": ttl_policy_confirmed,
+        "ttlPolicyNote": ttl_policy_note,
         "missingVersionInstallCount": missing_version_install_count,
         "otherVersionsCount": other_versions_count,
         "otherVersionsSharePercent": other_versions_share,
@@ -4635,6 +4644,8 @@ class FirestoreAnalyticsRepository:
                 truncated=(live_read_count >= 500),
             )
 
+            from storage.sqlite_firestore import is_sqlite_backend_enabled
+
             result = _format_overview_response(
                 range_key=range_key,
                 now_dt=now_dt,
@@ -4665,6 +4676,7 @@ class FirestoreAnalyticsRepository:
                 missing_version_install_count=missing_version_install_count,
                 trend=trend,
                 geo_activity=fs_geo_activity,
+                storage_backend="sqlite" if is_sqlite_backend_enabled() else "firestore",
                 data_quality={
                     "cacheStatus": "bypass" if (force_refresh or now_ms is not None) else "miss",
                     "windowSemantics": "rolling_24h_hourly" if range_key == "24h" else "utc_calendar_days",

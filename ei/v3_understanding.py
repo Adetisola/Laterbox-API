@@ -15,7 +15,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ei.v3_models import (
     MAX_PROCESSED_EVENT_IDS,
@@ -119,6 +119,26 @@ class _GeminiUserSynthesisV3(BaseModel):
     sessionIntentLabel: str = Field(default="", max_length=160)
     sessionIntentClassification: str = Field(default="UNKNOWN", max_length=48)
     sessionIntentConfidence: float = Field(default=0.4, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_synthesis_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for sf, lim in (("summaryNarrative", 900), ("sessionIntentLabel", 160), ("sessionIntentClassification", 48)):
+            if out.get(sf) is None:
+                out[sf] = "" if sf != "sessionIntentClassification" else "UNKNOWN"
+            else:
+                out[sf] = str(out[sf]).strip()[:lim]
+        for ff, default in (("explorationAppetite", 0.5), ("confidence", 0.65), ("sessionIntentConfidence", 0.4)):
+            try:
+                out[ff] = _clamp(float(out.get(ff, default)), 0.0, 1.0)
+            except (TypeError, ValueError):
+                out[ff] = default
+        if isinstance(out.get("emergingInterests"), list):
+            out["emergingInterests"] = [x for x in out["emergingInterests"] if isinstance(x, dict)][:12]
+        return out
 
 
 def _sanitize_map(raw: Dict[str, float], *, lo: float = -3.0, hi: float = 5.0, limit: int = 20) -> Dict[str, float]:
@@ -796,6 +816,22 @@ async def synthesize_user_understanding_v3(
         existing.dirty = False
         return existing, False
 
+    gw = get_model_gateway()
+    policy = gw.get_policy()
+    now_ms = int(time.time() * 1000)
+    age_sec = (now_ms - existing.lastSynthesizedAtMs) / 1000.0 if existing.lastSynthesizedAtMs > 0 else 1e9
+
+    # Fast-path: avoid scanning up to 120 recent events when the profile is already clean,
+    # recently synthesized, and no forced cloud reconstruction was requested.
+    if (
+        not force_cloud
+        and existing.lastSynthesizedAtMs > 0
+        and not existing.dirty
+        and existing.dirtySignalCount == 0
+        and age_sec < policy.userUnderstandingRefreshIntervalSec
+    ):
+        return existing, False
+
     recent_events = repo.list_recent_events(scope_key, limit=120)
     meta_by_key = _collect_event_alias_metadata(recent_events)
     lookup_keys = [ev.targetKey for ev in recent_events if ev.targetKey]
@@ -809,13 +845,10 @@ async def synthesize_user_understanding_v3(
         catalog_by_key=catalog_by_key,
     )
 
-    gw = get_model_gateway()
-    policy = gw.get_policy()
     if policy.globalPaused or not policy.eiV3Enabled:
         saved = repo.save_profile(scope_key, updated)
         return saved, False
 
-    now_ms = int(time.time() * 1000)
     now_mono = time.monotonic()
     backoff_until = _CLOUD_SYNTH_BACKOFF_UNTIL.get(scope_key, 0.0)
     if not force_cloud and backoff_until > now_mono:
@@ -908,7 +941,11 @@ async def synthesize_user_understanding_v3(
         "(selectedAudioLanguage). Never infer an English-original cinema preference just because the user selected an English dub track. "
         "Distinguish long-term tastes from recent emerging interests, casual exploration, strong viewing intent, and abandonment. "
         "A single search or quick abandonment must NOT create a strong long-term preference. Connect thematic patterns across genres, "
-        "pacing, mood, storytelling style, creators, franchises, and verified regional origins. Output JSON matching _GeminiUserSynthesisV3 only."
+        "pacing, mood, storytelling style, creators, franchises, and verified regional origins. Return valid JSON with keys: "
+        "summaryNarrative, explorationAppetite, confidence, longTermInterests, recentInterests, inferredPreferences, "
+        "negativePreferences, storytellingStyles, pacingPreferences, moodPreferences, creatorAffinities, franchiseAffinities, "
+        "languagePreferences, originalLanguagePreferences, productionCountryPreferences, cinemaIndustryPreferences, "
+        "emergingInterests, sessionIntentLabel, sessionIntentClassification, sessionIntentConfidence."
     )
 
     try:

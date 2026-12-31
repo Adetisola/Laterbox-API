@@ -21,7 +21,7 @@ import uuid
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ei.v3_catalog import (
     get_top_rated_catalog_records,
@@ -123,6 +123,40 @@ class _GeminiRailPlan(BaseModel):
     anchorMediaKey: Optional[str] = Field(default=None, max_length=160)
     mediaKeys: List[str] = Field(default_factory=list, max_length=24)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_rail_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_title = str(out.get("title") or "").strip()[:120]
+        raw_strat = str(out.get("strategy") or "picked_for_you").strip()[:64] or "picked_for_you"
+        raw_id = str(out.get("id") or out.get("railId") or out.get("rail_id") or "").strip()
+        if not raw_id:
+            derived = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in (raw_title or raw_strat).lower()).strip("_")
+            raw_id = derived[:64] or "rail"
+        out["id"] = raw_id[:64]
+        if raw_title:
+            out["title"] = raw_title
+        out["strategy"] = raw_strat
+        if out.get("reasoning") is None:
+            out["reasoning"] = ""
+        else:
+            out["reasoning"] = str(out["reasoning"]).strip()[:260]
+        anchor = out.get("anchorMediaKey")
+        if anchor is not None:
+            clean_anchor = str(anchor).strip()[:160]
+            out["anchorMediaKey"] = clean_anchor or None
+        raw_keys = out.get("mediaKeys")
+        if raw_keys is None and isinstance(out.get("items"), list):
+            raw_keys = [
+                (it.get("mediaKey") if isinstance(it, dict) else it)
+                for it in out["items"]
+            ]
+        if isinstance(raw_keys, list):
+            out["mediaKeys"] = [str(k).strip() for k in raw_keys if k is not None and str(k).strip()][:24]
+        return out
+
 
 class _GeminiHomepagePlanCore(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -130,6 +164,23 @@ class _GeminiHomepagePlanCore(BaseModel):
     rails: List[_GeminiRailPlan] = Field(default_factory=list, max_length=8)
     surpriseMediaKey: Optional[str] = Field(default=None, max_length=160)
     surpriseReason: str = Field(default="", max_length=220)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_plan_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if isinstance(out.get("rails"), list):
+            out["rails"] = out["rails"][:8]
+        if out.get("surpriseMediaKey") is not None:
+            clean_sk = str(out["surpriseMediaKey"]).strip()[:160]
+            out["surpriseMediaKey"] = clean_sk or None
+        if out.get("surpriseReason") is None:
+            out["surpriseReason"] = ""
+        else:
+            out["surpriseReason"] = str(out["surpriseReason"]).strip()[:220]
+        return out
 
 
 class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
@@ -139,6 +190,24 @@ class _GeminiHomepagePlan(_GeminiHomepagePlanCore):
     tonightsThreeReasons: List[str] = Field(default_factory=list, max_length=3)
     tonightsBackupKeys: List[str] = Field(default_factory=list, max_length=3)
     tonightsBackupReasons: List[str] = Field(default_factory=list, max_length=3)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_extended_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if out.get("nextBestWatchKey") is not None:
+            out["nextBestWatchKey"] = str(out["nextBestWatchKey"]).strip()[:160] or None
+        if out.get("nextBestWatchReason") is None:
+            out["nextBestWatchReason"] = ""
+        else:
+            out["nextBestWatchReason"] = str(out["nextBestWatchReason"]).strip()[:220]
+        for list_field in ("tonightsThreeKeys", "tonightsThreeReasons", "tonightsBackupKeys", "tonightsBackupReasons"):
+            raw_list = out.get(list_field)
+            if isinstance(raw_list, list):
+                out[list_field] = [str(x).strip()[:220] for x in raw_list if x is not None][:3]
+        return out
 
 
 def _best_stream_status(rec: CatalogRecordV3) -> str:
@@ -1297,9 +1366,12 @@ async def compose_homepage_v3(
             tonights_three_inst = (
                 " and in the same pass pick one nextBestWatchKey (+ short grounded nextBestWatchReason), "
                 "up to 3 diverse tonightsThreeKeys (+ matching tonightsThreeReasons), and up to 3 distinct tonightsBackupKeys "
-                "(+ matching tonightsBackupReasons). Return valid JSON matching _GeminiHomepagePlan."
+                "(+ matching tonightsBackupReasons). Output a JSON object with keys: rails (array of {id, title, strategy, "
+                "reasoning, anchorMediaKey, mediaKeys}), surpriseMediaKey, surpriseReason, nextBestWatchKey, "
+                "nextBestWatchReason, tonightsThreeKeys, tonightsThreeReasons, tonightsBackupKeys, tonightsBackupReasons."
                 if include_tonights_three
-                else ". Return valid JSON matching _GeminiHomepagePlanCore."
+                else ". Output a JSON object with keys: rails (array of {id, title, strategy, reasoning, anchorMediaKey, "
+                "mediaKeys}), surpriseMediaKey, surpriseReason."
             )
             system_inst = (
                 "You are Laterbox's Cloud Homepage Composer. Design a personalized discovery layout using ONLY the provided "
@@ -1349,7 +1421,7 @@ async def compose_homepage_v3(
                     contents=[{"role": "user", "parts": [{"text": prompt_payload}]}],
                     response_schema_model=schema_model,
                     temperature=0.25,
-                    max_output_tokens=2400 if include_tonights_three else 1800,
+                    max_output_tokens=2800 if include_tonights_three else 2200,
                 )
                 if isinstance(gen_res.parsedJson, dict):
                     gemini_plan = _GeminiHomepagePlan.model_validate(gen_res.parsedJson)
