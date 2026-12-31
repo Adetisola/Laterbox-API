@@ -1703,3 +1703,322 @@ def test_pass3_sqlite_merge_empty_map_replaces_existing_values():
     assert data["nested"] == {"negativeGenreAttribution": {}, "keep": "yes"}
     assert data["keepMap"] == {"x": 1, "y": 2}
     assert "removeMe" not in data
+
+
+# ---------------------------------------------------------------------------
+# Pass 4 Review Fixes (PR #16) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_pass4_partial_inline_shard_upsert_preserves_siblings_and_does_not_resurrect_deleted_alias():
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass4_inline_shard", db_override=db)
+
+    rec_a = CatalogRecordV3(canonicalId="imdb:tt4000001", mediaKey="moviebox:4001", title="Inline A", synopsis="Old A", available=True)
+    rec_b = CatalogRecordV3(canonicalId="imdb:tt4000002", mediaKey="moviebox:4002", title="Inline B", synopsis="Keep B", available=True)
+    rec_c_weak = CatalogRecordV3(canonicalId="moviebox:4003", mediaKey="moviebox:4003", title="Inline C", synopsis="Legacy C synopsis", available=True)
+
+    # Put A and B in the same shard manifest inline (find a pair that shares a shard).
+    sid_a = _shard_id_for_media_key(rec_a.canonicalId)
+    for n in range(4002, 4200):
+        cand_id = f"imdb:tt{n:07d}"
+        if _shard_id_for_media_key(cand_id) == sid_a:
+            rec_b = rec_b.model_copy(update={"canonicalId": cand_id, "mediaKey": f"moviebox:{n}"})
+            break
+    for n in range(4200, 4400):
+        cand_weak = f"moviebox:{n}"
+        if _shard_id_for_media_key(cand_weak) == sid_a:
+            rec_c_weak = rec_c_weak.model_copy(update={"canonicalId": cand_weak, "mediaKey": cand_weak})
+            break
+    assert _shard_id_for_media_key(rec_b.canonicalId) == sid_a
+    assert _shard_id_for_media_key(rec_c_weak.canonicalId) == sid_a
+
+    # Seed legacy inline shard manifest with NO per-record subcollection docs.
+    repo._catalog_col(db).document(sid_a).set({
+        "shardId": sid_a,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 3,
+        "canonicalIds": [rec_a.canonicalId, rec_b.canonicalId, rec_c_weak.canonicalId],
+        "records": {
+            rec_a.canonicalId: rec_a.model_dump(mode="json"),
+            rec_b.canonicalId: rec_b.model_dump(mode="json"),
+            rec_c_weak.canonicalId: rec_c_weak.model_dump(mode="json"),
+        },
+    })
+
+    # Upsert A and upgrade weak inline alias C -> imdb:tt4000003.
+    repo.upsert_catalog_records([
+        rec_a.model_copy(update={"synopsis": "Updated A"}),
+        rec_c_weak.model_copy(update={"canonicalId": "imdb:tt4000003", "imdbId": "tt4000003", "synopsis": ""}),
+    ])
+
+    # A is migrated to per-record doc with updated synopsis; B survives in manifest inline records & serving pool; C is not resurrected.
+    manifest = repo._catalog_col(db).document(sid_a).get().to_dict()
+    assert rec_a.canonicalId not in manifest["records"]
+    assert rec_c_weak.canonicalId not in manifest["records"]
+    assert rec_b.canonicalId in manifest["records"]
+    assert manifest["migratedToPerRecordDocs"] is False
+    assert rec_b.canonicalId in manifest["canonicalIds"]
+    assert rec_c_weak.canonicalId not in manifest["canonicalIds"]
+
+    pool = repo._catalog_col(db).document("serving_pool").get().to_dict()
+    pool_ids = {r["canonicalId"] for r in pool["records"]}
+    assert {rec_a.canonicalId, rec_b.canonicalId, "imdb:tt4000003"}.issubset(pool_ids)
+    assert rec_c_weak.canonicalId not in pool_ids
+
+    # Redirect exists for C and upgraded canonical record preserved legacy C's synopsis.
+    assert repo._catalog_redirect_doc(db, rec_c_weak.canonicalId).get().to_dict()["redirectTo"] == "imdb:tt4000003"
+    sid_c_new = _shard_id_for_media_key("imdb:tt4000003")
+    upgraded_c = repo._catalog_record_doc(db, sid_c_new, "imdb:tt4000003").get().to_dict()
+    assert upgraded_c["synopsis"] == "Legacy C synopsis"
+
+    # Fresh reader sees A (updated), B (inline), and upgraded C — not deleted weak alias C.
+    reader = EiV3Repository(prefix="pass4_inline_shard", db_override=db)
+    loaded = reader._load_catalog_shards()
+    assert loaded[sid_a].records[rec_a.canonicalId].synopsis == "Updated A"
+    assert loaded[sid_a].records[rec_b.canonicalId].synopsis == "Keep B"
+    assert rec_c_weak.canonicalId not in loaded[sid_a].records
+
+    # Now upsert B -> migrates B to per-record doc, clears inline map, and marks shard migrated.
+    repo.upsert_catalog_records([rec_b.model_copy(update={"synopsis": "Updated B"})])
+    manifest_after = repo._catalog_col(db).document(sid_a).get().to_dict()
+    assert manifest_after["records"] == {}
+    assert manifest_after["migratedToPerRecordDocs"] is True
+
+
+def test_pass4_playback_outcome_on_unmigrated_inline_record_migrates_safely():
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass4_inline_outcome", db_override=db)
+    now_ms = int(time.time() * 1000)
+
+    rec_a = CatalogRecordV3(
+        canonicalId="imdb:tt5000001",
+        mediaKey="moviebox:5001",
+        providerId="moviebox",
+        titleId="5001",
+        title="Inline Outcome A",
+        available=True,
+        providers={"moviebox": ProviderPresenceV3(providerId="moviebox", providerItemId="5001", mediaKey="moviebox:5001", streamStatus="UNKNOWN")},
+    )
+    sid = _shard_id_for_media_key(rec_a.canonicalId)
+    rec_b_id = "imdb:tt5000002"
+    rec_b_num = "5002"
+    for n in range(5002, 5200):
+        cand = f"imdb:tt{n:07d}"
+        if _shard_id_for_media_key(cand) == sid:
+            rec_b_id = cand
+            rec_b_num = str(n)
+            break
+    rec_b = CatalogRecordV3(
+        canonicalId=rec_b_id,
+        mediaKey=f"moviebox:{rec_b_num}",
+        providerId="moviebox",
+        titleId=rec_b_num,
+        title="Inline Outcome B",
+        available=True,
+        providers={"moviebox": ProviderPresenceV3(
+            providerId="moviebox",
+            providerItemId=rec_b_num,
+            mediaKey=f"moviebox:{rec_b_num}",
+            streamStatus="PLAYABLE",
+            streamVerifiedAtMs=now_ms,
+            lastVerifiedAtMs=now_ms,
+        )},
+    )
+
+    repo._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [rec_a.canonicalId, rec_b.canonicalId],
+        "records": {
+            rec_a.canonicalId: rec_a.model_dump(mode="json"),
+            rec_b.canonicalId: rec_b.model_dump(mode="json"),
+        },
+    })
+
+    # Pre-warm shard cache and serving pool so we verify A and B are not evicted.
+    repo._load_catalog_shards()
+    repo._serving_pool_records = [rec_a, rec_b]
+
+    # Record playback outcome on unmigrated inline record A.
+    out_a = repo.record_provider_stream_outcome("moviebox", "5001", playable=True)
+    assert out_a is not None
+    assert out_a.canonicalId == rec_a.canonicalId
+    assert out_a.providers["moviebox"].streamStatus == "PLAYABLE"
+
+    # A is migrated to its per-record doc and removed from inline map; sibling B remains intact inline.
+    a_doc = repo._catalog_record_doc(db, sid, rec_a.canonicalId).get()
+    assert a_doc.exists is True
+    assert a_doc.to_dict()["providers"]["moviebox"]["streamStatus"] == "PLAYABLE"
+    manifest = repo._catalog_col(db).document(sid).get().to_dict()
+    assert rec_a.canonicalId not in manifest["records"]
+    assert rec_b.canonicalId in manifest["records"]
+    assert manifest["migratedToPerRecordDocs"] is False
+    assert {r.canonicalId for r in repo._serving_pool_records} == {rec_a.canonicalId, rec_b.canonicalId}
+
+    # Unchanged outcome on unmigrated inline record B (within 6h) must NOT return None or evict B.
+    out_b = repo.record_provider_stream_outcome("moviebox", rec_b_num, playable=True)
+    assert out_b is not None
+    assert out_b.canonicalId == rec_b.canonicalId
+    assert rec_b.canonicalId in repo._catalog_shards[sid].records
+    assert {r.canonicalId for r in repo._serving_pool_records} == {rec_a.canonicalId, rec_b.canonicalId}
+
+
+def test_pass4_alias_chunking_merges_deletes_and_redirects_91_plus_aliases():
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass4_alias_chunk", db_override=db)
+
+    # Seed 95 weak aliases that will all merge into the same imdb canonical target (splits into 90 + 5).
+    # Give each alias a distinct releaseYear/title initially, then merge them via matching imdbId in one upsert batch.
+    alias_count = 95
+    target_imdb = "tt9191919"
+    target_cid = f"imdb:{target_imdb}"
+    alias_cids: List[str] = []
+    seed_recs: List[CatalogRecordV3] = []
+    for i in range(alias_count):
+        aid = f"moviebox:alias_{i:03d}"
+        alias_cids.append(aid)
+        seed_recs.append(
+            CatalogRecordV3(
+                canonicalId=aid,
+                mediaKey=aid,
+                providerId="moviebox",
+                titleId=f"alias_{i:03d}",
+                title=f"Alias Movie {i:03d}",
+                releaseYear=1920 + i,
+                keywords=[f"kw_{i:03d}"],
+                providers={
+                    "moviebox": ProviderPresenceV3(
+                        providerId="moviebox",
+                        providerItemId=f"alias_{i:03d}",
+                        mediaKey=aid,
+                    )
+                },
+            )
+        )
+    repo.upsert_catalog_records(seed_recs)
+
+    # Verify all 95 alias docs exist before upgrade.
+    for aid in alias_cids:
+        assert repo._catalog_record_doc(db, _shard_id_for_media_key(aid), aid).get().exists is True
+
+    # Upgrade all 95 aliases to the single canonical ID in one batch (90 + 5 split groups for the same target).
+    upgrade_recs = [
+        CatalogRecordV3(
+            canonicalId=target_cid,
+            imdbId=target_imdb,
+            mediaKey=aid,
+            providerId="moviebox",
+            titleId=f"alias_{i:03d}",
+            title="Unified Canonical Title",
+            keywords=[f"kw_{i:03d}"],
+        )
+        for i, aid in enumerate(alias_cids)
+    ]
+    repo.upsert_catalog_records(upgrade_recs)
+
+    # Canonical doc exists and EVERY ONE of the 95 alias docs is deleted & redirected (none of the first 90 dropped!).
+    target_doc = repo._catalog_record_doc(db, _shard_id_for_media_key(target_cid), target_cid).get()
+    assert target_doc.exists is True
+    for aid in alias_cids:
+        assert repo._catalog_record_doc(db, _shard_id_for_media_key(aid), aid).get().exists is False, f"alias not deleted: {aid}"
+        redir = repo._catalog_redirect_doc(db, aid).get()
+        assert redir.exists is True, f"alias missing redirect: {aid}"
+        assert redir.to_dict()["redirectTo"] == target_cid
+
+
+def test_pass4_lost_publication_race_invalidates_scoring_index(monkeypatch):
+    db = SqliteFirestoreClient(":memory:")
+    worker_a = EiV3Repository(prefix="pass4_score_race", db_override=db)
+    worker_b = EiV3Repository(prefix="pass4_score_race", db_override=db)
+
+    rec_0 = CatalogRecordV3(canonicalId="imdb:tt6000000", mediaKey="moviebox:6000", title="Seed Title", available=True)
+    rec_a = CatalogRecordV3(canonicalId="imdb:tt6000001", mediaKey="moviebox:6001", title="Race Title A", available=True)
+    rec_b = CatalogRecordV3(canonicalId="imdb:tt6000002", mediaKey="moviebox:6002", title="Race Title B", available=True)
+    worker_a.upsert_catalog_records([rec_0])
+    # Warm worker_a's scoring index and worker_b's cache.
+    initial_idx = worker_a.get_catalog_scoring_index()
+    assert initial_idx is not None
+    assert {e.canonicalId for e in initial_idx} == {rec_0.canonicalId}
+    worker_b._load_catalog_shards()
+
+    orig_bump = worker_a._bump_catalog_publish_generation
+    interleaved = {"done": False}
+
+    def bump_then_worker_b(db_arg, fb_fs, dirty_shards):
+        res = orig_bump(db_arg, fb_fs, dirty_shards)
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            worker_b.upsert_catalog_records([rec_b])
+        return res
+
+    monkeypatch.setattr(worker_a, "_bump_catalog_publish_generation", bump_then_worker_b)
+    worker_a.upsert_catalog_records([rec_a])
+
+    assert interleaved["done"] is True
+    # Lost publication race must invalidate scoring index alongside catalog and serving-pool caches.
+    assert worker_a._catalog_cache_exp == 0.0
+    assert worker_a._serving_pool_cache_exp == 0.0
+    assert worker_a._scoring_index is None
+    assert worker_a._scoring_index_pos == {}
+    assert worker_a._scoring_index_exp == 0.0
+
+    rebuilt = worker_a.get_catalog_scoring_index()
+    assert rebuilt is not None
+    assert {e.canonicalId for e in rebuilt} == {rec_0.canonicalId, rec_a.canonicalId, rec_b.canonicalId}
+
+
+def test_pass4_conflicting_media_attribution_merges_imported_topics_and_supports_undo(monkeypatch):
+    from ei.repository import InMemoryEiRepository
+    from ei.v3_models import FeedbackEventV3
+    from ei.v3_understanding import apply_feedback_events_to_profile_v3
+
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", InMemoryEiRepository)
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass4_neg_merge", db_override=db)
+    guest, account = "guest:neg_p4", "account:neg_p4"
+
+    repo.save_profile(account, UserUnderstandingProfileV3(
+        scopeKey=account,
+        summaryNarrative="Account profile",
+        negativePreferences={"drama": 1.2, "title:movie:conflict": 1.6},
+        negativeGenreAttribution={"movie:conflict": {"drama": 0.4}},
+    ))
+    repo.save_profile(guest, UserUnderstandingProfileV3(
+        scopeKey=guest,
+        summaryNarrative="Guest profile",
+        negativePreferences={"drama": 0.8, "horror": 0.4, "title:movie:conflict": 1.6},
+        negativeGenreAttribution={
+            "movie:conflict": {"drama": 0.9, "horror": 0.4, "thriller": 0.3},
+        },
+    ))
+
+    repo.link_guest_to_account_v3(guest, account)
+    linked = repo.get_profile(account)
+    assert linked is not None
+    # Existing account topic preserved; non-conflicting imported topic ("horror") merged; unimported ("thriller") excluded.
+    assert linked.negativeGenreAttribution["movie:conflict"] == {"drama": 0.4, "horror": 0.4}
+    assert linked.negativePreferences["drama"] == 1.2
+    assert linked.negativePreferences["horror"] == 0.4
+
+    # Undoing dislike on movie:conflict reverses BOTH account's drama delta and guest's imported horror delta.
+    after_undo, _, _ = apply_feedback_events_to_profile_v3(
+        linked,
+        [FeedbackEventV3(feedbackId="fb_undo_p4", recommendationId="rec_undo_p4", scopeKey=account, mediaKey="movie:conflict", action="reaction_cleared", createdAtMs=50)],
+    )
+    assert "horror" not in after_undo.negativePreferences
+    assert after_undo.negativePreferences["drama"] == pytest.approx(0.8)
+    assert "movie:conflict" not in after_undo.negativeGenreAttribution
