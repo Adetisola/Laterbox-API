@@ -422,8 +422,12 @@ def get_admin_catalog_status_v3(
 @router.post("/admin/catalog/migrate")
 def post_admin_catalog_migrate_v3(
     maxShards: int = 8,
+    startAfterShard: Optional[str] = None,
     _: AdminPrincipal = Depends(config_auth.require_admin_auth),
 ) -> Dict[str, Any]:
     """Idempotently migrates legacy inline catalog shards to scalable per-title Firestore documents."""
     with _translate_v3_persistence_errors():
-        return get_ei_v3_repository().migrate_legacy_catalog_shards(max_shards=max(1, min(8, maxShards)))
+        return get_ei_v3_repository().migrate_legacy_catalog_shards(
+            max_shards=max(1, min(8, maxShards)),
+            start_after_shard=startAfterShard,
+        )

@@ -4384,3 +4384,398 @@ def test_pass10_inline_fallback_verifies_shared_media_key_per_record_redirect():
     assert out_z[rec_x_inline.canonicalId].canonicalId == rec_z.canonicalId
     assert rec_y_pr.canonicalId not in hydrator._point_record_cache
     assert rec_z.canonicalId in hydrator._point_record_cache
+
+
+def test_pass11_migrate_aborts_on_concurrent_redirect_gen_bump_and_direct_redirect(monkeypatch):
+    """Pass 11 Finding 1: Concurrent redirect (with or without redirectGeneration bump) never recreates old doc."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    # Subcase A: redirectGeneration bumped + redirect doc written + old doc deleted between redirect lookup and tx.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass11_redir_gen", db_override=db_a)
+    old_cid = "imdb:tt9910001"
+    new_cid = "imdb:tt9910002"
+    sid_old = _shard_id_for_media_key(old_cid)
+    sid_new = _shard_id_for_media_key(new_cid)
+    rec_old = CatalogRecordV3(
+        canonicalId=old_cid,
+        mediaKey="moviebox:p11_old_mk",
+        title="Old Redirected Title",
+        available=True,
+    )
+    rec_new = CatalogRecordV3(
+        canonicalId=new_cid,
+        mediaKey="moviebox:p11_new_mk",
+        title="Canonical Target Title",
+        available=True,
+    )
+    repo_a._catalog_col(db_a).document(sid_old).set({
+        "shardId": sid_old,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [old_cid],
+        "records": {old_cid: rec_old.model_dump(mode="json")},
+    })
+    repo_a._catalog_record_doc(db_a, sid_new, new_cid).set(rec_new.model_dump(mode="json"))
+    repo_a._catalog_col(db_a).document("serving_pool").set({
+        "records": [rec_new.model_dump(mode="json")],
+        "publishGeneration": 0,
+    })
+
+    orig_resolve_a = repo_a._resolve_catalog_redirect_chains
+    injected_a = {"done": False}
+
+    def resolve_then_redirect_with_bump(db, start_ids, *, max_hops=16):
+        out = orig_resolve_a(db, start_ids, max_hops=max_hops)
+        if not injected_a["done"]:
+            injected_a["done"] = True
+            repo_a._catalog_redirect_doc(db, old_cid).set({
+                "fromCanonicalId": old_cid,
+                "redirectTo": new_cid,
+                "canonicalId": new_cid,
+            })
+            repo_a._catalog_redirect_meta_doc(db).set({"redirectGeneration": 1})
+            repo_a._catalog_record_doc(db, sid_old, old_cid).delete()
+        return out
+
+    monkeypatch.setattr(repo_a, "_resolve_catalog_redirect_chains", resolve_then_redirect_with_bump)
+    res_a = repo_a.migrate_legacy_catalog_shards()
+    assert injected_a["done"] is True
+    assert res_a["migratedShards"] == 1
+    assert res_a["migratedRecords"] == 0
+    assert repo_a._catalog_record_doc(db_a, sid_old, old_cid).get().exists is False
+    manifest_a = repo_a._catalog_col(db_a).document(sid_old).get().to_dict()
+    assert manifest_a["migratedToPerRecordDocs"] is True
+    assert manifest_a["records"] == {}
+    assert old_cid not in manifest_a["canonicalIds"]
+    pool_a = repo_a._catalog_col(db_a).document("serving_pool").get().to_dict()
+    assert old_cid not in {r["canonicalId"] for r in pool_a["records"]}
+
+    # Subcase B: Direct redirect doc written WITHOUT bumping redirectGeneration (defense in depth).
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass11_redir_direct", db_override=db_b)
+    repo_b._catalog_col(db_b).document(sid_old).set({
+        "shardId": sid_old,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [old_cid],
+        "records": {old_cid: rec_old.model_dump(mode="json")},
+    })
+    repo_b._catalog_record_doc(db_b, sid_new, new_cid).set(rec_new.model_dump(mode="json"))
+
+    orig_resolve_b = repo_b._resolve_catalog_redirect_chains
+    injected_b = {"done": False}
+
+    def resolve_then_direct_redirect_no_bump(db, start_ids, *, max_hops=16):
+        out = orig_resolve_b(db, start_ids, max_hops=max_hops)
+        if not injected_b["done"]:
+            injected_b["done"] = True
+            repo_b._catalog_redirect_doc(db, old_cid).set({
+                "fromCanonicalId": old_cid,
+                "redirectTo": new_cid,
+                "canonicalId": new_cid,
+            })
+        return out
+
+    monkeypatch.setattr(repo_b, "_resolve_catalog_redirect_chains", resolve_then_direct_redirect_no_bump)
+    res_b = repo_b.migrate_legacy_catalog_shards()
+    assert injected_b["done"] is True
+    assert res_b["migratedShards"] == 1
+    assert res_b["migratedRecords"] == 0
+    assert repo_b._catalog_record_doc(db_b, sid_old, old_cid).get().exists is False
+    manifest_b = repo_b._catalog_col(db_b).document(sid_old).get().to_dict()
+    assert manifest_b["migratedToPerRecordDocs"] is True
+    assert old_cid not in manifest_b["canonicalIds"]
+
+    # Subcase C: Concurrent redirectGeneration bump mid-serving_pool rebuild retries and omits deleted old doc.
+    db_c = SqliteFirestoreClient(":memory:")
+    repo_c = EiV3Repository(prefix="pass11_pool_redir", db_override=db_c)
+    keep_cid = "imdb:tt9910010"
+    drop_cid = "imdb:tt9910011"
+    sid_keep = _shard_id_for_media_key(keep_cid)
+    sid_drop = _shard_id_for_media_key(drop_cid)
+    rec_keep = CatalogRecordV3(canonicalId=keep_cid, mediaKey="moviebox:p11_keep_mk", title="Keep", available=True)
+    rec_drop = CatalogRecordV3(canonicalId=drop_cid, mediaKey="moviebox:p11_drop_mk", title="Drop", available=True)
+    repo_c._catalog_col(db_c).document(sid_keep).set({
+        "shardId": sid_keep,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [keep_cid],
+        "records": {keep_cid: rec_keep.model_dump(mode="json")},
+    })
+    repo_c._catalog_record_doc(db_c, sid_drop, drop_cid).set(rec_drop.model_dump(mode="json"))
+    repo_c._catalog_col(db_c).document("serving_pool").set({"records": [], "publishGeneration": 0})
+
+    orig_build_pool = repo_c._build_serving_pool_payload
+    injected_c = {"done": False}
+
+    def build_pool_then_bump(shards):
+        res = orig_build_pool(shards)
+        if not injected_c["done"]:
+            injected_c["done"] = True
+            repo_c._catalog_record_doc(db_c, sid_drop, drop_cid).delete()
+            repo_c._catalog_redirect_doc(db_c, drop_cid).set({
+                "fromCanonicalId": drop_cid,
+                "redirectTo": keep_cid,
+                "canonicalId": keep_cid,
+            })
+            repo_c._catalog_redirect_meta_doc(db_c).set({"redirectGeneration": 1})
+        return res
+
+    monkeypatch.setattr(repo_c, "_build_serving_pool_payload", build_pool_then_bump)
+    repo_c.migrate_legacy_catalog_shards()
+    assert injected_c["done"] is True
+    pool_c = repo_c._catalog_col(db_c).document("serving_pool").get().to_dict()
+    pool_ids_c = {r["canonicalId"] for r in pool_c["records"]}
+    assert keep_cid in pool_ids_c
+    assert drop_cid not in pool_ids_c
+
+
+def test_pass11_migrate_preserves_concurrent_inline_updates_and_deletes(monkeypatch):
+    """Pass 11 Finding 2: Concurrent updates to existing inline keys are retried or preserved, never discarded."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    # Subcase A: Migratable entry updated concurrently between snapshot and manifest write -> retried & newer persisted.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass11_inline_mig", db_override=db_a)
+    cid = "imdb:tt9910101"
+    sid = _shard_id_for_media_key(cid)
+    rec_v1 = CatalogRecordV3(canonicalId=cid, mediaKey="moviebox:p11_in_mk", title="Title V1", available=True)
+    rec_v2 = CatalogRecordV3(canonicalId=cid, mediaKey="moviebox:p11_in_mk", title="Title V2 Newer", available=True)
+    repo_a._catalog_col(db_a).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid],
+        "records": {cid: rec_v1.model_dump(mode="json")},
+    })
+
+    orig_bump_a = repo_a._bump_catalog_publish_generation
+    injected_a = {"done": False}
+
+    def bump_then_update_inline_once(db, fb_fs, dirty_shards):
+        out = orig_bump_a(db, fb_fs, dirty_shards)
+        if not injected_a["done"] and sid in dirty_shards:
+            injected_a["done"] = True
+            sref = repo_a._catalog_col(db).document(sid)
+            sdata = sref.get().to_dict()
+            sdata["records"][cid] = rec_v2.model_dump(mode="json")
+            sref.set(sdata, merge=False)
+        return out
+
+    monkeypatch.setattr(repo_a, "_bump_catalog_publish_generation", bump_then_update_inline_once)
+    res_a = repo_a.migrate_legacy_catalog_shards()
+    assert injected_a["done"] is True
+    assert res_a["migratedShards"] == 1
+    assert res_a["migratedRecords"] == 1
+    stored_a = repo_a._catalog_record_doc(db_a, sid, cid).get().to_dict()
+    assert stored_a["title"] == "Title V2 Newer"
+    manifest_a = repo_a._catalog_col(db_a).document(sid).get().to_dict()
+    assert manifest_a["migratedToPerRecordDocs"] is True
+    assert manifest_a["records"] == {}
+
+    # Subcase B: Unresolved retained entry updated concurrently -> newer retained value kept, deleted retained not resurrected.
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass11_inline_ret", db_override=db_b)
+    cyc_a = "moviebox:p11_cyc_a"
+    cyc_b = "moviebox:p11_cyc_b"
+    del_a = "moviebox:p11_del_a"
+    del_b = "moviebox:p11_del_b"
+    norm_cid = "imdb:tt9910102"
+    sid_b = _shard_id_for_media_key(norm_cid)
+    rec_cyc_v1 = CatalogRecordV3(canonicalId=cyc_a, mediaKey="moviebox:p11_cycmk", title="Cycle V1", available=True)
+    rec_cyc_v2 = CatalogRecordV3(canonicalId=cyc_a, mediaKey="moviebox:p11_cycmk", title="Cycle V2 Newer", available=True)
+    rec_del = CatalogRecordV3(canonicalId=del_a, mediaKey="moviebox:p11_delmk", title="Deleted Cycle", available=True)
+    rec_norm = CatalogRecordV3(canonicalId=norm_cid, mediaKey="moviebox:p11_normmk", title="Normal", available=True)
+    repo_b._catalog_col(db_b).document(sid_b).set({
+        "shardId": sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 3,
+        "canonicalIds": [cyc_a, del_a, norm_cid],
+        "records": {
+            cyc_a: rec_cyc_v1.model_dump(mode="json"),
+            del_a: rec_del.model_dump(mode="json"),
+            norm_cid: rec_norm.model_dump(mode="json"),
+        },
+    })
+    repo_b._catalog_redirect_doc(db_b, cyc_a).set({"fromCanonicalId": cyc_a, "redirectTo": cyc_b, "canonicalId": cyc_b})
+    repo_b._catalog_redirect_doc(db_b, cyc_b).set({"fromCanonicalId": cyc_b, "redirectTo": cyc_a, "canonicalId": cyc_a})
+    repo_b._catalog_redirect_doc(db_b, del_a).set({"fromCanonicalId": del_a, "redirectTo": del_b, "canonicalId": del_b})
+    repo_b._catalog_redirect_doc(db_b, del_b).set({"fromCanonicalId": del_b, "redirectTo": del_a, "canonicalId": del_a})
+
+    orig_bump_b = repo_b._bump_catalog_publish_generation
+    injected_b = {"done": False}
+
+    def bump_then_mutate_retained(db, fb_fs, dirty_shards):
+        out = orig_bump_b(db, fb_fs, dirty_shards)
+        if not injected_b["done"] and sid_b in dirty_shards:
+            injected_b["done"] = True
+            sref = repo_b._catalog_col(db).document(sid_b)
+            sdata = sref.get().to_dict()
+            sdata["records"][cyc_a] = rec_cyc_v2.model_dump(mode="json")
+            sdata["records"].pop(del_a, None)
+            sref.set(sdata, merge=False)
+        return out
+
+    monkeypatch.setattr(repo_b, "_bump_catalog_publish_generation", bump_then_mutate_retained)
+    res_b = repo_b.migrate_legacy_catalog_shards()
+    assert injected_b["done"] is True
+    assert res_b["migratedShards"] == 0
+    manifest_b = repo_b._catalog_col(db_b).document(sid_b).get().to_dict()
+    assert manifest_b["migratedToPerRecordDocs"] is False
+    assert manifest_b["records"][cyc_a]["title"] == "Cycle V2 Newer"
+    assert del_a not in manifest_b["records"]
+    assert norm_cid not in manifest_b["records"]
+
+    # Subcase C: Concurrent updates persist on every attempt (exhaustion) -> preserve live entry verbatim, flag False.
+    db_c = SqliteFirestoreClient(":memory:")
+    repo_c = EiV3Repository(prefix="pass11_inline_exhaust", db_override=db_c)
+    cid_c = "imdb:tt9910103"
+    sid_c = _shard_id_for_media_key(cid_c)
+    rec_c0 = CatalogRecordV3(canonicalId=cid_c, mediaKey="moviebox:p11_cmk", title="Title 0", available=True)
+    repo_c._catalog_col(db_c).document(sid_c).set({
+        "shardId": sid_c,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid_c],
+        "records": {cid_c: rec_c0.model_dump(mode="json")},
+    })
+
+    orig_bump_c = repo_c._bump_catalog_publish_generation
+    counter_c = {"n": 0}
+
+    def bump_always_mutates(db, fb_fs, dirty_shards):
+        out = orig_bump_c(db, fb_fs, dirty_shards)
+        if sid_c in dirty_shards:
+            counter_c["n"] += 1
+            sref = repo_c._catalog_col(db).document(sid_c)
+            sdata = sref.get().to_dict()
+            rec_next = rec_c0.model_copy(update={"title": f"Title Live {counter_c['n']}"})
+            sdata["records"][cid_c] = rec_next.model_dump(mode="json")
+            sref.set(sdata, merge=False)
+        return out
+
+    monkeypatch.setattr(repo_c, "_bump_catalog_publish_generation", bump_always_mutates)
+    res_c = repo_c.migrate_legacy_catalog_shards()
+    assert counter_c["n"] == 5
+    assert res_c["migratedShards"] == 0
+    manifest_c = repo_c._catalog_col(db_c).document(sid_c).get().to_dict()
+    assert manifest_c["migratedToPerRecordDocs"] is False
+    assert manifest_c["records"][cid_c]["title"] == "Title Live 5"
+
+
+def test_pass11_migrate_skips_unresolved_shards_without_starving_later_shards():
+    """Pass 11 Finding 3: Unresolved shards do not consume max_shards slots or starve later shards."""
+    from ei.v3_repository import _shard_id_for_media_key
+    from ei.v3_routes import post_admin_catalog_migrate_v3
+    import ei.v3_routes as v3_routes
+
+    def _pick_cid_for_shard(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    def _seed_shards():
+        db = SqliteFirestoreClient(":memory:")
+        repo = EiV3Repository(prefix="pass11_no_starve", db_override=db)
+        cyc_a = "moviebox:p11_s0_cyc_a"
+        cyc_b = "moviebox:p11_s0_cyc_b"
+        cid_1 = _pick_cid_for_shard("shard_01", 9921000)
+        cid_2 = _pick_cid_for_shard("shard_02", 9922000)
+        repo._catalog_col(db).document("shard_00").set({
+            "shardId": "shard_00",
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": 1,
+            "canonicalIds": [cyc_a],
+            "records": {
+                cyc_a: CatalogRecordV3(canonicalId=cyc_a, mediaKey="moviebox:p11_s0_mk", title="Cycle Only", available=True).model_dump(mode="json"),
+            },
+        })
+        repo._catalog_redirect_doc(db, cyc_a).set({"fromCanonicalId": cyc_a, "redirectTo": cyc_b, "canonicalId": cyc_b})
+        repo._catalog_redirect_doc(db, cyc_b).set({"fromCanonicalId": cyc_b, "redirectTo": cyc_a, "canonicalId": cyc_a})
+        repo._catalog_col(db).document("shard_01").set({
+            "shardId": "shard_01",
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": 1,
+            "canonicalIds": [cid_1],
+            "records": {
+                cid_1: CatalogRecordV3(canonicalId=cid_1, mediaKey="moviebox:p11_s1_mk", title="Shard 1 Title", available=True).model_dump(mode="json"),
+            },
+        })
+        repo._catalog_col(db).document("shard_02").set({
+            "shardId": "shard_02",
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": 1,
+            "canonicalIds": [cid_2],
+            "records": {
+                cid_2: CatalogRecordV3(canonicalId=cid_2, mediaKey="moviebox:p11_s2_mk", title="Shard 2 Title", available=True).model_dump(mode="json"),
+            },
+        })
+        return db, repo, cyc_a, cid_1, cid_2
+
+    # Repeated calls WITHOUT cursor must advance past unresolved shard_00.
+    db_nc, repo_nc, cyc_a, cid_1, cid_2 = _seed_shards()
+    r1 = repo_nc.migrate_legacy_catalog_shards(max_shards=1)
+    assert r1["migratedShards"] == 1
+    assert r1["migratedRecords"] == 1
+    assert r1["unresolvedShards"] == ["shard_00"]
+    assert r1["nextCursor"] == "shard_01"
+    assert r1["hasMore"] is True
+    assert repo_nc._catalog_record_doc(db_nc, "shard_01", cid_1).get().exists is True
+    assert repo_nc._catalog_record_doc(db_nc, "shard_02", cid_2).get().exists is False
+
+    r2 = repo_nc.migrate_legacy_catalog_shards(max_shards=1)
+    assert r2["migratedShards"] == 1
+    assert r2["migratedRecords"] == 1
+    assert r2["unresolvedShards"] == ["shard_00"]
+    assert r2["nextCursor"] is None
+    assert r2["hasMore"] is False
+    assert repo_nc._catalog_record_doc(db_nc, "shard_02", cid_2).get().exists is True
+    assert cyc_a in repo_nc._catalog_col(db_nc).document("shard_00").get().to_dict()["records"]
+
+    # Repeated calls WITH start_after_shard cursor also advance cleanly.
+    db_c, repo_c, _cyc_a, cid_1c, cid_2c = _seed_shards()
+    c1 = repo_c.migrate_legacy_catalog_shards(max_shards=1)
+    assert c1["unresolvedShards"] == ["shard_00"]
+    assert c1["nextCursor"] == "shard_01"
+    assert c1["hasMore"] is True
+    c2 = repo_c.migrate_legacy_catalog_shards(max_shards=1, start_after_shard=c1["nextCursor"])
+    assert c2["migratedShards"] == 1
+    assert c2["migratedRecords"] == 1
+    assert c2["unresolvedShards"] == []
+    assert c2["nextCursor"] is None
+    assert c2["hasMore"] is False
+    assert repo_c._catalog_record_doc(db_c, "shard_01", cid_1c).get().exists is True
+    assert repo_c._catalog_record_doc(db_c, "shard_02", cid_2c).get().exists is True
+
+    # Route forwards startAfterShard query parameter.
+    db_r, repo_r, _cyc_ar, cid_1r, cid_2r = _seed_shards()
+    orig_get_repo = v3_routes.get_ei_v3_repository
+    v3_routes.get_ei_v3_repository = lambda: repo_r
+    try:
+        rr = post_admin_catalog_migrate_v3(maxShards=1, startAfterShard="shard_01", _=None)
+    finally:
+        v3_routes.get_ei_v3_repository = orig_get_repo
+    assert rr["migratedShards"] == 1
+    assert repo_r._catalog_record_doc(db_r, "shard_01", cid_1r).get().exists is False
+    assert repo_r._catalog_record_doc(db_r, "shard_02", cid_2r).get().exists is True
