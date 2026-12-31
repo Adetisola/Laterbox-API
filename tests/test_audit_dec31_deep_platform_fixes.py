@@ -5813,3 +5813,359 @@ def test_pass13_serving_pool_exhaustion_retryable_and_repair_on_rerun(monkeypatc
     assert r4["migratedShards"] == 0
     assert r4["servingPoolUpdated"] is True
     assert r4["servingPoolRebuildFailed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Pass 14 Review Fixes (PR #16) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_pass14_rollback_checks_source_key_live_redirects_and_chains(monkeypatch):
+    """Pass 14 Finding 1: Rollback checks source key sk live redirect chains (tx & non-tx) including multi-hop, cycle, max_hops, and deleted redirects."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    def _make_mig_doc(repo: EiV3Repository, src_sid: str, sk: str, dc: str, title: str):
+        rec = CatalogRecordV3(canonicalId=dc, mediaKey=f"moviebox:p14_{dc}", title=title, available=True)
+        payload = rec.model_dump(mode="json")
+        src_canon = repo._canon_json(payload)
+        payload["_legacyMigrationMeta"] = {
+            "sourceShard": src_sid,
+            "sourceKey": sk,
+            "sourceCanon": src_canon,
+            "payloadCanon": src_canon,
+        }
+        return payload
+
+    for supports_tx in (True, False):
+        db = SqliteFirestoreClient(":memory:")
+        repo = EiV3Repository(prefix=f"pass14_sk_redir_{int(supports_tx)}", db_override=db)
+        src_sid = "shard_01"
+        dest_sid = "shard_05"
+
+        dc_direct_redir = _pick_cid_for(dest_sid, 9991000)
+        dc_multihop_redir = _pick_cid_for(dest_sid, 9991100)
+        dc_deleted_redir = _pick_cid_for(dest_sid, 9991200)
+        dc_cycle_redir = _pick_cid_for(dest_sid, 9991300)
+        dc_valid_multihop = _pick_cid_for(dest_sid, 9991400)
+        dc_over_hops = _pick_cid_for(dest_sid, 9991500)
+        dc_self_redir = _pick_cid_for(src_sid, 9991600)
+        dc_self_clean = _pick_cid_for(src_sid, 9991700)
+
+        sk_direct = "moviebox:p14_sk_direct"
+        sk_multi = "moviebox:p14_sk_multi"
+        sk_deleted = "moviebox:p14_sk_deleted"
+        sk_cycle = "moviebox:p14_sk_cycle"
+        sk_valid_multi = "moviebox:p14_sk_valid_multi"
+        sk_over = "moviebox:p14_h0"
+
+        docs = {
+            sk_direct: (dest_sid, dc_direct_redir, _make_mig_doc(repo, src_sid, sk_direct, dc_direct_redir, "Direct Redir")),
+            sk_multi: (dest_sid, dc_multihop_redir, _make_mig_doc(repo, src_sid, sk_multi, dc_multihop_redir, "Multi Redir")),
+            sk_deleted: (dest_sid, dc_deleted_redir, _make_mig_doc(repo, src_sid, sk_deleted, dc_deleted_redir, "Deleted Redir")),
+            sk_cycle: (dest_sid, dc_cycle_redir, _make_mig_doc(repo, src_sid, sk_cycle, dc_cycle_redir, "Cycle Redir")),
+            sk_valid_multi: (dest_sid, dc_valid_multihop, _make_mig_doc(repo, src_sid, sk_valid_multi, dc_valid_multihop, "Valid Multi")),
+            sk_over: (dest_sid, dc_over_hops, _make_mig_doc(repo, src_sid, sk_over, dc_over_hops, "Over Hops")),
+            dc_self_redir: (src_sid, dc_self_redir, _make_mig_doc(repo, src_sid, dc_self_redir, dc_self_redir, "Self Redir")),
+            dc_self_clean: (src_sid, dc_self_clean, _make_mig_doc(repo, src_sid, dc_self_clean, dc_self_clean, "Self Clean")),
+        }
+
+        inline_records = {}
+        targets_by_src = {}
+        for sk, (ds, dc, payload) in docs.items():
+            repo._catalog_record_doc(db, ds, dc).set(payload)
+            inline_records[sk] = {k: v for k, v in payload.items() if k != "_legacyMigrationMeta"}
+            targets_by_src[sk] = [(ds, dc)]
+
+        repo._catalog_col(db).document(src_sid).set({
+            "shardId": src_sid,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": len(inline_records),
+            "canonicalIds": list(inline_records.keys()),
+            "records": inline_records,
+        })
+
+        # Redirects are ONLY on source keys (none on dc/canonicalId/mediaKey).
+        repo._catalog_redirect_doc(db, sk_direct).set({"fromCanonicalId": sk_direct, "redirectTo": "imdb:tt9999001"})
+        repo._catalog_redirect_doc(db, sk_multi).set({"fromCanonicalId": sk_multi, "redirectTo": "moviebox:p14_hop_x"})
+        repo._catalog_redirect_doc(db, "moviebox:p14_hop_x").set({"fromCanonicalId": "moviebox:p14_hop_x", "redirectTo": "imdb:tt9999002"})
+        # sk_deleted has NO redirect doc (removed) while sk_deleted != dc_deleted_redir.
+        repo._catalog_redirect_doc(db, sk_cycle).set({"fromCanonicalId": sk_cycle, "redirectTo": "moviebox:p14_cyc_y"})
+        repo._catalog_redirect_doc(db, "moviebox:p14_cyc_y").set({"fromCanonicalId": "moviebox:p14_cyc_y", "redirectTo": sk_cycle})
+        repo._catalog_redirect_doc(db, sk_valid_multi).set({"fromCanonicalId": sk_valid_multi, "redirectTo": "moviebox:p14_vhop_1"})
+        repo._catalog_redirect_doc(db, "moviebox:p14_vhop_1").set({"fromCanonicalId": "moviebox:p14_vhop_1", "redirectTo": dc_valid_multihop})
+        # 17-hop chain (> max_hops=16) ending at dc_over_hops.
+        for i in range(16):
+            repo._catalog_redirect_doc(db, f"moviebox:p14_h{i}").set({
+                "fromCanonicalId": f"moviebox:p14_h{i}",
+                "redirectTo": f"moviebox:p14_h{i + 1}",
+            })
+        repo._catalog_redirect_doc(db, "moviebox:p14_h16").set({
+            "fromCanonicalId": "moviebox:p14_h16",
+            "redirectTo": dc_over_hops,
+        })
+        repo._catalog_redirect_doc(db, dc_self_redir).set({"fromCanonicalId": dc_self_redir, "redirectTo": "imdb:tt9999003"})
+
+        _pg, psgs = repo._read_catalog_publish_state(db)
+        all_keys = list(targets_by_src.keys())
+        del_n, del_tgts = repo._rollback_orphaned_migration_docs(
+            db,
+            None,
+            supports_tx,
+            src_sid,
+            targets_by_src,
+            all_keys,
+            psgs.get(src_sid, 0),
+            changed_src_keys=all_keys,
+            rollback_redirected=True,
+        )
+        assert del_n == 6
+        assert del_tgts == {
+            (dest_sid, dc_direct_redir),
+            (dest_sid, dc_multihop_redir),
+            (dest_sid, dc_deleted_redir),
+            (dest_sid, dc_cycle_redir),
+            (dest_sid, dc_over_hops),
+            (src_sid, dc_self_redir),
+        }
+        assert repo._catalog_record_doc(db, dest_sid, dc_valid_multihop).get().exists is True
+        assert repo._catalog_record_doc(db, src_sid, dc_self_clean).get().exists is True
+
+    # Full migration final create exhaustion with alias A -> B redirected to C deletes obsolete B.
+    db_e = SqliteFirestoreClient(":memory:")
+    repo_e = EiV3Repository(prefix="pass14_sk_exhaust", db_override=db_e)
+    alias_a = "moviebox:p14_ex_alias"
+    target_b = "imdb:tt9992001"
+    target_c = "imdb:tt9992999"
+    src_e = _shard_id_for_media_key(alias_a)
+    dest_e = _shard_id_for_media_key(target_b)
+    if src_e == dest_e:
+        for n in range(9992002, 9993000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) != src_e:
+                target_b = cand
+                dest_e = _shard_id_for_media_key(cand)
+                break
+    # Pick 51 extra records in src_e so chunk 2 triggers redirect_aborted after chunk 1 wrote alias A -> B.
+    extras_e: List[str] = []
+    n_e = 9993100
+    while len(extras_e) < 51:
+        cand = f"imdb:tt{n_e}"
+        n_e += 1
+        if _shard_id_for_media_key(cand) == src_e:
+            extras_e.append(cand)
+    recs_e = {
+        c: CatalogRecordV3(canonicalId=c, mediaKey=f"moviebox:p14_e_{i}", title=f"Extra {i}", available=True).model_dump(mode="json")
+        for i, c in enumerate(extras_e)
+    }
+    recs_e[alias_a] = CatalogRecordV3(canonicalId=target_b, mediaKey="moviebox:p14_ex_mk", title="Alias B", available=True).model_dump(mode="json")
+    repo_e._catalog_redirect_doc(db_e, alias_a).set({"fromCanonicalId": alias_a, "redirectTo": target_b, "canonicalId": target_b})
+    repo_e._catalog_col(db_e).document(src_e).set({
+        "shardId": src_e,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": len(recs_e),
+        "canonicalIds": list(recs_e.keys()),
+        "records": recs_e,
+    })
+
+    orig_tx_e = repo_e._run_db_tx
+    calls_e = {"n": 0, "g": 0}
+
+    def _abort_e(db_, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_create_if_absent":
+            calls_e["n"] += 1
+            if calls_e["n"] % 2 == 0:
+                if calls_e["n"] == 10:
+                    repo_e._catalog_redirect_doc(db_, alias_a).set({
+                        "fromCanonicalId": alias_a,
+                        "redirectTo": target_c,
+                        "canonicalId": target_c,
+                    })
+                calls_e["g"] += 1
+                repo_e._catalog_redirect_meta_doc(db_).set({"redirectGeneration": calls_e["g"]})
+        return orig_tx_e(db_, fb_fs, fn)
+
+    monkeypatch.setattr(repo_e, "_run_db_tx", _abort_e)
+    res_e = repo_e.migrate_legacy_catalog_shards()
+    assert src_e in res_e["unresolvedShards"]
+    assert repo_e._catalog_record_doc(db_e, dest_e, target_b).get().exists is False
+
+
+def test_pass14_retry_reconciles_tracked_targets_against_live_redirects_before_finalize(monkeypatch):
+    """Pass 14 Finding 2: Attempt 1 reconciles tracked target B against live redirects BEFORE finalizing."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    alias_a = "moviebox:p14_retry_alias"
+    src_sid = _shard_id_for_media_key(alias_a)
+    target_b = ""
+    target_c = "imdb:tt9994999"
+    keep_cid = ""
+    for n in range(9994000, 9994900):
+        cand = f"imdb:tt{n}"
+        s = _shard_id_for_media_key(cand)
+        if not target_b and s != src_sid:
+            target_b = cand
+        elif not keep_cid and s == src_sid:
+            keep_cid = cand
+        if target_b and keep_cid:
+            break
+    assert target_b and keep_cid
+    dest_sid = _shard_id_for_media_key(target_b)
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass14_retry_redir", db_override=db)
+
+    rec_b = CatalogRecordV3(canonicalId=target_b, mediaKey="moviebox:p14_retry_mk_b", title="Obsolete B", available=True)
+    rec_keep = CatalogRecordV3(canonicalId=keep_cid, mediaKey="moviebox:p14_retry_mk_k", title="Keep Rec", available=True)
+    repo._catalog_redirect_doc(db, alias_a).set({
+        "fromCanonicalId": alias_a,
+        "redirectTo": target_b,
+        "canonicalId": target_b,
+    })
+    repo._catalog_col(db).document(src_sid).set({
+        "shardId": src_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [alias_a, keep_cid],
+        "records": {
+            alias_a: rec_b.model_dump(mode="json"),
+            keep_cid: rec_keep.model_dump(mode="json"),
+        },
+    })
+
+    orig_tx = repo._run_db_tx
+    inj = {"done": False}
+
+    def _redirect_before_first_manifest(db_, fb_fs, fn):
+        if not inj["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
+            inj["done"] = True
+            # Attempt 0 already created durable target_b in dest_sid.
+            assert repo._catalog_record_doc(db_, dest_sid, target_b).get().exists is True
+            # Redirect alias_a -> target_c and bump redirectGeneration to force Attempt 1.
+            repo._catalog_redirect_doc(db_, alias_a).set({
+                "fromCanonicalId": alias_a,
+                "redirectTo": target_c,
+                "canonicalId": target_c,
+            })
+            repo._catalog_redirect_meta_doc(db_).set({"redirectGeneration": 1})
+        return orig_tx(db_, fb_fs, fn)
+
+    monkeypatch.setattr(repo, "_run_db_tx", _redirect_before_first_manifest)
+    res = repo.migrate_legacy_catalog_shards()
+    assert res["migratedShards"] == 1
+    assert res["unresolvedShards"] == []
+    assert repo._catalog_record_doc(db, dest_sid, target_b).get().exists is False
+    assert repo._catalog_record_doc(db, src_sid, keep_cid).get().exists is True
+
+    src_manifest = repo._catalog_col(db).document(src_sid).get().to_dict()
+    dest_manifest = repo._catalog_col(db).document(dest_sid).get().to_dict()
+    assert src_manifest["migratedToPerRecordDocs"] is True
+    assert keep_cid in src_manifest["canonicalIds"]
+    assert target_b not in src_manifest["canonicalIds"]
+    assert target_b not in dest_manifest["canonicalIds"]
+
+    loaded, _ = repo._load_durable_catalog_shards_from_db(db)
+    assert keep_cid in loaded[src_sid].records
+    assert target_b not in loaded[dest_sid].records
+
+
+def test_pass14_pending_dest_manifest_shards_persisted_and_repaired_on_rerun(monkeypatch):
+    """Pass 14 Finding 3: Failed dest-only manifest rebuild persists in pendingDestManifestShards and repairs on rerun."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    alias = "moviebox:p14_pdest_alias"
+    src_sid = _shard_id_for_media_key(alias)
+    target = ""
+    for n in range(9995000, 9995900):
+        cand = f"imdb:tt{n}"
+        if _shard_id_for_media_key(cand) != src_sid:
+            target = cand
+            break
+    assert target
+    dest_sid = _shard_id_for_media_key(target)
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass14_pending_dest", db_override=db)
+
+    rec_rescued = CatalogRecordV3(
+        canonicalId=target,
+        mediaKey="moviebox:p14_pdest_mk",
+        title="Rescued Pending Dest",
+        available=True,
+    )
+    repo._catalog_redirect_doc(db, alias).set({"fromCanonicalId": alias, "redirectTo": target, "canonicalId": target})
+    repo._catalog_col(db).document(src_sid).set({
+        "shardId": src_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [alias],
+        "records": {alias: rec_rescued.model_dump(mode="json")},
+    })
+    repo._catalog_col(db).document("serving_pool").set({"records": [], "publishGeneration": 0})
+
+    orig_tx = repo._run_db_tx
+    fail_dest = {"active": True}
+
+    def _conflict_dest_manifest(db_, fb_fs, fn):
+        if fail_dest["active"] and getattr(fn, "__name__", "") == "_tx_update_dest_manifest":
+            pm_ref = repo._global_meta_doc(db_, "catalog_publish_state")
+            pm = pm_ref.get().to_dict() or {"generation": 0, "shardGenerations": {}}
+            sgs = dict(pm.get("shardGenerations") or {})
+            sgs[dest_sid] = int(sgs.get(dest_sid) or 0) + 1
+            pm_ref.set({
+                "generation": int(pm.get("generation") or 0) + 1,
+                "shardGenerations": sgs,
+                "servingPoolRebuildNeeded": bool(pm.get("servingPoolRebuildNeeded")),
+                "pendingDestManifestShards": list(pm.get("pendingDestManifestShards") or []),
+            })
+        return orig_tx(db_, fb_fs, fn)
+
+    monkeypatch.setattr(repo, "_run_db_tx", _conflict_dest_manifest)
+
+    r1 = repo.migrate_legacy_catalog_shards()
+    assert r1["migratedShards"] == 1
+    assert dest_sid in r1["unresolvedShards"]
+    assert r1["hasMore"] is True
+    assert r1["retryable"] is True
+
+    pm1 = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert dest_sid in (pm1.get("pendingDestManifestShards") or [])
+    assert pm1.get("servingPoolRebuildNeeded") is True
+
+    # Concurrent _bump_catalog_publish_generation preserves both pending flags.
+    repo._bump_catalog_publish_generation(db, None, {src_sid})
+    pm_after_bump = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert dest_sid in (pm_after_bump.get("pendingDestManifestShards") or [])
+    assert pm_after_bump.get("servingPoolRebuildNeeded") is True
+
+    # Second run with start_after_shard="shard_07" (0 source shards examined) repairs dest_sid and serving_pool.
+    fail_dest["active"] = False
+    r2 = repo.migrate_legacy_catalog_shards(start_after_shard="shard_07")
+    assert r2["migratedShards"] == 0
+    assert r2["unresolvedShards"] == []
+    assert r2["servingPoolUpdated"] is True
+    assert r2["hasMore"] is False
+    assert r2["retryable"] is False
+
+    pm2 = repo._global_meta_doc(db, "catalog_publish_state").get().to_dict()
+    assert (pm2.get("pendingDestManifestShards") or []) == []
+    assert pm2.get("servingPoolRebuildNeeded") is False
+
+    dest_manifest = repo._catalog_col(db).document(dest_sid).get().to_dict()
+    assert target in dest_manifest["canonicalIds"]
+    pool_after = repo._catalog_col(db).document("serving_pool").get().to_dict()
+    assert target in {r["canonicalId"] for r in pool_after["records"]}
