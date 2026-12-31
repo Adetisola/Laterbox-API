@@ -78,7 +78,18 @@ def test_gateway_seconds_until_pacific_midnight_near_midnight_and_dst():
 
 def test_ei_recent_events_cache_uses_lru_not_clear():
     repo = EiV3Repository()
-    assert hasattr(repo._recent_events_cache, "move_to_end")
+    repo._require_db = lambda: object()
+    collection = MagicMock()
+    collection.order_by.return_value.limit.return_value.stream.return_value = []
+    repo._events_col = lambda db, scope: collection
+    for i in range(512):
+        repo.list_recent_events(f"scope:{i}")
+    repo.list_recent_events("scope:0")
+    repo.list_recent_events("scope:512")
+    assert len(repo._recent_events_cache) == 512
+    assert ("scope:0", 120) in repo._recent_events_cache
+    assert ("scope:1", 120) not in repo._recent_events_cache
+    assert all((f"scope:{i}", 120) in repo._recent_events_cache for i in range(2, 513))
 
 
 def test_ei_v3_paused_shortcuts_only_clean_profiles():
@@ -263,6 +274,7 @@ def test_status_monitoring_not_stale_between_15m_cron_ticks():
     assert ov["monitoringIntervalSeconds"] == 900
     assert ov["isStale"] is False
     assert ov["overallStatus"] == "operational"
+    assert "data >45m stale" in ov["severityRules"]
 
 
 def test_geo_location_source_reflects_deployment_provider(monkeypatch):
@@ -401,3 +413,87 @@ def test_wikidata_helpers_handle_null_claim_lists():
     assert metadata_enrichment._wikidata_has_screen_occupation(None) is False
     assert metadata_enrichment._wikidata_claim({"P569": None}, "P569") is None
     assert metadata_enrichment._wikidata_claim(None, "P569") is None
+
+
+@pytest.mark.parametrize("task,module", [
+    ("homepage_composition", "ei.v3_composer"),
+    ("recommendation_reasoning", "ei.recommendations"),
+])
+def test_interactive_understanding_tasks_enforce_wall_deadline(monkeypatch, task, module):
+    import inspect
+    import importlib
+
+    source = inspect.getsource(importlib.import_module(module))
+    assert f'task="{task}",\n                        priority=TaskPriority.USER_UNDERSTANDING,\n                        enforceWallClockDeadline=True' in source
+    adapter = MagicMock()
+    adapter.is_configured.return_value = True
+    gw = ModelGateway(adapter=adapter)
+    observed = []
+
+    async def timeout_wait(awaitable, timeout):
+        observed.append(timeout)
+        awaitable.close()
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr("gateway.service.asyncio.wait_for", timeout_wait)
+    with pytest.raises(GatewayError) as exc:
+        asyncio.run(gw.generate_structured(
+            options=GatewayRequestOptions(task=task, priority=TaskPriority.USER_UNDERSTANDING,
+                                          enforceWallClockDeadline=True),
+            contents=[],
+        ))
+    assert exc.value.kind == GatewayErrorKind.TIMEOUT
+    assert len(observed) == 1 and observed[0] > 0
+
+
+@pytest.mark.parametrize("error,status", [
+    (GatewayError(GatewayErrorKind.QUOTA_EXHAUSTED, "budget", status_code=429), 429),
+    (RuntimeError("database failure"), 503),
+])
+def test_tts_budget_check_fails_closed_and_reuses_policy(monkeypatch, error, status):
+    import gateway
+    from ai import tts
+
+    tts.reset_tts_cache()
+    policy = MagicMock(globalPaused=False, disabledModels=[])
+    gw = MagicMock()
+    gw.get_policy.return_value = policy
+    gw._check_gate_and_budget.side_effect = error
+    monkeypatch.setattr(gateway, "get_model_gateway", lambda: gw)
+    monkeypatch.setattr(tts.security, "resolve_ei_identity", lambda request: MagicMock(scope_key="test:budget"))
+    monkeypatch.setattr(tts, "_allow_tts_request", lambda *args: True)
+    monkeypatch.setattr(tts.titles, "get_gemini_api_key", lambda: "test-key")
+    result = asyncio.run(tts.post_assistant_tts(MagicMock(), tts.AssistantTtsRequest(text="budget check")))
+    assert result.status_code == status
+    gw.get_policy.assert_called_once_with()
+    assert gw._check_gate_and_budget.call_args.args[1] is policy
+
+
+def test_updates_no_release_clears_last_good_before_upstream_failure(monkeypatch):
+    updates.reset_update_caches()
+    release = {"tag_name": "v1.2.0", "draft": False, "prerelease": False,
+               "assets": [{"name": "laterbox.apk", "id": 1}]}
+    releases = iter([(release, {}), ({**release, "prerelease": True}, {}),
+                     updates._UpdateUpstreamError(502, "upstream_error", "github 502")])
+
+    def latest(repo):
+        value = next(releases)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(updates, "_get_latest_release_cached", latest)
+    monkeypatch.setattr(updates, "_resolve_release_version_code", lambda repo, rel: 240)
+    repo = updates._get_repo_slug("public")
+
+    def expire():
+        with updates._state_lock:
+            _, rec, good_at, good_rec = updates._recommendation_cache[repo]
+            updates._recommendation_cache[repo] = (time.monotonic() - 1, rec, good_at, good_rec)
+
+    assert updates.get_latest_production_recommendation() == (240, "v1.2.0")
+    expire()
+    assert updates.get_latest_production_recommendation() is None
+    assert updates._recommendation_cache[repo][2:] == (0.0, None)
+    expire()
+    assert updates.get_latest_production_recommendation() is None

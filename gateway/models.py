@@ -324,6 +324,7 @@ class GatewayRequestOptions(BaseModel):
     idempotencyKey: Optional[str] = None
     budgetReservationTokens: int = Field(default=0, ge=0, le=500_000)
     useGoogleSearchGrounding: bool = False
+    enforceWallClockDeadline: bool = False
 
 
 class GatewayResult(BaseModel):

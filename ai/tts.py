@@ -422,17 +422,20 @@ async def post_assistant_tts(request: Request, body: AssistantTtsRequest):
         return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     try:
-        from gateway import GatewayError, GatewayRequestOptions, TaskPriority, get_model_gateway
-        gw = get_model_gateway()
-        gw._check_gate_and_budget(
+        from gateway import GatewayError, GatewayRequestOptions, TaskPriority
+        if get_model_gateway is None:
+            return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
+        await asyncio.to_thread(
+            gw._check_gate_and_budget,
             GatewayRequestOptions(task="assistant_tts", priority=TaskPriority.USER_FACING),
-            gw.get_policy(),
+            gw_policy,
         )
     except GatewayError as exc:
         status_code = 429 if exc.status_code == 429 else 503
         return JSONResponse(status_code=status_code, content={"error": "tts_unavailable"})
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("TTS gateway budget check failed; failing closed: %s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"error": "tts_unavailable"})
 
     tagged_text = insert_contextual_expressive_tag(normalized_text)
     if speed >= 1.12:

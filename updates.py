@@ -1518,6 +1518,8 @@ def get_latest_production_recommendation() -> Optional[Tuple[int, str]]:
             with _state_lock:
                 _recommendation_cache[repo] = (now + 30.0, last_good, last_good_at, last_good)
             return last_good
+        if not upstream_failed:
+            last_good_at, last_good = 0.0, None
         neg_ttl = 10.0 if upstream_failed else 60.0
         with _state_lock:
             _recommendation_cache[repo] = (now + neg_ttl, None, last_good_at, last_good)

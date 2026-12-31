@@ -601,6 +601,7 @@ async def compute_recommendations_v2(
                     options=GatewayRequestOptions(
                         task="recommendation_reasoning",
                         priority=TaskPriority.USER_UNDERSTANDING,
+                        enforceWallClockDeadline=True,
                         cacheKey=rec_cache,
                         cacheTtlSec=180.0,
                     ),

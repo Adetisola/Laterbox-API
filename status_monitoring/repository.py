@@ -485,7 +485,7 @@ def _assemble_overview_response(
         "alerting": get_alerting_status_summary(),
         "catalogFreshness": catalog_freshness,
         "severityRules": (
-            "Full maintenance -> Maintenance. No verified checks or data >30m stale -> Unknown. "
+            f"Full maintenance -> Maintenance. No verified checks or data >{max(interval_ms * 3, 45 * 60 * 1000) // 60_000}m stale -> Unknown. "
             "Critical service outage (Core API, Firestore, Auth) or 2+ primary outages -> Major Outage. "
             "Single primary outage (Streaming, Catalogue, Search) -> Partial Outage. "
             "Any degraded service or secondary outage -> Degraded. Otherwise -> Operational."

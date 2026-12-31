@@ -685,7 +685,7 @@ class ModelGateway:
                 schema_mismatch_count = 0
                 wall_deadline_mono = (
                     time.monotonic() + max(route.timeoutSec * 2.2, 22.0)
-                    if options.priority == TaskPriority.USER_FACING
+                    if options.priority == TaskPriority.USER_FACING or options.enforceWallClockDeadline
                     else None
                 )
 

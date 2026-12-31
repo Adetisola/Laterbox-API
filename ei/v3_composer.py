@@ -1452,6 +1452,7 @@ async def compose_homepage_v3(
                     options=GatewayRequestOptions(
                         task="homepage_composition",
                         priority=TaskPriority.USER_UNDERSTANDING,
+                        enforceWallClockDeadline=True,
                         cacheKey=comp_cache_key,
                         cacheTtlSec=min(300.0, float(policy.homepageCompositionTtlSec)),
                     ),
