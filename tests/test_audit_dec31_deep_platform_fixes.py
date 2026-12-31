@@ -2022,3 +2022,459 @@ def test_pass4_conflicting_media_attribution_merges_imported_topics_and_supports
     assert "horror" not in after_undo.negativePreferences
     assert after_undo.negativePreferences["drama"] == pytest.approx(0.8)
     assert "movie:conflict" not in after_undo.negativeGenreAttribution
+
+
+def test_pass5_concurrent_publisher_excludes_durable_redirected_inline_alias(monkeypatch):
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    writer_a = EiV3Repository(prefix="pass5_redir_race", db_override=db)
+    writer_b = EiV3Repository(prefix="pass5_redir_race", db_override=db)
+
+    alias_a = CatalogRecordV3(
+        canonicalId="moviebox:p5_alias_a",
+        mediaKey="moviebox:p5_alias_a",
+        providerId="moviebox",
+        titleId="p5_alias_a",
+        title="Stale Inline Alias A",
+        available=True,
+    )
+    sid = _shard_id_for_media_key(alias_a.canonicalId)
+
+    # Pick sibling, canonical inline (with self-targeting mediaKey redirect), late-redirected alias, and writer B's upsert on the same shard.
+    same_shard_ids: List[str] = []
+    for n in range(7000010, 7000500):
+        cand = f"imdb:tt{n}"
+        if _shard_id_for_media_key(cand) == sid:
+            same_shard_ids.append(cand)
+            if len(same_shard_ids) >= 4:
+                break
+    assert len(same_shard_ids) == 4
+    sib_id, keep_inline_id, late_alias_id, writer_b_id = same_shard_ids
+
+    sib_b = CatalogRecordV3(canonicalId=sib_id, mediaKey="moviebox:p5_sib_b", title="Keep Inline B", available=True)
+    keep_inline = CatalogRecordV3(
+        canonicalId=keep_inline_id,
+        mediaKey="moviebox:p5_self_mk",
+        title="Canonical Inline With Redirected MediaKey",
+        available=True,
+    )
+    late_alias = CatalogRecordV3(
+        canonicalId=late_alias_id,
+        mediaKey="moviebox:p5_late_alias",
+        title="Late Redirected Inline Alias",
+        available=True,
+    )
+    canonical_a = CatalogRecordV3(
+        canonicalId="imdb:tt7000001",
+        mediaKey="moviebox:p5_alias_a",
+        title="Upgraded Canonical A",
+        available=True,
+    )
+    writer_b_rec = CatalogRecordV3(
+        canonicalId=writer_b_id,
+        mediaKey="moviebox:p5_writer_b",
+        title="Writer B Unrelated Record",
+        available=True,
+    )
+
+    # Seed shard manifest with inline records before writer A cleans the manifest.
+    writer_a._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 4,
+        "canonicalIds": [alias_a.canonicalId, sib_b.canonicalId, keep_inline.canonicalId, late_alias.canonicalId],
+        "records": {
+            alias_a.canonicalId: alias_a.model_dump(mode="json"),
+            sib_b.canonicalId: sib_b.model_dump(mode="json"),
+            keep_inline.canonicalId: keep_inline.model_dump(mode="json"),
+            late_alias.canonicalId: late_alias.model_dump(mode="json"),
+        },
+    })
+
+    # Simulate writer A having committed canonical A + redirect for alias_a, plus a redirect from
+    # keep_inline's mediaKey pointing TO keep_inline itself (must NOT drop keep_inline).
+    sid_a_new = _shard_id_for_media_key(canonical_a.canonicalId)
+    writer_a._catalog_record_doc(db, sid_a_new, canonical_a.canonicalId).set(canonical_a.model_dump(mode="json"))
+    writer_a._catalog_redirect_doc(db, alias_a.canonicalId).set({
+        "fromCanonicalId": alias_a.canonicalId,
+        "redirectTo": canonical_a.canonicalId,
+        "canonicalId": canonical_a.canonicalId,
+    })
+    writer_a._catalog_redirect_doc(db, keep_inline.mediaKey).set({
+        "fromCanonicalId": keep_inline.mediaKey,
+        "redirectTo": keep_inline.canonicalId,
+        "canonicalId": keep_inline.canonicalId,
+    })
+
+    # Inject a concurrent redirect for late_alias AFTER _load_durable_catalog_shards_from_db finishes
+    # and BEFORE _tx_pub_manifest executes, verifying _tx_pub_manifest strips it atomically.
+    orig_load_durable = writer_b._load_durable_catalog_shards_from_db
+    injected = {"done": False}
+
+    def load_then_commit_late_redirect(*args, **kwargs):
+        res = orig_load_durable(*args, **kwargs)
+        if not injected["done"]:
+            injected["done"] = True
+            writer_a._catalog_redirect_doc(db, late_alias.canonicalId).set({
+                "fromCanonicalId": late_alias.canonicalId,
+                "redirectTo": "imdb:tt7000999",
+                "canonicalId": "imdb:tt7000999",
+            })
+        return res
+
+    monkeypatch.setattr(writer_b, "_load_durable_catalog_shards_from_db", load_then_commit_late_redirect)
+    writer_b.upsert_catalog_records([writer_b_rec])
+    assert injected["done"] is True
+
+    manifest = writer_b._catalog_col(db).document(sid).get().to_dict()
+    assert alias_a.canonicalId not in manifest["records"]
+    assert alias_a.canonicalId not in manifest["canonicalIds"]
+    assert late_alias.canonicalId not in manifest["records"]
+    assert late_alias.canonicalId not in manifest["canonicalIds"]
+    assert sib_b.canonicalId in manifest["records"]
+    assert keep_inline.canonicalId in manifest["records"]
+    assert manifest["migratedToPerRecordDocs"] is False
+
+    pool = writer_b._catalog_col(db).document("serving_pool").get().to_dict()
+    pool_ids = {r["canonicalId"] for r in pool["records"]}
+    assert alias_a.canonicalId not in pool_ids
+    assert late_alias.canonicalId not in pool_ids
+    assert {canonical_a.canonicalId, sib_b.canonicalId, keep_inline.canonicalId, writer_b_rec.canonicalId}.issubset(pool_ids)
+
+
+def test_pass5_playback_migration_between_manifest_read_and_stream_not_lost(monkeypatch):
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass5_mig_order", db_override=db)
+
+    rec = CatalogRecordV3(
+        canonicalId="imdb:tt7100001",
+        mediaKey="moviebox:7101",
+        providerId="moviebox",
+        titleId="7101",
+        title="Playback Migration Race",
+        available=True,
+        providers={
+            "moviebox": ProviderPresenceV3(
+                providerId="moviebox",
+                providerItemId="7101",
+                mediaKey="moviebox:7101",
+                streamStatus="UNKNOWN",
+            )
+        },
+    )
+    sid = _shard_id_for_media_key(rec.canonicalId)
+    repo._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [rec.canonicalId],
+        "records": {rec.canonicalId: rec.model_dump(mode="json")},
+    })
+
+    # Track order of manifest read vs per-record stream and trigger playback migration in between.
+    events: List[str] = []
+    migrated_in_gap = {"done": False}
+    orig_catalog_col = repo._catalog_col
+    orig_records_col = repo._catalog_records_col
+
+    class _RecordingDocRef:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def get(self, *args, **kwargs):
+            events.append("manifest_get")
+            return self._inner.get(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _RecordingCatalogCol:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def document(self, doc_id):
+            doc = self._inner.document(doc_id)
+            if doc_id == sid:
+                return _RecordingDocRef(doc)
+            return doc
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _RecordingSubCol:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def stream(self, *args, **kwargs):
+            events.append("subcol_stream")
+            if not migrated_in_gap["done"]:
+                migrated_in_gap["done"] = True
+                # Temporarily restore original methods so playback migration runs cleanly without recursion.
+                repo._catalog_col = orig_catalog_col
+                repo._catalog_records_col = orig_records_col
+                try:
+                    out = repo.record_provider_stream_outcome("moviebox", "7101", playable=True)
+                    assert out is not None
+                    assert out.providers["moviebox"].streamStatus == "PLAYABLE"
+                finally:
+                    repo._catalog_col = _wrapped_catalog_col
+                    repo._catalog_records_col = _wrapped_records_col
+            return self._inner.stream(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _wrapped_catalog_col(db_arg):
+        return _RecordingCatalogCol(orig_catalog_col(db_arg))
+
+    def _wrapped_records_col(db_arg, shard_id):
+        sub = orig_records_col(db_arg, shard_id)
+        if shard_id == sid:
+            return _RecordingSubCol(sub)
+        return sub
+
+    monkeypatch.setattr(repo, "_catalog_col", _wrapped_catalog_col)
+    monkeypatch.setattr(repo, "_catalog_records_col", _wrapped_records_col)
+
+    loaded, _reads = repo._load_durable_catalog_shards_from_db(db, [sid])
+    assert migrated_in_gap["done"] is True
+    assert events == ["manifest_get", "subcol_stream"]
+    assert rec.canonicalId in loaded[sid].records
+    assert loaded[sid].records[rec.canonicalId].providers["moviebox"].streamStatus == "PLAYABLE"
+    assert loaded[sid].migratedToPerRecordDocs is True
+
+    # Also verify inline entry survives even if subcollection stream yields nothing (migration after stream start).
+    rec_inline_only = CatalogRecordV3(
+        canonicalId="imdb:tt7100002",
+        mediaKey="moviebox:7102",
+        title="Still Inline During Stream",
+        available=True,
+    )
+    sid2 = _shard_id_for_media_key(rec_inline_only.canonicalId)
+    monkeypatch.setattr(repo, "_catalog_col", orig_catalog_col)
+    monkeypatch.setattr(repo, "_catalog_records_col", orig_records_col)
+    repo._catalog_col(db).document(sid2).set({
+        "shardId": sid2,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [rec_inline_only.canonicalId],
+        "records": {rec_inline_only.canonicalId: rec_inline_only.model_dump(mode="json")},
+    })
+    loaded2, _ = repo._load_durable_catalog_shards_from_db(db, [sid2])
+    assert rec_inline_only.canonicalId in loaded2[sid2].records
+    assert loaded2[sid2].migratedToPerRecordDocs is False
+
+
+def test_pass5_cold_sqlite_scoring_index_and_hydration_include_inline_with_precedence_and_redirects():
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass5_cold_sqlite"
+    seed = EiV3Repository(prefix=prefix, db_override=db)
+
+    rec_a_stale = CatalogRecordV3(
+        canonicalId="imdb:tt7200001",
+        mediaKey="moviebox:7201",
+        title="Stale Inline A",
+        available=True,
+        providers={"moviebox": ProviderPresenceV3(providerId="moviebox", providerItemId="7201", mediaKey="moviebox:7201", streamStatus="UNKNOWN")},
+    )
+    rec_a_fresh = rec_a_stale.model_copy(update={
+        "title": "Fresh Per-Record A",
+        "providers": {"moviebox": ProviderPresenceV3(providerId="moviebox", providerItemId="7201", mediaKey="moviebox:7201", streamStatus="PLAYABLE")},
+    })
+    rec_b_inline = CatalogRecordV3(
+        canonicalId="imdb:tt7200002",
+        mediaKey="moviebox:7202",
+        title="Inline Sibling B",
+        available=True,
+    )
+    rec_c_alias = CatalogRecordV3(
+        canonicalId="moviebox:7203",
+        mediaKey="moviebox:7203",
+        title="Redirected Inline Alias C",
+        available=True,
+    )
+    sid = _shard_id_for_media_key(rec_a_stale.canonicalId)
+
+    seed._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 3,
+        "canonicalIds": ["alt_inline_b", rec_a_stale.canonicalId, rec_c_alias.canonicalId],
+        "records": {
+            rec_a_stale.canonicalId: rec_a_stale.model_dump(mode="json"),
+            "alt_inline_b": rec_b_inline.model_dump(mode="json"),
+            rec_c_alias.canonicalId: rec_c_alias.model_dump(mode="json"),
+        },
+    })
+    seed._catalog_record_doc(db, sid, rec_a_fresh.canonicalId).set(rec_a_fresh.model_dump(mode="json"))
+    seed._catalog_redirect_doc(db, rec_c_alias.canonicalId).set({
+        "fromCanonicalId": rec_c_alias.canonicalId,
+        "redirectTo": "imdb:tt7200099",
+        "canonicalId": "imdb:tt7200099",
+    })
+
+    cold_reader = EiV3Repository(prefix=prefix, db_override=db)
+    idx = cold_reader.get_catalog_scoring_index()
+    assert idx is not None
+    by_id = {e.canonicalId: e for e in idx}
+    assert len(idx) == 2
+    assert set(by_id.keys()) == {rec_a_fresh.canonicalId, rec_b_inline.canonicalId}
+    assert by_id[rec_a_fresh.canonicalId].title == "Fresh Per-Record A"
+    assert by_id[rec_a_fresh.canonicalId].hasPlayable is True
+    assert by_id[rec_b_inline.canonicalId].title == "Inline Sibling B"
+    assert rec_c_alias.canonicalId not in by_id
+
+    # Hydration fallback retrieves inline record by raw key, canonicalId, or mediaKey,
+    # and does not overwrite per-record doc A with stale inline A.
+    hydrator = EiV3Repository(prefix=prefix, db_override=db)
+    hydrated = hydrator.get_catalog_records_by_ids([
+        rec_a_fresh.canonicalId,
+        "alt_inline_b",
+        rec_b_inline.canonicalId,
+        rec_b_inline.mediaKey,
+    ])
+    assert hydrated[rec_a_fresh.canonicalId].title == "Fresh Per-Record A"
+    assert hydrated["alt_inline_b"].canonicalId == rec_b_inline.canonicalId
+    assert hydrated[rec_b_inline.canonicalId].title == "Inline Sibling B"
+    assert hydrated[rec_b_inline.mediaKey].canonicalId == rec_b_inline.canonicalId
+
+    # Entirely inline catalog yields non-empty scoring index on cold start.
+    inline_prefix = "pass5_all_inline"
+    inline_seed = EiV3Repository(prefix=inline_prefix, db_override=db)
+    inline_seed._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [rec_b_inline.canonicalId],
+        "records": {rec_b_inline.canonicalId: rec_b_inline.model_dump(mode="json")},
+    })
+    inline_reader = EiV3Repository(prefix=inline_prefix, db_override=db)
+    inline_idx = inline_reader.get_catalog_scoring_index()
+    assert inline_idx is not None
+    assert [e.canonicalId for e in inline_idx] == [rec_b_inline.canonicalId]
+
+
+def test_pass5_alternate_inline_key_deduplicates_by_canonical_id_and_media_key():
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    prefix = "pass5_alt_inline_dedup"
+    seed = EiV3Repository(prefix=prefix, db_override=db)
+
+    rec_1_stale = CatalogRecordV3(
+        canonicalId="imdb:tt7300001",
+        mediaKey="moviebox:7301",
+        title="Stale Alt Key CID",
+        synopsis="Old",
+        available=True,
+    )
+    rec_1_fresh = rec_1_stale.model_copy(update={"title": "Fresh Subdoc 1", "synopsis": "New"})
+
+    sid = _shard_id_for_media_key(rec_1_fresh.canonicalId)
+    rec_2_id = "imdb:tt7300002"
+    for n in range(7300002, 7300300):
+        cand = f"imdb:tt{n}"
+        if _shard_id_for_media_key(cand) == sid:
+            rec_2_id = cand
+            break
+    rec_2_stale = CatalogRecordV3(
+        canonicalId="moviebox:7302",
+        mediaKey="moviebox:7302",
+        title="Stale Alt Key MediaKey",
+        synopsis="Old MK",
+        available=True,
+    )
+    rec_2_fresh = CatalogRecordV3(
+        canonicalId=rec_2_id,
+        mediaKey="moviebox:7302",
+        title="Fresh Subdoc 2",
+        synopsis="New MK",
+        available=True,
+    )
+
+    seed._catalog_col(db).document(sid).set({
+        "shardId": sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": ["legacy_alt_cid", "legacy_alt_mk"],
+        "records": {
+            "legacy_alt_cid": rec_1_stale.model_dump(mode="json"),
+            "legacy_alt_mk": rec_2_stale.model_dump(mode="json"),
+        },
+    })
+    seed._catalog_record_doc(db, sid, rec_1_fresh.canonicalId).set(rec_1_fresh.model_dump(mode="json"))
+    seed._catalog_record_doc(db, sid, rec_2_fresh.canonicalId).set(rec_2_fresh.model_dump(mode="json"))
+
+    # _filter_remaining_inline_records drops alternate inline keys matching canonicalId or mediaKey.
+    remaining = EiV3Repository._filter_remaining_inline_records(
+        {
+            "legacy_alt_cid": rec_1_stale.model_dump(mode="json"),
+            "legacy_alt_mk": rec_2_stale.model_dump(mode="json"),
+        },
+        migrated_cids={rec_1_fresh.canonicalId, rec_2_fresh.canonicalId},
+        removed_cids=set(),
+        migrated_media_keys={rec_1_fresh.mediaKey, rec_2_fresh.mediaKey},
+    )
+    assert remaining == {}
+
+    # _load_catalog_shards deduplicates cleanly and marks shard migrated.
+    reader = EiV3Repository(prefix=prefix, db_override=db)
+    loaded = reader._load_catalog_shards()
+    assert set(loaded[sid].records.keys()) == {rec_1_fresh.canonicalId, rec_2_fresh.canonicalId}
+    assert loaded[sid].records[rec_1_fresh.canonicalId].title == "Fresh Subdoc 1"
+    assert loaded[sid].records[rec_2_fresh.canonicalId].title == "Fresh Subdoc 2"
+    assert loaded[sid].migratedToPerRecordDocs is True
+
+    # _load_durable_catalog_shards_from_db deduplicates cleanly and marks shard migrated.
+    durable, _ = reader._load_durable_catalog_shards_from_db(db, [sid])
+    assert set(durable[sid].records.keys()) == {rec_1_fresh.canonicalId, rec_2_fresh.canonicalId}
+    assert durable[sid].migratedToPerRecordDocs is True
+
+    # _load_sqlite_index deduplicates cleanly with per-record precedence.
+    idx_reader = EiV3Repository(prefix=prefix, db_override=db)
+    idx = idx_reader.get_catalog_scoring_index()
+    assert idx is not None
+    assert {e.canonicalId for e in idx} == {rec_1_fresh.canonicalId, rec_2_fresh.canonicalId}
+    assert {e.canonicalId: e.title for e in idx} == {
+        rec_1_fresh.canonicalId: "Fresh Subdoc 1",
+        rec_2_fresh.canonicalId: "Fresh Subdoc 2",
+    }
+
+    # Unmigrated inline-only entry under alternate key normalizes under canonicalId and stays unmigrated.
+    unmig_prefix = "pass5_alt_inline_unmig"
+    unmig_seed = EiV3Repository(prefix=unmig_prefix, db_override=db)
+    rec_3 = CatalogRecordV3(canonicalId="imdb:tt7300003", mediaKey="moviebox:7303", title="Unmigrated Alt", available=True)
+    sid3 = _shard_id_for_media_key(rec_3.canonicalId)
+    unmig_seed._catalog_col(db).document(sid3).set({
+        "shardId": sid3,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": ["unmig_alt_key"],
+        "records": {"unmig_alt_key": rec_3.model_dump(mode="json")},
+    })
+    unmig_reader = EiV3Repository(prefix=unmig_prefix, db_override=db)
+    unmig_loaded = unmig_reader._load_catalog_shards()
+    assert set(unmig_loaded[sid3].records.keys()) == {rec_3.canonicalId}
+    assert "unmig_alt_key" not in unmig_loaded[sid3].records
+    assert unmig_loaded[sid3].migratedToPerRecordDocs is False

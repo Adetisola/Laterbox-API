@@ -18,7 +18,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from firestore_telemetry import record_firestore_op
 from ei.repository import (
@@ -2495,13 +2495,16 @@ class EiV3Repository:
                     if not sid:
                         continue
                     shard_obj = CatalogShardV3(shardId=sid)
-                # Load scalable per-title subcollection documents if present
+                inline_raw = raw.get("records") if isinstance(raw, dict) and isinstance(raw.get("records"), dict) else {}
+                # Load scalable per-title subcollection documents if present (always after manifest read).
                 try:
                     sub_col = self._catalog_records_col(db, sid)
                     if hasattr(sub_col, "stream"):
                         rec_snaps = list(sub_col.stream())
                         extra_reads += len(rec_snaps)
+                        sub_records: Dict[str, CatalogRecordV3] = {}
                         sub_cids: Set[str] = set()
+                        sub_media_keys: Set[str] = set()
                         for rsnap in rec_snaps:
                             rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
                             if isinstance(rdata, dict):
@@ -2510,25 +2513,69 @@ class EiV3Repository:
                                 except Exception as rec_exc:
                                     logger.warning("Skipping corrupt catalog record in %s: %s", sid, type(rec_exc).__name__)
                                     continue
-                                cid = rec_obj.canonicalId or rec_obj.mediaKey
+                                cid = (rec_obj.canonicalId or rec_obj.mediaKey or "").strip()
                                 if cid:
-                                    shard_obj.records[cid] = rec_obj
+                                    sub_records[cid] = rec_obj
                                     sub_cids.add(cid)
-                        inline_keys = (
-                            set(raw["records"].keys())
-                            if isinstance(raw, dict) and isinstance(raw.get("records"), dict)
-                            else set()
-                        )
-                        if rec_snaps and not (inline_keys - sub_cids):
-                            shard_obj.migratedToPerRecordDocs = True
-                        elif inline_keys - sub_cids:
+                                    if rec_obj.canonicalId and rec_obj.canonicalId.strip():
+                                        sub_cids.add(rec_obj.canonicalId.strip())
+                                    if rec_obj.mediaKey and rec_obj.mediaKey.strip():
+                                        sub_media_keys.add(rec_obj.mediaKey.strip())
+
+                        sub_identities = sub_cids | sub_media_keys
+                        candidate_inline: List[Tuple[str, Dict[str, Any], str, CatalogRecordV3]] = []
+                        if inline_raw:
+                            for ikey, rdata in inline_raw.items():
+                                if not isinstance(rdata, dict):
+                                    continue
+                                raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, rdata)
+                                if (
+                                    raw_key in sub_identities
+                                    or (rec_cid and rec_cid in sub_identities)
+                                    or (rec_mk and rec_mk in sub_identities)
+                                ):
+                                    continue
+                                try:
+                                    rec_obj = CatalogRecordV3.model_validate(rdata)
+                                except Exception as rec_exc:
+                                    logger.warning("Skipping corrupt inline catalog record in %s: %s", sid, type(rec_exc).__name__)
+                                    continue
+                                cid = (rec_obj.canonicalId or rec_obj.mediaKey or "").strip()
+                                if (
+                                    not cid
+                                    or cid in sub_identities
+                                    or (rec_obj.mediaKey and rec_obj.mediaKey.strip() in sub_identities)
+                                ):
+                                    continue
+                                candidate_inline.append((ikey, rdata, cid, rec_obj))
+
+                        inline_clean: Dict[str, CatalogRecordV3] = {}
+                        if candidate_inline:
+                            cand_keys = self._collect_inline_redirect_keys(
+                                {ik: rd for ik, rd, _cid, _ro in candidate_inline}
+                            )
+                            redir_map, redir_reads = self._lookup_catalog_redirects(db, cand_keys)
+                            extra_reads += redir_reads
+                            for ikey, rdata, cid, rec_obj in candidate_inline:
+                                if self._is_inline_entry_redirected(ikey, rdata, redir_map):
+                                    continue
+                                inline_clean[cid] = rec_obj
+
+                        merged_records: Dict[str, CatalogRecordV3] = dict(inline_clean)
+                        merged_records.update(sub_records)
+                        shard_obj.records = merged_records
+                        if inline_clean:
                             shard_obj.migratedToPerRecordDocs = False
+                        elif rec_snaps:
+                            shard_obj.migratedToPerRecordDocs = True
                 except Exception as sub_exc:
                     if _is_quota_or_rate_error(sub_exc):
                         raise
                 shard_obj.recordCount = len(shard_obj.records)
-                if not shard_obj.canonicalIds and shard_obj.records:
+                if shard_obj.records:
                     shard_obj.canonicalIds = list(shard_obj.records.keys())
+                elif inline_raw:
+                    shard_obj.canonicalIds = []
                 loaded_shards[sid] = shard_obj
 
             with self._lock:
@@ -3232,23 +3279,109 @@ class EiV3Repository:
         return merged
 
     @staticmethod
+    def _inline_entry_identities(ikey: str, ival: Any) -> Tuple[str, str, str]:
+        """Returns (raw_key, canonical_id, media_key) normalized for an inline shard entry."""
+        raw_key = str(ikey or "").strip()
+        if isinstance(ival, dict):
+            rec_cid = str(ival.get("canonicalId") or ival.get("mediaKey") or raw_key).strip()
+            rec_mk = str(ival.get("mediaKey") or "").strip()
+        else:
+            rec_cid = raw_key
+            rec_mk = ""
+        return raw_key, rec_cid, rec_mk
+
+    @classmethod
+    def _collect_inline_redirect_keys(
+        cls,
+        inline_map: Any,
+        *,
+        exclude: Iterable[str] = (),
+    ) -> Set[str]:
+        """Collects raw keys, canonicalIds, and mediaKeys of inline entries to check for durable redirects."""
+        if not isinstance(inline_map, dict) or not inline_map:
+            return set()
+        excluded = {str(x).strip() for x in exclude if x}
+        keys: Set[str] = set()
+        for ikey, ival in inline_map.items():
+            raw_key, rec_cid, rec_mk = cls._inline_entry_identities(ikey, ival)
+            for cand in (raw_key, rec_cid, rec_mk):
+                if cand and cand not in excluded:
+                    keys.add(cand)
+        return keys
+
+    @classmethod
+    def _is_inline_entry_redirected(
+        cls,
+        ikey: str,
+        ival: Any,
+        redirected_map: Optional[Mapping[str, str]],
+    ) -> bool:
+        """Returns True if durable redirects route this inline entry away from its canonical identity."""
+        if not redirected_map:
+            return False
+        raw_key, rec_cid, rec_mk = cls._inline_entry_identities(ikey, ival)
+        for cand in (raw_key, rec_cid, rec_mk):
+            if not cand:
+                continue
+            target = str(redirected_map.get(cand) or "").strip()
+            if target and target != rec_cid:
+                return True
+        return False
+
+    def _lookup_catalog_redirects(
+        self,
+        db: Any,
+        candidate_keys: Iterable[str],
+    ) -> Tuple[Dict[str, str], int]:
+        """Batch-reads durable redirect docs for candidate catalog IDs/keys."""
+        unique_keys = list(dict.fromkeys(k.strip() for k in candidate_keys if k and k.strip()))
+        if not unique_keys:
+            return {}, 0
+        refs = [self._catalog_redirect_doc(db, k) for k in unique_keys]
+        snaps = self._batch_get(db, refs)
+        redirect_map: Dict[str, str] = {}
+        for k, snap in zip(unique_keys, snaps):
+            if not getattr(snap, "exists", False):
+                continue
+            data = snap.to_dict() if hasattr(snap, "to_dict") else None
+            if not isinstance(data, dict):
+                continue
+            target = str(data.get("redirectTo") or data.get("canonicalId") or "").strip()
+            if not target:
+                continue
+            redirect_map[k] = target
+            from_cid = str(data.get("fromCanonicalId") or "").strip()
+            if from_cid:
+                redirect_map[from_cid] = target
+        return redirect_map, len(refs)
+
+    @classmethod
     def _filter_remaining_inline_records(
+        cls,
         live_inline: Any,
         *,
         migrated_cids: Set[str],
         removed_cids: Set[str],
+        migrated_media_keys: Optional[Set[str]] = None,
+        redirected_map: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         if not isinstance(live_inline, dict) or not live_inline:
             return {}
+        excluded_identities = migrated_cids | removed_cids | (migrated_media_keys or set())
         kept: Dict[str, Dict[str, Any]] = {}
         for ikey, ival in live_inline.items():
-            if ikey in migrated_cids or ikey in removed_cids:
+            if not isinstance(ival, dict):
                 continue
-            if isinstance(ival, dict):
-                rec_cid = str(ival.get("canonicalId") or ival.get("mediaKey") or ikey).strip()
-                if rec_cid in migrated_cids or rec_cid in removed_cids:
-                    continue
-                kept[ikey] = ival
+            raw_key, rec_cid, rec_mk = cls._inline_entry_identities(ikey, ival)
+            if (
+                raw_key in excluded_identities
+                or (rec_cid and rec_cid in excluded_identities)
+                or (rec_mk and rec_mk in excluded_identities)
+            ):
+                continue
+            if cls._is_inline_entry_redirected(ikey, ival, redirected_map):
+                continue
+            kept[ikey] = ival
         return kept
 
     @staticmethod
@@ -3339,16 +3472,27 @@ class EiV3Repository:
         *,
         excluded_cids_by_shard: Optional[Dict[str, Set[str]]] = None,
         per_record_cids_out: Optional[Dict[str, Set[str]]] = None,
+        per_record_media_keys_out: Optional[Dict[str, Set[str]]] = None,
+        redirects_out: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[Dict[str, CatalogShardV3], int]:
-        """Reads durable per-record catalog subcollections merged with any unmigrated inline shard records."""
+        """Reads durable shard manifests FIRST, then per-record subcollections SECOND, excluding redirected aliases."""
         target_sids = list(shard_ids) if shard_ids is not None else [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
         loaded: Dict[str, CatalogShardV3] = {}
         reads = 0
         for sid in target_sids:
             shard_obj = CatalogShardV3(shardId=sid)
             excluded_cids = excluded_cids_by_shard.get(sid, set()) if excluded_cids_by_shard else set()
+
+            # Read manifest FIRST so any concurrent inline -> per-record migration appears in BOTH reads.
+            manifest_snap = self._catalog_col(db).document(sid).get()
+            reads += 1
+            mdata = manifest_snap.to_dict() if getattr(manifest_snap, "exists", False) and hasattr(manifest_snap, "to_dict") else None
+            inline_map = mdata.get("records") if isinstance(mdata, dict) and isinstance(mdata.get("records"), dict) else {}
+
+            # Stream per-record subcollection SECOND; per-record docs always take precedence over inline entries.
             sub_records: Dict[str, CatalogRecordV3] = {}
             sub_cids: Set[str] = set()
+            sub_media_keys: Set[str] = set()
             sub_col = self._catalog_records_col(db, sid)
             if hasattr(sub_col, "stream"):
                 rec_snaps = list(sub_col.stream())
@@ -3361,32 +3505,60 @@ class EiV3Repository:
                         except Exception as rec_exc:
                             logger.warning("Skipping corrupt durable catalog record in %s: %s", sid, type(rec_exc).__name__)
                             continue
-                        cid = rec_obj.canonicalId or rec_obj.mediaKey
+                        cid = (rec_obj.canonicalId or rec_obj.mediaKey or "").strip()
                         if cid:
                             sub_records[cid] = rec_obj
                             sub_cids.add(cid)
+                            if rec_obj.canonicalId and rec_obj.canonicalId.strip():
+                                sub_cids.add(rec_obj.canonicalId.strip())
+                            if rec_obj.mediaKey and rec_obj.mediaKey.strip():
+                                sub_media_keys.add(rec_obj.mediaKey.strip())
             if per_record_cids_out is not None:
                 per_record_cids_out[sid] = set(sub_cids)
+            if per_record_media_keys_out is not None:
+                per_record_media_keys_out[sid] = set(sub_media_keys)
 
-            manifest_snap = self._catalog_col(db).document(sid).get()
-            reads += 1
-            mdata = manifest_snap.to_dict() if getattr(manifest_snap, "exists", False) and hasattr(manifest_snap, "to_dict") else None
-            has_remaining_inline = False
-            if isinstance(mdata, dict) and isinstance(mdata.get("records"), dict) and mdata["records"]:
-                for ikey, rdata in mdata["records"].items():
+            sub_identities = sub_cids | sub_media_keys | excluded_cids
+            candidate_inline: List[Tuple[str, Dict[str, Any], str, CatalogRecordV3]] = []
+            if inline_map:
+                for ikey, rdata in inline_map.items():
                     if not isinstance(rdata, dict):
                         continue
-                    if ikey in sub_cids or ikey in excluded_cids:
+                    raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, rdata)
+                    if (
+                        raw_key in sub_identities
+                        or (rec_cid and rec_cid in sub_identities)
+                        or (rec_mk and rec_mk in sub_identities)
+                    ):
                         continue
                     try:
                         rec_obj = CatalogRecordV3.model_validate(rdata)
                     except Exception as rec_exc:
                         logger.warning("Skipping corrupt inline catalog record in %s: %s", sid, type(rec_exc).__name__)
                         continue
-                    cid = rec_obj.canonicalId or rec_obj.mediaKey
-                    if cid and cid not in sub_cids and cid not in excluded_cids:
-                        shard_obj.records[cid] = rec_obj
-                        has_remaining_inline = True
+                    cid = (rec_obj.canonicalId or rec_obj.mediaKey or "").strip()
+                    if (
+                        not cid
+                        or cid in sub_identities
+                        or (rec_obj.mediaKey and rec_obj.mediaKey.strip() in sub_identities)
+                    ):
+                        continue
+                    candidate_inline.append((ikey, rdata, cid, rec_obj))
+
+            has_remaining_inline = False
+            if candidate_inline:
+                cand_keys = self._collect_inline_redirect_keys(
+                    {ik: rd for ik, rd, _cid, _ro in candidate_inline}
+                )
+                redir_map, redir_reads = self._lookup_catalog_redirects(db, cand_keys)
+                reads += redir_reads
+                if redirects_out is not None:
+                    redirects_out[sid] = dict(redir_map)
+                for ikey, rdata, cid, rec_obj in candidate_inline:
+                    if self._is_inline_entry_redirected(ikey, rdata, redir_map):
+                        continue
+                    shard_obj.records[cid] = rec_obj
+                    has_remaining_inline = True
 
             # Per-record subcollection docs always take precedence over inline entries.
             shard_obj.records.update(sub_records)
@@ -3768,10 +3940,14 @@ class EiV3Repository:
                         writes_done += 1
                         published_gen = new_gen
                         per_record_cids_by_shard: Dict[str, Set[str]] = {}
+                        per_record_media_keys_by_shard: Dict[str, Set[str]] = {}
+                        redirects_by_shard: Dict[str, Dict[str, str]] = {}
                         pub_shards, dur_reads = self._load_durable_catalog_shards_from_db(
                             db,
                             excluded_cids_by_shard=removed_cids_by_shard,
                             per_record_cids_out=per_record_cids_by_shard,
+                            per_record_media_keys_out=per_record_media_keys_by_shard,
+                            redirects_out=redirects_by_shard,
                         )
                         reads_done += dur_reads
                         shards_snapshot = pub_shards
@@ -3782,10 +3958,15 @@ class EiV3Repository:
                             sid_gen = new_shard_gens.get(sid, new_gen)
                             manifest_dict["publishGeneration"] = sid_gen
                             manifest_ref = self._catalog_col(db).document(sid)
+                            changed_for_sid = [rec for (s_k, _cid), rec in changed_records.items() if s_k == sid]
                             migrated_cids = per_record_cids_by_shard.get(sid, set()) | {
                                 cid for (s_k, cid) in changed_records if s_k == sid
                             }
+                            migrated_media_keys = per_record_media_keys_by_shard.get(sid, set()) | {
+                                rec.mediaKey.strip() for rec in changed_for_sid if rec.mediaKey and rec.mediaKey.strip()
+                            }
                             removed_cids = removed_cids_by_shard.get(sid, set())
+                            known_redirects_for_sid = redirects_by_shard.get(sid, {})
 
                             def _tx_pub_manifest(
                                 tx: Any,
@@ -3793,9 +3974,12 @@ class EiV3Repository:
                                 _md: Dict[str, Any] = manifest_dict,
                                 _g: int = sid_gen,
                                 _migrated: Set[str] = migrated_cids,
+                                _migrated_mks: Set[str] = migrated_media_keys,
                                 _removed: Set[str] = removed_cids,
-                            ) -> bool:
+                                _known_redirects: Dict[str, str] = known_redirects_for_sid,
+                            ) -> Tuple[bool, int, Set[str]]:
                                 snap = self._tx_get(db, tx, _ref)
+                                tx_reads = 1
                                 cur_g = 0
                                 live_inline: Any = None
                                 if getattr(snap, "exists", False):
@@ -3804,20 +3988,74 @@ class EiV3Repository:
                                         cur_g = int(sdata.get("publishGeneration") or 0)
                                         live_inline = sdata.get("records")
                                 if _g <= cur_g:
-                                    return False
+                                    return False, tx_reads, set()
                                 remaining_inline = self._filter_remaining_inline_records(
                                     live_inline,
                                     migrated_cids=_migrated,
                                     removed_cids=_removed,
+                                    migrated_media_keys=_migrated_mks,
+                                    redirected_map=_known_redirects,
                                 )
-                                final_md = self._apply_remaining_inline_to_manifest(_md, remaining_inline)
+                                late_stripped_cids: Set[str] = set()
+                                if remaining_inline:
+                                    cand_keys = self._collect_inline_redirect_keys(
+                                        remaining_inline, exclude=_known_redirects.keys()
+                                    )
+                                    if cand_keys:
+                                        # Stay well within Firestore's 500-op transaction limit.
+                                        tx_redirects: Dict[str, str] = dict(_known_redirects)
+                                        for ck in sorted(cand_keys)[:400]:
+                                            rsnap = self._tx_get(db, tx, self._catalog_redirect_doc(db, ck))
+                                            tx_reads += 1
+                                            if getattr(rsnap, "exists", False):
+                                                rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
+                                                if isinstance(rdata, dict):
+                                                    target = str(rdata.get("redirectTo") or rdata.get("canonicalId") or "").strip()
+                                                    if target:
+                                                        tx_redirects[ck] = target
+                                        new_remaining = self._filter_remaining_inline_records(
+                                            remaining_inline,
+                                            migrated_cids=_migrated,
+                                            removed_cids=_removed,
+                                            migrated_media_keys=_migrated_mks,
+                                            redirected_map=tx_redirects,
+                                        )
+                                        if len(new_remaining) < len(remaining_inline):
+                                            for ikey, ival in remaining_inline.items():
+                                                if ikey not in new_remaining:
+                                                    raw_k, rec_cid, _rec_mk = self._inline_entry_identities(ikey, ival)
+                                                    for dropped_id in (raw_k, rec_cid):
+                                                        if dropped_id and dropped_id not in _migrated:
+                                                            late_stripped_cids.add(dropped_id)
+                                        remaining_inline = new_remaining
+                                base_md = _md
+                                if late_stripped_cids:
+                                    base_md = dict(_md)
+                                    orig_cids = list(_md.get("canonicalIds") or [])
+                                    filtered_cids = [c for c in orig_cids if c not in late_stripped_cids]
+                                    base_md["canonicalIds"] = filtered_cids
+                                    base_md["lookupIndex"] = {
+                                        k: v for k, v in (_md.get("lookupIndex") or {}).items()
+                                        if v not in late_stripped_cids
+                                    }
+                                    removed_count = len(orig_cids) - len(filtered_cids)
+                                    base_md["recordCount"] = max(
+                                        len(filtered_cids),
+                                        int(_md.get("recordCount") or len(orig_cids)) - removed_count,
+                                    )
+                                final_md = self._apply_remaining_inline_to_manifest(base_md, remaining_inline)
                                 tx.set(_ref, final_md, merge=False)
-                                return True
+                                return True, tx_reads, late_stripped_cids
 
-                            did_m = self._run_db_tx(db, fb_fs, _tx_pub_manifest)
-                            reads_done += 1
+                            did_m, pub_m_reads, late_stripped = self._run_db_tx(db, fb_fs, _tx_pub_manifest)
+                            reads_done += pub_m_reads
                             if did_m:
                                 writes_done += 1
+                            if late_stripped and sid in pub_shards:
+                                for dcid in late_stripped:
+                                    pub_shards[sid].records.pop(dcid, None)
+                                pub_shards[sid].recordCount = len(pub_shards[sid].records)
+                                pub_shards[sid].canonicalIds = list(pub_shards[sid].records.keys())
 
                         pool_records, pool_payload = self._build_serving_pool_payload(pub_shards)
                         pool_payload["publishGeneration"] = new_gen
@@ -3869,11 +4107,27 @@ class EiV3Repository:
                                 if getattr(msnap, "exists", False) and hasattr(msnap, "to_dict") and isinstance(msnap.to_dict(), dict)
                                 else None
                             )
+                            changed_for_sid = [rec for (s_k, _cid), rec in changed_records.items() if s_k == sid]
                             migrated_cids = {cid for (s_k, cid) in changed_records if s_k == sid}
-                            remaining_inline = self._filter_remaining_inline_records(
+                            migrated_media_keys = {
+                                rec.mediaKey.strip() for rec in changed_for_sid if rec.mediaKey and rec.mediaKey.strip()
+                            }
+                            removed_cids_ntx = removed_cids_by_shard_ntx.get(sid, set())
+                            pre_filtered = self._filter_remaining_inline_records(
                                 live_inline,
                                 migrated_cids=migrated_cids,
-                                removed_cids=removed_cids_by_shard_ntx.get(sid, set()),
+                                removed_cids=removed_cids_ntx,
+                                migrated_media_keys=migrated_media_keys,
+                            )
+                            cand_keys = self._collect_inline_redirect_keys(pre_filtered)
+                            redir_map, redir_reads = self._lookup_catalog_redirects(db, cand_keys)
+                            reads_done += redir_reads
+                            remaining_inline = self._filter_remaining_inline_records(
+                                pre_filtered,
+                                migrated_cids=migrated_cids,
+                                removed_cids=removed_cids_ntx,
+                                migrated_media_keys=migrated_media_keys,
+                                redirected_map=redir_map,
                             )
                             writes.append((manifest_ref, self._apply_remaining_inline_to_manifest(manifest_dict, remaining_inline), False))
                         pool_records, pool_payload = self._build_serving_pool_payload(shards_snapshot)
@@ -4498,38 +4752,126 @@ class EiV3Repository:
             with self._lock:
                 if self._scoring_index is not None and inner_now < self._scoring_index_exp:
                     return self._scoring_index
-            shard_cols = [f"{self._prefix}_ei_v3_catalog/shard_{i:02d}/records" for i in range(CATALOG_SHARD_COUNT)]
+            catalog_col_name = f"{self._prefix}_ei_v3_catalog"
+            shard_ids = [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
+            sid_ph = ",".join("?" for _ in shard_ids)
+            shard_cols = [f"{catalog_col_name}/{sid}/records" for sid in shard_ids]
             placeholders = ",".join("?" for _ in shard_cols)
             loaded_entries: List[CatalogIndexEntry] = []
             cids_set: Set[str] = set()
             prov_map: Dict[str, str] = {}
             ext_map: Dict[str, str] = {}
             try:
+                inline_items: List[Tuple[str, Dict[str, Any]]] = []
+                per_record_entries: Dict[str, Tuple[CatalogIndexEntry, Dict[str, Any]]] = {}
+                per_record_identities: Set[str] = set()
+                redirect_map: Dict[str, str] = {}
+
                 with db.sql_read() as conn:
+                    # Read shard manifests FIRST so concurrent inline -> per-record migrations appear in BOTH reads.
+                    manifest_rows = conn.execute(
+                        f"SELECT data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({sid_ph})",
+                        [catalog_col_name, *shard_ids],
+                    ).fetchall()
+                    for (m_dj,) in manifest_rows:
+                        try:
+                            mdata = json.loads(m_dj)
+                        except Exception:
+                            continue
+                        inline_map = mdata.get("records") if isinstance(mdata, dict) else None
+                        if isinstance(inline_map, dict) and inline_map:
+                            for ikey, ival in inline_map.items():
+                                if isinstance(ival, dict):
+                                    inline_items.append((ikey, ival))
+
+                    # Read per-record subcollection docs SECOND; they always take precedence over inline entries.
                     rows = conn.execute(
                         f"SELECT data_json FROM lb_docs WHERE collection IN ({placeholders})",
                         shard_cols,
                     ).fetchall()
-                for (dj,) in rows:
-                    try:
-                        raw = json.loads(dj)
-                    except Exception:
+                    for (dj,) in rows:
+                        try:
+                            raw = json.loads(dj)
+                        except Exception:
+                            continue
+                        if isinstance(raw, dict):
+                            entry = CatalogIndexEntry.from_raw_dict(raw)
+                            if entry is not None:
+                                per_record_entries[entry.canonicalId] = (entry, raw)
+                                per_record_identities.add(entry.canonicalId)
+                                if entry.mediaKey:
+                                    per_record_identities.add(entry.mediaKey)
+
+                    # Deduplicate inline entries against per-record identities, then check durable redirects.
+                    candidate_inline: List[Tuple[str, Dict[str, Any]]] = []
+                    for ikey, raw in inline_items:
+                        raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, raw)
+                        if (
+                            raw_key in per_record_identities
+                            or (rec_cid and rec_cid in per_record_identities)
+                            or (rec_mk and rec_mk in per_record_identities)
+                        ):
+                            continue
+                        candidate_inline.append((ikey, raw))
+
+                    if candidate_inline:
+                        cand_keys: Set[str] = set()
+                        for ikey, raw in candidate_inline:
+                            raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, raw)
+                            for cand in (raw_key, rec_cid, rec_mk):
+                                if cand:
+                                    cand_keys.add(cand)
+                        if cand_keys:
+                            redir_col_name = f"{self._prefix}_ei_v3_catalog_redirects"
+                            doc_id_to_raw_keys: Dict[str, List[str]] = {}
+                            for ck in cand_keys:
+                                doc_id_to_raw_keys.setdefault(_safe_doc_id(ck), []).append(ck)
+                            doc_ids = list(doc_id_to_raw_keys.keys())
+                            for start in range(0, len(doc_ids), 200):
+                                chunk = doc_ids[start : start + 200]
+                                r_ph = ",".join("?" for _ in chunk)
+                                rrows = conn.execute(
+                                    f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({r_ph})",
+                                    [redir_col_name, *chunk],
+                                ).fetchall()
+                                for r_doc_id, r_dj in rrows:
+                                    try:
+                                        rdata = json.loads(r_dj)
+                                    except Exception:
+                                        continue
+                                    if not isinstance(rdata, dict):
+                                        continue
+                                    target = str(rdata.get("redirectTo") or rdata.get("canonicalId") or "").strip()
+                                    if not target:
+                                        continue
+                                    from_cid = str(rdata.get("fromCanonicalId") or "").strip()
+                                    if from_cid:
+                                        redirect_map[from_cid] = target
+                                    for raw_k in doc_id_to_raw_keys.get(r_doc_id, ()):
+                                        redirect_map[raw_k] = target
+
+                merged_entries: Dict[str, Tuple[CatalogIndexEntry, Dict[str, Any]]] = {}
+                for ikey, raw in candidate_inline:
+                    if self._is_inline_entry_redirected(ikey, raw, redirect_map):
                         continue
-                    if isinstance(raw, dict):
-                        entry = CatalogIndexEntry.from_raw_dict(raw)
-                        if entry is not None:
-                            loaded_entries.append(entry)
-                            cids_set.add(entry.canonicalId)
-                            if entry.mediaKey:
-                                prov_map[entry.mediaKey] = entry.canonicalId
-                            for pmk in entry.providerMediaKeys:
-                                prov_map[pmk] = entry.canonicalId
-                            raw_imdb = str(raw.get("imdbId") or "").strip().lower()
-                            if raw_imdb:
-                                ext_map[f"imdb:{raw_imdb}"] = entry.canonicalId
-                            raw_tmdb = str(raw.get("tmdbId") or "").strip().lower()
-                            if raw_tmdb:
-                                ext_map[f"tmdb:{raw_tmdb}"] = entry.canonicalId
+                    entry = CatalogIndexEntry.from_raw_dict(raw)
+                    if entry is not None and entry.canonicalId not in per_record_entries:
+                        merged_entries[entry.canonicalId] = (entry, raw)
+                merged_entries.update(per_record_entries)
+
+                for entry, raw in merged_entries.values():
+                    loaded_entries.append(entry)
+                    cids_set.add(entry.canonicalId)
+                    if entry.mediaKey:
+                        prov_map[entry.mediaKey] = entry.canonicalId
+                    for pmk in entry.providerMediaKeys:
+                        prov_map[pmk] = entry.canonicalId
+                    raw_imdb = str(raw.get("imdbId") or "").strip().lower()
+                    if raw_imdb:
+                        ext_map[f"imdb:{raw_imdb}"] = entry.canonicalId
+                    raw_tmdb = str(raw.get("tmdbId") or "").strip().lower()
+                    if raw_tmdb:
+                        ext_map[f"tmdb:{raw_tmdb}"] = entry.canonicalId
             except Exception as exc:
                 logger.warning("Failed building SQLite catalog scoring index: %s", type(exc).__name__)
                 return None
@@ -4635,6 +4977,52 @@ class EiV3Repository:
                                     found[rec.canonicalId] = rec
                                 with self._lock:
                                     self._cache_point_record_locked(orig_cid, rec)
+                        still_missing = [cid for cid in missing if cid not in found]
+                        if still_missing:
+                            catalog_col_name = f"{self._prefix}_ei_v3_catalog"
+                            shard_ids = [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
+                            sid_ph = ",".join("?" for _ in shard_ids)
+                            manifest_rows = conn.execute(
+                                f"SELECT doc_id, data_json FROM lb_docs WHERE collection = ? AND doc_id IN ({sid_ph})",
+                                [catalog_col_name, *shard_ids],
+                            ).fetchall()
+                            still_missing_set = set(still_missing)
+                            for _m_doc_id, m_dj in manifest_rows:
+                                if not still_missing_set:
+                                    break
+                                try:
+                                    mdata = json.loads(m_dj)
+                                except Exception:
+                                    continue
+                                inline_map = mdata.get("records") if isinstance(mdata, dict) else None
+                                if not isinstance(inline_map, dict) or not inline_map:
+                                    continue
+                                for ikey, ival in inline_map.items():
+                                    if not still_missing_set or not isinstance(ival, dict):
+                                        continue
+                                    raw_key, rec_cid, rec_mk = self._inline_entry_identities(ikey, ival)
+                                    matched_cids = [
+                                        cand
+                                        for cand in (raw_key, rec_cid, rec_mk)
+                                        if cand and cand in still_missing_set
+                                    ]
+                                    if not matched_cids:
+                                        continue
+                                    try:
+                                        rec = CatalogRecordV3.model_validate(ival)
+                                    except Exception:
+                                        continue
+                                    for matched_cid in dict.fromkeys(matched_cids):
+                                        if matched_cid not in found:
+                                            found[matched_cid] = rec
+                                            with self._lock:
+                                                self._cache_point_record_locked(matched_cid, rec)
+                                        still_missing_set.discard(matched_cid)
+                                    if rec.canonicalId and rec.canonicalId not in found:
+                                        found[rec.canonicalId] = rec
+                                        still_missing_set.discard(rec.canonicalId)
+                                        with self._lock:
+                                            self._cache_point_record_locked(rec.canonicalId, rec)
                 return found
             except Exception as exc:
                 logger.warning("Batched SQLite catalog record fetch failed: %s", type(exc).__name__)
