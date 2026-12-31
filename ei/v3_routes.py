@@ -336,7 +336,19 @@ def get_metrics_v3(request: Request) -> Dict[str, Any]:
 def delete_account_data_v3(request: Request) -> AccountDataDeletionStatusV3:
     identity = security.resolve_ei_identity(request)
     with _translate_v3_persistence_errors():
-        return get_ei_v3_repository().delete_account_data(identity.scope_key)
+        status = get_ei_v3_repository().delete_account_data(identity.scope_key)
+    if status.status != "COMPLETED":
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "account_data_deletion_incomplete",
+                "message": "Account data deletion did not complete cleanly. Please retry.",
+                "status": status.status,
+                "retryable": True,
+                "result": status.model_dump(mode="json"),
+            },
+        )
+    return status
 
 
 @router.post("/internal/cron")

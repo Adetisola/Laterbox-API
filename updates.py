@@ -1293,6 +1293,46 @@ def _parse_axml_version_code(axml: bytes) -> Optional[int]:
     return None
 
 
+_APK_MAX_CD_BYTES = 8 * 1024 * 1024
+_APK_MAX_MANIFEST_COMP_BYTES = 4 * 1024 * 1024
+_APK_MAX_MANIFEST_DECOMP_BYTES = 4 * 1024 * 1024
+
+
+def _read_apk_range_bytes(
+    client: Any,
+    url: str,
+    start: int,
+    end: int,
+    *,
+    max_bytes: int,
+) -> Optional[bytes]:
+    """Stream an HTTP 206 byte range, validating status and Content-Range before reading body bytes."""
+    if start < 0 or end < start or max_bytes <= 0:
+        return None
+    expected_len = end - start + 1
+    if expected_len > max_bytes:
+        return None
+    with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}"}) as resp:
+        if resp.status_code != 206:
+            return None
+        cr = str(resp.headers.get("Content-Range") or "").strip()
+        m = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", cr, flags=re.IGNORECASE)
+        if not m:
+            return None
+        cr_start = int(m.group(1))
+        cr_end = int(m.group(2))
+        if cr_start != start or cr_end < cr_start or (cr_end - cr_start + 1) > max_bytes:
+            return None
+        buf = bytearray()
+        for chunk in resp.iter_bytes():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > max_bytes:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+
 def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
     import struct
     import zlib
@@ -1311,24 +1351,27 @@ def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
             if total <= 22:
                 return None
             tail_start = max(0, total - 65536)
-            tail_resp = client.get(signed_url, headers={"Range": f"bytes={tail_start}-{total - 1}"})
-            if tail_resp.status_code != 206:
+            tail = _read_apk_range_bytes(client, signed_url, tail_start, total - 1, max_bytes=65536)
+            if not tail:
                 return None
-            tail = tail_resp.content
             eocd = tail.rfind(b"PK\x05\x06")
             if eocd < 0 or eocd + 20 > len(tail):
                 return None
             cd_size, cd_offset = struct.unpack_from("<II", tail, eocd + 12)
+            if cd_size <= 0 or cd_size > _APK_MAX_CD_BYTES:
+                return None
             if cd_offset >= tail_start and (cd_offset - tail_start + cd_size) <= len(tail):
                 cd = tail[cd_offset - tail_start : cd_offset - tail_start + cd_size]
             else:
-                cd_resp = client.get(
+                cd = _read_apk_range_bytes(
+                    client,
                     signed_url,
-                    headers={"Range": f"bytes={cd_offset}-{cd_offset + cd_size - 1}"},
+                    cd_offset,
+                    cd_offset + cd_size - 1,
+                    max_bytes=cd_size,
                 )
-                if cd_resp.status_code != 206:
+                if not cd or len(cd) < cd_size:
                     return None
-                cd = cd_resp.content
             p = 0
             while p + 46 <= len(cd):
                 if cd[p : p + 4] != b"PK\x01\x02":
@@ -1338,27 +1381,42 @@ def _probe_apk_version_code(repo: str, asset_id: int) -> Optional[int]:
                 )
                 fn = cd[p + 46 : p + 46 + fn_len].decode("utf-8", errors="replace")
                 if fn == "AndroidManifest.xml":
-                    blob_resp = client.get(
-                        signed_url,
-                        headers={"Range": f"bytes={lfh_off}-{lfh_off + 30 + fn_len + 512 + comp_size}"},
-                    )
-                    if blob_resp.status_code != 206 or len(blob_resp.content) < 30:
+                    if comp_size > _APK_MAX_MANIFEST_COMP_BYTES:
                         return None
-                    blob = blob_resp.content
+                    blob_end = lfh_off + 30 + fn_len + 512 + comp_size
+                    blob_max = 30 + fn_len + 512 + comp_size + 1
+                    blob = _read_apk_range_bytes(client, signed_url, lfh_off, blob_end, max_bytes=blob_max)
+                    if not blob or len(blob) < 30:
+                        return None
                     lfh_fn_len, lfh_ex_len = struct.unpack_from("<HH", blob, 26)
                     ds = 30 + lfh_fn_len + lfh_ex_len
                     if ds + comp_size <= len(blob):
                         raw = blob[ds : ds + comp_size]
                     else:
                         data_start = lfh_off + ds
-                        data_resp = client.get(
+                        data = _read_apk_range_bytes(
+                            client,
                             signed_url,
-                            headers={"Range": f"bytes={data_start}-{data_start + comp_size - 1}"},
+                            data_start,
+                            data_start + comp_size - 1,
+                            max_bytes=max(1, comp_size),
                         )
-                        if data_resp.status_code != 206:
+                        if not data or len(data) < comp_size:
                             return None
-                        raw = data_resp.content[:comp_size]
-                    axml = zlib.decompress(raw, -15) if comp_method == 8 else raw
+                        raw = data[:comp_size]
+                    if comp_method == 8:
+                        decomp = zlib.decompressobj(-15)
+                        axml = decomp.decompress(raw, _APK_MAX_MANIFEST_DECOMP_BYTES + 1)
+                        if len(axml) > _APK_MAX_MANIFEST_DECOMP_BYTES or decomp.unconsumed_tail:
+                            return None
+                        tail_flush = decomp.flush(_APK_MAX_MANIFEST_DECOMP_BYTES + 1 - len(axml))
+                        if len(axml) + len(tail_flush) > _APK_MAX_MANIFEST_DECOMP_BYTES:
+                            return None
+                        axml = axml + tail_flush
+                    else:
+                        if len(raw) > _APK_MAX_MANIFEST_DECOMP_BYTES:
+                            return None
+                        axml = raw
                     vc = _parse_axml_version_code(axml)
                     if vc is not None and vc > 0:
                         with _state_lock:

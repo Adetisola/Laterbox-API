@@ -778,7 +778,17 @@ class TrafficStore:
         int_rows: List[Any] = []
         conn = self._connect()
         try:
-            if not force:
+            if force:
+                deadline_mono = time.monotonic() + 2.0
+                while True:
+                    now_ms = self._clock_ms()
+                    lease_acquired = self._try_acquire_cloud_lease(conn, now_ms)
+                    if lease_acquired or time.monotonic() >= deadline_mono:
+                        break
+                    time.sleep(0.05)
+                if not lease_acquired:
+                    return False
+            else:
                 lease_acquired = self._try_acquire_cloud_lease(conn, now_ms)
                 if not lease_acquired:
                     return False

@@ -261,7 +261,13 @@ def _apply_field_value(existing_val: Any, new_val: Any, *, inplace: bool = False
     return True, (new_val if inplace else _clone_doc(new_val))
 
 
-def _set_dotted_path(target: Dict[str, Any], path: str, val: Any, *, inplace: bool = False) -> None:
+def _set_dotted_path(
+    target: Dict[str, Any],
+    path: str,
+    val: Any,
+    *,
+    inplace: bool = False,
+) -> None:
     parts = path.split(".")
     cur = target
     for part in parts[:-1]:
@@ -284,6 +290,7 @@ def _merge_dict(
     *,
     inplace: bool = False,
     expand_dotted: bool = False,
+    replace_maps: bool = False,
 ) -> Dict[str, Any]:
     out = base if inplace else _clone_doc(base)
     for raw_k, val in patch.items():
@@ -292,11 +299,18 @@ def _merge_dict(
             _set_dotted_path(out, k, val, inplace=inplace)
             continue
         if type(val) is dict:
-            existing = out.get(k)
-            if type(existing) is dict:
-                out[k] = _merge_dict(existing, val, inplace=inplace, expand_dotted=False)
+            if replace_maps:
+                ok, resolved = _apply_field_value(None, val, inplace=inplace)
+                if ok:
+                    out[k] = resolved
+                else:
+                    out.pop(k, None)
             else:
-                out[k] = _merge_dict({}, val, inplace=inplace, expand_dotted=False)
+                existing = out.get(k)
+                if type(existing) is dict:
+                    out[k] = _merge_dict(existing, val, inplace=inplace, expand_dotted=False, replace_maps=False)
+                else:
+                    out[k] = _merge_dict({}, val, inplace=inplace, expand_dotted=False, replace_maps=False)
         else:
             ok, resolved = _apply_field_value(out.get(k), val, inplace=inplace)
             if ok:
@@ -718,7 +732,7 @@ class SqliteTransaction:
             self._in_tx = False
             self._savepoint_name = None
             self._id = None
-        except Exception:
+        except BaseException:
             self._client._tx_rollback_locked(sp_name)
             self._in_tx = False
             self._savepoint_name = None
@@ -1300,7 +1314,7 @@ class SqliteFirestoreClient:
                 yield self._conn
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1336,7 +1350,7 @@ class SqliteFirestoreClient:
                 self._tx_commit_locked(sp_name)
                 committed = True
                 return int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows))
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1659,7 +1673,7 @@ class SqliteFirestoreClient:
             if row is None:
                 raise _GoogleNotFound(f"Document not found: {col}/{doc_id}")
             existing = _loads_doc(row[0])
-            merged = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=True)
+            merged = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=True, replace_maps=True)
             exp_ms = _extract_expire_at_ms(merged)
             self._conn.execute(
                 "UPDATE lb_docs SET data_json = ?, updated_at_ms = ?, expire_at_ms = ?, collection_leaf = ? "
@@ -1674,9 +1688,9 @@ class SqliteFirestoreClient:
                     (col, doc_id),
                 ).fetchone()
                 existing = _loads_doc(row[0]) if row is not None else {}
-                final_doc = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=True)
+                final_doc = _merge_dict(existing, payload or {}, inplace=True, expand_dotted=False, replace_maps=False)
             else:
-                final_doc = _merge_dict({}, payload or {}, inplace=True, expand_dotted=False)
+                final_doc = _merge_dict({}, payload or {}, inplace=True, expand_dotted=False, replace_maps=False)
             exp_ms = _extract_expire_at_ms(final_doc)
             self._conn.execute(
                 "INSERT INTO lb_docs(collection, doc_id, data_json, updated_at_ms, expire_at_ms, collection_leaf) "
@@ -1696,7 +1710,7 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("create", col, doc_id, data, False, now_ms)
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1710,7 +1724,7 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("set", col, doc_id, data, merge, now_ms)
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1724,7 +1738,7 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("update", col, doc_id, updates, True, now_ms)
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1737,7 +1751,7 @@ class SqliteFirestoreClient:
                 self._apply_op_in_tx("delete", col, doc_id, None, False, int(time.time() * 1000))
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise
@@ -1752,7 +1766,7 @@ class SqliteFirestoreClient:
                     self._apply_op_in_tx(op, ref._collection_path, ref.id, payload, merge, now_ms)
                 self._tx_commit_locked(sp_name)
                 committed = True
-            except Exception:
+            except BaseException:
                 if not committed:
                     self._tx_rollback_locked(sp_name)
                 raise

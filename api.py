@@ -1056,6 +1056,7 @@ class MovieBoxEngine:
         self._native_v4_spoofed_ip: str = _generate_spoofed_ip()
         self._native_v4_token_created_at: float = 0.0
         self._native_v4_request_count: int = 0
+        self._native_v4_generation: int = 0
         self._native_v4_prefer_withheld_viewer: bool = False
         self._native_v4_host_idx: int = 0
         self._native_stub_cooldown_until: float = 0.0
@@ -1885,7 +1886,7 @@ class MovieBoxEngine:
 
         raise HTTPException(status_code=502, detail=f"Upstream request failed ({type(last_exc).__name__ if last_exc else 'unknown'})")
 
-    def _absorb_v4_x_user(self, headers: Any) -> None:
+    def _absorb_v4_x_user(self, headers: Any, expected_generation: Optional[int] = None) -> None:
         raw = self._header_ci(headers, "x-user")
         if not raw:
             return
@@ -1897,6 +1898,8 @@ class MovieBoxEngine:
             tok = str(payload.get("token") or "").strip()
             if tok:
                 with self._native_v4_lock:
+                    if expected_generation is not None and expected_generation != self._native_v4_generation:
+                        return
                     self._native_v4_token = tok
                     self._native_v4_token_created_at = time.monotonic()
 
@@ -1930,6 +1933,7 @@ class MovieBoxEngine:
                 )
             )
             if rotate_identity or session_expired:
+                self._native_v4_generation += 1
                 self._native_v4_device_id = generate_device_id()
                 self._native_v4_gaid = str(uuid.uuid4())
                 self._native_v4_spoofed_ip = _generate_spoofed_ip()
@@ -1938,6 +1942,7 @@ class MovieBoxEngine:
                 self._native_v4_request_count = 0
             if self._native_v4_token and not force:
                 return self._native_v4_token
+            login_generation = self._native_v4_generation
 
             timeout = min(6.0, float(_upstream_timeout()))
             login_deadline = time.monotonic() + 10.0
@@ -1994,11 +1999,11 @@ class MovieBoxEngine:
                     continue
                 if resp.status_code != 200:
                     continue
-                self._absorb_v4_x_user(getattr(resp, "headers", None))
                 try:
                     payload = resp.json()
                 except Exception:
                     continue
+                self._absorb_v4_x_user(getattr(resp, "headers", None), expected_generation=login_generation)
                 token = str(((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("token") or "").strip()
                 if token:
                     self._native_v4_token = token
@@ -2034,6 +2039,7 @@ class MovieBoxEngine:
                 viewer_address_override=viewer_address_override,
             )
             self._native_v4_request_count += 1
+            req_generation = self._native_v4_generation
             dev_id = self._native_v4_device_id
             gaid = self._native_v4_gaid
             spoofed_ip = self._native_v4_spoofed_ip
@@ -2092,7 +2098,6 @@ class MovieBoxEngine:
                 logger.warning("v4 api transport error host=%s err=%s", _sanitized_host(full_url), type(exc).__name__)
                 continue
 
-            self._absorb_v4_x_user(getattr(resp, "headers", None))
             last_status = resp.status_code
             if resp.status_code == 429:
                 saw_429 = True
@@ -2113,6 +2118,7 @@ class MovieBoxEngine:
                 parsed = resp.json()
             except Exception:
                 continue
+            self._absorb_v4_x_user(getattr(resp, "headers", None), expected_generation=req_generation)
             with self._native_v4_lock:
                 self._native_v4_host_idx = idx
                 if viewer_addr == _NATIVE_V4_WITHHELD_VIEWER_ADDRESS:
@@ -4729,9 +4735,11 @@ class MovieBoxEngine:
         rate_limit_exc: Optional[HTTPException] = None
         rate_limit_lock = threading.Lock()
 
-        def _fetch_episode_meta(ep_num: int) -> Dict[str, Any]:
+        def _fetch_episode_meta(ep_num: int) -> Tuple[Dict[str, Any], bool]:
             nonlocal rate_limit_exc
+            ep_had_error = False
             if rate_limit_abort.is_set():
+                ep_had_error = True
                 ep_streams = []
             else:
                 try:
@@ -4743,6 +4751,7 @@ class MovieBoxEngine:
                         use_cache=True,
                     )
                 except HTTPException as exc:
+                    ep_had_error = True
                     logger.warning(
                         "episode sizes stream HTTP error req_id=%s subject_id=%s se=%d ep=%d status=%d",
                         _current_request_id(),
@@ -4758,6 +4767,7 @@ class MovieBoxEngine:
                                 rate_limit_exc = exc
                     ep_streams = []
                 except Exception as exc:
+                    ep_had_error = True
                     logger.warning(
                         "episode sizes stream error req_id=%s subject_id=%s se=%d ep=%d err=%s",
                         _current_request_id(),
@@ -4794,13 +4804,16 @@ class MovieBoxEngine:
                 for item in sorted_qualities
                 if item["size_mb"] > 0
             }
-            return {
-                "season": season,
-                "episode": ep_num,
-                "title": f"Episode {ep_num}",
-                "qualities": sorted_qualities,
-                "sizes_mb": sizes_mb,
-            }
+            return (
+                {
+                    "season": season,
+                    "episode": ep_num,
+                    "title": f"Episode {ep_num}",
+                    "qualities": sorted_qualities,
+                    "sizes_mb": sizes_mb,
+                },
+                ep_had_error,
+            )
 
         episode_entries: List[Dict[str, Any]] = []
         had_sizes_error_or_timeout = False
@@ -4838,7 +4851,10 @@ class MovieBoxEngine:
                     for fut in done:
                         ep_num = in_flight.pop(fut)
                         try:
-                            entries_by_ep[ep_num] = fut.result()
+                            entry, ep_had_error = fut.result()
+                            entries_by_ep[ep_num] = entry
+                            if ep_had_error:
+                                had_sizes_error_or_timeout = True
                         except Exception:
                             had_sizes_error_or_timeout = True
                             entries_by_ep[ep_num] = {
@@ -4865,7 +4881,10 @@ class MovieBoxEngine:
                     )
             else:
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    episode_entries = list(pool.map(_fetch_episode_meta, target_episodes))
+                    for entry, ep_had_error in pool.map(_fetch_episode_meta, target_episodes):
+                        episode_entries.append(entry)
+                        if ep_had_error:
+                            had_sizes_error_or_timeout = True
 
         if rate_limit_exc is not None and not any(e.get("qualities") for e in episode_entries):
             raise rate_limit_exc

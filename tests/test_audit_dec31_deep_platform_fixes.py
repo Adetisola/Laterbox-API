@@ -426,3 +426,676 @@ def test_watch_cohort_meta_sqlite_reads_all_rows_and_stamps_last_active_at_ms(tm
     assert by_ih[legacy_ih]["experimentId"] == "exp_legacy"
     assert by_ih[active_ih]["experimentId"] == "exp_live"
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# Pass 1 Review Fixes (PR #16) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ei_v3_link_guest_migrates_all_401_plus_feedback_and_refuses_delete_on_error(monkeypatch):
+    """Finding #1: paginate ALL guest feedback (>400) and never delete source data if migration fails."""
+    from ei.repository import EiPersistenceError
+    from ei.v3_models import FeedbackEventV3
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="test_fb_link", db_override=db)
+    guest_scope = "guest:g_fb_many"
+    acc_scope = "account:a_fb_many"
+
+    now_ms = 1_760_000_000_000
+    fb_items = [
+        FeedbackEventV3(
+            feedbackId=f"fb_{i:04d}",
+            recommendationId=f"rec_{i:04d}",
+            action="impression",
+            strategy="hybrid",
+            mediaKey=f"moviebox:{i}",
+            createdAtMs=now_ms + i,
+        )
+        for i in range(405)
+    ]
+    repo.ingest_feedback(guest_scope, fb_items[:300])
+    repo.ingest_feedback(guest_scope, fb_items[300:])
+
+    # Verify failure during feedback read refuses to delete guest data
+    orig_stream = repo._stream_all_subcollection_snaps
+
+    def _fail_on_fb(col, **kwargs):
+        col_path = getattr(col, "_collection_path", "") or getattr(col, "_path", "")
+        if "feedback" in col_path:
+            raise RuntimeError("simulated feedback read failure")
+        return orig_stream(col, **kwargs)
+
+    monkeypatch.setattr(repo, "_stream_all_subcollection_snaps", _fail_on_fb)
+    with pytest.raises(EiPersistenceError):
+        repo.link_guest_to_account_v3(guest_scope, acc_scope)
+    assert len(list(repo._feedback_col(db, guest_scope).stream())) == 405
+
+    # Now allow full migration and verify ALL 405 feedback records move and guest is deleted
+    monkeypatch.setattr(repo, "_stream_all_subcollection_snaps", orig_stream)
+    res = repo.link_guest_to_account_v3(guest_scope, acc_scope)
+    assert res["movedFeedback"] == 405
+    assert len(list(repo._feedback_col(db, acc_scope).stream())) == 405
+    assert len(list(repo._feedback_col(db, guest_scope).stream())) == 0
+
+
+def test_ei_account_data_delete_v2_v3_single_cleanup_and_503_on_partial(monkeypatch):
+    """Finding #2: single authoritative cleanup, v3-only purge returns deleted=True, PARTIAL returns 503."""
+    from fastapi.testclient import TestClient
+
+    import api
+    import ei.routes as ei_routes
+    import ei.v3_repository as ei_v3_repo_mod
+    import ei.v3_routes as ei_v3_routes_mod
+    from ei.repository import get_ei_repository
+    from ei.v3_models import AccountDataDeletionStatusV3
+
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "0")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "0")
+    monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
+    monkeypatch.delenv("FIREBASE_PROJECT_NUMBER", raising=False)
+
+    legacy_calls = {"n": 0}
+    orig_v2_del = get_ei_repository().delete_scope_data
+
+    def _counted_v2_del(scope_key: str) -> bool:
+        legacy_calls["n"] += 1
+        return False  # Simulate v3-only user with zero legacy v2 data
+
+    monkeypatch.setattr(get_ei_repository(), "delete_scope_data", _counted_v2_del)
+    monkeypatch.setattr(ei_routes.security, "resolve_ei_identity", lambda req: type("Id", (), {"scope_key": "account:u_del"})())
+
+    db = SqliteFirestoreClient(":memory:")
+    v3_repo = EiV3Repository(prefix="test_del", db_override=db)
+    monkeypatch.setattr(ei_v3_repo_mod, "get_ei_v3_repository", lambda: v3_repo)
+    monkeypatch.setattr(ei_v3_routes_mod, "get_ei_v3_repository", lambda: v3_repo)
+    client = TestClient(api.app)
+
+    r_v2 = client.delete("/ei/v2/account/data")
+    assert r_v2.status_code == 200
+    assert r_v2.json()["deleted"] is True
+    assert r_v2.json()["v3Status"] == "COMPLETED"
+    assert legacy_calls["n"] == 1  # Never called twice
+
+    # Simulate PARTIAL status from v3 delete_account_data
+    partial_status = AccountDataDeletionStatusV3(
+        deletionId="del_partial",
+        scopeKey="account:u_del",
+        status="PARTIAL",
+        completedAtMs=1_760_000_000_000,
+    )
+    monkeypatch.setattr(v3_repo, "delete_account_data", lambda scope: partial_status)
+    assert client.delete("/ei/v2/account/data").status_code == 503
+    assert client.delete("/ei/v3/account/data").status_code == 503
+    monkeypatch.setattr(get_ei_repository(), "delete_scope_data", orig_v2_del)
+
+
+def test_traffic_store_shutdown_respects_shared_sqlite_lease(tmp_path, monkeypatch):
+    """Finding #3: force/shutdown cloud flush must still respect the shared SQLite lease."""
+    from traffic.store import TrafficStore
+
+    db_path = tmp_path / "traffic_lease.db"
+    monkeypatch.setenv("LATERBOX_TRAFFIC_DB_PATH", str(db_path))
+    monkeypatch.setenv("LATERBOX_TRAFFIC_FIRESTORE_ENABLED", "1")
+    monkeypatch.setenv("LATERBOX_STORAGE_BACKEND", "firestore")
+
+    store = TrafficStore(db_path=str(db_path), enable_background_thread=False)
+    store.record_request(method="GET", path="/home", status_code=200, latency_ms=10.0)
+    store.flush_local()
+
+    # Simulate another worker holding an active lease
+    conn = store._connect()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO traffic_lease (name, owner_id, expires_at_ms) VALUES (?, ?, ?)",
+            (f"cloud_flush:{store._env}", "other_worker", store._clock_ms() + 60_000),
+        )
+    finally:
+        conn.close()
+
+    fs_called = {"n": 0}
+    monkeypatch.setattr(store, "_get_firestore_db", lambda: fs_called.__setitem__("n", fs_called["n"] + 1) or None)
+    # Shorten monotonic deadline check so test completes immediately
+    mono_calls = {"n": 0}
+    orig_mono = time.monotonic
+
+    def _fast_mono():
+        mono_calls["n"] += 1
+        return orig_mono() + (10.0 if mono_calls["n"] > 2 else 0.0)
+
+    monkeypatch.setattr("traffic.store.time.monotonic", _fast_mono)
+    monkeypatch.setattr("traffic.store.time.sleep", lambda s: None)
+
+    assert store.flush_cloud_if_leader(force=True) is False
+    assert fs_called["n"] == 0
+
+
+def test_ei_v3_link_guest_preserves_concurrently_created_account_profile(monkeypatch):
+    """Finding #4: transactional guest profile merge must not clobber a concurrent account profile."""
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="test_conc_link", db_override=db)
+    guest_scope = "guest:g_conc"
+    acc_scope = "account:a_conc"
+
+    repo.save_profile(
+        guest_scope,
+        UserUnderstandingProfileV3(
+            scopeKey=guest_scope,
+            summaryNarrative="Guest loves action movies.",
+            explicitPreferences={"genre:action": 2.0, "genre:sci-fi": 1.5},
+        ),
+    )
+    repo.ingest_events(
+        guest_scope,
+        [EiV3Event(eventId="ev_c1", signalType="PLAYBACK_START", surfaceScope="MOVIES", mediaKey="moviebox:77", createdAtMs=1_760_000_000_000)],
+    )
+
+    orig_ingest = repo.ingest_events
+
+    def _ingest_then_concurrent_profile(scope, events):
+        res = orig_ingest(scope, events)
+        if scope == acc_scope:
+            # Simulate a concurrent worker synthesizing an account profile mid-migration
+            repo.save_profile(
+                acc_scope,
+                UserUnderstandingProfileV3(
+                    scopeKey=acc_scope,
+                    summaryNarrative="Account loves historical dramas.",
+                    explicitPreferences={"genre:drama": 3.0, "genre:action": 0.5},
+                    lastSynthesizedAtMs=1_760_000_000_500,
+                    synthesizedByModel="gemini-test",
+                ),
+                force_persist=True,
+            )
+        return res
+
+    monkeypatch.setattr(repo, "ingest_events", _ingest_then_concurrent_profile)
+    repo.link_guest_to_account_v3(guest_scope, acc_scope)
+
+    final_prof = repo.get_profile(acc_scope)
+    assert final_prof is not None
+    assert final_prof.summaryNarrative == "Account loves historical dramas."
+    assert final_prof.explicitPreferences["genre:drama"] == 3.0
+    assert final_prof.explicitPreferences["genre:action"] == 0.5  # Existing key preserved
+    assert final_prof.explicitPreferences["genre:sci-fi"] == 1.5  # Missing guest key merged
+
+
+def test_ei_v3_cross_worker_catalog_tx_merges_without_overwriting_fields():
+    """Finding #5: separate repo instances sharing SQLite merge catalog updates transactionally."""
+    from ei.v3_models import ProviderPresenceV3
+
+    db = SqliteFirestoreClient(":memory:")
+    worker_a = EiV3Repository(prefix="test_cat_tx", db_override=db)
+    worker_b = EiV3Repository(prefix="test_cat_tx", db_override=db)
+
+    base = CatalogRecordV3(
+        canonicalId="imdb:tt9999999",
+        mediaKey="moviebox:9999",
+        providerId="moviebox",
+        titleId="9999",
+        title="Original Title",
+        providers={
+            "moviebox": ProviderPresenceV3(
+                providerId="moviebox",
+                providerItemId="9999",
+                mediaKey="moviebox:9999",
+                streamStatus="UNKNOWN",
+            )
+        },
+    )
+    worker_a.upsert_catalog_records([base])
+    # Warm worker_b cache with stale record
+    assert worker_b.resolve_catalog_record("moviebox:9999") is not None
+
+    # Worker A enriches synopsis & hydrationStatus
+    enriched = base.model_copy(
+        deep=True,
+        update={
+            "synopsis": "A rich verified synopsis written concurrently by worker A.",
+            "hydrationStatus": "COMPLETE",
+        },
+    )
+    worker_a.upsert_catalog_records([enriched])
+
+    # Worker B records PLAYABLE stream outcome using its stale cached copy
+    worker_b.record_provider_stream_outcome("moviebox", "9999", playable=True)
+
+    # Fresh reader must see BOTH worker A's synopsis/hydration AND worker B's PLAYABLE status
+    reader = EiV3Repository(prefix="test_cat_tx", db_override=db)
+    durable = reader.resolve_catalog_record("moviebox:9999")
+    assert durable is not None
+    assert durable.synopsis == "A rich verified synopsis written concurrently by worker A."
+    assert durable.hydrationStatus == "COMPLETE"
+    assert durable.providers["moviebox"].streamStatus == "PLAYABLE"
+
+
+def test_sqlite_firestore_set_merge_preserves_dotted_keys_and_update_replaces_maps():
+    """Finding #6: set(merge=True) preserves literal dotted keys; update() replaces maps & expands dotted paths."""
+    db = SqliteFirestoreClient(":memory:")
+    ref = db.collection("sem").document("d1")
+    ref.set({"a": {"old": 1, "keep": 2}, "c": {"keep": 10}}, merge=False)
+
+    # set(merge=True) must NOT split dotted keys
+    ref.set({"api.laterbox.xyz": 42, "nested": {"1.0.65": 7}}, merge=True)
+    snap = ref.get().to_dict()
+    assert snap["api.laterbox.xyz"] == 42
+    assert "api" not in snap
+    assert snap["nested"] == {"1.0.65": 7}
+
+    # update({"a": {"b": 3}}) replaces map `a`, removing stale siblings
+    ref.update({"a": {"b": 3}, "c.d": 4})
+    snap2 = ref.get().to_dict()
+    assert snap2["a"] == {"b": 3}
+    assert snap2["c"] == {"keep": 10, "d": 4}
+
+
+def test_sqlite_firestore_rolls_back_and_restores_depth_on_base_exception():
+    """Finding #7: BaseException rolls back SQLite tx and resets thread-local depth."""
+    class _CustomAbort(BaseException):
+        pass
+
+    db = SqliteFirestoreClient(":memory:")
+    with pytest.raises(_CustomAbort):
+        with db.sql_transaction():
+            db.collection("txbase").document("d1").set({"ok": True})
+            raise _CustomAbort("boom")
+
+    assert db.collection("txbase").document("d1").get().exists is False
+    assert getattr(db._tx_local, "depth", 0) == 0
+
+    # Subsequent write succeeds cleanly
+    db.collection("txbase").document("d2").set({"ok": True})
+    assert db.collection("txbase").document("d2").get().exists is True
+
+
+def test_api_episode_sizes_does_not_cache_partial_upstream_failure(monkeypatch):
+    """Finding #8: episode HTTP 503 marks had_sizes_error_or_timeout so partial results are not cached."""
+    import api
+
+    eng = api.MovieBoxEngine()
+
+    def _fake_streams(subject_id, season=0, episode=0, detail_path=None, use_cache=True):
+        if episode == 2:
+            raise HTTPException(status_code=503, detail="upstream error")
+        return [{"quality_value": 720, "size_mb": 250.0, "size_bytes": 262_144_000, "format": "MP4"}]
+
+    monkeypatch.setattr(eng, "get_streams", _fake_streams)
+    monkeypatch.setattr(eng, "_sizes_executor", None, raising=False)
+    monkeypatch.setattr(eng, "_shared_executor", None, raising=False)
+
+    res = eng.get_season_episode_sizes(subject_id="s_503", season=1, episodes=[1, 2], detail_path="")
+    assert res["available_qualities"] == [720]
+    assert ("s_503", 1, (1, 2)) not in eng._sizes_cache
+
+
+def test_config_sse_stream_backs_off_on_refresh_failure_and_emits_keepalive(monkeypatch):
+    """Finding #9: transient refresh failures back off and still emit SSE keepalives."""
+    import asyncio
+    from config import service as cfg_service
+
+    calls = {"n": 0}
+
+    def _failing_get_published_cached(force_refresh=False, ttl_override_sec=None):
+        calls["n"] += 1
+        raise RuntimeError("transient firestore error")
+
+    monkeypatch.setattr(cfg_service, "get_published_cached", _failing_get_published_cached)
+    monkeypatch.setattr(cfg_service, "_sync_cross_worker_stamp_locked", lambda allow_with_override=False: True)
+    monkeypatch.setattr(cfg_service, "_last_seen_stamp_revision", 99)
+
+    fake_clock = {"t": 0.0}
+
+    def _fake_mono():
+        fake_clock["t"] += 25.0 if calls["n"] >= 1 else 0.0
+        return fake_clock["t"]
+
+    async def _run():
+        events: List[str] = []
+        orig_mono = cfg_service.time.monotonic
+        cfg_service.time.monotonic = _fake_mono
+        try:
+            async for chunk in cfg_service.stream_published_config_events(
+                last_known_revision=1,
+                max_duration_sec=120.0,
+                poll_interval_sec=0.1,
+            ):
+                events.append(chunk)
+                if len(events) >= 2:
+                    break
+        finally:
+            cfg_service.time.monotonic = orig_mono
+        return events
+
+    events = asyncio.run(_run())
+    assert any(": keepalive" in e for e in events)
+    # Initial call failed + 1 retry max before keepalive emitted
+    assert calls["n"] <= 3
+
+
+def test_ai_orchestrator_truncated_actions_falls_back_to_next_model(monkeypatch):
+    """Finding #10: truncated [ACTIONS] block with no validated action falls back to next model."""
+    import asyncio
+    import ai.orchestrator as orch
+    from ai.orchestrator import ChatStreamRequest, ChatTurnInput
+
+    model_calls: List[str] = []
+
+    class _FakeResp:
+        def __init__(self, lines: List[str]):
+            self.status_code = 200
+            self.headers = {}
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, json=None, **kw):
+            model_name = url.split("/models/")[1].split(":")[0]
+            model_calls.append(model_name)
+            if len(model_calls) == 1:
+                return _FakeResp([
+                    'data: {"candidates":[{"content":{"parts":[{"text":"[ACTIONS]\\n[{\\"type\\":\\"OPEN_"}]},"finishReason":"MAX_TOKENS"}]}'
+                ])
+            return _FakeResp([
+                'data: {"candidates":[{"content":{"parts":[{"text":"Fallback reply ok"}]},"finishReason":"STOP"}]}'
+            ])
+
+    class _FakeGw:
+        def get_policy(self):
+            route = type("R", (), {"primaryModel": "model-primary", "fallbackModels": ["model-fallback"]})()
+            return type(
+                "P",
+                (),
+                {
+                    "assistantEnabled": True,
+                    "globalPaused": False,
+                    "pausedReason": "",
+                    "disabledModels": [],
+                    "taskRoutes": {"assistant_reasoning": route},
+                },
+            )()
+
+        def _is_circuit_open(self, model):
+            return False
+
+        def is_project_quota_blocked(self):
+            return False
+
+        def record_external_call(self, **kw):
+            pass
+
+    import gateway as gateway_mod
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(orch, "FALLBACK_GEMINI_CHAT_MODELS", ())
+    monkeypatch.setattr(gateway_mod, "get_model_gateway", lambda: _FakeGw())
+    monkeypatch.setattr(
+        orch,
+        "_get_httpx",
+        lambda: type(
+            "HX",
+            (),
+            {
+                "AsyncClient": _FakeClient,
+                "Timeout": lambda *a, **kw: None,
+                "TimeoutException": TimeoutError,
+                "HTTPError": RuntimeError,
+            },
+        ),
+    )
+
+    async def _run():
+        out = []
+        req = ChatStreamRequest(
+            messages=[ChatTurnInput(role="user", text="Recommend a movie")],
+            conversationId="conv_trunc",
+            enableWebSearch=False,
+        )
+        async for ev in orch.stream_chat_events(req, scope_key="account:u_trunc"):
+            out.append(ev)
+        return out
+
+    events = asyncio.run(_run())
+    joined = "".join(events)
+    assert model_calls == ["model-primary", "model-fallback"]
+    assert "Fallback reply ok" in joined
+    assert "EMPTY_RESPONSE" not in joined
+
+
+def test_api_native_v4_late_response_does_not_restore_retired_token():
+    """Finding #11: stale visitor generation cannot overwrite rotated _native_v4_token."""
+    import api
+
+    eng = api.MovieBoxEngine()
+    eng._native_v4_token = "tok_gen_1"
+    eng._native_v4_generation = 1
+    stale_gen = eng._native_v4_generation
+
+    # Rotate to generation 2
+    eng._native_v4_generation = 2
+    eng._native_v4_token = "tok_gen_2"
+
+    # Late response from generation 1 must be ignored
+    eng._absorb_v4_x_user({"x-user": '{"token": "tok_gen_1_stale"}'}, expected_generation=stale_gen)
+    assert eng._native_v4_token == "tok_gen_2"
+
+    # Current generation response is accepted
+    eng._absorb_v4_x_user({"x-user": '{"token": "tok_gen_2_fresh"}'}, expected_generation=2)
+    assert eng._native_v4_token == "tok_gen_2_fresh"
+
+
+def test_segments_partial_provider_outage_marked_degraded_and_not_cached():
+    """Finding #12: partial provider outage keeps _had_transient_error=True and uses short degraded TTL (never 1h)."""
+    from segments.models import SegmentMarker, SegmentProvider, SegmentType
+    from segments.providers import ProviderFetchResult, ProviderTransientError
+    from segments.resolver import (
+        _DEGRADED_CACHE_TTL_SEC,
+        _segment_cache,
+        reset_segment_resolver_state,
+        resolve_segments_for_title,
+    )
+
+    reset_segment_resolver_state()
+
+    def _fail_introdb(**kwargs):
+        raise ProviderTransientError("introdb 503")
+
+    def _ok_skipdb(**kwargs):
+        return ProviderFetchResult(
+            provider=SegmentProvider.SKIPDB,
+            markers=[
+                SegmentMarker(
+                    segmentType=SegmentType.INTRO,
+                    startMs=10_000,
+                    endMs=60_000,
+                    confidence=0.9,
+                    source=SegmentProvider.SKIPDB,
+                    canonicalContentId="mb:sub_part:s01e01",
+                )
+            ],
+        )
+
+    before = time.monotonic()
+    res = resolve_segments_for_title(
+        subject_id="sub_part",
+        season=1,
+        episode=1,
+        imdb_id_override="tt3333333",
+        introdb_fetcher=_fail_introdb,
+        skipdb_fetcher=_ok_skipdb,
+        provider_flags_override=(True, True),
+        use_cache=True,
+    )
+    assert len(res.segments) == 1
+    assert getattr(res, "_had_transient_error", False) is True
+    assert len(_segment_cache) == 1
+    expires_at, cached_obj = next(iter(_segment_cache.values()))
+    assert (expires_at - before) <= _DEGRADED_CACHE_TTL_SEC + 5.0
+    assert getattr(cached_obj, "_had_transient_error", False) is True
+
+    # stream_marker_fetcher error with empty result also marks degraded and skips cache entirely
+    reset_segment_resolver_state()
+
+    def _boom_markers(sid, se, ep):
+        raise RuntimeError("marker fetch failed")
+
+    res2 = resolve_segments_for_title(
+        subject_id="sub_mk_err",
+        season=1,
+        episode=1,
+        imdb_id_override="tt4444444",
+        stream_marker_fetcher=_boom_markers,
+        introdb_fetcher=lambda **kw: ProviderFetchResult(provider=SegmentProvider.INTRODB, markers=[], confirmed_absent=[]),
+        provider_flags_override=(True, False),
+        use_cache=True,
+    )
+    assert getattr(res2, "_had_transient_error", False) is True
+    assert len(_segment_cache) == 0
+
+
+def test_updates_apk_range_probe_streams_validates_206_and_caps_inflate(monkeypatch):
+    """Finding #13: _read_apk_range_bytes rejects non-206 and bad Content-Range without reading body."""
+    import updates
+
+    read_called = {"n": 0}
+
+    class _StreamResp:
+        def __init__(self, status_code: int, headers: Dict[str, str]):
+            self.status_code = status_code
+            self.headers = headers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_bytes(self):
+            read_called["n"] += 1
+            yield b"should-not-be-read"
+
+    class _FakeClient:
+        def __init__(self, status_code, headers):
+            self._status_code = status_code
+            self._headers = headers
+
+        def stream(self, method, url, headers=None):
+            return _StreamResp(self._status_code, self._headers)
+
+    assert updates._read_apk_range_bytes(_FakeClient(200, {}), "https://example/apk", 0, 10, max_bytes=16) is None
+    assert read_called["n"] == 0
+
+    assert (
+        updates._read_apk_range_bytes(
+            _FakeClient(206, {"Content-Range": "bytes 5-10/100"}),
+            "https://example/apk",
+            0,
+            10,
+            max_bytes=16,
+        )
+        is None
+    )
+    assert read_called["n"] == 0
+
+
+def test_analytics_watch_cohort_meta_last_active_at_ms_monotonic(tmp_path, monkeypatch):
+    """Finding #14: late analytics event must not move lastActiveAtMs backward."""
+    from analytics.models import AnalyticsEventInput
+    from analytics.repository import FirestoreAnalyticsRepository, _hash_install_id
+
+    db_path = tmp_path / "cohort_mono.db"
+    db = SqliteFirestoreClient(str(db_path))
+    monkeypatch.setenv("LATERBOX_STORAGE_BACKEND", "sqlite")
+    repo = FirestoreAnalyticsRepository(prefix="test_mono")
+
+    t_today = 1_798_700_000_000
+    t_yesterday = t_today - 86_400_000
+    ev_new = AnalyticsEventInput(
+        eventId="ev_mono_new_1",
+        sessionId="sess_mono_1",
+        eventType="watch_session_started",
+        installId="inst_mono",
+        versionName="1.0.65",
+        versionCode=65,
+        timestampMs=t_today,
+        localDay="2026-12-31",
+    )
+    ev_old = AnalyticsEventInput(
+        eventId="ev_mono_old_2",
+        sessionId="sess_mono_2",
+        eventType="watch_session_started",
+        installId="inst_mono",
+        versionName="1.0.65",
+        versionCode=65,
+        timestampMs=t_yesterday,
+        localDay="2026-12-30",
+    )
+    repo._persist_watch_retention_rollups(db, [(ev_new, t_today)], t_today)
+    repo._persist_watch_retention_rollups(db, [(ev_old, t_yesterday)], t_today)
+
+    doc = db.collection("test_mono_watch_cohort_meta").document(_hash_install_id("inst_mono")).get().to_dict()
+    assert doc is not None
+    assert doc["lastActiveAtMs"] == t_today
+    db.close()
+
+
+def test_security_malformed_jwks_returns_503_not_401(monkeypatch):
+    """Finding #15: malformed JWKS payload raises JwksUnavailableError and returns HTTP 503."""
+    from fastapi.testclient import TestClient
+
+    import api
+    import security
+
+    security.reset_jwks_cache()
+    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
+
+    class _BadJsonResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"not_keys": "bad"}
+
+    class _BadClient:
+        is_closed = False
+
+        def get(self, url):
+            return _BadJsonResp()
+
+    monkeypatch.setattr(security, "_get_jwks_http_client", lambda: _BadClient())
+    with pytest.raises(security.JwksUnavailableError):
+        security._fetch_appcheck_jwks()
+
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    tok = pyjwt.encode(
+        {"sub": "app", "iss": "https://firebaseappcheck.googleapis.com/936855916350", "aud": "projects/936855916350", "iat": int(time.time()), "exp": int(time.time()) + 300},
+        priv,
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+    client = TestClient(api.app)
+    resp = client.get("/home", headers={"X-Firebase-AppCheck": tok})
+    assert resp.status_code == 503

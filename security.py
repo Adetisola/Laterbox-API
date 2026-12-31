@@ -529,13 +529,20 @@ def _get_jwks_http_client():
         return client
 
 
+class JwksUnavailableError(RuntimeError):
+    """Raised when the upstream App Check JWKS endpoint returns an error or malformed payload."""
+
+
 def _fetch_appcheck_jwks() -> Dict[str, Any]:
     client = _get_jwks_http_client()
     resp = client.get(APPCHECK_JWKS_URL)
     resp.raise_for_status()
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        raise JwksUnavailableError("Invalid App Check JWKS JSON payload") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
-        raise ValueError("Invalid App Check JWKS payload")
+        raise JwksUnavailableError("Invalid App Check JWKS payload")
     return payload
 
 
@@ -591,8 +598,11 @@ def _get_parsed_signing_keys(jwks_data: Dict[str, Any]) -> Dict[str, Any]:
             return _jwks_parsed_keys
 
     jwt_mod = _get_jwt()
-    jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
-    parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
+    try:
+        jwk_set = jwt_mod.PyJWKSet.from_dict(jwks_data)
+        parsed = {k.key_id: k for k in jwk_set.keys if getattr(k, "key_id", None)}
+    except Exception as exc:
+        raise JwksUnavailableError("Malformed App Check JWKS key set") from exc
     with _jwks_lock:
         if _jwks_generation == gen:
             _jwks_parsed_generation = gen
@@ -1509,6 +1519,14 @@ def require_api_auth(request: Request, response: Response) -> None:
                 project_number=project_number,
                 allowed_app_ids=allowed_app_ids or None,
             )
+        except JwksUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "auth_service_unavailable",
+                    "message": "App Check verifier is temporarily unavailable.",
+                },
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=401, detail=f"Unauthorized: {exc}") from exc
         except HTTPException:

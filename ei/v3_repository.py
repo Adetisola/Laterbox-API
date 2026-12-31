@@ -3171,19 +3171,80 @@ class EiV3Repository:
         # Perform Firestore network I/O OUTSIDE self._lock
         db = self._require_db()
         writes_done = 0
+        reads_done = 0
         if db is not None:
             try:
                 sample_doc = self._catalog_col(db).document("shard_00")
                 supports_subcol = hasattr(sample_doc, "collection")
+                fb_fs = _get_fb_firestore()
+                supports_tx = (
+                    hasattr(db, "transaction")
+                    and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
+                )
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
                 deletes: List[Any] = []
                 if supports_subcol:
-                    for (sid, cid), mrec in changed_records.items():
-                        writes.append((self._catalog_record_doc(db, sid, cid), mrec.model_dump(mode="json"), False))
-                    for old_sid, old_cid in removed_records:
-                        deletes.append(self._catalog_record_doc(db, old_sid, old_cid))
-                    for sid in dirty_shards:
-                        writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
+                    if supports_tx and changed_records:
+                        # Group removed weak keys so each canonical upsert merges atomically
+                        # against the CURRENT durable record (preventing cross-worker overwrites).
+                        removed_list = list(removed_records)
+                        tx_items = list(changed_records.items())
+                        # Keep transactions bounded well under Firestore's 500-op limit
+                        tx_chunk_size = 100
+                        removed_handled = False
+                        for start in range(0, len(tx_items), tx_chunk_size):
+                            chunk = tx_items[start : start + tx_chunk_size]
+                            chunk_removed = removed_list if not removed_handled else []
+                            removed_handled = True
+
+                            def _apply_catalog_tx(tx: Any, _chunk=chunk, _rem=chunk_removed) -> Tuple[Dict[Tuple[str, str], CatalogRecordV3], int, int]:
+                                # All reads precede writes for Firestore transaction compatibility.
+                                snaps_by_key: Dict[Tuple[str, str], Any] = {}
+                                for (sid, cid), _mrec in _chunk:
+                                    ref = self._catalog_record_doc(db, sid, cid)
+                                    snaps_by_key[(sid, cid)] = tx.get(ref) if hasattr(db, "sql_transaction") else ref.get(transaction=tx)
+                                rem_snaps: List[Tuple[Any, Any]] = []
+                                for old_sid, old_cid in _rem:
+                                    old_ref = self._catalog_record_doc(db, old_sid, old_cid)
+                                    rem_snaps.append((old_ref, tx.get(old_ref) if hasattr(db, "sql_transaction") else old_ref.get(transaction=tx)))
+
+                                merged_out: Dict[Tuple[str, str], CatalogRecordV3] = {}
+                                tx_writes = 0
+                                for (sid, cid), mrec in _chunk:
+                                    snap = snaps_by_key[(sid, cid)]
+                                    durable_rec: Optional[CatalogRecordV3] = None
+                                    if getattr(snap, "exists", False):
+                                        raw = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                        if isinstance(raw, dict):
+                                            try:
+                                                durable_rec = CatalogRecordV3.model_validate(raw)
+                                            except Exception:
+                                                durable_rec = None
+                                    final_rec = self._merge_catalog_records(durable_rec, mrec, cid, now_ms)
+                                    tx.set(self._catalog_record_doc(db, sid, cid), final_rec.model_dump(mode="json"), merge=False)
+                                    merged_out[(sid, cid)] = final_rec
+                                    tx_writes += 1
+                                for old_ref, _old_snap in rem_snaps:
+                                    tx.delete(old_ref)
+                                    tx_writes += 1
+                                return merged_out, len(snaps_by_key) + len(rem_snaps), tx_writes
+
+                            merged_chunk, tx_r, tx_w = self._run_db_tx(db, fb_fs, _apply_catalog_tx)
+                            reads_done += tx_r
+                            writes_done += tx_w
+                            for (sid, cid), final_rec in merged_chunk.items():
+                                changed_records[(sid, cid)] = final_rec
+                                if sid in shards_snapshot:
+                                    shards_snapshot[sid].records[cid] = final_rec
+                        for sid in dirty_shards:
+                            writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
+                    else:
+                        for (sid, cid), mrec in changed_records.items():
+                            writes.append((self._catalog_record_doc(db, sid, cid), mrec.model_dump(mode="json"), False))
+                        for old_sid, old_cid in removed_records:
+                            deletes.append(self._catalog_record_doc(db, old_sid, old_cid))
+                        for sid in dirty_shards:
+                            writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
                 else:
                     for sid in dirty_shards:
                         writes.append((self._catalog_col(db).document(sid), shards_snapshot[sid].model_dump(mode="json"), False))
@@ -3216,6 +3277,7 @@ class EiV3Repository:
                 self._point_record_cache.pop(cid, None)
             for _, old_cid in removed_records:
                 self._point_record_cache.pop(old_cid, None)
+            self._fs_reads += reads_done
             self._fs_writes += writes_done
             now_after = time.monotonic()
             self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
@@ -3325,87 +3387,144 @@ class EiV3Repository:
         cid = rec.canonicalId or rec.mediaKey
         sid = _shard_id_for_media_key(cid)
 
-        existing_pres = rec.providers.get(provider_id)
-        pres = existing_pres or ProviderPresenceV3(
-            providerId=provider_id,
-            providerItemId=provider_item_id,
-            mediaKey=pkey,
-        )
-        pres = pres.model_copy(deep=True)
-        prev_status = pres.streamStatus
-        prev_avail = pres.providerAvailable
-        prev_failure = pres.lastFailureCategory
-        prev_verified_at = pres.streamVerifiedAtMs or pres.lastVerifiedAtMs
-        prev_empty_failures = int(getattr(pres, "consecutiveEmptyFailures", 0) or 0)
+        def _apply_outcome(target_rec: CatalogRecordV3) -> Tuple[CatalogRecordV3, bool]:
+            existing_pres = target_rec.providers.get(provider_id)
+            pres = existing_pres or ProviderPresenceV3(
+                providerId=provider_id,
+                providerItemId=provider_item_id,
+                mediaKey=pkey,
+            )
+            pres = pres.model_copy(deep=True)
+            prev_status = pres.streamStatus
+            prev_avail = pres.providerAvailable
+            prev_failure = pres.lastFailureCategory
+            prev_verified_at = pres.streamVerifiedAtMs or pres.lastVerifiedAtMs
+            prev_empty_failures = int(getattr(pres, "consecutiveEmptyFailures", 0) or 0)
 
-        pres.lastVerifiedAtMs = now_ms
-        pres.availabilityVersion += 1
-        clean_fcat = (failure_category or "").strip().lower()
-        if playable is True:
-            pres.streamStatus = "PLAYABLE"
-            pres.providerAvailable = True
-            pres.hasResourceFlag = True
-            pres.streamVerifiedAtMs = now_ms
-            pres.lastPlaybackSuccessAtMs = now_ms
-            pres.lastFailureCategory = ""
-            pres.consecutiveEmptyFailures = 0
-        elif playable is False and not transient:
-            if clean_fcat in ("empty_streams", "empty_probe"):
-                pres.consecutiveEmptyFailures = prev_empty_failures + 1
-                pres.lastPlaybackFailureAtMs = now_ms
-                pres.lastFailureCategory = clean_fcat[:64]
-                if pres.consecutiveEmptyFailures >= 2:
+            pres.lastVerifiedAtMs = now_ms
+            pres.availabilityVersion += 1
+            clean_fcat = (failure_category or "").strip().lower()
+            if playable is True:
+                pres.streamStatus = "PLAYABLE"
+                pres.providerAvailable = True
+                pres.hasResourceFlag = True
+                pres.streamVerifiedAtMs = now_ms
+                pres.lastPlaybackSuccessAtMs = now_ms
+                pres.lastFailureCategory = ""
+                pres.consecutiveEmptyFailures = 0
+            elif playable is False and not transient:
+                if clean_fcat in ("empty_streams", "empty_probe"):
+                    pres.consecutiveEmptyFailures = prev_empty_failures + 1
+                    pres.lastPlaybackFailureAtMs = now_ms
+                    pres.lastFailureCategory = clean_fcat[:64]
+                    if pres.consecutiveEmptyFailures >= 2:
+                        pres.streamStatus = "UNAVAILABLE"
+                        pres.streamVerifiedAtMs = now_ms
+                    else:
+                        # 1st clean empty_streams failure: keep UNKNOWN so one upstream blip doesn't ban the title
+                        pres.streamVerifiedAtMs = now_ms
+                else:
+                    pres.consecutiveEmptyFailures = prev_empty_failures + 1
                     pres.streamStatus = "UNAVAILABLE"
                     pres.streamVerifiedAtMs = now_ms
-                else:
-                    # 1st clean empty_streams failure: keep UNKNOWN so one upstream blip doesn't ban the title
-                    pres.streamVerifiedAtMs = now_ms
+                    pres.lastPlaybackFailureAtMs = now_ms
+                    pres.lastFailureCategory = (failure_category or "unavailable")[:64]
             else:
-                pres.consecutiveEmptyFailures = prev_empty_failures + 1
-                pres.streamStatus = "UNAVAILABLE"
-                pres.streamVerifiedAtMs = now_ms
+                # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
                 pres.lastPlaybackFailureAtMs = now_ms
-                pres.lastFailureCategory = (failure_category or "unavailable")[:64]
-        else:
-            # Transient failure (429/5xx/network/auth): do NOT mark UNAVAILABLE
-            pres.lastPlaybackFailureAtMs = now_ms
-            pres.lastFailureCategory = (failure_category or "transient")[:64]
+                pres.lastFailureCategory = (failure_category or "transient")[:64]
 
-        # Avoid rewriting Firestore on every playback when stream status is unchanged within 6h.
-        if (
-            existing_pres is not None
-            and pres.streamStatus == prev_status
-            and pres.providerAvailable == prev_avail
-            and pres.lastFailureCategory == prev_failure
-            and pres.consecutiveEmptyFailures == prev_empty_failures
-            and prev_verified_at > 0
-            and (now_ms - prev_verified_at) < 21_600_000
-        ):
-            return rec.model_copy(deep=True)
-        rec.providers[provider_id] = pres
-        rec.available = any(
-            p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
-            for p in rec.providers.values()
-        )
-        rec.updatedAtMs = now_ms
-        rec_copy = rec.model_copy(deep=True)
+            # Avoid rewriting Firestore on every playback when stream status is unchanged within 6h.
+            if (
+                existing_pres is not None
+                and pres.streamStatus == prev_status
+                and pres.providerAvailable == prev_avail
+                and pres.lastFailureCategory == prev_failure
+                and pres.consecutiveEmptyFailures == prev_empty_failures
+                and prev_verified_at > 0
+                and (now_ms - prev_verified_at) < 21_600_000
+            ):
+                return target_rec.model_copy(deep=True), False
+
+            updated = target_rec.model_copy(deep=True)
+            updated.providers[provider_id] = pres
+            updated.available = any(
+                p.catalogAvailable and p.providerAvailable and p.streamStatus != "UNAVAILABLE"
+                for p in updated.providers.values()
+            )
+            updated.updatedAtMs = now_ms
+            return updated, True
 
         db = self._require_db()
         writes_done = 0
+        reads_done = 0
+        rec_copy: CatalogRecordV3
         if db is not None:
+            fb_fs = _get_fb_firestore()
+            supports_tx = (
+                hasattr(db, "transaction")
+                and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
+            )
             try:
                 shard_doc = self._catalog_col(db).document(sid)
                 if hasattr(shard_doc, "collection"):
-                    self._catalog_record_doc(db, sid, cid).set(rec_copy.model_dump(mode="json"), merge=False)
-                    writes_done = 1
+                    rec_doc = self._catalog_record_doc(db, sid, cid)
+                    if supports_tx:
+                        def _txn_outcome(tx: Any) -> Tuple[CatalogRecordV3, bool]:
+                            snap = tx.get(rec_doc) if hasattr(db, "sql_transaction") else rec_doc.get(transaction=tx)
+                            base_rec = rec
+                            if getattr(snap, "exists", False):
+                                raw = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                if isinstance(raw, dict):
+                                    try:
+                                        base_rec = CatalogRecordV3.model_validate(raw)
+                                    except Exception:
+                                        base_rec = rec
+                            updated, changed = _apply_outcome(base_rec)
+                            if changed:
+                                tx.set(rec_doc, updated.model_dump(mode="json"), merge=False)
+                            return updated, changed
+
+                        rec_copy, did_write = self._run_db_tx(db, fb_fs, _txn_outcome)
+                        reads_done = 1
+                        writes_done = 1 if did_write else 0
+                    else:
+                        rec_copy, did_write = _apply_outcome(rec)
+                        if did_write:
+                            rec_doc.set(rec_copy.model_dump(mode="json"), merge=False)
+                            writes_done = 1
                 else:
-                    with self._lock:
-                        shard = (self._catalog_shards.get(sid) or CatalogShardV3(shardId=sid)).model_copy(deep=True)
-                        shard.records[cid] = rec_copy
-                        shard.version += 1
-                        shard.updatedAtMs = now_ms
-                    shard_doc.set(shard.model_dump(mode="json"), merge=False)
-                    writes_done = 1
+                    if supports_tx:
+                        def _txn_shard_outcome(tx: Any) -> Tuple[CatalogRecordV3, bool]:
+                            snap = tx.get(shard_doc) if hasattr(db, "sql_transaction") else shard_doc.get(transaction=tx)
+                            if getattr(snap, "exists", False):
+                                raw = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                shard = CatalogShardV3.model_validate(raw) if isinstance(raw, dict) else CatalogShardV3(shardId=sid)
+                            else:
+                                with self._lock:
+                                    shard = (self._catalog_shards.get(sid) or CatalogShardV3(shardId=sid)).model_copy(deep=True)
+                            base_rec = shard.records.get(cid, rec)
+                            updated, changed = _apply_outcome(base_rec)
+                            if changed:
+                                shard.records[cid] = updated
+                                shard.version += 1
+                                shard.updatedAtMs = now_ms
+                                tx.set(shard_doc, shard.model_dump(mode="json"), merge=False)
+                            return updated, changed
+
+                        rec_copy, did_write = self._run_db_tx(db, fb_fs, _txn_shard_outcome)
+                        reads_done = 1
+                        writes_done = 1 if did_write else 0
+                    else:
+                        rec_copy, did_write = _apply_outcome(rec)
+                        if did_write:
+                            with self._lock:
+                                shard = (self._catalog_shards.get(sid) or CatalogShardV3(shardId=sid)).model_copy(deep=True)
+                                shard.records[cid] = rec_copy
+                                shard.version += 1
+                                shard.updatedAtMs = now_ms
+                            shard_doc.set(shard.model_dump(mode="json"), merge=False)
+                            writes_done = 1
             except Exception as exc:
                 if _is_quota_or_rate_error(exc):
                     with self._lock:
@@ -3413,8 +3532,11 @@ class EiV3Repository:
                 raise EiPersistenceError(
                     f"Firestore record_provider_stream_outcome failed ({type(exc).__name__})"
                 ) from exc
+        else:
+            rec_copy, _ = _apply_outcome(rec)
 
         with self._lock:
+            self._fs_reads += reads_done
             self._fs_writes += writes_done
             self._cache_point_record_locked(cid, rec_copy)
             if sid in self._catalog_shards:
@@ -4080,6 +4202,127 @@ class EiV3Repository:
     # Guest-to-Account Linking + Cascade Deletion
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _run_db_tx(db: Any, fb_fs: Any, fn: Callable[[Any], Any]) -> Any:
+        if hasattr(db, "sql_transaction") and hasattr(db, "transaction"):
+            with db.transaction() as tx:
+                return fn(tx)
+        if fb_fs is not None and hasattr(fb_fs, "transactional") and hasattr(db, "transaction"):
+            @fb_fs.transactional
+            def _wrapped(tx: Any) -> Any:
+                return fn(tx)
+
+            return _wrapped(db.transaction())
+        raise RuntimeError("Database client does not support transactions")
+
+    @staticmethod
+    def _is_placeholder_profile(prof: Optional[UserUnderstandingProfileV3]) -> bool:
+        if prof is None:
+            return True
+        if (prof.summaryNarrative or "").strip():
+            return False
+        if int(prof.lastSynthesizedAtMs or 0) > 0:
+            return False
+        if (prof.synthesizedByModel or "").strip():
+            return False
+        dict_fields = (
+            prof.explicitPreferences,
+            prof.inferredPreferences,
+            prof.longTermInterests,
+            prof.recentInterests,
+            prof.negativePreferences,
+            prof.storytellingStyles,
+            prof.pacingPreferences,
+            prof.moodPreferences,
+            prof.creatorAffinities,
+            prof.franchiseAffinities,
+            prof.languagePreferences,
+            prof.originalLanguagePreferences,
+            prof.productionCountryPreferences,
+            prof.cinemaIndustryPreferences,
+        )
+        if any(bool(d) for d in dict_fields):
+            return False
+        if prof.emergingInterests:
+            return False
+        return True
+
+    @classmethod
+    def _merge_guest_profile_into_account(
+        cls,
+        guest_prof: UserUnderstandingProfileV3,
+        current_acc_prof: Optional[UserUnderstandingProfileV3],
+        account_scope: str,
+        moved_events: int,
+    ) -> UserUnderstandingProfileV3:
+        if current_acc_prof is None or cls._is_placeholder_profile(current_acc_prof):
+            merged = guest_prof.model_copy(deep=True)
+            merged.scopeKey = account_scope
+            merged.consentActive = True
+            merged.dirty = True
+            if current_acc_prof is not None:
+                merged.dirtySignalCount = max(merged.dirtySignalCount, current_acc_prof.dirtySignalCount, moved_events)
+                merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, current_acc_prof.totalSignalsProcessed)
+                merged.lastSignalAtMs = max(merged.lastSignalAtMs, current_acc_prof.lastSignalAtMs)
+            else:
+                merged.dirtySignalCount = max(merged.dirtySignalCount, moved_events)
+            return merged
+
+        merged = current_acc_prof.model_copy(deep=True)
+        merged.scopeKey = account_scope
+        merged.consentActive = True
+        merged.dirty = True
+        merged.dirtySignalCount = max(merged.dirtySignalCount, guest_prof.dirtySignalCount, moved_events)
+        merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, moved_events)
+        merged.lastSignalAtMs = max(merged.lastSignalAtMs, guest_prof.lastSignalAtMs)
+        for field_name in (
+            "explicitPreferences",
+            "inferredPreferences",
+            "longTermInterests",
+            "recentInterests",
+            "negativePreferences",
+            "storytellingStyles",
+            "pacingPreferences",
+            "moodPreferences",
+            "creatorAffinities",
+            "franchiseAffinities",
+            "languagePreferences",
+            "audioTrackPreferences",
+            "subtitleLanguagePreferences",
+            "originalLanguagePreferences",
+            "productionCountryPreferences",
+            "cinemaIndustryPreferences",
+        ):
+            cur_map = dict(getattr(merged, field_name) or {})
+            guest_map = getattr(guest_prof, field_name) or {}
+            for k, v in guest_map.items():
+                if k not in cur_map:
+                    cur_map[k] = v.model_copy(deep=True) if hasattr(v, "model_copy") else v
+            setattr(merged, field_name, cur_map)
+        return merged
+
+    def _stream_all_subcollection_snaps(self, col: Any, *, page_size: int = 400) -> List[Any]:
+        """Reads all documents in a subcollection, using cursor pagination when supported."""
+        snaps: List[Any] = []
+        if hasattr(col, "order_by") and hasattr(col, "limit") and hasattr(col, "start_after"):
+            last_snap: Any = None
+            while True:
+                q = col.order_by("__name__").limit(page_size)
+                if last_snap is not None:
+                    q = q.start_after(last_snap)
+                page = list(q.stream())
+                if not page:
+                    break
+                snaps.extend(page)
+                if len(page) < page_size:
+                    break
+                last_snap = page[-1]
+        else:
+            snaps = list(col.stream())
+        with self._lock:
+            self._fs_reads += max(1, len(snaps)) if snaps else 1
+        return snaps
+
     def link_guest_to_account_v3(self, guest_scope: str, account_scope: str) -> Dict[str, int]:
         """Migrates guest EI 3.0 consent, events, feedback, and profile context into the linked account cleanly."""
         if not guest_scope or not account_scope or guest_scope == account_scope:
@@ -4099,62 +4342,135 @@ class EiV3Repository:
                 ),
             )
 
-        # Capture pre-ingest profiles so ingest_events() creating an empty account profile
-        # does not mask the fact that the destination account had no prior profile.
         guest_prof = self.get_profile(guest_scope)
-        had_acc_profile = self.get_profile(account_scope) is not None
-
-        guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
-        moved_events = 0
-        if guest_events:
-            acc, _, _, _, _ = self.ingest_events(account_scope, guest_events)
-            moved_events = len(acc)
-
-        moved_feedback = 0
         db = self._require_db()
+
+        # Read ALL persisted guest events (paginated where supported) before migrating.
+        guest_events: List[EiV3Event] = []
+        if db is not None:
+            try:
+                ev_snaps = self._stream_all_subcollection_snaps(self._events_col(db, guest_scope))
+                for s in ev_snaps:
+                    d = s.to_dict() if hasattr(s, "to_dict") else None
+                    if isinstance(d, dict):
+                        guest_events.append(EiV3Event.model_validate(d))
+                guest_events.sort(key=lambda e: e.createdAtMs)
+            except Exception as exc:
+                raise EiPersistenceError(f"Failed to read guest events for link ({type(exc).__name__})") from exc
+        else:
+            guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
+
+        moved_events = 0
+        acked_event_ids: Set[str] = set()
+        if guest_events:
+            # Chunk to stay within Firestore transaction write limits (<=399 events + 1 profile doc).
+            for start in range(0, len(guest_events), 350):
+                chunk = guest_events[start : start + 350]
+                acc, deduped, rejected, _, _ = self.ingest_events(account_scope, chunk)
+                if rejected:
+                    raise EiPersistenceError(
+                        f"Guest event migration rejected {len(rejected)} event(s); refusing to delete guest source data"
+                    )
+                moved_events += len(acc)
+                acked_event_ids.update(acc)
+                acked_event_ids.update(deduped)
+            expected_event_ids = {ev.eventId for ev in guest_events if ev.eventId.strip()}
+            if not expected_event_ids.issubset(acked_event_ids):
+                raise EiPersistenceError(
+                    "Destination account did not acknowledge all guest events; refusing to delete guest source data"
+                )
+
+        # Read ALL persisted guest feedback records (never capped at 400).
+        moved_feedback = 0
+        acked_feedback_ids: Set[str] = set()
         guest_fb: List[FeedbackEventV3] = []
         if db is not None:
             try:
-                fb_col = self._feedback_col(db, guest_scope)
-                fb_query = fb_col.limit(MAX_FEEDBACK_PER_USER) if hasattr(fb_col, "limit") else fb_col
-                fb_snaps = list(fb_query.stream())
-                with self._lock:
-                    self._fs_reads += max(1, len(fb_snaps))
+                fb_snaps = self._stream_all_subcollection_snaps(self._feedback_col(db, guest_scope))
                 for s in fb_snaps:
                     d = s.to_dict() if hasattr(s, "to_dict") else None
                     if isinstance(d, dict):
                         guest_fb.append(FeedbackEventV3.model_validate(d))
-            except Exception:
-                guest_fb = []
+            except Exception as exc:
+                raise EiPersistenceError(f"Failed to read guest feedback for link ({type(exc).__name__})") from exc
         else:
             with self._lock:
                 guest_fb = [v.model_copy(deep=True) for v in self._feedback_by_scope.get(guest_scope, {}).values()]
+
         if guest_fb:
-            fb_acc, _, _ = self.ingest_feedback(account_scope, guest_fb)
-            moved_feedback = len(fb_acc)
+            for start in range(0, len(guest_fb), 400):
+                fb_chunk = guest_fb[start : start + 400]
+                fb_acc, fb_deduped, _ = self.ingest_feedback(account_scope, fb_chunk)
+                moved_feedback += len(fb_acc)
+                acked_feedback_ids.update(fb_acc)
+                acked_feedback_ids.update(fb_deduped)
+            expected_fb_ids = {ev.feedbackId for ev in guest_fb}
+            if not expected_fb_ids.issubset(acked_feedback_ids):
+                raise EiPersistenceError(
+                    "Destination account did not acknowledge all guest feedback; refusing to delete guest source data"
+                )
 
         profile_merged = 0
-        acc_prof = self.get_profile(account_scope)
         if guest_prof is not None:
-            if not had_acc_profile or acc_prof is None:
-                migrated = guest_prof.model_copy(deep=True)
-                migrated.scopeKey = account_scope
-                migrated.dirty = True
-                if acc_prof is not None:
-                    migrated.dirtySignalCount = max(migrated.dirtySignalCount, acc_prof.dirtySignalCount, moved_events)
-                    migrated.totalSignalsProcessed = max(migrated.totalSignalsProcessed, acc_prof.totalSignalsProcessed)
-                    migrated.lastSignalAtMs = max(migrated.lastSignalAtMs, acc_prof.lastSignalAtMs)
-                self.save_profile(account_scope, migrated)
+            fb_fs = _get_fb_firestore()
+            supports_tx = (
+                db is not None
+                and hasattr(db, "transaction")
+                and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
+            )
+            if db is not None and supports_tx:
+                user_ref = self._user_doc(db, account_scope)
+
+                def _txn_merge_profile(tx: Any) -> Tuple[UserUnderstandingProfileV3, Dict[str, Any]]:
+                    snap = tx.get(user_ref) if hasattr(db, "sql_transaction") else user_ref.get(transaction=tx)
+                    data = snap.to_dict() or {} if getattr(snap, "exists", False) else {}
+                    raw_prof = data.get("profile")
+                    cur_prof = (
+                        UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": account_scope})
+                        if isinstance(raw_prof, dict)
+                        else None
+                    )
+                    merged = self._merge_guest_profile_into_account(guest_prof, cur_prof, account_scope, moved_events)
+                    merged.updatedAtMs = _utc_now_ms()
+                    dump = merged.model_dump(mode="json")
+                    tx.set(user_ref, {"scopeKey": account_scope, "profile": dump}, merge=True)
+                    return merged, dump
+
+                try:
+                    merged_prof, merged_dump = self._run_db_tx(db, fb_fs, _txn_merge_profile)
+                    with self._lock:
+                        self._fs_reads += 1
+                        self._fs_writes += 1
+                        self._profiles_by_scope[account_scope] = merged_prof.model_copy(deep=True)
+                        self._persisted_profile_dumps[account_scope] = merged_dump
+                        self._user_cache_exp[account_scope] = time.monotonic() + USER_STATE_CACHE_TTL_SEC
+                    profile_merged = 1
+                except Exception as exc:
+                    raise EiPersistenceError(f"Guest profile merge transaction failed ({type(exc).__name__})") from exc
+            elif db is not None:
+                user_data = self._load_user_doc_cached(account_scope, bypass_cache=True) or {}
+                raw_prof = user_data.get("profile")
+                cur_prof = (
+                    UserUnderstandingProfileV3.model_validate({**raw_prof, "scopeKey": account_scope})
+                    if isinstance(raw_prof, dict)
+                    else None
+                )
+                merged = self._merge_guest_profile_into_account(guest_prof, cur_prof, account_scope, moved_events)
+                merged.updatedAtMs = _utc_now_ms()
+                self.save_profile(account_scope, merged, force_persist=True)
                 profile_merged = 1
             else:
-                acc_prof.dirty = True
-                acc_prof.dirtySignalCount = max(acc_prof.dirtySignalCount, moved_events)
-                self.save_profile(account_scope, acc_prof)
+                with self._lock:
+                    cur_prof = self._profiles_by_scope.get(account_scope)
+                    merged = self._merge_guest_profile_into_account(guest_prof, cur_prof, account_scope, moved_events)
+                    merged.updatedAtMs = _utc_now_ms()
+                    self._profiles_by_scope[account_scope] = merged.model_copy(deep=True)
                 profile_merged = 1
 
         # Invalidate any stale snapshot on the account (local RAM + persisted store) so next compose picks up merged guest signals
         self.invalidate_snapshot(account_scope)
 
+        # Delete guest source data ONLY after all events, feedback, and profile merge succeeded.
         self.delete_account_data(guest_scope)
         return {
             "movedEvents": moved_events,

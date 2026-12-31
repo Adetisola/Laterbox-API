@@ -3802,24 +3802,65 @@ class FirestoreAnalyticsRepository:
                     except Exception:
                         pass
                     raise
-            # Store compact activeDays & experiment assignment via lb_docs
+            # Store compact activeDays, monotonic lastActiveAtMs & experiment assignment in lb_docs
             if meta_patches:
                 try:
                     fb_fs = _get_fb_firestore()
                     au = getattr(fb_fs, "ArrayUnion", None) if fb_fs is not None else None
                     meta_col = db.collection(f"{self._prefix}_watch_cohort_meta")
-                    batch = db.batch()
-                    for ih, mp in meta_patches.items():
+
+                    def _build_meta_patch(mp: Dict[str, Any], existing_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                        existing_last = 0
+                        if isinstance(existing_doc, dict):
+                            try:
+                                existing_last = int(existing_doc.get("lastActiveAtMs") or 0)
+                            except (TypeError, ValueError):
+                                existing_last = 0
                         patch: Dict[str, Any] = {
                             "activeDays": au(sorted(mp["activeDays"])) if au is not None else sorted(mp["activeDays"]),
-                            "lastActiveAtMs": int(mp["lastActiveAtMs"]),
+                            "lastActiveAtMs": max(existing_last, int(mp["lastActiveAtMs"])),
                         }
                         if mp["experimentId"]:
                             patch["experimentId"] = mp["experimentId"]
                         if mp["experimentArm"]:
                             patch["experimentArm"] = mp["experimentArm"]
-                        batch.set(meta_col.document(ih), patch, merge=True)
-                    batch.commit()
+                        return patch
+
+                    if hasattr(db, "transaction") and hasattr(db, "sql_transaction"):
+                        # SqliteFirestoreClient: atomic BEGIN IMMEDIATE transaction
+                        with db.transaction() as tx:
+                            for ih, mp in meta_patches.items():
+                                ref = meta_col.document(ih)
+                                snap = tx.get(ref)
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                                tx.set(ref, _build_meta_patch(mp, ex), merge=True)
+                    elif hasattr(db, "transaction") and fb_fs is not None and hasattr(fb_fs, "transactional"):
+                        # Real Firestore: transactional read-modify-max per batch
+                        @fb_fs.transactional
+                        def _txn_patch_meta(tx: Any) -> None:
+                            snaps_by_ih: Dict[str, Any] = {}
+                            for ih in meta_patches:
+                                ref = meta_col.document(ih)
+                                snaps_by_ih[ih] = ref.get(transaction=tx)
+                            for ih, mp in meta_patches.items():
+                                ref = meta_col.document(ih)
+                                snap = snaps_by_ih[ih]
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                                tx.set(ref, _build_meta_patch(mp, ex), merge=True)
+
+                        _txn_patch_meta(db.transaction())
+                    else:
+                        batch = db.batch()
+                        for ih, mp in meta_patches.items():
+                            ref = meta_col.document(ih)
+                            ex = None
+                            try:
+                                snap = ref.get()
+                                ex = snap.to_dict() if getattr(snap, "exists", False) else None
+                            except Exception:
+                                ex = None
+                            batch.set(ref, _build_meta_patch(mp, ex), merge=True)
+                        batch.commit()
                 except Exception:
                     pass
             return

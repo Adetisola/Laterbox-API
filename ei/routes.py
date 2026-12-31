@@ -427,12 +427,21 @@ async def post_sync_link_guest(
 def delete_account_cloud_ei_data(request: Request) -> Dict[str, Any]:
     identity = security.resolve_ei_identity(request)
     with _translate_persistence_errors():
-        deleted = get_ei_repository().delete_scope_data(identity.scope_key)
         from ei.v3_repository import get_ei_v3_repository
 
         v3_status = get_ei_v3_repository().delete_account_data(identity.scope_key)
+    if v3_status.status != "COMPLETED":
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "account_data_deletion_incomplete",
+                "message": "Account data deletion did not complete cleanly. Please retry.",
+                "status": v3_status.status,
+                "retryable": True,
+            },
+        )
     return {
-        "deleted": deleted and v3_status.status == "COMPLETED",
+        "deleted": True,
         "scopeKey": identity.scope_key,
         "v3Status": v3_status.status,
     }

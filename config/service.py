@@ -948,6 +948,10 @@ async def stream_published_config_events(
     started = time.monotonic()
     last_keepalive = started
     last_remote_check = started
+    next_retry_at = 0.0
+    failure_backoff_sec = 0.0
+    min_failure_backoff_sec = min(5.0, remote_poll_sec)
+    max_failure_backoff_sec = max(min_failure_backoff_sec, min(60.0, remote_poll_sec))
 
     def _current_meta(force: bool = False) -> Tuple[int, str, str]:
         rec, _ = get_published_cached(
@@ -979,18 +983,26 @@ async def stream_published_config_events(
             or (cached_rev is not None and cached_rev != last_emitted_rev)
             or ((now - last_remote_check) >= remote_poll_sec)
         )
-        if needs_remote_check:
+        if needs_remote_check and now >= next_retry_at:
             last_remote_check = now
             force_fetch = stamp_bumped or (stamp_ahead and cached_rev != stamp_rev)
             try:
                 new_rev, new_pub_at, new_etag = await asyncio.to_thread(_current_meta, force_fetch)
             except Exception:
-                continue
-            if new_rev != last_emitted_rev:
-                last_emitted_rev = new_rev
-                last_keepalive = now
-                yield f"event: config_updated\ndata: {json.dumps({'revision': new_rev, 'publishedAt': new_pub_at, 'etag': new_etag})}\n\n"
-                continue
+                failure_backoff_sec = (
+                    min_failure_backoff_sec
+                    if failure_backoff_sec <= 0.0
+                    else min(max_failure_backoff_sec, failure_backoff_sec * 2.0)
+                )
+                next_retry_at = now + failure_backoff_sec
+            else:
+                failure_backoff_sec = 0.0
+                next_retry_at = 0.0
+                if new_rev != last_emitted_rev:
+                    last_emitted_rev = new_rev
+                    last_keepalive = now
+                    yield f"event: config_updated\ndata: {json.dumps({'revision': new_rev, 'publishedAt': new_pub_at, 'etag': new_etag})}\n\n"
+                    continue
         if (now - last_keepalive) >= 20.0:
             last_keepalive = now
             yield ": keepalive\n\n"

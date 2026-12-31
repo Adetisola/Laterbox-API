@@ -50,6 +50,7 @@ CONFLICT_TOLERANCE_MS = 3_000
 
 _POSITIVE_CACHE_TTL_SEC = 3600.0
 _NEGATIVE_CACHE_TTL_SEC = 300.0
+_DEGRADED_CACHE_TTL_SEC = 30.0
 _CACHE_MAX_ENTRIES = 4096
 _SEGMENTS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="segments-io")
 
@@ -617,8 +618,10 @@ def resolve_segments_for_title(
             if stream_marker_fetcher is not None:
                 try:
                     cached_stream_markers = stream_marker_fetcher(clean_id, norm_season, norm_episode)
-                except Exception:
+                except Exception as exc:
+                    had_transient_error = True
                     cached_stream_markers = None
+                    logger.debug("Stream marker lookup failed for subject_id=%s: %s", clean_id, type(exc).__name__)
 
             mb_fallback = _extract_moviebox_fallback_markers(
                 details=details,
@@ -702,11 +705,14 @@ def resolve_segments_for_title(
             providerAttributions=provider_attributions,
             cached=False,
         )
-        # Attach non-serialized transient-error marker so HTTP route avoids caching degraded empty responses
-        object.__setattr__(response_obj, "_had_transient_error", had_transient_error and not accepted)
+        # Attach non-serialized transient-error marker so HTTP route avoids caching degraded/partial responses
+        object.__setattr__(response_obj, "_had_transient_error", had_transient_error)
 
         if use_cache and not (had_transient_error and not accepted):
-            ttl = _POSITIVE_CACHE_TTL_SEC if accepted else _NEGATIVE_CACHE_TTL_SEC
+            if had_transient_error:
+                ttl = _DEGRADED_CACHE_TTL_SEC
+            else:
+                ttl = _POSITIVE_CACHE_TTL_SEC if accepted else _NEGATIVE_CACHE_TTL_SEC
             with _cache_lock:
                 if len(_segment_cache) >= _CACHE_MAX_ENTRIES:
                     now_mono = time.monotonic()

@@ -1302,10 +1302,22 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         sent_display_len += len(tail_chunk)
                                         yield _format_sse_event("text_delta", {"chunk": tail_chunk})
 
-                                # Guard against empty completions (e.g., thinking exhausted tokens or blank candidate)
-                                if sent_display_len == 0 and not actions_tag_seen and finish_reason != "SAFETY" and idx + 1 < len(model_candidates):
+                                # Guard against empty completions (e.g., thinking exhausted tokens, blank candidate,
+                                # or a truncated/invalid [ACTIONS] block with no complete validated action).
+                                has_valid_action_output = False
+                                if sent_display_len == 0 and actions_tag_seen and not is_casual_or_greeting_prompt(last_user_prompt):
+                                    _, candidate_actions = extract_actions_and_display_text(
+                                        redact_sensitive_text("".join(accumulated_raw), api_key)
+                                    )
+                                    has_valid_action_output = bool(candidate_actions)
+                                if (
+                                    sent_display_len == 0
+                                    and not has_valid_action_output
+                                    and finish_reason != "SAFETY"
+                                    and idx + 1 < len(model_candidates)
+                                ):
                                     logger.warning(
-                                        "Gemini stream (%s) returned empty text (finishReason=%s); falling back to next model",
+                                        "Gemini stream (%s) returned empty text/actions (finishReason=%s); falling back to next model",
                                         model,
                                         finish_reason,
                                     )
