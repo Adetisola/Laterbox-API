@@ -548,6 +548,7 @@ class EiV3Repository:
         self._scoring_index: Optional[List[CatalogIndexEntry]] = None
         self._scoring_index_pos: Dict[str, int] = {}
         self._scoring_index_exp: float = 0.0
+        self._last_published_gen: int = 0
 
         # Observable counters for quota governance
         from config.service import _SingleFlight
@@ -604,6 +605,64 @@ class EiV3Repository:
 
     def _catalog_record_doc(self, db: Any, shard_id: str, canonical_id: str):
         return self._catalog_records_col(db, shard_id).document(_safe_doc_id(canonical_id))
+
+    def _catalog_redirect_doc(self, db: Any, canonical_id: str):
+        return db.collection(f"{self._prefix}_ei_v3_catalog_redirects").document(_safe_doc_id(canonical_id))
+
+    @staticmethod
+    def _tx_get(db: Any, tx: Any, ref: Any) -> Any:
+        return tx.get(ref) if hasattr(db, "sql_transaction") else ref.get(transaction=tx)
+
+    def _follow_catalog_redirect_in_tx(
+        self,
+        db: Any,
+        tx: Any,
+        start_cid: str,
+        *,
+        max_hops: int = 16,
+    ) -> Tuple[str, int]:
+        """Follows persisted catalog alias redirect pointers inside a transaction, stopping cleanly on cycles."""
+        cur = (start_cid or "").strip()
+        if not cur:
+            return cur, 0
+        visited: Set[str] = {cur}
+        reads = 0
+        for _ in range(max_hops):
+            redir_ref = self._catalog_redirect_doc(db, cur)
+            snap = self._tx_get(db, tx, redir_ref)
+            reads += 1
+            if not getattr(snap, "exists", False):
+                break
+            data = snap.to_dict() if hasattr(snap, "to_dict") else None
+            if not isinstance(data, dict):
+                break
+            nxt = str(data.get("redirectTo") or data.get("canonicalId") or "").strip()
+            if not nxt or nxt == cur:
+                break
+            if nxt in visited:
+                logger.warning("Detected catalog redirect cycle starting at %s -> %s", start_cid, nxt)
+                break
+            visited.add(nxt)
+            cur = nxt
+        return cur, reads
+
+    @staticmethod
+    def _compare_metadata_version(a: str, b: str) -> Optional[int]:
+        """Compares numeric/v-prefixed metadata versions (e.g. v1 vs v2). Returns None for opaque hashes."""
+        import re as _re
+
+        ca = (a or "").strip()
+        cb = (b or "").strip()
+        if not ca or not cb:
+            return None
+        if ca == cb:
+            return 0
+        ma = _re.fullmatch(r"v?(\d+)", ca, _re.IGNORECASE)
+        mb = _re.fullmatch(r"v?(\d+)", cb, _re.IGNORECASE)
+        if ma and mb:
+            ia, ib = int(ma.group(1)), int(mb.group(1))
+            return -1 if ia < ib else (1 if ia > ib else 0)
+        return None
 
     @staticmethod
     def _batch_get(db: Any, refs: List[Any]) -> List[Any]:
@@ -2180,6 +2239,7 @@ class EiV3Repository:
             self._scoring_index = None
             self._scoring_index_pos.clear()
             self._scoring_index_exp = 0.0
+            self._last_published_gen = 0
 
     def _cache_point_record_locked(self, cid: str, rec: CatalogRecordV3) -> None:
         self._point_record_miss_exp.pop(cid, None)
@@ -2404,9 +2464,22 @@ class EiV3Repository:
 
         refs = [self._catalog_col(db).document(f"shard_{i:02d}") for i in range(CATALOG_SHARD_COUNT)]
         try:
+            pub_gen = 0
+            extra_reads_pub = 0
+            if hasattr(db, "transaction"):
+                try:
+                    pub_snap = self._global_meta_doc(db, "catalog_publish_state").get()
+                    extra_reads_pub = 1
+                    if getattr(pub_snap, "exists", False):
+                        pub_data = pub_snap.to_dict() if hasattr(pub_snap, "to_dict") else None
+                        if isinstance(pub_data, dict):
+                            pub_gen = int(pub_data.get("generation") or 0)
+                except Exception:
+                    extra_reads_pub = 0
+                    pub_gen = 0
             snaps = self._batch_get(db, refs)
             loaded_shards: Dict[str, CatalogShardV3] = {}
-            extra_reads = 0
+            extra_reads = extra_reads_pub
             for snap in snaps:
                 raw = snap.to_dict() if getattr(snap, "exists", False) and hasattr(snap, "to_dict") else None
                 ref = getattr(snap, "reference", None)
@@ -2456,6 +2529,7 @@ class EiV3Repository:
                 self._rebuild_catalog_indexes_locked()
                 self._catalog_cache_exp = time.monotonic() + CATALOG_CACHE_TTL_SEC
                 self._catalog_quota_backoff_until = 0.0
+                self._last_published_gen = pub_gen
                 return dict(self._catalog_shards)
         except Exception as exc:
             if _is_quota_or_rate_error(exc):
@@ -2774,25 +2848,67 @@ class EiV3Repository:
             merged.catalogAvailable = incoming.catalogAvailable
             merged.providerAvailable = incoming.providerAvailable
         merged.lastVerifiedAtMs = max(existing.lastVerifiedAtMs, incoming.lastVerifiedAtMs)
+        recovery_ts = max(existing.resourceRecoveredAtMs, incoming.resourceRecoveredAtMs)
         # Propagate MovieBox hasResource transitions, including auto-recovery.
         if incoming.hasResourceFlag is False and incoming_is_current:
-            merged.hasResourceFlag = False
-            merged.streamStatus = "UNAVAILABLE"
-            merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, incoming.streamVerifiedAtMs or incoming.lastVerifiedAtMs)
-            merged.lastFailureCategory = "no_resource"
-            merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
+            fail_ts = incoming.streamVerifiedAtMs or incoming.lastVerifiedAtMs
+            if recovery_ts == 0 or fail_ts > recovery_ts:
+                merged.hasResourceFlag = False
+                merged.streamStatus = "UNAVAILABLE"
+                merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, fail_ts)
+                merged.lastFailureCategory = "no_resource"
+                merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
         elif incoming.hasResourceFlag is True and incoming_is_current:
             merged.hasResourceFlag = True
             if existing.streamStatus == "UNAVAILABLE" and existing.lastFailureCategory == "no_resource":
                 merged.streamStatus = "UNKNOWN"
                 merged.lastFailureCategory = ""
                 merged.consecutiveEmptyFailures = 0
+                recovery_ts = max(recovery_ts, incoming.lastVerifiedAtMs, incoming.streamVerifiedAtMs)
+                merged.streamVerifiedAtMs = max(merged.streamVerifiedAtMs, recovery_ts)
                 merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion) + 1
         if incoming.streamStatus != "UNKNOWN":
-            if incoming.streamVerifiedAtMs >= existing.streamVerifiedAtMs or existing.streamStatus == "UNKNOWN":
+            inc_status_ts = incoming.streamVerifiedAtMs or incoming.lastVerifiedAtMs
+            stale_unavail_after_recovery = incoming.streamStatus == "UNAVAILABLE" and (
+                (recovery_ts > 0 and inc_status_ts <= recovery_ts)
+                or (
+                    not incoming_is_current
+                    and existing.hasResourceFlag is True
+                    and existing.streamStatus == "UNKNOWN"
+                    and incoming.lastFailureCategory == "no_resource"
+                )
+            )
+            if not stale_unavail_after_recovery and (
+                incoming.streamVerifiedAtMs >= existing.streamVerifiedAtMs or existing.streamStatus == "UNKNOWN"
+            ):
                 merged.streamStatus = incoming.streamStatus
                 merged.streamVerifiedAtMs = max(existing.streamVerifiedAtMs, incoming.streamVerifiedAtMs)
                 merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion)
+                if incoming.streamStatus == "PLAYABLE" and existing.streamStatus == "UNAVAILABLE":
+                    recovery_ts = max(
+                        recovery_ts,
+                        incoming.lastPlaybackSuccessAtMs,
+                        incoming.streamVerifiedAtMs,
+                        incoming.lastVerifiedAtMs,
+                    )
+        merged.resourceRecoveredAtMs = recovery_ts
+        if (
+            recovery_ts > 0
+            and merged.streamStatus == "UNAVAILABLE"
+            and (merged.streamVerifiedAtMs or merged.lastVerifiedAtMs) <= recovery_ts
+        ):
+            recovered_status = (
+                incoming.streamStatus
+                if (incoming.resourceRecoveredAtMs >= existing.resourceRecoveredAtMs and incoming.streamStatus != "UNAVAILABLE")
+                else "UNKNOWN"
+            )
+            merged.streamStatus = recovered_status
+            merged.lastFailureCategory = ""
+            merged.consecutiveEmptyFailures = 0
+            merged.streamVerifiedAtMs = max(merged.streamVerifiedAtMs, recovery_ts)
+            if incoming.hasResourceFlag is True or existing.hasResourceFlag is True:
+                merged.hasResourceFlag = True
+            merged.availabilityVersion = max(existing.availabilityVersion, incoming.availabilityVersion) + 1
         if incoming.lastPlaybackSuccessAtMs > merged.lastPlaybackSuccessAtMs:
             merged.lastPlaybackSuccessAtMs = incoming.lastPlaybackSuccessAtMs
         if incoming.lastPlaybackFailureAtMs > merged.lastPlaybackFailureAtMs:
@@ -2800,10 +2916,16 @@ class EiV3Repository:
         if max(incoming.lastPlaybackSuccessAtMs, incoming.lastPlaybackFailureAtMs) > max(
             existing.lastPlaybackSuccessAtMs, existing.lastPlaybackFailureAtMs
         ):
-            merged.lastFailureCategory = incoming.lastFailureCategory
-            merged.consecutiveEmptyFailures = incoming.consecutiveEmptyFailures
-            merged.streamVerifiedAtMs = max(merged.streamVerifiedAtMs, incoming.streamVerifiedAtMs)
-            merged.availabilityVersion = max(merged.availabilityVersion, incoming.availabilityVersion)
+            failure_predates_recovery = (
+                recovery_ts > 0
+                and incoming.lastPlaybackFailureAtMs <= recovery_ts
+                and incoming.lastPlaybackSuccessAtMs <= existing.lastPlaybackSuccessAtMs
+            )
+            if not failure_predates_recovery:
+                merged.lastFailureCategory = incoming.lastFailureCategory
+                merged.consecutiveEmptyFailures = incoming.consecutiveEmptyFailures
+                merged.streamVerifiedAtMs = max(merged.streamVerifiedAtMs, incoming.streamVerifiedAtMs)
+                merged.availabilityVersion = max(merged.availabilityVersion, incoming.availabilityVersion)
         return merged
 
     @staticmethod
@@ -2829,6 +2951,7 @@ class EiV3Repository:
                 or pa.availabilityVersion != pb.availabilityVersion
                 or pa.lastFailureCategory != pb.lastFailureCategory
                 or pa.hasResourceFlag != pb.hasResourceFlag
+                or pa.resourceRecoveredAtMs != pb.resourceRecoveredAtMs
             ):
                 return False
         return True
@@ -2866,7 +2989,21 @@ class EiV3Repository:
         merged.imdbId = existing.imdbId or incoming.imdbId
         merged.tmdbId = existing.tmdbId or incoming.tmdbId
         merged.title = incoming.title if len(incoming.title) >= len(existing.title) else existing.title
-        merged.normalizedTitle = incoming.normalizedTitle or existing.normalizedTitle or _catalog_norm_title(merged.title)
+        ver_cmp = cls._compare_metadata_version(incoming.metadataVersion, existing.metadataVersion)
+        incoming_is_older = (
+            ver_cmp == -1
+            or (
+                ver_cmp is None
+                and existing.updatedAtMs > 0
+                and incoming.updatedAtMs > 0
+                and incoming.updatedAtMs < existing.updatedAtMs
+            )
+        )
+        merged.normalizedTitle = (
+            existing.normalizedTitle
+            if (incoming_is_older and existing.normalizedTitle)
+            else (incoming.normalizedTitle or existing.normalizedTitle or _catalog_norm_title(merged.title))
+        )
         merged.originalTitle = existing.originalTitle or incoming.originalTitle
         alt = list(dict.fromkeys([*existing.alternativeTitles, *incoming.alternativeTitles]))
         if incoming.title and incoming.title != merged.title and incoming.title not in alt:
@@ -2886,11 +3023,15 @@ class EiV3Repository:
         merged.writers = incoming.writers[:8] if len(incoming.writers) >= len(existing.writers) else existing.writers
         if len(incoming.seasons) >= len(existing.seasons) and incoming.seasons:
             merged.seasons = [s.model_copy(deep=True) for s in incoming.seasons]
-        merged.episodeCount = incoming.episodeCount or existing.episodeCount
-        merged.releaseDate = incoming.releaseDate or existing.releaseDate
-        merged.releaseYear = incoming.releaseYear or existing.releaseYear
-        merged.country = incoming.country or existing.country
-        merged.language = incoming.language or existing.language
+        merged.episodeCount = (
+            existing.episodeCount
+            if (incoming_is_older and existing.episodeCount)
+            else (incoming.episodeCount or existing.episodeCount)
+        )
+        merged.releaseDate = existing.releaseDate if (incoming_is_older and existing.releaseDate) else (incoming.releaseDate or existing.releaseDate)
+        merged.releaseYear = existing.releaseYear if (incoming_is_older and existing.releaseYear) else (incoming.releaseYear or existing.releaseYear)
+        merged.country = existing.country if (incoming_is_older and existing.country) else (incoming.country or existing.country)
+        merged.language = existing.language if (incoming_is_older and existing.language) else (incoming.language or existing.language)
         # Merge separated original-language / regional / track fields with confidence preference
         if incoming.originalLanguageCode and (
             not existing.originalLanguageCode
@@ -2918,15 +3059,27 @@ class EiV3Repository:
         merged.regionalOriginSources = list(
             dict.fromkeys([*existing.regionalOriginSources, *incoming.regionalOriginSources])
         )[:8]
-        merged.runtimeMinutes = incoming.runtimeMinutes or existing.runtimeMinutes
-        merged.franchiseStem = incoming.franchiseStem or existing.franchiseStem
+        merged.runtimeMinutes = (
+            existing.runtimeMinutes
+            if (incoming_is_older and existing.runtimeMinutes)
+            else (incoming.runtimeMinutes or existing.runtimeMinutes)
+        )
+        merged.franchiseStem = (
+            existing.franchiseStem
+            if (incoming_is_older and existing.franchiseStem)
+            else (incoming.franchiseStem or existing.franchiseStem)
+        )
         merged.relatedKeys = list(dict.fromkeys([*existing.relatedKeys, *incoming.relatedKeys]))[:16]
         merged.relatedCanonicalIds = list(
             dict.fromkeys([*existing.relatedCanonicalIds, *incoming.relatedCanonicalIds])
         )[:16]
         merged.posterUrl = existing.posterUrl or incoming.posterUrl
         merged.backdropUrl = existing.backdropUrl or incoming.backdropUrl
-        merged.artworkRefs = {**existing.artworkRefs, **incoming.artworkRefs}
+        merged.artworkRefs = (
+            {**incoming.artworkRefs, **existing.artworkRefs}
+            if incoming_is_older
+            else {**existing.artworkRefs, **incoming.artworkRefs}
+        )
         if incoming.imdbRatingCount and incoming.imdbRatingCount >= (existing.imdbRatingCount or 0):
             merged.imdbRatingCount = incoming.imdbRatingCount
             merged.imdbRating = incoming.imdbRating if incoming.imdbRating is not None else existing.imdbRating
@@ -2980,18 +3133,93 @@ class EiV3Repository:
         merged.enrichmentAttempts = max(existing.enrichmentAttempts, incoming.enrichmentAttempts)
         merged.metadataConfidence = max(existing.metadataConfidence, incoming.metadataConfidence)
 
-        # Preserve last valid embedding when incoming does not supply a newer validated one
-        if incoming.embedding256 is not None:
-            merged.embedding256 = list(incoming.embedding256)
-            merged.embeddingModel = incoming.embeddingModel or existing.embeddingModel
-            merged.embeddingVersion = max(existing.embeddingVersion, incoming.embeddingVersion)
-            merged.embeddingDimensionality = incoming.embeddingDimensionality
-            merged.embeddingSourceMetadataVersion = incoming.embeddingSourceMetadataVersion or incoming.metadataVersion
-            merged.embeddingGeneratedAtMs = incoming.embeddingGeneratedAtMs or now_ms
+        # Preserve higher durable metadataVersion when merging stale/hydration-only copies.
+        metadata_changed = (
+            merged.imdbId != existing.imdbId
+            or merged.tmdbId != existing.tmdbId
+            or merged.title != existing.title
+            or merged.synopsis != existing.synopsis
+            or merged.genres != existing.genres
+            or merged.themes != existing.themes
+            or merged.narrativeCharacteristics != existing.narrativeCharacteristics
+            or merged.keywords != existing.keywords
+            or merged.cast != existing.cast
+            or merged.directors != existing.directors
+            or merged.creators != existing.creators
+            or merged.writers != existing.writers
+            or merged.seasons != existing.seasons
+            or merged.episodeCount != existing.episodeCount
+            or merged.releaseDate != existing.releaseDate
+            or merged.releaseYear != existing.releaseYear
+            or merged.country != existing.country
+            or merged.language != existing.language
+            or merged.originalLanguageCode != existing.originalLanguageCode
+            or merged.productionCountries != existing.productionCountries
+            or merged.cinemaIndustryClusters != existing.cinemaIndustryClusters
+            or merged.audioLanguages != existing.audioLanguages
+            or merged.subtitleLanguages != existing.subtitleLanguages
+            or merged.runtimeMinutes != existing.runtimeMinutes
+            or merged.imdbRating != existing.imdbRating
+            or merged.imdbRatingCount != existing.imdbRatingCount
+        )
+        if not incoming.metadataVersion:
+            merged.metadataVersion = existing.metadataVersion
+        elif not existing.metadataVersion:
+            merged.metadataVersion = incoming.metadataVersion
+        elif ver_cmp == -1:
+            merged.metadataVersion = existing.metadataVersion
+        elif ver_cmp == 1:
+            merged.metadataVersion = incoming.metadataVersion
+        elif incoming.metadataVersion != existing.metadataVersion:
+            is_canonical_upgrade = existing.canonicalId != canonical_id and incoming.canonicalId == canonical_id
+            if is_canonical_upgrade:
+                merged.metadataVersion = incoming.metadataVersion
+            elif incoming_is_older:
+                merged.metadataVersion = existing.metadataVersion
+            elif metadata_changed:
+                merged.metadataVersion = incoming.metadataVersion
+            else:
+                merged.metadataVersion = existing.metadataVersion
+        else:
+            merged.metadataVersion = existing.metadataVersion
 
-        merged.metadataVersion = incoming.metadataVersion or existing.metadataVersion
+        # Preserve last valid embedding and reject stale/mismatched embeddings against durable metadataVersion.
+        if incoming.embedding256 is not None:
+            target_ver = (merged.metadataVersion or "").strip()
+            inc_src_ver = (incoming.embeddingSourceMetadataVersion or incoming.metadataVersion or "").strip()
+            cur_src_ver = (existing.embeddingSourceMetadataVersion or existing.metadataVersion or "").strip()
+            target_cmp = cls._compare_metadata_version(inc_src_ver, target_ver)
+            if target_cmp == -1:
+                accept_embedding = False
+            elif existing.embedding256 is None:
+                accept_embedding = True
+            else:
+                src_cmp = cls._compare_metadata_version(inc_src_ver, cur_src_ver)
+                if target_ver and cur_src_ver == target_ver and inc_src_ver != target_ver:
+                    accept_embedding = False
+                elif src_cmp == -1:
+                    accept_embedding = False
+                elif incoming.embeddingVersion < existing.embeddingVersion:
+                    accept_embedding = False
+                elif (
+                    inc_src_ver == cur_src_ver
+                    and incoming.embeddingVersion == existing.embeddingVersion
+                    and existing.embeddingGeneratedAtMs > 0
+                    and incoming.embeddingGeneratedAtMs <= existing.embeddingGeneratedAtMs
+                ):
+                    accept_embedding = False
+                else:
+                    accept_embedding = True
+            if accept_embedding:
+                merged.embedding256 = list(incoming.embedding256)
+                merged.embeddingModel = incoming.embeddingModel or existing.embeddingModel
+                merged.embeddingVersion = max(existing.embeddingVersion, incoming.embeddingVersion)
+                merged.embeddingDimensionality = incoming.embeddingDimensionality
+                merged.embeddingSourceMetadataVersion = incoming.embeddingSourceMetadataVersion or incoming.metadataVersion
+                merged.embeddingGeneratedAtMs = incoming.embeddingGeneratedAtMs or now_ms
+
         merged.lastIndexedAtMs = now_ms
-        merged.updatedAtMs = now_ms
+        merged.updatedAtMs = max(existing.updatedAtMs, now_ms) if incoming_is_older else now_ms
         return merged
 
     @staticmethod
@@ -3031,9 +3259,93 @@ class EiV3Repository:
         with self._catalog_write_lock:
             return self._upsert_catalog_records_serialized(records)
 
+    def _load_durable_catalog_shards_from_db(
+        self,
+        db: Any,
+        shard_ids: Optional[Iterable[str]] = None,
+    ) -> Tuple[Dict[str, CatalogShardV3], int]:
+        """Reads durable per-record catalog subcollections directly from DB, bypassing shard cache."""
+        target_sids = list(shard_ids) if shard_ids is not None else [f"shard_{i:02d}" for i in range(CATALOG_SHARD_COUNT)]
+        loaded: Dict[str, CatalogShardV3] = {}
+        reads = 0
+        for sid in target_sids:
+            shard_obj = CatalogShardV3(shardId=sid)
+            sub_col = self._catalog_records_col(db, sid)
+            if hasattr(sub_col, "stream"):
+                rec_snaps = list(sub_col.stream())
+                reads += len(rec_snaps)
+                for rsnap in rec_snaps:
+                    rdata = rsnap.to_dict() if hasattr(rsnap, "to_dict") else None
+                    if isinstance(rdata, dict):
+                        try:
+                            rec_obj = CatalogRecordV3.model_validate(rdata)
+                        except Exception as rec_exc:
+                            logger.warning("Skipping corrupt durable catalog record in %s: %s", sid, type(rec_exc).__name__)
+                            continue
+                        cid = rec_obj.canonicalId or rec_obj.mediaKey
+                        if cid:
+                            shard_obj.records[cid] = rec_obj
+                if rec_snaps:
+                    shard_obj.migratedToPerRecordDocs = True
+                else:
+                    manifest_snap = self._catalog_col(db).document(sid).get()
+                    reads += 1
+                    mdata = manifest_snap.to_dict() if getattr(manifest_snap, "exists", False) and hasattr(manifest_snap, "to_dict") else None
+                    if isinstance(mdata, dict) and not mdata.get("migratedToPerRecordDocs") and isinstance(mdata.get("records"), dict):
+                        for rdata in mdata["records"].values():
+                            if isinstance(rdata, dict):
+                                try:
+                                    rec_obj = CatalogRecordV3.model_validate(rdata)
+                                except Exception as rec_exc:
+                                    logger.warning("Skipping corrupt inline catalog record in %s: %s", sid, type(rec_exc).__name__)
+                                    continue
+                                cid = rec_obj.canonicalId or rec_obj.mediaKey
+                                if cid:
+                                    shard_obj.records[cid] = rec_obj
+            shard_obj.recordCount = len(shard_obj.records)
+            shard_obj.canonicalIds = list(shard_obj.records.keys())
+            loaded[sid] = shard_obj
+        return loaded, reads
+
+    def _bump_catalog_publish_generation(
+        self,
+        db: Any,
+        fb_fs: Any,
+        dirty_shards: Set[str],
+    ) -> Tuple[int, int, Dict[str, int]]:
+        """Atomically increments global and per-dirty-shard publish generations after record commits."""
+        meta_ref = self._global_meta_doc(db, "catalog_publish_state")
+
+        def _tx_bump(tx: Any) -> Tuple[int, int, Dict[str, int]]:
+            snap = self._tx_get(db, tx, meta_ref)
+            data = snap.to_dict() if getattr(snap, "exists", False) and hasattr(snap, "to_dict") else {}
+            if not isinstance(data, dict):
+                data = {}
+            prev_gen = int(data.get("generation") or 0)
+            new_gen = prev_gen + 1
+            shard_gens = dict(data.get("shardGenerations") or {})
+            assigned_shards: Dict[str, int] = {}
+            for sid in dirty_shards:
+                nxt = int(shard_gens.get(sid) or 0) + 1
+                shard_gens[sid] = nxt
+                assigned_shards[sid] = nxt
+            tx.set(
+                meta_ref,
+                {
+                    "generation": new_gen,
+                    "shardGenerations": shard_gens,
+                    "updatedAtMs": _utc_now_ms(),
+                },
+                merge=False,
+            )
+            return prev_gen, new_gen, assigned_shards
+
+        return self._run_db_tx(db, fb_fs, _tx_bump)
+
     def _upsert_catalog_records_serialized(self, records: Sequence[CatalogRecordV3]) -> int:
         shards = self._load_catalog_shards()
         changed_records: Dict[Tuple[str, str], CatalogRecordV3] = {}
+        raw_records_by_target: Dict[Tuple[str, str], List[CatalogRecordV3]] = {}
         removed_records: Dict[Tuple[str, str], Tuple[str, str]] = {}
         dirty_shards: Set[str] = set()
         now_ms = _utc_now_ms()
@@ -3132,6 +3444,7 @@ class EiV3Repository:
                 if (
                     not removed_alias
                     and existing is not None
+                    and existing.synopsis == merged.synopsis
                     and existing.metadataVersion == merged.metadataVersion
                     and existing.imdbRating == merged.imdbRating
                     and existing.imdbRatingCount == merged.imdbRatingCount
@@ -3156,6 +3469,13 @@ class EiV3Repository:
                 shard.recordCount = len(shard.records)
                 dirty_shards.add(sid)
                 changed_records[(sid, canonical_id)] = merged
+                target_raw_list: List[CatalogRecordV3] = []
+                for weak_key_tup, mapped_target in list(removed_records.items()):
+                    if mapped_target == (sid, canonical_id) and weak_key_tup in raw_records_by_target:
+                        target_raw_list.extend(raw_records_by_target.pop(weak_key_tup))
+                target_raw_list.extend(raw_records_by_target.get((sid, canonical_id), []))
+                target_raw_list.append(rec.model_copy(deep=True))
+                raw_records_by_target[(sid, canonical_id)] = target_raw_list
                 removed_records.pop((sid, canonical_id), None)
                 upserted += 1
                 self._index_catalog_record(canonical_id, merged, local_ext, local_prov, local_ty)
@@ -3168,6 +3488,9 @@ class EiV3Repository:
         db = self._require_db()
         writes_done = 0
         reads_done = 0
+        did_publish_pool = True
+        pool_records: List[CatalogRecordV3] = []
+        published_gen: Optional[int] = None
         if db is not None:
             try:
                 sample_doc = self._catalog_col(db).document("shard_00")
@@ -3179,6 +3502,7 @@ class EiV3Repository:
                 )
                 writes: List[Tuple[Any, Dict[str, Any], bool]] = []
                 deletes: List[Any] = []
+                redirected_targets: Dict[Tuple[str, str], Tuple[str, str]] = {}
                 if supports_subcol:
                     if supports_tx and changed_records:
                         aliases_by_target: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
@@ -3188,83 +3512,212 @@ class EiV3Repository:
                                 target = removed_records[target]
                             aliases_by_target.setdefault(target, []).append(old_key)
 
-                        # Each document can cost one read and one write. Split oversized
-                        # alias groups across transactions that each merge into the same target.
-                        chunk_doc_limit = 225
+                        # Budget per transaction: target ~ 10 ops (redirect hops + get/set + possible redirect),
+                        # alias ~ 3 ops (get rec + delete rec + set redirect). Stay well under 450 ops/tx.
+                        chunk_op_limit = 400
                         chunks: List[Dict[Tuple[str, str], List[Tuple[str, str]]]] = []
                         chunk: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
-                        chunk_docs = 0
+                        chunk_ops = 0
+                        max_aliases_per_group = 90
                         for key in changed_records:
                             aliases = aliases_by_target.get(key, [])
-                            for start in range(0, max(1, len(aliases)), chunk_doc_limit - 1):
-                                group = aliases[start : start + chunk_doc_limit - 1]
-                                group_docs = 1 + len(group)
-                                if chunk_docs + group_docs > chunk_doc_limit:
+                            for start in range(0, max(1, len(aliases)), max_aliases_per_group):
+                                group = aliases[start : start + max_aliases_per_group]
+                                group_ops = 10 + 3 * len(group)
+                                if chunk and chunk_ops + group_ops > chunk_op_limit:
                                     chunks.append(chunk)
                                     chunk = {}
-                                    chunk_docs = 0
+                                    chunk_ops = 0
                                 chunk[key] = group
-                                chunk_docs += group_docs
+                                chunk_ops += group_ops
                         if chunk:
                             chunks.append(chunk)
 
                         def _apply_catalog_tx(
                             tx: Any, targets: Dict[Tuple[str, str], List[Tuple[str, str]]],
-                        ) -> Tuple[Dict[Tuple[str, str], CatalogRecordV3], int, int]:
+                        ) -> Tuple[Dict[Tuple[str, str], CatalogRecordV3], Dict[Tuple[str, str], Tuple[str, str]], int, int]:
                             # Firestore requires all reads to precede writes.
-                            refs = {}
-                            durable = {}
-                            for key, aliases in targets.items():
-                                for doc_key in [key, *aliases]:
-                                    ref = self._catalog_record_doc(db, *doc_key)
-                                    refs[doc_key] = ref
-                                    snap = tx.get(ref) if hasattr(db, "sql_transaction") else ref.get(transaction=tx)
-                                    if getattr(snap, "exists", False):
-                                        try:
-                                            durable[doc_key] = CatalogRecordV3.model_validate(snap.to_dict())
-                                        except (TypeError, ValueError):
-                                            pass
+                            refs: Dict[Tuple[str, str], Any] = {}
+                            durable: Dict[Tuple[str, str], CatalogRecordV3] = {}
+                            resolved_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
+                            tx_reads = 0
 
-                            merged_out = {}
+                            for key in targets:
+                                sid_k, cid_k = key
+                                resolved_cid, redir_reads = self._follow_catalog_redirect_in_tx(db, tx, cid_k)
+                                tx_reads += redir_reads
+                                if resolved_cid and resolved_cid != cid_k:
+                                    resolved_sid = _shard_id_for_media_key(resolved_cid)
+                                    resolved_map[key] = (resolved_sid, resolved_cid)
+                                else:
+                                    resolved_map[key] = key
+
+                            read_keys: Set[Tuple[str, str]] = set()
+                            for key, aliases in targets.items():
+                                read_keys.add(resolved_map[key])
+                                read_keys.add(key)
+                                read_keys.update(aliases)
+
+                            for doc_key in read_keys:
+                                ref = self._catalog_record_doc(db, *doc_key)
+                                refs[doc_key] = ref
+                                snap = self._tx_get(db, tx, ref)
+                                tx_reads += 1
+                                if getattr(snap, "exists", False):
+                                    try:
+                                        durable[doc_key] = CatalogRecordV3.model_validate(snap.to_dict())
+                                    except (TypeError, ValueError):
+                                        pass
+
+                            merged_out: Dict[Tuple[str, str], CatalogRecordV3] = {}
                             tx_writes = 0
                             for key, aliases in targets.items():
-                                _, cid = key
-                                base = durable.get(key)
+                                final_key = resolved_map[key]
+                                final_sid, final_cid = final_key
+                                base = durable.get(final_key)
+                                all_aliases = list(aliases)
+                                if key != final_key:
+                                    if key in durable:
+                                        base = self._merge_catalog_records(base, durable[key], final_cid, now_ms)
+                                    all_aliases.append(key)
                                 for old_key in aliases:
-                                    if old_key in durable:
-                                        base = self._merge_catalog_records(base, durable[old_key], cid, now_ms)
-                                final_rec = self._merge_catalog_records(base, changed_records[key], cid, now_ms)
-                                tx.set(refs[key], final_rec.model_dump(mode="json"), merge=False)
-                                for old_key in aliases:
-                                    tx.delete(refs[old_key])
-                                merged_out[key] = final_rec
-                                tx_writes += 1 + len(aliases)
-                            return merged_out, len(refs), tx_writes
+                                    if old_key != final_key and old_key in durable:
+                                        base = self._merge_catalog_records(base, durable[old_key], final_cid, now_ms)
+                                # Apply ONLY raw caller records inside the tx (never stale pre-merged cache copies).
+                                raw_list = raw_records_by_target.get(key) or [changed_records[key]]
+                                final_rec = base
+                                for raw_rec in raw_list:
+                                    final_rec = self._merge_catalog_records(final_rec, raw_rec, final_cid, now_ms)
+                                assert final_rec is not None
+                                tx.set(refs[final_key], final_rec.model_dump(mode="json"), merge=False)
+                                durable[final_key] = final_rec
+                                tx_writes += 1
+                                for old_key in dict.fromkeys(all_aliases):
+                                    if old_key == final_key:
+                                        continue
+                                    _, old_cid = old_key
+                                    if old_key in aliases or old_key in durable:
+                                        tx.delete(refs[old_key])
+                                        tx_writes += 1
+                                    redir_ref = self._catalog_redirect_doc(db, old_cid)
+                                    tx.set(
+                                        redir_ref,
+                                        {
+                                            "fromCanonicalId": old_cid,
+                                            "redirectTo": final_cid,
+                                            "canonicalId": final_cid,
+                                            "updatedAtMs": now_ms,
+                                        },
+                                        merge=False,
+                                    )
+                                    tx_writes += 1
+                                merged_out[final_key] = final_rec
+                            return merged_out, resolved_map, tx_reads, tx_writes
 
                         for targets in chunks:
-                            merged_chunk, tx_r, tx_w = self._run_db_tx(
+                            merged_chunk, resolved_map, tx_r, tx_w = self._run_db_tx(
                                 db, fb_fs, lambda tx: _apply_catalog_tx(tx, targets)
                             )
                             reads_done += tx_r
                             writes_done += tx_w
+                            for orig_key, final_key in resolved_map.items():
+                                if orig_key != final_key:
+                                    redirected_targets[orig_key] = final_key
+                                    dirty_shards.add(final_key[0])
+                                    removed_records[orig_key] = final_key
+                                    orig_sid, orig_cid = orig_key
+                                    if orig_sid in shards_snapshot and orig_cid in shards_snapshot[orig_sid].records:
+                                        shards_snapshot[orig_sid].records.pop(orig_cid, None)
+                                        dirty_shards.add(orig_sid)
+                                    changed_records.pop(orig_key, None)
                             for (sid, cid), final_rec in merged_chunk.items():
                                 changed_records[(sid, cid)] = final_rec
+                                if sid not in shards_snapshot:
+                                    shards_snapshot[sid] = CatalogShardV3(shardId=sid)
                                 shards_snapshot[sid].records[cid] = final_rec
+                                shards_snapshot[sid].recordCount = len(shards_snapshot[sid].records)
+                                dirty_shards.add(sid)
+
+                        # Publish manifests and serving_pool from durable records (never stale shard cache)
+                        # with monotonic generation guards so older snapshots never overwrite newer publications.
+                        _prev_gen, new_gen, new_shard_gens = self._bump_catalog_publish_generation(db, fb_fs, dirty_shards)
+                        reads_done += 1
+                        writes_done += 1
+                        published_gen = new_gen
+                        pub_shards, dur_reads = self._load_durable_catalog_shards_from_db(db)
+                        reads_done += dur_reads
+                        shards_snapshot = pub_shards
+
                         for sid in dirty_shards:
-                            writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
+                            target_shard = pub_shards.get(sid) or CatalogShardV3(shardId=sid)
+                            manifest_dict = self._shard_manifest_dict(target_shard)
+                            sid_gen = new_shard_gens.get(sid, new_gen)
+                            manifest_dict["publishGeneration"] = sid_gen
+                            manifest_ref = self._catalog_col(db).document(sid)
+
+                            def _tx_pub_manifest(tx: Any, _ref: Any = manifest_ref, _md: Dict[str, Any] = manifest_dict, _g: int = sid_gen) -> bool:
+                                snap = self._tx_get(db, tx, _ref)
+                                cur_g = 0
+                                if getattr(snap, "exists", False):
+                                    sdata = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                    if isinstance(sdata, dict):
+                                        cur_g = int(sdata.get("publishGeneration") or 0)
+                                if _g <= cur_g:
+                                    return False
+                                tx.set(_ref, _md, merge=False)
+                                return True
+
+                            did_m = self._run_db_tx(db, fb_fs, _tx_pub_manifest)
+                            reads_done += 1
+                            if did_m:
+                                writes_done += 1
+
+                        pool_records, pool_payload = self._build_serving_pool_payload(pub_shards)
+                        pool_payload["publishGeneration"] = new_gen
+                        pool_ref = self._catalog_col(db).document("serving_pool")
+
+                        def _tx_pub_pool(tx: Any) -> bool:
+                            snap = self._tx_get(db, tx, pool_ref)
+                            cur_g = 0
+                            if getattr(snap, "exists", False):
+                                sdata = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                if isinstance(sdata, dict):
+                                    cur_g = int(sdata.get("publishGeneration") or 0)
+                            if new_gen <= cur_g:
+                                return False
+                            tx.set(pool_ref, pool_payload, merge=False)
+                            return True
+
+                        did_publish_pool = self._run_db_tx(db, fb_fs, _tx_pub_pool)
+                        reads_done += 1
+                        if did_publish_pool:
+                            writes_done += 1
                     else:
                         for (sid, cid), mrec in changed_records.items():
                             writes.append((self._catalog_record_doc(db, sid, cid), mrec.model_dump(mode="json"), False))
-                        for old_sid, old_cid in removed_records:
+                        for old_key, target_key in removed_records.items():
+                            old_sid, old_cid = old_key
+                            _, target_cid = target_key
                             deletes.append(self._catalog_record_doc(db, old_sid, old_cid))
+                            writes.append((
+                                self._catalog_redirect_doc(db, old_cid),
+                                {
+                                    "fromCanonicalId": old_cid,
+                                    "redirectTo": target_cid,
+                                    "canonicalId": target_cid,
+                                    "updatedAtMs": now_ms,
+                                },
+                                False,
+                            ))
                         for sid in dirty_shards:
                             writes.append((self._catalog_col(db).document(sid), self._shard_manifest_dict(shards_snapshot[sid]), False))
+                        pool_records, pool_payload = self._build_serving_pool_payload(shards_snapshot)
+                        writes.append((self._catalog_col(db).document("serving_pool"), pool_payload, False))
                 else:
                     for sid in dirty_shards:
                         writes.append((self._catalog_col(db).document(sid), shards_snapshot[sid].model_dump(mode="json"), False))
-
-                pool_records, pool_payload = self._build_serving_pool_payload(shards_snapshot)
-                writes.append((self._catalog_col(db).document("serving_pool"), pool_payload, False))
+                    pool_records, pool_payload = self._build_serving_pool_payload(shards_snapshot)
+                    writes.append((self._catalog_col(db).document("serving_pool"), pool_payload, False))
 
                 if deletes:
                     writes_done += self._batch_delete(db, deletes)
@@ -3279,7 +3732,18 @@ class EiV3Repository:
             pool_records, _ = self._build_serving_pool_payload(shards_snapshot)
 
         with self._lock:
-            self._catalog_shards = shards_snapshot
+            if did_publish_pool:
+                self._catalog_shards = shards_snapshot
+                if published_gen is not None:
+                    self._last_published_gen = published_gen
+            else:
+                self._last_published_gen = 0
+                if not self._catalog_shards:
+                    self._catalog_shards = shards_snapshot
+                else:
+                    for (sid, cid), final_rec in changed_records.items():
+                        if sid in self._catalog_shards:
+                            self._catalog_shards[sid].records[cid] = final_rec
             if removed_records:
                 self._rebuild_catalog_indexes_locked()
             else:
@@ -3295,9 +3759,13 @@ class EiV3Repository:
             self._fs_reads += reads_done
             self._fs_writes += writes_done
             now_after = time.monotonic()
-            self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
-            self._serving_pool_records = list(pool_records)
-            self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+            if did_publish_pool:
+                self._catalog_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+                self._serving_pool_records = list(pool_records)
+                self._serving_pool_cache_exp = now_after + CATALOG_CACHE_TTL_SEC
+            else:
+                self._catalog_cache_exp = 0.0
+                self._serving_pool_cache_exp = 0.0
             self._point_record_miss_exp.clear()
             if self._scoring_index is not None:
                 self._patch_scoring_index_locked(
@@ -3423,6 +3891,7 @@ class EiV3Repository:
                 pres.streamStatus = "PLAYABLE"
                 pres.providerAvailable = True
                 pres.hasResourceFlag = True
+                pres.resourceRecoveredAtMs = max(pres.resourceRecoveredAtMs, now_ms)
                 pres.streamVerifiedAtMs = now_ms
                 pres.lastPlaybackSuccessAtMs = now_ms
                 pres.lastFailureCategory = ""
@@ -3473,7 +3942,9 @@ class EiV3Repository:
         db = self._require_db()
         writes_done = 0
         reads_done = 0
-        rec_copy: CatalogRecordV3
+        resolved_cid = cid
+        resolved_sid = sid
+        rec_copy: Optional[CatalogRecordV3]
         if db is not None:
             fb_fs = _get_fb_firestore()
             supports_tx = (
@@ -3485,23 +3956,26 @@ class EiV3Repository:
                 if hasattr(shard_doc, "collection"):
                     rec_doc = self._catalog_record_doc(db, sid, cid)
                     if supports_tx:
-                        def _txn_outcome(tx: Any) -> Tuple[CatalogRecordV3, bool]:
-                            snap = tx.get(rec_doc) if hasattr(db, "sql_transaction") else rec_doc.get(transaction=tx)
-                            base_rec = rec
-                            if getattr(snap, "exists", False):
-                                raw = snap.to_dict() if hasattr(snap, "to_dict") else None
-                                if isinstance(raw, dict):
-                                    try:
-                                        base_rec = CatalogRecordV3.model_validate(raw)
-                                    except Exception:
-                                        base_rec = rec
+                        def _txn_outcome(tx: Any) -> Tuple[Optional[CatalogRecordV3], bool, str, str, int]:
+                            target_cid, redir_reads = self._follow_catalog_redirect_in_tx(db, tx, cid)
+                            target_sid = _shard_id_for_media_key(target_cid)
+                            target_doc = self._catalog_record_doc(db, target_sid, target_cid)
+                            snap = self._tx_get(db, tx, target_doc)
+                            if not getattr(snap, "exists", False):
+                                return None, False, target_cid, target_sid, redir_reads + 1
+                            raw = snap.to_dict() if hasattr(snap, "to_dict") else None
+                            if not isinstance(raw, dict):
+                                return None, False, target_cid, target_sid, redir_reads + 1
+                            try:
+                                base_rec = CatalogRecordV3.model_validate(raw)
+                            except Exception:
+                                return None, False, target_cid, target_sid, redir_reads + 1
                             updated, changed = _apply_outcome(base_rec)
                             if changed:
-                                tx.set(rec_doc, updated.model_dump(mode="json"), merge=False)
-                            return updated, changed
+                                tx.set(target_doc, updated.model_dump(mode="json"), merge=False)
+                            return updated, changed, target_cid, target_sid, redir_reads + 1
 
-                        rec_copy, did_write = self._run_db_tx(db, fb_fs, _txn_outcome)
-                        reads_done = 1
+                        rec_copy, did_write, resolved_cid, resolved_sid, reads_done = self._run_db_tx(db, fb_fs, _txn_outcome)
                         writes_done = 1 if did_write else 0
                     else:
                         rec_copy, did_write = _apply_outcome(rec)
@@ -3510,15 +3984,17 @@ class EiV3Repository:
                             writes_done = 1
                 else:
                     if supports_tx:
-                        def _txn_shard_outcome(tx: Any) -> Tuple[CatalogRecordV3, bool]:
-                            snap = tx.get(shard_doc) if hasattr(db, "sql_transaction") else shard_doc.get(transaction=tx)
+                        def _txn_shard_outcome(tx: Any) -> Tuple[Optional[CatalogRecordV3], bool]:
+                            snap = self._tx_get(db, tx, shard_doc)
                             if getattr(snap, "exists", False):
                                 raw = snap.to_dict() if hasattr(snap, "to_dict") else None
                                 shard = CatalogShardV3.model_validate(raw) if isinstance(raw, dict) else CatalogShardV3(shardId=sid)
                             else:
                                 with self._lock:
                                     shard = (self._catalog_shards.get(sid) or CatalogShardV3(shardId=sid)).model_copy(deep=True)
-                            base_rec = shard.records.get(cid, rec)
+                            base_rec = shard.records.get(cid)
+                            if base_rec is None:
+                                return None, False
                             updated, changed = _apply_outcome(base_rec)
                             if changed:
                                 shard.records[cid] = updated
@@ -3553,26 +4029,68 @@ class EiV3Repository:
         with self._lock:
             self._fs_reads += reads_done
             self._fs_writes += writes_done
-            self._cache_point_record_locked(cid, rec_copy)
-            if sid in self._catalog_shards:
-                old_shard = self._catalog_shards[sid]
+            if rec_copy is None:
+                self._point_record_cache.pop(cid, None)
+                if sid in self._catalog_shards and cid in self._catalog_shards[sid].records:
+                    old_shard = self._catalog_shards[sid]
+                    new_records = dict(old_shard.records)
+                    new_records.pop(cid, None)
+                    new_shards = dict(self._catalog_shards)
+                    new_shards[sid] = old_shard.model_copy(update={"records": new_records, "recordCount": len(new_records)})
+                    self._catalog_shards = new_shards
+                    self._rebuild_catalog_indexes_locked()
+                if self._scoring_index is not None:
+                    self._patch_scoring_index_locked([], removed_cids=[cid])
+                if self._serving_pool_records is not None:
+                    self._serving_pool_records = [
+                        pr for pr in self._serving_pool_records if (pr.canonicalId or pr.mediaKey) != cid
+                    ]
+                return None
+
+            if resolved_cid != cid:
+                self._point_record_cache.pop(cid, None)
+                if sid in self._catalog_shards and cid in self._catalog_shards[sid].records:
+                    old_shard = self._catalog_shards[sid]
+                    new_records = dict(old_shard.records)
+                    new_records.pop(cid, None)
+                    new_shards = dict(self._catalog_shards)
+                    new_shards[sid] = old_shard.model_copy(update={"records": new_records, "recordCount": len(new_records)})
+                    self._catalog_shards = new_shards
+                self._canonical_ids_set.discard(cid)
+                self._canonical_ids_set.add(resolved_cid)
+                self._provider_to_canonical[pkey] = resolved_cid
+                self._index_catalog_record(
+                    resolved_cid, rec_copy, self._ext_id_to_canonical, self._provider_to_canonical, self._title_year_to_canonical,
+                )
+            self._cache_point_record_locked(resolved_cid, rec_copy)
+            if resolved_sid in self._catalog_shards:
+                old_shard = self._catalog_shards[resolved_sid]
                 new_records = dict(old_shard.records)
-                new_records[cid] = rec_copy
-                new_shard = old_shard.model_copy(update={"records": new_records, "updatedAtMs": now_ms})
+                new_records[resolved_cid] = rec_copy
+                new_shard = old_shard.model_copy(update={"records": new_records, "updatedAtMs": now_ms, "recordCount": len(new_records)})
                 new_shards = dict(self._catalog_shards)
-                new_shards[sid] = new_shard
+                new_shards[resolved_sid] = new_shard
                 self._catalog_shards = new_shards
             if self._scoring_index is not None:
-                self._patch_scoring_index_locked([rec_copy])
+                self._patch_scoring_index_locked(
+                    [rec_copy],
+                    removed_cids=[cid] if resolved_cid != cid else (),
+                )
             if self._serving_pool_records is not None:
                 updated_pool: List[CatalogRecordV3] = []
+                matched_target = False
                 for pr in self._serving_pool_records:
                     pr_cid = pr.canonicalId or pr.mediaKey
-                    if pr_cid == cid:
+                    if pr_cid == resolved_cid:
+                        matched_target = True
                         if rec_copy.available:
                             updated_pool.append(rec_copy)
+                    elif resolved_cid != cid and pr_cid == cid:
+                        continue
                     else:
                         updated_pool.append(pr)
+                if not matched_target and resolved_cid != cid and rec_copy.available:
+                    updated_pool.append(rec_copy)
                 self._serving_pool_records = updated_pool
             return rec_copy
 
@@ -4293,6 +4811,7 @@ class EiV3Repository:
         merged.dirtySignalCount = max(merged.dirtySignalCount, guest_prof.dirtySignalCount, moved_events)
         merged.totalSignalsProcessed = max(merged.totalSignalsProcessed, moved_events)
         merged.lastSignalAtMs = max(merged.lastSignalAtMs, guest_prof.lastSignalAtMs)
+        imported_neg_keys: Set[str] = set()
         for field_name in (
             "explicitPreferences",
             "inferredPreferences",
@@ -4316,7 +4835,26 @@ class EiV3Repository:
             for k, v in guest_map.items():
                 if k not in cur_map:
                     cur_map[k] = v.model_copy(deep=True) if hasattr(v, "model_copy") else v
+                    if field_name == "negativePreferences":
+                        imported_neg_keys.add(k)
             setattr(merged, field_name, cur_map)
+        # Preserve account attribution entries; import guest attribution only for weights actually imported.
+        cur_attr: Dict[str, Dict[str, float]] = {
+            mk: dict(deltas)
+            for mk, deltas in (merged.negativeGenreAttribution or {}).items()
+            if isinstance(deltas, dict)
+        }
+        for mk, deltas in (guest_prof.negativeGenreAttribution or {}).items():
+            if mk in cur_attr or not isinstance(deltas, dict):
+                continue
+            filtered = {
+                topic: float(delta)
+                for topic, delta in deltas.items()
+                if topic in imported_neg_keys and float(delta) > 0.0
+            }
+            if filtered:
+                cur_attr[mk] = filtered
+        merged.negativeGenreAttribution = cur_attr
         return merged
 
     def _stream_all_subcollection_snaps(self, col: Any, *, page_size: int = 400) -> List[Any]:
@@ -4360,23 +4898,55 @@ class EiV3Repository:
                 ),
             )
 
-        guest_prof = self.get_profile(guest_scope)
         db = self._require_db()
+        fb_fs = _get_fb_firestore()
+        supports_tx = (
+            db is not None
+            and hasattr(db, "transaction")
+            and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
+        )
+
+        guest_prof: Optional[UserUnderstandingProfileV3] = None
+        initial_guest_prof_dump: Optional[Dict[str, Any]] = None
+        if db is not None:
+            try:
+                g_snap = self._user_doc(db, guest_scope).get()
+                with self._lock:
+                    self._fs_reads += 1
+                if getattr(g_snap, "exists", False):
+                    g_data = g_snap.to_dict() if hasattr(g_snap, "to_dict") else None
+                    if isinstance(g_data, dict) and isinstance(g_data.get("profile"), dict):
+                        initial_guest_prof_dump = g_data["profile"]
+                        guest_prof = UserUnderstandingProfileV3.model_validate(
+                            {**initial_guest_prof_dump, "scopeKey": guest_scope}
+                        )
+            except Exception as exc:
+                raise EiPersistenceError(f"Failed to read guest profile for link ({type(exc).__name__})") from exc
+        else:
+            guest_prof = self.get_profile(guest_scope)
+            if guest_prof is not None:
+                initial_guest_prof_dump = guest_prof.model_dump(mode="json")
 
         # Read ALL persisted guest events (paginated where supported) before migrating.
         guest_events: List[EiV3Event] = []
+        acked_event_dumps: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         if db is not None:
             try:
                 ev_snaps = self._stream_all_subcollection_snaps(self._events_col(db, guest_scope))
                 for s in ev_snaps:
                     d = s.to_dict() if hasattr(s, "to_dict") else None
                     if isinstance(d, dict):
-                        guest_events.append(EiV3Event.model_validate(d))
+                        ev_obj = EiV3Event.model_validate(d)
+                        guest_events.append(ev_obj)
+                        ev_doc_id = str(getattr(s, "id", "") or _safe_doc_id(ev_obj.eventId))
+                        acked_event_dumps[ev_doc_id] = (ev_obj.eventId, d)
                 guest_events.sort(key=lambda e: e.createdAtMs)
             except Exception as exc:
                 raise EiPersistenceError(f"Failed to read guest events for link ({type(exc).__name__})") from exc
         else:
             guest_events = self.list_recent_events(guest_scope, limit=MAX_EVENTS_PER_USER)
+            for ev_obj in guest_events:
+                acked_event_dumps[_safe_doc_id(ev_obj.eventId)] = (ev_obj.eventId, ev_obj.model_dump(mode="json"))
 
         moved_events = 0
         acked_event_ids: Set[str] = set()
@@ -4402,18 +4972,24 @@ class EiV3Repository:
         moved_feedback = 0
         acked_feedback_ids: Set[str] = set()
         guest_fb: List[FeedbackEventV3] = []
+        acked_fb_dumps: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         if db is not None:
             try:
                 fb_snaps = self._stream_all_subcollection_snaps(self._feedback_col(db, guest_scope))
                 for s in fb_snaps:
                     d = s.to_dict() if hasattr(s, "to_dict") else None
                     if isinstance(d, dict):
-                        guest_fb.append(FeedbackEventV3.model_validate(d))
+                        fb_obj = FeedbackEventV3.model_validate(d)
+                        guest_fb.append(fb_obj)
+                        fb_doc_id = str(getattr(s, "id", "") or _safe_doc_id(fb_obj.feedbackId))
+                        acked_fb_dumps[fb_doc_id] = (fb_obj.feedbackId, d)
             except Exception as exc:
                 raise EiPersistenceError(f"Failed to read guest feedback for link ({type(exc).__name__})") from exc
         else:
             with self._lock:
                 guest_fb = [v.model_copy(deep=True) for v in self._feedback_by_scope.get(guest_scope, {}).values()]
+            for fb_obj in guest_fb:
+                acked_fb_dumps[_safe_doc_id(fb_obj.feedbackId)] = (fb_obj.feedbackId, fb_obj.model_dump(mode="json"))
 
         if guest_fb:
             for start in range(0, len(guest_fb), 400):
@@ -4430,17 +5006,11 @@ class EiV3Repository:
 
         profile_merged = 0
         if guest_prof is not None:
-            fb_fs = _get_fb_firestore()
-            supports_tx = (
-                db is not None
-                and hasattr(db, "transaction")
-                and (hasattr(db, "sql_transaction") or (fb_fs is not None and hasattr(fb_fs, "transactional")))
-            )
             if db is not None and supports_tx:
                 user_ref = self._user_doc(db, account_scope)
 
                 def _txn_merge_profile(tx: Any) -> Tuple[UserUnderstandingProfileV3, Dict[str, Any]]:
-                    snap = tx.get(user_ref) if hasattr(db, "sql_transaction") else user_ref.get(transaction=tx)
+                    snap = self._tx_get(db, tx, user_ref)
                     data = snap.to_dict() or {} if getattr(snap, "exists", False) else {}
                     raw_prof = data.get("profile")
                     cur_prof = (
@@ -4488,10 +5058,178 @@ class EiV3Repository:
         # Invalidate any stale snapshot on the account (local RAM + persisted store) so next compose picks up merged guest signals
         self.invalidate_snapshot(account_scope)
 
-        # Delete guest source data ONLY after all events, feedback, and profile merge succeeded.
-        deletion = self.delete_account_data(guest_scope)
-        if deletion.status != "COMPLETED":
-            raise EiPersistenceError(f"Guest source data deletion did not complete ({deletion.status})")
+        # Delete ONLY the exact acknowledged guest events/feedback and verify no new data arrived before deleting the guest doc.
+        deleted_event_ids: Set[str] = set()
+        deleted_fb_ids: Set[str] = set()
+        has_remaining = False
+        if db is not None:
+            try:
+                ev_col = self._events_col(db, guest_scope)
+                fb_col = self._feedback_col(db, guest_scope)
+                guest_user_ref = self._user_doc(db, guest_scope)
+                snap_ref = self._meta_doc(db, guest_scope, "snapshot")
+                metrics_ref = self._meta_doc(db, guest_scope, "metrics")
+
+                def _delete_matching_acked(
+                    col: Any,
+                    acked_map: Dict[str, Tuple[str, Dict[str, Any]]],
+                ) -> Tuple[Set[str], bool]:
+                    removed: Set[str] = set()
+                    modified_found = False
+                    items = list(acked_map.items())
+                    for start in range(0, len(items), 200):
+                        chunk = items[start : start + 200]
+                        if supports_tx:
+                            def _tx_del_chunk(tx: Any, _chunk: List[Tuple[str, Tuple[str, Dict[str, Any]]]] = chunk) -> Tuple[Set[str], bool]:
+                                c_removed: Set[str] = set()
+                                c_mod = False
+                                docs: List[Tuple[Any, str, Dict[str, Any], Any]] = []
+                                for doc_id, (orig_id, orig_dump) in _chunk:
+                                    ref = col.document(doc_id)
+                                    snap = self._tx_get(db, tx, ref)
+                                    docs.append((ref, orig_id, orig_dump, snap))
+                                for ref, orig_id, orig_dump, snap in docs:
+                                    if not getattr(snap, "exists", False):
+                                        continue
+                                    cur_dump = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                    if cur_dump == orig_dump:
+                                        tx.delete(ref)
+                                        c_removed.add(orig_id)
+                                    else:
+                                        c_mod = True
+                                return c_removed, c_mod
+
+                            c_rem, c_mod = self._run_db_tx(db, fb_fs, _tx_del_chunk)
+                            removed.update(c_rem)
+                            if c_mod:
+                                modified_found = True
+                        else:
+                            for doc_id, (orig_id, orig_dump) in chunk:
+                                ref = col.document(doc_id)
+                                snap = ref.get()
+                                if not getattr(snap, "exists", False):
+                                    continue
+                                cur_dump = snap.to_dict() if hasattr(snap, "to_dict") else None
+                                if cur_dump == orig_dump:
+                                    ref.delete()
+                                    removed.add(orig_id)
+                                else:
+                                    modified_found = True
+                    return removed, modified_found
+
+                deleted_event_ids, ev_mod = _delete_matching_acked(ev_col, acked_event_dumps)
+                deleted_fb_ids, fb_mod = _delete_matching_acked(fb_col, acked_fb_dumps)
+                has_remaining = ev_mod or fb_mod
+
+                def _col_has_any(col: Any, tx: Any) -> bool:
+                    q = col.limit(1) if hasattr(col, "limit") else col
+                    if tx is not None and not hasattr(db, "sql_transaction"):
+                        try:
+                            return bool(list(q.stream(transaction=tx)))
+                        except TypeError:
+                            return bool(list(q.stream()))
+                    return bool(list(q.stream()))
+
+                if supports_tx:
+                    def _tx_finalize(tx: Any) -> bool:
+                        u_snap = self._tx_get(db, tx, guest_user_ref)
+                        cur_prof_dump: Optional[Dict[str, Any]] = None
+                        if getattr(u_snap, "exists", False):
+                            u_data = u_snap.to_dict() if hasattr(u_snap, "to_dict") else None
+                            if isinstance(u_data, dict) and isinstance(u_data.get("profile"), dict):
+                                cur_prof_dump = u_data["profile"]
+                        ev_left = _col_has_any(ev_col, tx)
+                        fb_left = _col_has_any(fb_col, tx)
+                        prof_changed = cur_prof_dump != initial_guest_prof_dump
+                        if has_remaining or ev_left or fb_left or prof_changed:
+                            return True
+                        tx.delete(snap_ref)
+                        tx.delete(metrics_ref)
+                        tx.delete(guest_user_ref)
+                        return False
+
+                    has_remaining = self._run_db_tx(db, fb_fs, _tx_finalize)
+                else:
+                    u_snap = guest_user_ref.get()
+                    cur_prof_dump = None
+                    if getattr(u_snap, "exists", False):
+                        u_data = u_snap.to_dict() if hasattr(u_snap, "to_dict") else None
+                        if isinstance(u_data, dict) and isinstance(u_data.get("profile"), dict):
+                            cur_prof_dump = u_data["profile"]
+                    ev_left = _col_has_any(ev_col, None)
+                    fb_left = _col_has_any(fb_col, None)
+                    prof_changed = cur_prof_dump != initial_guest_prof_dump
+                    if has_remaining or ev_left or fb_left or prof_changed:
+                        has_remaining = True
+                    else:
+                        self._batch_delete(db, [snap_ref, metrics_ref, guest_user_ref])
+            except EiPersistenceError:
+                raise
+            except Exception as exc:
+                raise EiPersistenceError(f"Guest source cleanup failed ({type(exc).__name__})") from exc
+
+            if has_remaining:
+                with self._lock:
+                    ev_bucket = self._events_by_scope.get(guest_scope)
+                    if ev_bucket is not None:
+                        for eid in deleted_event_ids:
+                            ev_bucket.pop(eid, None)
+                    fb_bucket = self._feedback_by_scope.get(guest_scope)
+                    if fb_bucket is not None:
+                        for fid in deleted_fb_ids:
+                            fb_bucket.pop(fid, None)
+                    for ck in [k for k in self._recent_events_cache.keys() if k[0] == guest_scope]:
+                        self._recent_events_cache.pop(ck, None)
+                    self._user_cache_exp.pop(guest_scope, None)
+                raise EiPersistenceError(
+                    "New guest data arrived during migration; remaining guest data retained for retry"
+                )
+        else:
+            with self._lock:
+                ev_bucket = self._events_by_scope.get(guest_scope, {})
+                for _, (orig_id, orig_dump) in acked_event_dumps.items():
+                    cur_ev = ev_bucket.get(orig_id)
+                    if cur_ev is not None and cur_ev.model_dump(mode="json") == orig_dump:
+                        ev_bucket.pop(orig_id, None)
+                        deleted_event_ids.add(orig_id)
+                fb_bucket = self._feedback_by_scope.get(guest_scope, {})
+                for _, (orig_id, orig_dump) in acked_fb_dumps.items():
+                    cur_fb = fb_bucket.get(orig_id)
+                    if cur_fb is not None and cur_fb.model_dump(mode="json") == orig_dump:
+                        fb_bucket.pop(orig_id, None)
+                        deleted_fb_ids.add(orig_id)
+                cur_g_prof = self._profiles_by_scope.get(guest_scope)
+                cur_g_dump = cur_g_prof.model_dump(mode="json") if cur_g_prof is not None else None
+                if ev_bucket or fb_bucket or cur_g_dump != initial_guest_prof_dump:
+                    raise EiPersistenceError(
+                        "New guest data arrived during migration; remaining guest data retained for retry"
+                    )
+
+        # All v3 guest data is confirmed migrated & removed; now clean legacy v2 data and evict local caches.
+        v2_cleanup_failed = False
+        try:
+            get_ei_repository().delete_scope_data(guest_scope)
+        except Exception as exc:
+            v2_cleanup_failed = True
+            logger.warning("Legacy v2 delete_scope_data failed during guest link cleanup: %s", type(exc).__name__)
+
+        with self._lock:
+            self._events_by_scope.pop(guest_scope, None)
+            self._feedback_by_scope.pop(guest_scope, None)
+            self._snapshots_by_scope.pop(guest_scope, None)
+            self._profiles_by_scope.pop(guest_scope, None)
+            self._persisted_profile_dumps.pop(guest_scope, None)
+            self._consent_by_scope.pop(guest_scope, None)
+            self._leases_by_scope.pop(guest_scope, None)
+            self._metrics_by_scope.pop(guest_scope, None)
+            self._user_cache_exp.pop(guest_scope, None)
+            self._snapshot_cache_exp.pop(guest_scope, None)
+            self._refresh_timestamps_by_scope.pop(guest_scope, None)
+            for ck in [k for k in self._recent_events_cache.keys() if k[0] == guest_scope]:
+                self._recent_events_cache.pop(ck, None)
+
+        if v2_cleanup_failed:
+            raise EiPersistenceError("Guest source data deletion did not complete (PARTIAL)")
         return {
             "movedEvents": moved_events,
             "movedFeedback": moved_feedback,

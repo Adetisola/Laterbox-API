@@ -305,6 +305,8 @@ def _merge_dict(
                     out[k] = resolved
                 else:
                     out.pop(k, None)
+            elif not val:
+                out[k] = {}
             else:
                 existing = out.get(k)
                 if type(existing) is dict:

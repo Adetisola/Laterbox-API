@@ -361,6 +361,7 @@ class ProviderPresenceV3(BaseModel):
     lastFailureCategory: str = Field(default="", max_length=64)
     consecutiveEmptyFailures: int = Field(default=0, ge=0)
     hasResourceFlag: Optional[bool] = Field(default=None)
+    resourceRecoveredAtMs: int = Field(default=0, ge=0)
     availabilityVersion: int = Field(default=1, ge=1)
     metadataVersion: str = Field(default="", max_length=64)
     lastVerifiedAtMs: int = Field(default=0, ge=0)

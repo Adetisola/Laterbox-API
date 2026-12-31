@@ -1180,7 +1180,8 @@ def test_catalog_upgrade_chunks_weak_deletes_with_their_canonical_writes(monkeyp
         return original_get(tx, ref)
 
     def track_set(tx, ref, data, **kwargs):
-        operations.append(("set", data["canonicalId"]))
+        cid = data.get("canonicalId") if isinstance(data, dict) and "redirectTo" not in data else None
+        operations.append(("set", cid or ref.id))
         return original_set(tx, ref, data, **kwargs)
 
     def track_delete(tx, ref):
@@ -1337,3 +1338,368 @@ def test_failed_visitor_login_cannot_replace_token_from_x_user(monkeypatch, payl
         engine._v4_visitor_login(force=True)
     assert exc.value.status_code == 502
     assert engine._native_v4_token == "existing-token"
+
+
+# ---------------------------------------------------------------------------
+# Pass 3 review regression tests (PR #16)
+# ---------------------------------------------------------------------------
+
+
+def test_pass3_guest_link_retains_events_and_feedback_arriving_during_migration(monkeypatch):
+    from ei.repository import EiPersistenceError, InMemoryEiRepository
+    from ei.v3_models import EiV3Event, FeedbackEventV3
+
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", InMemoryEiRepository)
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass3_link_race", db_override=db)
+    guest, account = "guest:race", "account:race"
+    repo.save_profile(guest, UserUnderstandingProfileV3(scopeKey=guest, summaryNarrative="Guest"))
+    repo.ingest_events(guest, [
+        EiV3Event(eventId="ev_before", scopeKey=guest, signalType="DETAIL_VIEW", targetKey="moviebox:1", createdAtMs=10),
+    ])
+    repo.ingest_feedback(guest, [
+        FeedbackEventV3(feedbackId="fb_before", recommendationId="rec_before", scopeKey=guest, mediaKey="moviebox:1", action="explicit_like", createdAtMs=10),
+    ])
+
+    original_ingest_fb = repo.ingest_feedback
+    injected = {"done": False}
+
+    def inject_mid_migration(scope_key, events, *args, **kwargs):
+        res = original_ingest_fb(scope_key, events, *args, **kwargs)
+        if scope_key == account and not injected["done"]:
+            injected["done"] = True
+            repo.ingest_events(guest, [
+                EiV3Event(eventId="ev_mid", scopeKey=guest, signalType="DETAIL_VIEW", targetKey="moviebox:2", createdAtMs=20),
+            ])
+            original_ingest_fb(guest, [
+                FeedbackEventV3(feedbackId="fb_mid", recommendationId="rec_mid", scopeKey=guest, mediaKey="moviebox:2", action="dismiss", createdAtMs=20),
+            ])
+        return res
+
+    monkeypatch.setattr(repo, "ingest_feedback", inject_mid_migration)
+
+    with pytest.raises(EiPersistenceError, match="New guest data arrived"):
+        repo.link_guest_to_account_v3(guest, account)
+
+    # First-wave items moved; mid-migration arrivals retained on guest for retry.
+    assert injected["done"] is True
+    guest_ev_ids = {e.eventId for e in repo.list_recent_events(guest, limit=10)}
+    assert guest_ev_ids == {"ev_mid"}
+    guest_fb_ids = {f.id for f in repo._feedback_col(db, guest).stream()}
+    assert guest_fb_ids == {"fb_mid"}
+    assert repo._user_doc(db, guest).get().exists is True
+
+    # Retry migrates remaining arrivals and then deletes the guest doc cleanly.
+    repo.link_guest_to_account_v3(guest, account)
+    assert repo._user_doc(db, guest).get().exists is False
+    acc_ev_ids = {e.eventId for e in repo.list_recent_events(account, limit=10)}
+    assert {"ev_before", "ev_mid"}.issubset(acc_ev_ids)
+    acc_fb_ids = {f.id for f in repo._feedback_col(db, account).stream()}
+    assert {"fb_before", "fb_mid"}.issubset(acc_fb_ids)
+
+
+def test_pass3_guest_link_retains_modified_event_payload_during_migration(monkeypatch):
+    from ei.repository import EiPersistenceError, InMemoryEiRepository
+    from ei.v3_models import EiV3Event
+
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", InMemoryEiRepository)
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass3_link_mod", db_override=db)
+    guest, account = "guest:mod", "account:mod"
+    ev = EiV3Event(eventId="ev_same", scopeKey=guest, signalType="DETAIL_VIEW", targetKey="moviebox:1", createdAtMs=10)
+    repo.ingest_events(guest, [ev])
+
+    original_ingest_ev = repo.ingest_events
+    mutated = {"done": False}
+
+    def mutate_same_event(scope_key, events, *args, **kwargs):
+        res = original_ingest_ev(scope_key, events, *args, **kwargs)
+        if scope_key == account and not mutated["done"]:
+            mutated["done"] = True
+            updated = ev.model_copy(update={"targetKey": "moviebox:999", "createdAtMs": 30})
+            repo._events_col(db, guest).document("ev_same").set(updated.model_dump(mode="json"))
+        return res
+
+    monkeypatch.setattr(repo, "ingest_events", mutate_same_event)
+    with pytest.raises(EiPersistenceError, match="New guest data arrived"):
+        repo.link_guest_to_account_v3(guest, account)
+
+    kept = repo._events_col(db, guest).document("ev_same").get()
+    assert kept.exists is True
+    assert kept.to_dict()["targetKey"] == "moviebox:999"
+
+
+def test_pass3_stale_worker_follows_catalog_redirects_and_survives_cycles():
+    from ei.v3_models import ProviderPresenceV3
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    writer = EiV3Repository(prefix="pass3_redir", db_override=db)
+    stale = EiV3Repository(prefix="pass3_redir", db_override=db)
+
+    weak = CatalogRecordV3(
+        canonicalId="moviebox:500",
+        mediaKey="moviebox:500",
+        providerId="moviebox",
+        titleId="500",
+        title="Redirect Target",
+        providers={"moviebox": ProviderPresenceV3(providerId="moviebox", providerItemId="500", mediaKey="moviebox:500", lastVerifiedAtMs=10)},
+    )
+    writer.upsert_catalog_records([weak])
+    stale._load_catalog_shards()
+
+    stale_worker2 = EiV3Repository(prefix="pass3_redir", db_override=db)
+    writer.upsert_catalog_records([weak])
+    stale_worker2._load_catalog_shards()
+
+    # Upgrade weak -> imdb:tt0000500 on writer; both stale workers still cache moviebox:500.
+    upgraded = weak.model_copy(update={"canonicalId": "imdb:tt0000500", "imdbId": "tt0000500"})
+    writer.upsert_catalog_records([upgraded])
+    assert not writer._catalog_record_doc(db, _shard_id_for_media_key("moviebox:500"), "moviebox:500").get().exists
+    assert writer._catalog_redirect_doc(db, "moviebox:500").get().to_dict()["redirectTo"] == "imdb:tt0000500"
+
+    # Stale worker records playback outcome on old alias -> follows redirect, does NOT recreate weak doc.
+    out = stale.record_provider_stream_outcome("moviebox", "500", playable=True)
+    assert out is not None
+    assert out.canonicalId == "imdb:tt0000500"
+    assert not writer._catalog_record_doc(db, _shard_id_for_media_key("moviebox:500"), "moviebox:500").get().exists
+    assert writer._catalog_record_doc(db, _shard_id_for_media_key("imdb:tt0000500"), "imdb:tt0000500").get().to_dict()["providers"]["moviebox"]["streamStatus"] == "PLAYABLE"
+
+    # Second stale worker upserts old alias -> follows redirect, merges into canonical, does NOT recreate weak doc.
+    stale_worker2.upsert_catalog_records([weak.model_copy(update={"synopsis": "Merged via redirect path"})])
+    assert not writer._catalog_record_doc(db, _shard_id_for_media_key("moviebox:500"), "moviebox:500").get().exists
+    canon_doc = writer._catalog_record_doc(db, _shard_id_for_media_key("imdb:tt0000500"), "imdb:tt0000500").get().to_dict()
+    assert canon_doc["synopsis"] == "Merged via redirect path"
+
+    # Redirect cycles terminate cleanly without hanging.
+    writer._catalog_redirect_doc(db, "cycle:a").set({"fromCanonicalId": "cycle:a", "redirectTo": "cycle:b", "canonicalId": "cycle:b"})
+    writer._catalog_redirect_doc(db, "cycle:b").set({"fromCanonicalId": "cycle:b", "redirectTo": "cycle:a", "canonicalId": "cycle:a"})
+    with db.transaction() as tx:
+        resolved, hops = writer._follow_catalog_redirect_in_tx(db, tx, "cycle:a")
+    assert resolved in {"cycle:a", "cycle:b"}
+    assert hops <= 4
+
+
+def test_pass3_concurrent_catalog_publish_rebuilds_from_db_and_rejects_stale_gen(monkeypatch):
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    worker_a = EiV3Repository(prefix="pass3_pub", db_override=db)
+    worker_b = EiV3Repository(prefix="pass3_pub", db_override=db)
+
+    rec_a = CatalogRecordV3(canonicalId="imdb:tt0001001", mediaKey="moviebox:1001", title="Title A", available=True)
+    rec_b = CatalogRecordV3(canonicalId="imdb:tt0001002", mediaKey="moviebox:1002", title="Title B", available=True)
+    worker_a._load_catalog_shards()
+    worker_b._load_catalog_shards()
+
+    original_bump = worker_a._bump_catalog_publish_generation
+    interleaved = {"done": False}
+
+    def bump_after_worker_b(db_arg, fb_fs, dirty_shards):
+        res = original_bump(db_arg, fb_fs, dirty_shards)
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            # Worker B commits and publishes gen=2 BEFORE worker A finishes publishing gen=1.
+            worker_b.upsert_catalog_records([rec_b])
+        return res
+
+    monkeypatch.setattr(worker_a, "_bump_catalog_publish_generation", bump_after_worker_b)
+    worker_a.upsert_catalog_records([rec_a])
+
+    assert interleaved["done"] is True
+    pool = worker_b._catalog_col(db).document("serving_pool").get().to_dict()
+    pool_ids = {r["canonicalId"] for r in pool["records"]}
+    assert pool_ids == {"imdb:tt0001001", "imdb:tt0001002"}
+    assert pool["publishGeneration"] == 2
+
+    # Manifests for both shards also retain their respective titles.
+    for cid in ("imdb:tt0001001", "imdb:tt0001002"):
+        sid = _shard_id_for_media_key(cid)
+        manifest = worker_b._catalog_col(db).document(sid).get().to_dict()
+        assert cid in manifest["canonicalIds"]
+
+    # Stale worker A invalidated its cache after losing generation race.
+    assert worker_a._serving_pool_cache_exp == 0.0
+    assert worker_a._catalog_cache_exp == 0.0
+
+
+def test_pass3_catalog_tx_preserves_newer_metadata_version_and_embedding():
+    db = SqliteFirestoreClient(":memory:")
+    fresh = EiV3Repository(prefix="pass3_meta", db_override=db)
+    stale = EiV3Repository(prefix="pass3_meta", db_override=db)
+
+    v1 = CatalogRecordV3(
+        canonicalId="imdb:tt0002001",
+        mediaKey="moviebox:2001",
+        title="Old Title",
+        synopsis="Old",
+        releaseYear=2020,
+        country="FR",
+        runtimeMinutes=90,
+        metadataVersion="v1",
+        updatedAtMs=100,
+    )
+    fresh.upsert_catalog_records([v1])
+    stale._load_catalog_shards()
+
+    v2_vec = [0.2] * 256
+    v2 = v1.model_copy(update={
+        "title": "New Canonical Title",
+        "synopsis": "Much richer newer synopsis",
+        "releaseYear": 2024,
+        "country": "US",
+        "runtimeMinutes": 135,
+        "metadataVersion": "v2",
+        "embedding256": v2_vec,
+        "embeddingSourceMetadataVersion": "v2",
+        "embeddingVersion": 1,
+        "embeddingGeneratedAtMs": 200,
+        "updatedAtMs": 200,
+    })
+    fresh.upsert_catalog_records([v2])
+
+    # Stale worker sends v1 record with a stale embedding (even higher embeddingVersion!) and hydrationStatus update.
+    v1_vec = [0.9] * 256
+    stale.upsert_catalog_records([v1.model_copy(update={
+        "hydrationStatus": "COMPLETE",
+        "embedding256": v1_vec,
+        "embeddingSourceMetadataVersion": "v1",
+        "embeddingVersion": 5,
+        "embeddingGeneratedAtMs": 300,
+    })])
+
+    reader = EiV3Repository(prefix="pass3_meta", db_override=db)
+    final = reader.resolve_catalog_record("imdb:tt0002001")
+    assert final is not None
+    assert final.metadataVersion == "v2"
+    assert final.releaseYear == 2024
+    assert final.country == "US"
+    assert final.runtimeMinutes == 135
+    assert final.synopsis == "Much richer newer synopsis"
+    assert final.hydrationStatus == "COMPLETE"
+    assert final.embedding256 == v2_vec
+    assert final.embeddingSourceMetadataVersion == "v2"
+
+
+def test_pass3_older_alias_merge_cannot_undo_resource_recovery():
+    from ei.v3_models import ProviderPresenceV3
+
+    old_unavail = ProviderPresenceV3(
+        providerId="moviebox",
+        providerItemId="777",
+        mediaKey="moviebox:777",
+        hasResourceFlag=False,
+        streamStatus="UNAVAILABLE",
+        streamVerifiedAtMs=100,
+        lastVerifiedAtMs=100,
+        lastPlaybackFailureAtMs=100,
+        consecutiveEmptyFailures=2,
+        lastFailureCategory="no_resource",
+    )
+    recovered = ProviderPresenceV3(
+        providerId="moviebox",
+        providerItemId="777",
+        mediaKey="moviebox:777",
+        hasResourceFlag=True,
+        streamStatus="UNKNOWN",
+        streamVerifiedAtMs=200,
+        lastVerifiedAtMs=200,
+        resourceRecoveredAtMs=200,
+    )
+
+    # Merging in either order preserves recovery and rejects stale pre-recovery UNAVAILABLE.
+    m1 = EiV3Repository._merge_provider_presence(recovered, old_unavail)
+    assert m1.hasResourceFlag is True
+    assert m1.streamStatus == "UNKNOWN"
+    assert m1.resourceRecoveredAtMs == 200
+    assert m1.lastFailureCategory == ""
+
+    m2 = EiV3Repository._merge_provider_presence(old_unavail, recovered)
+    assert m2.hasResourceFlag is True
+    assert m2.streamStatus == "UNKNOWN"
+    assert m2.resourceRecoveredAtMs == 200
+    assert m2.lastFailureCategory == ""
+
+    # Even a stale alias with a newer lastVerifiedAtMs but old streamVerifiedAtMs <= recovery_ts is rejected.
+    stale_touched = old_unavail.model_copy(update={"lastVerifiedAtMs": 300})
+    m3 = EiV3Repository._merge_provider_presence(recovered, stale_touched)
+    assert m3.hasResourceFlag is True
+    assert m3.streamStatus == "UNKNOWN"
+    assert m3.resourceRecoveredAtMs == 200
+
+    # A genuinely newer failure AFTER recovery IS accepted.
+    new_unavail = old_unavail.model_copy(update={"streamVerifiedAtMs": 350, "lastVerifiedAtMs": 350, "lastPlaybackFailureAtMs": 350})
+    m4 = EiV3Repository._merge_provider_presence(recovered, new_unavail)
+    assert m4.hasResourceFlag is False
+    assert m4.streamStatus == "UNAVAILABLE"
+
+
+def test_pass3_guest_link_migrates_negative_attribution_and_supports_undo(monkeypatch):
+    from ei.repository import InMemoryEiRepository
+    from ei.v3_models import FeedbackEventV3
+    from ei.v3_understanding import apply_feedback_events_to_profile_v3
+
+    monkeypatch.setattr("ei.v3_repository.get_ei_repository", InMemoryEiRepository)
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass3_neg_attr", db_override=db)
+    guest, account = "guest:neg", "account:neg"
+
+    # Account already has drama weight and its own attribution entry for movie:conflict.
+    repo.save_profile(account, UserUnderstandingProfileV3(
+        scopeKey=account,
+        summaryNarrative="Account profile",
+        negativePreferences={"drama": 1.2, "title:movie:conflict": 1.6},
+        negativeGenreAttribution={"movie:conflict": {"drama": 0.4}},
+    ))
+    repo.save_profile(guest, UserUnderstandingProfileV3(
+        scopeKey=guest,
+        summaryNarrative="Guest profile",
+        negativePreferences={"horror": 0.4, "drama": 0.4, "title:movie:guest": 1.6, "title:movie:conflict": 1.6},
+        negativeGenreAttribution={
+            "movie:guest": {"horror": 0.4, "drama": 0.4},
+            "movie:conflict": {"thriller": 0.4},
+        },
+    ))
+
+    repo.link_guest_to_account_v3(guest, account)
+    linked = repo.get_profile(account)
+    assert linked is not None
+    # Account conflict entry preserved; guest attribution filtered to only imported weight ("horror").
+    assert linked.negativeGenreAttribution["movie:conflict"] == {"drama": 0.4}
+    assert linked.negativeGenreAttribution["movie:guest"] == {"horror": 0.4}
+
+    # Undoing guest dislike reverses ONLY "horror", leaving account's "drama" intact.
+    after_undo, _, _ = apply_feedback_events_to_profile_v3(
+        linked,
+        [FeedbackEventV3(feedbackId="fb_undo", recommendationId="rec_undo", scopeKey=account, mediaKey="movie:guest", action="reaction_cleared", createdAtMs=50)],
+    )
+    assert "horror" not in after_undo.negativePreferences
+    assert after_undo.negativePreferences["drama"] == 1.2
+    assert "movie:guest" not in after_undo.negativeGenreAttribution
+    assert after_undo.negativeGenreAttribution["movie:conflict"] == {"drama": 0.4}
+
+
+def test_pass3_sqlite_merge_empty_map_replaces_existing_values():
+    from google.cloud import firestore as fb_fs
+
+    db = SqliteFirestoreClient(":memory:")
+    ref = db.collection("test_empty_map").document("doc1")
+    ref.set({
+        "topMap": {"a": 1, "b": 2},
+        "nested": {"negativeGenreAttribution": {"mk1": {"horror": 0.4}}, "keep": "yes"},
+        "removeMe": "gone",
+        "keepMap": {"x": 1},
+    })
+
+    ref.set({
+        "topMap": {},
+        "nested": {"negativeGenreAttribution": {}},
+        "keepMap": {"y": 2},
+        "removeMe": fb_fs.DELETE_FIELD,
+    }, merge=True)
+
+    data = ref.get().to_dict()
+    assert data["topMap"] == {}
+    assert data["nested"] == {"negativeGenreAttribution": {}, "keep": "yes"}
+    assert data["keepMap"] == {"x": 1, "y": 2}
+    assert "removeMe" not in data
