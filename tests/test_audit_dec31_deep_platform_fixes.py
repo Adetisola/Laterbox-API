@@ -4558,20 +4558,19 @@ def test_pass11_migrate_preserves_concurrent_inline_updates_and_deletes(monkeypa
         "records": {cid: rec_v1.model_dump(mode="json")},
     })
 
-    orig_bump_a = repo_a._bump_catalog_publish_generation
+    orig_run_tx_a = repo_a._run_db_tx
     injected_a = {"done": False}
 
-    def bump_then_update_inline_once(db, fb_fs, dirty_shards):
-        out = orig_bump_a(db, fb_fs, dirty_shards)
-        if not injected_a["done"] and sid in dirty_shards:
+    def run_tx_then_update_inline_once(db, fb_fs, fn):
+        if not injected_a["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
             injected_a["done"] = True
             sref = repo_a._catalog_col(db).document(sid)
             sdata = sref.get().to_dict()
             sdata["records"][cid] = rec_v2.model_dump(mode="json")
             sref.set(sdata, merge=False)
-        return out
+        return orig_run_tx_a(db, fb_fs, fn)
 
-    monkeypatch.setattr(repo_a, "_bump_catalog_publish_generation", bump_then_update_inline_once)
+    monkeypatch.setattr(repo_a, "_run_db_tx", run_tx_then_update_inline_once)
     res_a = repo_a.migrate_legacy_catalog_shards()
     assert injected_a["done"] is True
     assert res_a["migratedShards"] == 1
@@ -4613,21 +4612,20 @@ def test_pass11_migrate_preserves_concurrent_inline_updates_and_deletes(monkeypa
     repo_b._catalog_redirect_doc(db_b, del_a).set({"fromCanonicalId": del_a, "redirectTo": del_b, "canonicalId": del_b})
     repo_b._catalog_redirect_doc(db_b, del_b).set({"fromCanonicalId": del_b, "redirectTo": del_a, "canonicalId": del_a})
 
-    orig_bump_b = repo_b._bump_catalog_publish_generation
+    orig_run_tx_b = repo_b._run_db_tx
     injected_b = {"done": False}
 
-    def bump_then_mutate_retained(db, fb_fs, dirty_shards):
-        out = orig_bump_b(db, fb_fs, dirty_shards)
-        if not injected_b["done"] and sid_b in dirty_shards:
+    def run_tx_then_mutate_retained(db, fb_fs, fn):
+        if not injected_b["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
             injected_b["done"] = True
             sref = repo_b._catalog_col(db).document(sid_b)
             sdata = sref.get().to_dict()
             sdata["records"][cyc_a] = rec_cyc_v2.model_dump(mode="json")
             sdata["records"].pop(del_a, None)
             sref.set(sdata, merge=False)
-        return out
+        return orig_run_tx_b(db, fb_fs, fn)
 
-    monkeypatch.setattr(repo_b, "_bump_catalog_publish_generation", bump_then_mutate_retained)
+    monkeypatch.setattr(repo_b, "_run_db_tx", run_tx_then_mutate_retained)
     res_b = repo_b.migrate_legacy_catalog_shards()
     assert injected_b["done"] is True
     assert res_b["migratedShards"] == 0
@@ -4653,27 +4651,28 @@ def test_pass11_migrate_preserves_concurrent_inline_updates_and_deletes(monkeypa
         "records": {cid_c: rec_c0.model_dump(mode="json")},
     })
 
-    orig_bump_c = repo_c._bump_catalog_publish_generation
+    orig_run_tx_c = repo_c._run_db_tx
     counter_c = {"n": 0}
 
-    def bump_always_mutates(db, fb_fs, dirty_shards):
-        out = orig_bump_c(db, fb_fs, dirty_shards)
-        if sid_c in dirty_shards:
+    def run_tx_always_mutates(db, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_update_manifest":
             counter_c["n"] += 1
             sref = repo_c._catalog_col(db).document(sid_c)
             sdata = sref.get().to_dict()
             rec_next = rec_c0.model_copy(update={"title": f"Title Live {counter_c['n']}"})
             sdata["records"][cid_c] = rec_next.model_dump(mode="json")
             sref.set(sdata, merge=False)
-        return out
+        return orig_run_tx_c(db, fb_fs, fn)
 
-    monkeypatch.setattr(repo_c, "_bump_catalog_publish_generation", bump_always_mutates)
+    monkeypatch.setattr(repo_c, "_run_db_tx", run_tx_always_mutates)
     res_c = repo_c.migrate_legacy_catalog_shards()
     assert counter_c["n"] == 5
     assert res_c["migratedShards"] == 0
+    assert res_c["migratedRecords"] == 0
     manifest_c = repo_c._catalog_col(db_c).document(sid_c).get().to_dict()
     assert manifest_c["migratedToPerRecordDocs"] is False
     assert manifest_c["records"][cid_c]["title"] == "Title Live 5"
+    assert repo_c._catalog_record_doc(db_c, sid_c, cid_c).get().exists is False
 
 
 def test_pass11_migrate_skips_unresolved_shards_without_starving_later_shards():
@@ -4779,3 +4778,643 @@ def test_pass11_migrate_skips_unresolved_shards_without_starving_later_shards():
     assert rr["migratedShards"] == 1
     assert repo_r._catalog_record_doc(db_r, "shard_01", cid_1r).get().exists is False
     assert repo_r._catalog_record_doc(db_r, "shard_02", cid_2r).get().exists is True
+
+
+# ---------------------------------------------------------------------------
+# Pass 12 Review Fixes (PR #16) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_pass12_retry_exhaustion_rollback_and_legacy_meta_ownership(monkeypatch):
+    """Pass 12 Finding 1: Durable _legacyMigrationMeta ownership, upgrade-on-retry, and exhaustion rollback."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    # Subcase A: Persistent inline updates exhaust retries -> stale migration doc rolled back
+    # so _load_durable_catalog_shards_from_db immediately returns live inline value, and a
+    # subsequent migrate_legacy_catalog_shards call cleanly migrates it.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass12_exhaust", db_override=db_a)
+    cid_a = "imdb:tt9920001"
+    sid_a = _shard_id_for_media_key(cid_a)
+    rec_a0 = CatalogRecordV3(canonicalId=cid_a, mediaKey="moviebox:p12_a_mk", title="Title 0", available=True)
+    repo_a._catalog_col(db_a).document(sid_a).set({
+        "shardId": sid_a,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid_a],
+        "records": {cid_a: rec_a0.model_dump(mode="json")},
+    })
+
+    orig_run_tx_a = repo_a._run_db_tx
+    cnt_a = {"n": 0}
+
+    def _mutate_every_manifest_tx(db, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_update_manifest":
+            cnt_a["n"] += 1
+            sref = repo_a._catalog_col(db).document(sid_a)
+            sdata = sref.get().to_dict()
+            sdata["records"][cid_a] = rec_a0.model_copy(update={"title": f"Title Live {cnt_a['n']}"}).model_dump(mode="json")
+            sref.set(sdata, merge=False)
+        return orig_run_tx_a(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_a, "_run_db_tx", _mutate_every_manifest_tx)
+    res_a1 = repo_a.migrate_legacy_catalog_shards()
+    assert cnt_a["n"] == 5
+    assert res_a1["migratedShards"] == 0
+    assert res_a1["migratedRecords"] == 0
+    assert repo_a._catalog_record_doc(db_a, sid_a, cid_a).get().exists is False
+    loaded_after_exhaust, _ = repo_a._load_durable_catalog_shards_from_db(db_a, [sid_a])
+    assert loaded_after_exhaust[sid_a].records[cid_a].title == "Title Live 5"
+    assert loaded_after_exhaust[sid_a].migratedToPerRecordDocs is False
+
+    # Subsequent migration call cleanly migrates the latest preserved inline value.
+    monkeypatch.setattr(repo_a, "_run_db_tx", orig_run_tx_a)
+    res_a2 = repo_a.migrate_legacy_catalog_shards()
+    assert res_a2["migratedShards"] == 1
+    assert res_a2["migratedRecords"] == 1
+    assert repo_a._catalog_record_doc(db_a, sid_a, cid_a).get().to_dict()["title"] == "Title Live 5"
+    manifest_a2 = repo_a._catalog_col(db_a).document(sid_a).get().to_dict()
+    assert manifest_a2["migratedToPerRecordDocs"] is True
+    assert manifest_a2["records"] == {}
+
+    # Subcase B: Crashed-call doc WITH matching _legacyMigrationMeta is upgraded in place.
+    # Subcase C: Authoritative durable doc WITHOUT _legacyMigrationMeta (or mismatched meta) is NEVER overwritten.
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass12_meta_own", db_override=db_b)
+    def _pick_cid_same_shard(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    cid_mig = _pick_cid_same_shard("shard_02", 9920100)
+    cid_auth = _pick_cid_same_shard("shard_02", 9920200)
+    cid_wrong_meta = _pick_cid_same_shard("shard_02", 9920300)
+    sid_b = "shard_02"
+    rec_mig_old = CatalogRecordV3(canonicalId=cid_mig, mediaKey="moviebox:p12_mig", title="Crashed Old", available=True)
+    rec_mig_new = CatalogRecordV3(canonicalId=cid_mig, mediaKey="moviebox:p12_mig", title="Inline Newer", available=True)
+    rec_auth_dur = CatalogRecordV3(canonicalId=cid_auth, mediaKey="moviebox:p12_auth", title="Authoritative Durable", available=True)
+    rec_auth_in = CatalogRecordV3(canonicalId=cid_auth, mediaKey="moviebox:p12_auth", title="Stale Inline", available=True)
+    rec_wm_dur = CatalogRecordV3(canonicalId=cid_wrong_meta, mediaKey="moviebox:p12_wm", title="Other Owner Durable", available=True)
+    rec_wm_in = CatalogRecordV3(canonicalId=cid_wrong_meta, mediaKey="moviebox:p12_wm", title="Inline Attempt", available=True)
+
+    mig_old_payload = rec_mig_old.model_dump(mode="json")
+    mig_old_payload["_legacyMigrationMeta"] = {
+        "sourceShard": sid_b,
+        "sourceKey": cid_mig,
+        "sourceCanon": repo_b._canon_json(rec_mig_old.model_dump(mode="json")),
+    }
+    wm_payload = rec_wm_dur.model_dump(mode="json")
+    wm_payload["_legacyMigrationMeta"] = {
+        "sourceShard": "shard_07",
+        "sourceKey": cid_wrong_meta,
+        "sourceCanon": repo_b._canon_json(rec_wm_dur.model_dump(mode="json")),
+    }
+    repo_b._catalog_record_doc(db_b, sid_b, cid_mig).set(mig_old_payload)
+    repo_b._catalog_record_doc(db_b, sid_b, cid_auth).set(rec_auth_dur.model_dump(mode="json"))
+    repo_b._catalog_record_doc(db_b, sid_b, cid_wrong_meta).set(wm_payload)
+    repo_b._catalog_col(db_b).document(sid_b).set({
+        "shardId": sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 3,
+        "canonicalIds": [cid_mig, cid_auth, cid_wrong_meta],
+        "records": {
+            cid_mig: rec_mig_new.model_dump(mode="json"),
+            cid_auth: rec_auth_in.model_dump(mode="json"),
+            cid_wrong_meta: rec_wm_in.model_dump(mode="json"),
+        },
+    })
+
+    res_b = repo_b.migrate_legacy_catalog_shards()
+    assert res_b["migratedShards"] == 1
+    assert res_b["migratedRecords"] == 0  # upgraded/skipped, no new doc created
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_mig).get().to_dict()["title"] == "Inline Newer"
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_auth).get().to_dict()["title"] == "Authoritative Durable"
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_wrong_meta).get().to_dict()["title"] == "Other Owner Durable"
+
+    # Subcase D: Exhaustion with >100 rollback targets triggers chunked rollback + unresolvedShards.
+    db_d = SqliteFirestoreClient(":memory:")
+    repo_d = EiV3Repository(prefix="pass12_overflow", db_override=db_d)
+    sid_d = "shard_03"
+    many_recs: Dict[str, Dict[str, Any]] = {}
+    many_cids: List[str] = []
+    n_idx = 9930000
+    while len(many_cids) < 105:
+        cand = f"imdb:tt{n_idx}"
+        n_idx += 1
+        if _shard_id_for_media_key(cand) == sid_d:
+            many_cids.append(cand)
+            many_recs[cand] = CatalogRecordV3(
+                canonicalId=cand,
+                mediaKey=f"moviebox:p12_ov_{len(many_cids)}",
+                title="Orig",
+                available=True,
+            ).model_dump(mode="json")
+    repo_d._catalog_col(db_d).document(sid_d).set({
+        "shardId": sid_d,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": len(many_cids),
+        "canonicalIds": list(many_cids),
+        "records": many_recs,
+    })
+    orig_run_tx_d = repo_d._run_db_tx
+    cnt_d = {"n": 0}
+
+    def _mutate_all_105(db, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_update_manifest":
+            cnt_d["n"] += 1
+            sref = repo_d._catalog_col(db).document(sid_d)
+            sdata = sref.get().to_dict()
+            for k in many_cids:
+                sdata["records"][k]["title"] = f"Live {cnt_d['n']}"
+            sref.set(sdata, merge=False)
+        return orig_run_tx_d(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_d, "_run_db_tx", _mutate_all_105)
+    res_d = repo_d.migrate_legacy_catalog_shards()
+    assert cnt_d["n"] == 5
+    assert sid_d in res_d["unresolvedShards"]
+    assert res_d["migratedRecords"] == 0
+    for k in many_cids:
+        assert repo_d._catalog_record_doc(db_d, sid_d, k).get().exists is False
+
+
+def test_pass12_concurrent_inline_deletion_not_resurrected(monkeypatch):
+    """Pass 12 Finding 2: Concurrently deleted inline entries are never resurrected or orphaned."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    # Subcase A: Deleted BEFORE _tx_create_if_absent -> chunk aborted with zero writes.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass12_del_pre", db_override=db_a)
+    sid_a = "shard_01"
+    cid_a = _pick_cid_for(sid_a, 9940000)
+    rec_a = CatalogRecordV3(canonicalId=cid_a, mediaKey="moviebox:p12_del_a", title="To Delete", available=True)
+    repo_a._catalog_col(db_a).document(sid_a).set({
+        "shardId": sid_a,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid_a],
+        "records": {cid_a: rec_a.model_dump(mode="json")},
+    })
+    orig_tx_a = repo_a._run_db_tx
+    inj_a = {"done": False}
+
+    def _del_before_create(db, fb_fs, fn):
+        if not inj_a["done"] and getattr(fn, "__name__", "") == "_tx_create_if_absent":
+            inj_a["done"] = True
+            sref = repo_a._catalog_col(db).document(sid_a)
+            sdata = sref.get().to_dict()
+            sdata["records"].pop(cid_a, None)
+            sref.set(sdata, merge=False)
+        return orig_tx_a(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_a, "_run_db_tx", _del_before_create)
+    res_a = repo_a.migrate_legacy_catalog_shards()
+    assert inj_a["done"] is True
+    assert res_a["migratedRecords"] == 0
+    assert repo_a._catalog_record_doc(db_a, sid_a, cid_a).get().exists is False
+    manifest_a = repo_a._catalog_col(db_a).document(sid_a).get().to_dict()
+    assert cid_a not in manifest_a["records"]
+    assert cid_a not in manifest_a["canonicalIds"]
+
+    # Subcase B: Deleted BETWEEN _tx_create_if_absent and _tx_update_manifest -> rolled back cleanly.
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass12_del_mid", db_override=db_b)
+    sid_b = "shard_01"
+    cid_b_del = _pick_cid_for(sid_b, 9940100)
+    cid_b_auth = _pick_cid_for(sid_b, 9940200)
+    rec_b_del = CatalogRecordV3(canonicalId=cid_b_del, mediaKey="moviebox:p12_del_b", title="Deleted Mid", available=True)
+    rec_b_auth = CatalogRecordV3(canonicalId=cid_b_auth, mediaKey="moviebox:p12_auth_b", title="Auth Kept", available=True)
+    repo_b._catalog_record_doc(db_b, sid_b, cid_b_auth).set(rec_b_auth.model_dump(mode="json"))
+    repo_b._catalog_col(db_b).document(sid_b).set({
+        "shardId": sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [cid_b_del, cid_b_auth],
+        "records": {
+            cid_b_del: rec_b_del.model_dump(mode="json"),
+            cid_b_auth: rec_b_auth.model_dump(mode="json"),
+        },
+    })
+    orig_tx_b = repo_b._run_db_tx
+    inj_b = {"done": False}
+
+    def _del_before_manifest(db, fb_fs, fn):
+        if not inj_b["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
+            inj_b["done"] = True
+            sref = repo_b._catalog_col(db).document(sid_b)
+            sdata = sref.get().to_dict()
+            sdata["records"].pop(cid_b_del, None)
+            sdata["records"].pop(cid_b_auth, None)
+            sref.set(sdata, merge=False)
+        return orig_tx_b(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_b, "_run_db_tx", _del_before_manifest)
+    res_b = repo_b.migrate_legacy_catalog_shards()
+    assert inj_b["done"] is True
+    assert res_b["migratedRecords"] == 0
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_b_del).get().exists is False
+    # Authoritative durable doc without _legacyMigrationMeta MUST be preserved!
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_b_auth).get().to_dict()["title"] == "Auth Kept"
+    manifest_b = repo_b._catalog_col(db_b).document(sid_b).get().to_dict()
+    assert manifest_b["migratedToPerRecordDocs"] is True
+    assert cid_b_del not in manifest_b["canonicalIds"]
+    assert cid_b_auth in manifest_b["canonicalIds"]
+
+    # Subcase C: Multi-chunk deletion race: chunk 1 writes doc A, chunk 2 detects deletion -> attempt 1 rolls back A.
+    db_c = SqliteFirestoreClient(":memory:")
+    repo_c = EiV3Repository(prefix="pass12_del_chunk", db_override=db_c)
+    sid_c = "shard_04"
+    cids_c: List[str] = []
+    recs_c: Dict[str, Dict[str, Any]] = {}
+    n_c = 9941000
+    while len(cids_c) < 52:
+        cand = f"imdb:tt{n_c}"
+        n_c += 1
+        if _shard_id_for_media_key(cand) == sid_c:
+            cids_c.append(cand)
+            recs_c[cand] = CatalogRecordV3(
+                canonicalId=cand,
+                mediaKey=f"moviebox:p12_chk_{len(cids_c)}",
+                title=f"Item {len(cids_c)}",
+                available=True,
+            ).model_dump(mode="json")
+    del_c = cids_c[0]
+    repo_c._catalog_col(db_c).document(sid_c).set({
+        "shardId": sid_c,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": len(cids_c),
+        "canonicalIds": list(cids_c),
+        "records": recs_c,
+    })
+    orig_tx_c = repo_c._run_db_tx
+    create_calls_c = {"n": 0}
+
+    def _del_between_chunks(db, fb_fs, fn):
+        if getattr(fn, "__name__", "") == "_tx_create_if_absent":
+            create_calls_c["n"] += 1
+            if create_calls_c["n"] == 2:
+                # Chunk 1 already committed del_c; delete it before chunk 2 runs.
+                sref = repo_c._catalog_col(db).document(sid_c)
+                sdata = sref.get().to_dict()
+                sdata["records"].pop(del_c, None)
+                sdata["records"].pop(cids_c[-1], None)
+                sref.set(sdata, merge=False)
+        return orig_tx_c(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_c, "_run_db_tx", _del_between_chunks)
+    res_c = repo_c.migrate_legacy_catalog_shards()
+    assert res_c["migratedShards"] == 1
+    assert res_c["migratedRecords"] == len(cids_c) - 2
+    assert repo_c._catalog_record_doc(db_c, sid_c, del_c).get().exists is False
+    assert repo_c._catalog_record_doc(db_c, sid_c, cids_c[-1]).get().exists is False
+    manifest_c = repo_c._catalog_col(db_c).document(sid_c).get().to_dict()
+    assert del_c not in manifest_c["canonicalIds"]
+    assert cids_c[-1] not in manifest_c["canonicalIds"]
+
+    # Subcase D: _rollback_orphaned_migration_docs refuses to delete if shardGenerations[sid] bumped.
+    db_d = SqliteFirestoreClient(":memory:")
+    repo_d = EiV3Repository(prefix="pass12_rb_gen", db_override=db_d)
+    sid_d = "shard_05"
+    cid_d = _pick_cid_for(sid_d, 9942000)
+    rec_d = CatalogRecordV3(canonicalId=cid_d, mediaKey="moviebox:p12_rbg", title="Protected", available=True)
+    d_payload = rec_d.model_dump(mode="json")
+    d_payload["_legacyMigrationMeta"] = {
+        "sourceShard": sid_d,
+        "sourceKey": cid_d,
+        "sourceCanon": repo_d._canon_json(rec_d.model_dump(mode="json")),
+    }
+    repo_d._catalog_record_doc(db_d, sid_d, cid_d).set(d_payload)
+    repo_d._catalog_col(db_d).document(sid_d).set({
+        "shardId": sid_d,
+        "schemaVersion": 3,
+        "version": 2,
+        "migratedToPerRecordDocs": True,
+        "recordCount": 1,
+        "canonicalIds": [cid_d],
+        "records": {},
+    })
+    repo_d._global_meta_doc(db_d, "catalog_publish_state").set({
+        "generation": 2,
+        "shardGenerations": {sid_d: 2},
+    })
+    d_cnt, d_tgts = repo_d._rollback_orphaned_migration_docs(
+        db_d, None, True, sid_d, {cid_d: [(sid_d, cid_d)]}, [cid_d], expected_shard_pub_gen=1
+    )
+    assert d_cnt == 0
+    assert d_tgts == set()
+    assert repo_d._catalog_record_doc(db_d, sid_d, cid_d).get().exists is True
+
+
+def test_pass12_dest_only_manifest_preserves_unverified_inline_entries():
+    """Pass 12 Finding 3: Destination-only manifest rebuild preserves ALL live inline entries verbatim."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    db = SqliteFirestoreClient(":memory:")
+    repo = EiV3Repository(prefix="pass12_dest_inline", db_override=db)
+
+    alias = "moviebox:p12_src_alias"
+    target = "imdb:tt9950001"
+    src_sid = _shard_id_for_media_key(alias)
+    dest_sid = _shard_id_for_media_key(target)
+    if src_sid == dest_sid:
+        for n in range(9950002, 9951000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) != src_sid:
+                target = cand
+                dest_sid = _shard_id_for_media_key(cand)
+                break
+    assert src_sid != dest_sid
+
+    rec_rescued = CatalogRecordV3(canonicalId=target, mediaKey="moviebox:p12_rescued_mk", title="Rescued From Src", available=True)
+    rec_dest_live_same = CatalogRecordV3(canonicalId=target, mediaKey="moviebox:p12_rescued_mk", title="Newer Dest Inline Match", available=True)
+    rec_dest_other = CatalogRecordV3(canonicalId="moviebox:p12_dest_other", mediaKey="moviebox:p12_dest_other", title="Other Dest Inline", available=True)
+
+    repo._catalog_redirect_doc(db, alias).set({"fromCanonicalId": alias, "redirectTo": target, "canonicalId": target})
+    repo._catalog_col(db).document(src_sid).set({
+        "shardId": src_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [alias],
+        "records": {alias: rec_rescued.model_dump(mode="json")},
+    })
+    repo._catalog_col(db).document(dest_sid).set({
+        "shardId": dest_sid,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [target, rec_dest_other.canonicalId],
+        "records": {
+            target: rec_dest_live_same.model_dump(mode="json"),
+            rec_dest_other.canonicalId: rec_dest_other.model_dump(mode="json"),
+        },
+    })
+
+    # Migrate ONLY src_sid so dest_sid is rebuilt strictly as a destination-only shard.
+    res = repo.migrate_legacy_catalog_shards(max_shards=1)
+    assert res["migratedShards"] == 1
+    assert repo._catalog_record_doc(db, dest_sid, target).get().exists is True
+    dest_manifest = repo._catalog_col(db).document(dest_sid).get().to_dict()
+    assert dest_manifest["migratedToPerRecordDocs"] is False
+    assert dest_manifest["records"][target]["title"] == "Newer Dest Inline Match"
+    assert dest_manifest["records"][rec_dest_other.canonicalId]["title"] == "Other Dest Inline"
+
+
+def test_pass12_publish_gen_captured_before_stream_and_retries_on_mismatch(monkeypatch):
+    """Pass 12 Finding 4: Concurrent publish after streaming triggers publish_gen_mismatch retry across all 3 paths."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    # Subcase A: Source manifest rebuild retries when shardGenerations[sid] bumps after stream.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass12_pub_src", db_override=db_a)
+    sid_a = "shard_01"
+    cid_a = _pick_cid_for(sid_a, 9960000)
+    cid_a_new = _pick_cid_for(sid_a, 9960100)
+    rec_a = CatalogRecordV3(canonicalId=cid_a, mediaKey="moviebox:p12_pa", title="A", available=True)
+    rec_a_new = CatalogRecordV3(canonicalId=cid_a_new, mediaKey="moviebox:p12_pa_new", title="Concurrent Pub", available=True)
+    repo_a._catalog_col(db_a).document(sid_a).set({
+        "shardId": sid_a,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid_a],
+        "records": {cid_a: rec_a.model_dump(mode="json")},
+    })
+    orig_tx_a = repo_a._run_db_tx
+    inj_a = {"done": False}
+
+    def _bump_pub_before_src_manifest(db, fb_fs, fn):
+        if not inj_a["done"] and getattr(fn, "__name__", "") == "_tx_update_manifest":
+            inj_a["done"] = True
+            repo_a._catalog_record_doc(db, sid_a, cid_a_new).set(rec_a_new.model_dump(mode="json"))
+            repo_a._global_meta_doc(db, "catalog_publish_state").set({
+                "generation": 1,
+                "shardGenerations": {sid_a: 1},
+            })
+        return orig_tx_a(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_a, "_run_db_tx", _bump_pub_before_src_manifest)
+    res_a = repo_a.migrate_legacy_catalog_shards()
+    assert inj_a["done"] is True
+    assert res_a["migratedShards"] == 1
+    manifest_a = repo_a._catalog_col(db_a).document(sid_a).get().to_dict()
+    assert cid_a_new in manifest_a["canonicalIds"]
+    assert manifest_a["publishGeneration"] == 2
+    pub_a = repo_a._global_meta_doc(db_a, "catalog_publish_state").get().to_dict()
+    assert pub_a["generation"] == 2
+    assert pub_a["shardGenerations"][sid_a] == 2
+
+    # Subcase B: Destination-only manifest rebuild retries on publish_gen_mismatch.
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass12_pub_dest", db_override=db_b)
+    alias_b = "moviebox:p12_pb_alias"
+    target_b = "imdb:tt9961001"
+    src_sid_b = _shard_id_for_media_key(alias_b)
+    dest_sid_b = _shard_id_for_media_key(target_b)
+    if src_sid_b == dest_sid_b:
+        for n in range(9961002, 9962000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) != src_sid_b:
+                target_b = cand
+                dest_sid_b = _shard_id_for_media_key(cand)
+                break
+    cid_b_extra = _pick_cid_for(dest_sid_b, 9962100)
+    rec_b = CatalogRecordV3(canonicalId=target_b, mediaKey="moviebox:p12_pb", title="B", available=True)
+    rec_b_extra = CatalogRecordV3(canonicalId=cid_b_extra, mediaKey="moviebox:p12_pb_x", title="Dest Extra", available=True)
+    repo_b._catalog_redirect_doc(db_b, alias_b).set({"fromCanonicalId": alias_b, "redirectTo": target_b, "canonicalId": target_b})
+    repo_b._catalog_col(db_b).document(src_sid_b).set({
+        "shardId": src_sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [alias_b],
+        "records": {alias_b: rec_b.model_dump(mode="json")},
+    })
+    orig_tx_b = repo_b._run_db_tx
+    inj_b = {"done": False}
+
+    def _bump_pub_before_dest_manifest(db, fb_fs, fn):
+        if not inj_b["done"] and getattr(fn, "__name__", "") == "_tx_update_dest_manifest":
+            inj_b["done"] = True
+            repo_b._catalog_record_doc(db, dest_sid_b, cid_b_extra).set(rec_b_extra.model_dump(mode="json"))
+            pm_ref = repo_b._global_meta_doc(db, "catalog_publish_state")
+            pm = pm_ref.get().to_dict() or {"generation": 0, "shardGenerations": {}}
+            sgs = dict(pm.get("shardGenerations") or {})
+            sgs[dest_sid_b] = int(sgs.get(dest_sid_b) or 0) + 1
+            pm_ref.set({"generation": int(pm.get("generation") or 0) + 1, "shardGenerations": sgs})
+        return orig_tx_b(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_b, "_run_db_tx", _bump_pub_before_dest_manifest)
+    repo_b.migrate_legacy_catalog_shards()
+    assert inj_b["done"] is True
+    dest_manifest_b = repo_b._catalog_col(db_b).document(dest_sid_b).get().to_dict()
+    assert cid_b_extra in dest_manifest_b["canonicalIds"]
+    assert target_b in dest_manifest_b["canonicalIds"]
+
+    # Subcase C: serving_pool rebuild retries on publish_gen_mismatch and includes concurrent record.
+    db_c = SqliteFirestoreClient(":memory:")
+    repo_c = EiV3Repository(prefix="pass12_pub_pool", db_override=db_c)
+    sid_c = "shard_06"
+    cid_c = _pick_cid_for(sid_c, 9963000)
+    cid_c_new = _pick_cid_for(sid_c, 9963100)
+    rec_c = CatalogRecordV3(canonicalId=cid_c, mediaKey="moviebox:p12_pc", title="C", available=True)
+    rec_c_new = CatalogRecordV3(canonicalId=cid_c_new, mediaKey="moviebox:p12_pc_new", title="Pool Concurrent", available=True)
+    repo_c._catalog_col(db_c).document(sid_c).set({
+        "shardId": sid_c,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 1,
+        "canonicalIds": [cid_c],
+        "records": {cid_c: rec_c.model_dump(mode="json")},
+    })
+    repo_c._catalog_col(db_c).document("serving_pool").set({"records": [], "publishGeneration": 0})
+    orig_tx_c = repo_c._run_db_tx
+    inj_c = {"done": False}
+
+    def _bump_pub_before_pool(db, fb_fs, fn):
+        if not inj_c["done"] and getattr(fn, "__name__", "") == "_tx_pub_pool":
+            inj_c["done"] = True
+            repo_c._catalog_record_doc(db, sid_c, cid_c_new).set(rec_c_new.model_dump(mode="json"))
+            pm_ref = repo_c._global_meta_doc(db, "catalog_publish_state")
+            pm = pm_ref.get().to_dict() or {"generation": 0, "shardGenerations": {}}
+            sgs = dict(pm.get("shardGenerations") or {})
+            sgs[sid_c] = int(sgs.get(sid_c) or 0) + 1
+            pm_ref.set({"generation": int(pm.get("generation") or 0) + 1, "shardGenerations": sgs})
+        return orig_tx_c(db, fb_fs, fn)
+
+    monkeypatch.setattr(repo_c, "_run_db_tx", _bump_pub_before_pool)
+    repo_c.migrate_legacy_catalog_shards()
+    assert inj_c["done"] is True
+    pool_c = repo_c._catalog_col(db_c).document("serving_pool").get().to_dict()
+    pool_ids_c = {r["canonicalId"] for r in pool_c["records"]}
+    assert cid_c in pool_ids_c
+    assert cid_c_new in pool_ids_c
+
+
+def test_pass12_batch_get_canonical_shard_order_and_non_tx_cand_keying(monkeypatch):
+    """Pass 12 Finding 5: Out-of-order _batch_get responses preserve canonical shard order and doc-path keying."""
+    from ei.v3_repository import _shard_id_for_media_key
+
+    def _pick_cid_for(target_sid: str, start: int) -> str:
+        for n in range(start, start + 1000):
+            cand = f"imdb:tt{n}"
+            if _shard_id_for_media_key(cand) == target_sid:
+                return cand
+        raise AssertionError(f"Could not find cid for {target_sid}")
+
+    # Subcase A: _batch_get returns shards reversed -> pagination processes shard_00, shard_01, shard_02 strictly.
+    db_a = SqliteFirestoreClient(":memory:")
+    repo_a = EiV3Repository(prefix="pass12_order", db_override=db_a)
+    sids_cids = {
+        s: _pick_cid_for(s, 9970000 + i * 500)
+        for i, s in enumerate(["shard_00", "shard_01", "shard_02"])
+    }
+    for s, c in sids_cids.items():
+        repo_a._catalog_col(db_a).document(s).set({
+            "shardId": s,
+            "schemaVersion": 3,
+            "version": 1,
+            "migratedToPerRecordDocs": False,
+            "recordCount": 1,
+            "canonicalIds": [c],
+            "records": {
+                c: CatalogRecordV3(canonicalId=c, mediaKey=f"moviebox:p12_ord_{s}", title=f"Title {s}", available=True).model_dump(mode="json")
+            },
+        })
+
+    orig_batch_get = repo_a._batch_get
+    monkeypatch.setattr(repo_a, "_batch_get", lambda db, refs: list(reversed(orig_batch_get(db, refs))))
+
+    r1 = repo_a.migrate_legacy_catalog_shards(max_shards=1)
+    assert r1["nextCursor"] == "shard_00"
+    assert r1["hasMore"] is True
+    assert repo_a._catalog_record_doc(db_a, "shard_00", sids_cids["shard_00"]).get().exists is True
+    assert repo_a._catalog_record_doc(db_a, "shard_01", sids_cids["shard_01"]).get().exists is False
+    assert repo_a._catalog_record_doc(db_a, "shard_02", sids_cids["shard_02"]).get().exists is False
+
+    r2 = repo_a.migrate_legacy_catalog_shards(max_shards=1, start_after_shard=r1["nextCursor"])
+    assert r2["nextCursor"] == "shard_01"
+    assert r2["hasMore"] is True
+    assert repo_a._catalog_record_doc(db_a, "shard_01", sids_cids["shard_01"]).get().exists is True
+    assert repo_a._catalog_record_doc(db_a, "shard_02", sids_cids["shard_02"]).get().exists is False
+
+    r3 = repo_a.migrate_legacy_catalog_shards(max_shards=1, start_after_shard=r2["nextCursor"])
+    assert r3["nextCursor"] is None
+    assert r3["hasMore"] is False
+    assert repo_a._catalog_record_doc(db_a, "shard_02", sids_cids["shard_02"]).get().exists is True
+
+    # Subcase B: Non-tx fallback with out-of-order cand_snaps does NOT overwrite authoritative durable doc.
+    db_b = SqliteFirestoreClient(":memory:")
+    repo_b = EiV3Repository(prefix="pass12_ntx_key", db_override=db_b)
+    sid_b = "shard_00"
+    cid_b1 = _pick_cid_for(sid_b, 9975000)
+    cid_b2 = _pick_cid_for(sid_b, 9975500)
+    rec_b1_auth = CatalogRecordV3(canonicalId=cid_b1, mediaKey="moviebox:p12_ntx_1", title="Auth B1", available=True)
+    rec_b1_in = CatalogRecordV3(canonicalId=cid_b1, mediaKey="moviebox:p12_ntx_1", title="Stale Inline B1", available=True)
+    rec_b2_in = CatalogRecordV3(canonicalId=cid_b2, mediaKey="moviebox:p12_ntx_2", title="New Inline B2", available=True)
+    repo_b._catalog_record_doc(db_b, sid_b, cid_b1).set(rec_b1_auth.model_dump(mode="json"))
+    repo_b._catalog_col(db_b).document(sid_b).set({
+        "shardId": sid_b,
+        "schemaVersion": 3,
+        "version": 1,
+        "migratedToPerRecordDocs": False,
+        "recordCount": 2,
+        "canonicalIds": [cid_b1, cid_b2],
+        "records": {
+            cid_b1: rec_b1_in.model_dump(mode="json"),
+            cid_b2: rec_b2_in.model_dump(mode="json"),
+        },
+    })
+
+    # Force non-tx fallback via wrapper lacking sql_transaction while returning reversed get_all snapshots.
+    orig_bg_b = repo_b._batch_get
+    monkeypatch.setattr(repo_b, "_batch_get", lambda db, refs: list(reversed(orig_bg_b(db, refs))))
+
+    class _NoTxDbWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name in ("transaction", "sql_transaction"):
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(repo_b, "_require_db", lambda: _NoTxDbWrapper(db_b))
+    res_b = repo_b.migrate_legacy_catalog_shards()
+    assert res_b["migratedShards"] == 1
+    assert res_b["migratedRecords"] == 1
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_b1).get().to_dict()["title"] == "Auth B1"
+    assert repo_b._catalog_record_doc(db_b, sid_b, cid_b2).get().to_dict()["title"] == "New Inline B2"
