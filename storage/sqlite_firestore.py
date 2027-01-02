@@ -1737,72 +1737,35 @@ class SqliteFirestoreClient:
                 (col, doc_id, _dumps_doc(final_doc), now_ms, exp_ms, leaf),
             )
 
+    def _write_doc(
+        self,
+        op: str,
+        col: str,
+        doc_id: str,
+        payload: Optional[Dict[str, Any]],
+        merge: bool,
+    ) -> None:
+        # Preserve the write timestamp relative to lock acquisition.
+        now_ms = int(time.time() * 1000) if op != "delete" else None
+        with self.sql_transaction():
+            if now_ms is None:
+                now_ms = int(time.time() * 1000)
+            self._apply_op_in_tx(op, col, doc_id, payload, merge, now_ms)
+
     def _create_doc(self, col: str, doc_id: str, data: Dict[str, Any]) -> None:
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            sp_name = self._tx_begin_locked()
-            committed = False
-            try:
-                self._apply_op_in_tx("create", col, doc_id, data, False, now_ms)
-                self._tx_commit_locked(sp_name)
-                committed = True
-            except BaseException:
-                if not committed:
-                    self._tx_rollback_locked(sp_name)
-                raise
+        self._write_doc("create", col, doc_id, data, False)
 
     def _set_doc(self, col: str, doc_id: str, data: Dict[str, Any], *, merge: bool) -> None:
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            sp_name = self._tx_begin_locked()
-            committed = False
-            try:
-                self._apply_op_in_tx("set", col, doc_id, data, merge, now_ms)
-                self._tx_commit_locked(sp_name)
-                committed = True
-            except BaseException:
-                if not committed:
-                    self._tx_rollback_locked(sp_name)
-                raise
+        self._write_doc("set", col, doc_id, data, merge)
 
     def _update_doc(self, col: str, doc_id: str, updates: Dict[str, Any]) -> None:
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            sp_name = self._tx_begin_locked()
-            committed = False
-            try:
-                self._apply_op_in_tx("update", col, doc_id, updates, True, now_ms)
-                self._tx_commit_locked(sp_name)
-                committed = True
-            except BaseException:
-                if not committed:
-                    self._tx_rollback_locked(sp_name)
-                raise
+        self._write_doc("update", col, doc_id, updates, True)
 
     def _delete_doc(self, col: str, doc_id: str) -> None:
-        with self._lock:
-            sp_name = self._tx_begin_locked()
-            committed = False
-            try:
-                self._apply_op_in_tx("delete", col, doc_id, None, False, int(time.time() * 1000))
-                self._tx_commit_locked(sp_name)
-                committed = True
-            except BaseException:
-                if not committed:
-                    self._tx_rollback_locked(sp_name)
-                raise
+        self._write_doc("delete", col, doc_id, None, False)
 
     def _commit_batch(self, ops: List[Tuple[str, SqliteDocumentRef, Optional[Dict[str, Any]], bool]]) -> None:
         now_ms = int(time.time() * 1000)
-        with self._lock:
-            sp_name = self._tx_begin_locked()
-            committed = False
-            try:
-                for op, ref, payload, merge in ops:
-                    self._apply_op_in_tx(op, ref._collection_path, ref.id, payload, merge, now_ms)
-                self._tx_commit_locked(sp_name)
-                committed = True
-            except BaseException:
-                if not committed:
-                    self._tx_rollback_locked(sp_name)
-                raise
+        with self.sql_transaction():
+            for op, ref, payload, merge in ops:
+                self._apply_op_in_tx(op, ref._collection_path, ref.id, payload, merge, now_ms)

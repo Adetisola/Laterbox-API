@@ -26,7 +26,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import uuid
 
 from traffic.classifier import ClassifiedRoute, classify_request, resolve_deployment_environment
@@ -221,6 +221,37 @@ def _extract_firestore_slot_payload(slot: Dict[str, Any]) -> Tuple[int, float, f
     elif isinstance(raw_h, list):
         merge_histograms(hist, [int(x or 0) for x in raw_h])
     return cnt, lsum, lmax, hist
+
+
+_ProductRow = Tuple[int, str, str, int, float, float, List[int]]
+_InternalRow = Tuple[int, str, str, int]
+_SqliteWindow = Tuple[
+    List[_ProductRow], List[_InternalRow], Optional[int], Optional[int], Optional[int], int
+]
+
+
+def _minute_counts(
+    rows: Iterable[_ProductRow], start_ms: int, end_ms: int
+) -> Iterator[Tuple[int, int]]:
+    return (
+        (ts, count) for ts, _, _, count, _, _, _ in rows
+        if start_ms <= ts <= end_ms and count > 0
+    )
+
+
+def _iter_firestore_counts(
+    buckets: Dict[str, Any], bucket_start: int, step_ms: int, start_ms: int, end_ms: int
+) -> Iterator[Tuple[int, Any, Any, Any]]:
+    for key, groups in buckets.items():
+        offset = _parse_int_key(key)
+        if offset is None or not isinstance(groups, dict):
+            continue
+        ts = bucket_start + offset * step_ms
+        if start_ms <= ts <= end_ms:
+            for group, statuses in groups.items():
+                if isinstance(statuses, dict):
+                    for status, value in statuses.items():
+                        yield ts, group, status, value
 
 
 class TrafficStore:
@@ -849,40 +880,6 @@ class TrafficStore:
                 tracking_started_ms = min(tracking_started_ms, self._known_cloud_tracking_started_ms)
             self._known_cloud_tracking_started_ms = tracking_started_ms
 
-            hour_payloads: Dict[str, Dict[str, Any]] = {}
-            day_payloads: Dict[str, Dict[str, Any]] = {}
-
-            def _ensure_hour_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
-                d = hour_payloads.get(doc_id)
-                if d is None:
-                    expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
-                    hour_floor = (min_ms // 3_600_000) * 3_600_000
-                    d = {
-                        "env": self._env,
-                        "hourStartMs": hour_floor,
-                        "expireAt": expire_dt,
-                        "m": {},
-                        "mi": {},
-                    }
-                    hour_payloads[doc_id] = d
-                return d
-
-            def _ensure_day_doc(doc_id: str, min_ms: int) -> Dict[str, Any]:
-                d = day_payloads.get(doc_id)
-                if d is None:
-                    expire_dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc) + timedelta(days=FIRESTORE_TTL_DAYS)
-                    dt = datetime.fromtimestamp(min_ms / 1000.0, tz=timezone.utc)
-                    day_floor = int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
-                    d = {
-                        "env": self._env,
-                        "dayStartMs": day_floor,
-                        "expireAt": expire_dt,
-                        "h": {},
-                        "hi": {},
-                    }
-                    day_payloads[doc_id] = d
-                return d
-
             # Accumulate plain numeric deltas FIRST so we never depend on private Increment/Maximum attrs.
             hour_prod_agg: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]] = {}
             hour_int_agg: Dict[str, Dict[str, Dict[str, Dict[str, int]]]] = {}
@@ -952,41 +949,58 @@ class TrafficStore:
                     out["h"] = h_map
                 return out
 
-            for doc_id, ref_min_ms in hour_meta_ms.items():
-                hdoc = _ensure_hour_doc(doc_id, ref_min_ms)
-                for m_key, svcs in hour_prod_agg.get(doc_id, {}).items():
-                    for svc_id, statuses in svcs.items():
-                        for status_cls, slot in statuses.items():
-                            hdoc["m"].setdefault(m_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
-                for m_key, cats in hour_int_agg.get(doc_id, {}).items():
-                    for cat, statuses in cats.items():
-                        for status_cls, cnt_v in statuses.items():
-                            hdoc["mi"].setdefault(m_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
+            def build_payloads(
+                meta: Dict[str, int],
+                product: Dict[str, Dict[str, Dict[str, Dict[str, List[Any]]]]],
+                internal: Dict[str, Dict[str, Dict[str, Dict[str, int]]]],
+                *,
+                hourly: bool,
+            ) -> Dict[str, Dict[str, Any]]:
+                start_field, product_field, internal_field = (
+                    ("hourStartMs", "m", "mi") if hourly else ("dayStartMs", "h", "hi")
+                )
+                payloads = {}
+                for doc_id, first_minute in meta.items():
+                    dt = datetime.fromtimestamp(first_minute / 1000.0, tz=timezone.utc)
+                    start_ms = (
+                        (first_minute // 3_600_000) * 3_600_000 if hourly
+                        else int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
+                    )
+                    payloads[doc_id] = {
+                        "env": self._env,
+                        start_field: start_ms,
+                        "expireAt": dt + timedelta(days=FIRESTORE_TTL_DAYS),
+                        product_field: {
+                            key: {
+                                service: {status: _wrap_stat_slot(slot) for status, slot in statuses.items()}
+                                for service, statuses in services.items()
+                            }
+                            for key, services in product.get(doc_id, {}).items()
+                        },
+                        internal_field: {
+                            key: {
+                                category: {status: _inc(count) for status, count in statuses.items()}
+                                for category, statuses in categories.items()
+                            }
+                            for key, categories in internal.get(doc_id, {}).items()
+                        },
+                    }
+                return payloads
 
-            for doc_id, ref_min_ms in day_meta_ms.items():
-                ddoc = _ensure_day_doc(doc_id, ref_min_ms)
-                for hr_key, svcs in day_prod_agg.get(doc_id, {}).items():
-                    for svc_id, statuses in svcs.items():
-                        for status_cls, slot in statuses.items():
-                            ddoc["h"].setdefault(hr_key, {}).setdefault(svc_id, {})[status_cls] = _wrap_stat_slot(slot)
-                for hr_key, cats in day_int_agg.get(doc_id, {}).items():
-                    for cat, statuses in cats.items():
-                        for status_cls, cnt_v in statuses.items():
-                            ddoc["hi"].setdefault(hr_key, {}).setdefault(cat, {})[status_cls] = _inc(cnt_v)
+            hour_payloads = build_payloads(hour_meta_ms, hour_prod_agg, hour_int_agg, hourly=True)
+            day_payloads = build_payloads(day_meta_ms, day_prod_agg, day_int_agg, hourly=False)
 
             pending_writes: List[Tuple[Any, Dict[str, Any]]] = []
-            for doc_id, payload in hour_payloads.items():
-                if not payload["m"]:
-                    payload.pop("m")
-                if not payload["mi"]:
-                    payload.pop("mi")
-                pending_writes.append((hours_col.document(doc_id), payload))
-            for doc_id, payload in day_payloads.items():
-                if not payload["h"]:
-                    payload.pop("h")
-                if not payload["hi"]:
-                    payload.pop("hi")
-                pending_writes.append((days_col.document(doc_id), payload))
+            for collection, payloads, bucket_fields in (
+                (hours_col, hour_payloads, ("m", "mi")),
+                (days_col, day_payloads, ("h", "hi")),
+            ):
+                for doc_id, payload in payloads.items():
+                    for field in bucket_fields:
+                        if not payload[field]:
+                            payload.pop(field)
+                    pending_writes.append((collection.document(doc_id), payload))
+            pending_writes.append((days_col.document(doc_id), payload))
             pending_writes.append((
                 meta_ref,
                 {
@@ -1130,6 +1144,48 @@ class TrafficStore:
     # Read path: build bounded admin overview response
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _query_sqlite_window(
+        conn: sqlite3.Connection,
+        *,
+        env: TrafficEnvironment,
+        product_table: str,
+        internal_table: str,
+        start_ms: int,
+        end_ms: int,
+        include_pending: bool,
+    ) -> _SqliteWindow:
+        window = "WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?"
+        params = (env, start_ms, end_ms)
+        prod_rows = [
+            (int(ts), str(service), str(status), int(count), float(total), float(maximum), _decode_hist(hist))
+            for ts, service, status, count, total, maximum, hist in conn.execute(
+                "SELECT minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json "
+                f"FROM {product_table} {window}",
+                params,
+            ).fetchall()
+        ]
+        int_rows = [
+            (int(ts), str(category), str(status), int(count))
+            for ts, category, status, count in conn.execute(
+                f"SELECT minute_ms, category, status_class, count FROM {internal_table} {window}",
+                params,
+            ).fetchall()
+        ]
+        meta = conn.execute(
+            "SELECT tracking_started_ms, last_flushed_ms, last_cloud_flush_ms FROM traffic_meta WHERE environment=?",
+            (env,),
+        ).fetchone()
+        pending_count = 0
+        if include_pending:
+            pending = conn.execute(
+                "SELECT COALESCE(SUM(count), 0) FROM traffic_cloud_pending WHERE environment=?",
+                (env,),
+            ).fetchone()
+            pending_count = int(pending[0] or 0) if pending else 0
+        started, flushed, cloud = (int(value) if value else None for value in (meta or (None, None, None)))
+        return prod_rows, int_rows, started, flushed, cloud, pending_count
+
     def _read_sqlite_table(
         self,
         *,
@@ -1138,46 +1194,14 @@ class TrafficStore:
         internal_table: str,
         start_ms: int,
         end_ms: int,
-    ) -> Tuple[
-        List[Tuple[int, str, str, int, float, float, List[int]]],
-        List[Tuple[int, str, str, int]],
-        Optional[int],
-        Optional[int],
-        Optional[int],
-        int,
-    ]:
+    ) -> _SqliteWindow:
         self._ensure_schema()
         conn = self._connect()
         try:
-            prod_rows = [
-                (int(r[0]), str(r[1]), str(r[2]), int(r[3]), float(r[4]), float(r[5]), _decode_hist(r[6]))
-                for r in conn.execute(
-                    f"SELECT minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json "
-                    f"FROM {product_table} WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
-                    (env, start_ms, end_ms),
-                ).fetchall()
-            ]
-            int_rows = [
-                (int(r[0]), str(r[1]), str(r[2]), int(r[3]))
-                for r in conn.execute(
-                    f"SELECT minute_ms, category, status_class, count "
-                    f"FROM {internal_table} WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
-                    (env, start_ms, end_ms),
-                ).fetchall()
-            ]
-            meta = conn.execute(
-                "SELECT tracking_started_ms, last_flushed_ms, last_cloud_flush_ms FROM traffic_meta WHERE environment=?",
-                (env,),
-            ).fetchone()
-            pending_cnt_row = conn.execute(
-                "SELECT COALESCE(SUM(count), 0) FROM traffic_cloud_pending WHERE environment=?",
-                (env,),
-            ).fetchone()
-            pending_cnt = int(pending_cnt_row[0] or 0) if pending_cnt_row else 0
-            started = int(meta[0]) if meta and meta[0] else None
-            last_flushed = int(meta[1]) if meta and meta[1] else None
-            last_cloud = int(meta[2]) if meta and meta[2] else None
-            return prod_rows, int_rows, started, last_flushed, last_cloud, pending_cnt
+            return self._query_sqlite_window(
+                conn, env=env, product_table=product_table, internal_table=internal_table,
+                start_ms=start_ms, end_ms=end_ms, include_pending=True,
+            )
         finally:
             conn.close()
 
@@ -1188,41 +1212,15 @@ class TrafficStore:
         env: TrafficEnvironment,
         start_ms: int,
         end_ms: int,
-    ) -> Tuple[
-        List[Tuple[int, str, str, int, float, float, List[int]]],
-        List[Tuple[int, str, str, int]],
-        Optional[int],
-        Optional[int],
-        Optional[int],
-        int,
-    ]:
+    ) -> _SqliteWindow:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             conn.execute("PRAGMA busy_timeout=5000;")
-            prod_rows = [
-                (int(r[0]), str(r[1]), str(r[2]), int(r[3]), float(r[4]), float(r[5]), _decode_hist(r[6]))
-                for r in conn.execute(
-                    "SELECT minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json "
-                    "FROM traffic_minute_buckets WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
-                    (env, start_ms, end_ms),
-                ).fetchall()
-            ]
-            int_rows = [
-                (int(r[0]), str(r[1]), str(r[2]), int(r[3]))
-                for r in conn.execute(
-                    "SELECT minute_ms, category, status_class, count "
-                    "FROM traffic_internal_minute_buckets WHERE environment=? AND minute_ms >= ? AND minute_ms <= ?",
-                    (env, start_ms, end_ms),
-                ).fetchall()
-            ]
-            meta = conn.execute(
-                "SELECT tracking_started_ms, last_flushed_ms, last_cloud_flush_ms FROM traffic_meta WHERE environment=?",
-                (env,),
-            ).fetchone()
-            started = int(meta[0]) if meta and meta[0] else None
-            last_flushed = int(meta[1]) if meta and meta[1] else None
-            last_cloud = int(meta[2]) if meta and meta[2] else None
-            return prod_rows, int_rows, started, last_flushed, last_cloud, 0
+            return self._query_sqlite_window(
+                conn, env=env, product_table="traffic_minute_buckets",
+                internal_table="traffic_internal_minute_buckets",
+                start_ms=start_ms, end_ms=end_ms, include_pending=False,
+            )
         finally:
             conn.close()
 
@@ -1235,8 +1233,8 @@ class TrafficStore:
         end_ms: int,
     ) -> Tuple[
         bool,
-        List[Tuple[int, str, str, int, float, float, List[int]]],
-        List[Tuple[int, str, str, int]],
+        List[_ProductRow],
+        List[_InternalRow],
         Optional[int],
         Optional[int],
         List[Tuple[int, int]],
@@ -1251,8 +1249,8 @@ class TrafficStore:
             return False, [], [], None, None, []
 
         prefix = _firestore_prefix()
-        prod_rows: List[Tuple[int, str, str, int, float, float, List[int]]] = []
-        int_rows: List[Tuple[int, str, str, int]] = []
+        prod_rows: List[_ProductRow] = []
+        int_rows: List[_InternalRow] = []
         recent_minute_counts: List[Tuple[int, int]] = []
         tracking_started_ms: Optional[int] = None
         last_flushed_ms: Optional[int] = None
@@ -1271,100 +1269,54 @@ class TrafficStore:
                 if m.get("lastFlushedAtMs"):
                     last_flushed_ms = int(m["lastFlushedAtMs"])
 
-            if range_key in ("1h", "24h"):
-                col = db.collection(f"{prefix}_hours")
-                doc_ids: List[str] = []
+            hourly = range_key in ("1h", "24h")
+            doc_ids: List[str] = []
+            if hourly:
+                collection = "hours"
+                start_field, product_field, internal_field = "hourStartMs", "m", "mi"
+                step_ms = 60_000
                 cur = (start_ms // 3_600_000) * 3_600_000
                 while cur <= end_ms:
                     doc_ids.append(_hour_doc_id(env, cur))
                     cur += 3_600_000
-                refs = [col.document(did) for did in doc_ids]
-                if refs:
-                    record_firestore_op(repository="traffic", collection="traffic_hours", op_type="batch_read", count=len(refs))
-                    for snap in self._fs_get_all_with_timeout(db, refs):
-                        if not getattr(snap, "exists", False):
-                            continue
-                        doc = snap.to_dict() or {}
-                        if doc.get("env") != env:
-                            continue
-                        hour_start = int(doc.get("hourStartMs") or 0)
-                        for m_key, svcs in (doc.get("m") or {}).items():
-                            minute = _parse_int_key(m_key)
-                            if minute is None or not isinstance(svcs, dict):
-                                continue
-                            ts = hour_start + minute * 60_000
-                            if ts < start_ms or ts > end_ms:
-                                continue
-                            for svc_id, statuses in svcs.items():
-                                if not isinstance(statuses, dict):
-                                    continue
-                                for sc, slot in statuses.items():
-                                    if isinstance(slot, dict):
-                                        cnt, lsum, lmax, hist = _extract_firestore_slot_payload(slot)
-                                        if cnt > 0:
-                                            prod_rows.append((ts, str(svc_id), str(sc), cnt, lsum, lmax, hist))
-                        for m_key, cats in (doc.get("mi") or {}).items():
-                            minute = _parse_int_key(m_key)
-                            if minute is None or not isinstance(cats, dict):
-                                continue
-                            ts = hour_start + minute * 60_000
-                            if ts < start_ms or ts > end_ms:
-                                continue
-                            for cat_id, statuses in cats.items():
-                                if not isinstance(statuses, dict):
-                                    continue
-                                for sc, raw_c in statuses.items():
-                                    cnt = int(raw_c or 0)
-                                    if cnt > 0:
-                                        int_rows.append((ts, str(cat_id), str(sc), cnt))
             else:
-                col = db.collection(f"{prefix}_days")
-                start_dt = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).date()
-                end_dt = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).date()
-                doc_ids = []
-                cur_d = start_dt
-                while cur_d <= end_dt:
-                    doc_ids.append(f"{env}_{cur_d.strftime('%Y%m%d')}")
-                    cur_d += timedelta(days=1)
-                refs = [col.document(did) for did in doc_ids]
-                if refs:
-                    record_firestore_op(repository="traffic", collection="traffic_days", op_type="batch_read", count=len(refs))
-                    for snap in self._fs_get_all_with_timeout(db, refs):
-                        if not getattr(snap, "exists", False):
-                            continue
-                        doc = snap.to_dict() or {}
-                        if doc.get("env") != env:
-                            continue
-                        day_start = int(doc.get("dayStartMs") or 0)
-                        for hr_key, svcs in (doc.get("h") or {}).items():
-                            hr = _parse_int_key(hr_key)
-                            if hr is None or not isinstance(svcs, dict):
-                                continue
-                            ts = day_start + hr * 3_600_000
-                            if ts < start_ms or ts > end_ms:
-                                continue
-                            for svc_id, statuses in svcs.items():
-                                if not isinstance(statuses, dict):
-                                    continue
-                                for sc, slot in statuses.items():
-                                    if isinstance(slot, dict):
-                                        cnt, lsum, lmax, hist = _extract_firestore_slot_payload(slot)
-                                        if cnt > 0:
-                                            prod_rows.append((ts, str(svc_id), str(sc), cnt, lsum, lmax, hist))
-                        for hr_key, cats in (doc.get("hi") or {}).items():
-                            hr = _parse_int_key(hr_key)
-                            if hr is None or not isinstance(cats, dict):
-                                continue
-                            ts = day_start + hr * 3_600_000
-                            if ts < start_ms or ts > end_ms:
-                                continue
-                            for cat_id, statuses in cats.items():
-                                if not isinstance(statuses, dict):
-                                    continue
-                                for sc, raw_c in statuses.items():
-                                    cnt = int(raw_c or 0)
-                                    if cnt > 0:
-                                        int_rows.append((ts, str(cat_id), str(sc), cnt))
+                collection = "days"
+                start_field, product_field, internal_field = "dayStartMs", "h", "hi"
+                step_ms = 3_600_000
+                cur_day = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).date()
+                end_day = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).date()
+                while cur_day <= end_day:
+                    doc_ids.append(f"{env}_{cur_day.strftime('%Y%m%d')}")
+                    cur_day += timedelta(days=1)
+
+            col = db.collection(f"{prefix}_{collection}")
+            refs = [col.document(doc_id) for doc_id in doc_ids]
+            if refs:
+                record_firestore_op(
+                    repository="traffic", collection=f"traffic_{collection}", op_type="batch_read", count=len(refs)
+                )
+                for snap in self._fs_get_all_with_timeout(db, refs):
+                    if not getattr(snap, "exists", False):
+                        continue
+                    doc = snap.to_dict() or {}
+                    if doc.get("env") != env:
+                        continue
+                    bucket_start = int(doc.get(start_field) or 0)
+                    for ts, service, status, slot in _iter_firestore_counts(
+                        doc.get(product_field) or {}, bucket_start, step_ms, start_ms, end_ms
+                    ):
+                        if isinstance(slot, dict):
+                            count, total, maximum, hist = _extract_firestore_slot_payload(slot)
+                            if count > 0:
+                                prod_rows.append((ts, str(service), str(status), count, total, maximum, hist))
+                    for ts, category, status, raw in _iter_firestore_counts(
+                        doc.get(internal_field) or {}, bucket_start, step_ms, start_ms, end_ms
+                    ):
+                        count = int(raw or 0)
+                        if count > 0:
+                            int_rows.append((ts, str(category), str(status), count))
+
+            if not hourly:
                 # Also fetch the 1-2 current hour docs strictly for accurate minute-level live 1m/5m rates.
                 hr_col = db.collection(f"{prefix}_hours")
                 rate_min_start = _minute_floor_ms(end_ms) - 5 * 60_000
@@ -1378,21 +1330,13 @@ class TrafficStore:
                     if doc.get("env") != env:
                         continue
                     hour_start = int(doc.get("hourStartMs") or 0)
-                    for m_key, svcs in (doc.get("m") or {}).items():
-                        minute = _parse_int_key(m_key)
-                        if minute is None or not isinstance(svcs, dict):
-                            continue
-                        ts = hour_start + minute * 60_000
-                        if ts < rate_min_start or ts > end_ms:
-                            continue
-                        for statuses in svcs.values():
-                            if not isinstance(statuses, dict):
-                                continue
-                            for slot in statuses.values():
-                                if isinstance(slot, dict):
-                                    cnt = int(slot.get("c", 0) or 0)
-                                    if cnt > 0:
-                                        recent_minute_counts.append((ts, cnt))
+                    for ts, _, _, slot in _iter_firestore_counts(
+                        doc.get("m") or {}, hour_start, 60_000, rate_min_start, end_ms
+                    ):
+                        if isinstance(slot, dict):
+                            count = int(slot.get("c", 0) or 0)
+                            if count > 0:
+                                recent_minute_counts.append((ts, count))
             return True, prod_rows, int_rows, tracking_started_ms, last_flushed_ms, recent_minute_counts
         except Exception as exc:
             self._last_cloud_error = type(exc).__name__
@@ -1428,8 +1372,8 @@ class TrafficStore:
         rate_start_ms = cur_min_ms - 5 * 60_000
         query_start_ms = min(start_ms, rate_start_ms)
 
-        all_prod: List[Tuple[int, str, str, int, float, float, List[int]]] = []
-        all_int: List[Tuple[int, str, str, int]] = []
+        all_prod: List[_ProductRow] = []
+        all_int: List[_InternalRow] = []
         rate_minute_counts: List[Tuple[int, int]] = []
         tracking_started_ms: Optional[int] = None
         last_updated_ms: Optional[int] = None
@@ -1450,9 +1394,7 @@ class TrafficStore:
             all_prod.extend(cloud_prod)
             all_int.extend(cloud_int)
             if range_key in ("1h", "24h"):
-                for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in cloud_prod:
-                    if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
-                        rate_minute_counts.append((ts_ms, cnt))
+                rate_minute_counts.extend(_minute_counts(cloud_prod, rate_start_ms, current_ms))
             else:
                 rate_minute_counts.extend(cloud_rate_mins)
             tracking_started_ms = cloud_started
@@ -1469,9 +1411,7 @@ class TrafficStore:
                 )
                 all_prod.extend(p_rows)
                 all_int.extend(i_rows)
-                for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
-                    if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
-                        rate_minute_counts.append((ts_ms, cnt))
+                rate_minute_counts.extend(_minute_counts(p_rows, rate_start_ms, current_ms))
                 if l_started and (tracking_started_ms is None or l_started < tracking_started_ms):
                     tracking_started_ms = l_started
                 if l_flushed and (last_updated_ms is None or l_flushed > last_updated_ms):
@@ -1490,9 +1430,7 @@ class TrafficStore:
             )
             all_prod.extend(p_rows)
             all_int.extend(i_rows)
-            for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
-                if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
-                    rate_minute_counts.append((ts_ms, cnt))
+            rate_minute_counts.extend(_minute_counts(p_rows, rate_start_ms, current_ms))
             tracking_started_ms = l_started
             last_updated_ms = l_flushed
             last_cloud_ms = l_cloud
@@ -1515,9 +1453,7 @@ class TrafficStore:
                     )
                     all_prod.extend(p_rows)
                     all_int.extend(i_rows)
-                    for ts_ms, _svc, _sc, cnt, _ls, _lm, _h in p_rows:
-                        if rate_start_ms <= ts_ms <= current_ms and cnt > 0:
-                            rate_minute_counts.append((ts_ms, cnt))
+                    rate_minute_counts.extend(_minute_counts(p_rows, rate_start_ms, current_ms))
                     tracking_started_ms = l_started
                     last_updated_ms = l_flushed
                     last_cloud_ms = l_cloud
