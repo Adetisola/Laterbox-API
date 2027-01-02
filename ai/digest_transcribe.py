@@ -146,23 +146,32 @@ def _put_cached_digest(cache_key: str, title: str, body: str, now_mono: float) -
             _digest_cache.popitem(last=False)
 
 
-def _allow_digest_generation(install_key: str, now_mono: float) -> bool:
+def _allow_sliding_window(
+    buckets: "OrderedDict[str, deque[float]]",
+    key: str,
+    now_mono: float,
+    max_per_window: int,
+) -> bool:
     cutoff = now_mono - DIGEST_RATE_LIMIT_WINDOW_SEC
     with _state_lock:
-        dq = _install_gen_timestamps.get(install_key)
+        dq = buckets.get(key)
         if dq is None:
             dq = deque()
-            _install_gen_timestamps[install_key] = dq
+            buckets[key] = dq
         else:
             while dq and dq[0] <= cutoff:
                 dq.popleft()
-            _install_gen_timestamps.move_to_end(install_key)
-        while len(_install_gen_timestamps) > DIGEST_RATE_LIMIT_MAX_INSTALLS:
-            _install_gen_timestamps.popitem(last=False)
-        if len(dq) >= DIGEST_RATE_LIMIT_MAX_PER_HOUR:
+            buckets.move_to_end(key)
+        while len(buckets) > DIGEST_RATE_LIMIT_MAX_INSTALLS:
+            buckets.popitem(last=False)
+        if len(dq) >= max_per_window:
             return False
         dq.append(now_mono)
         return True
+
+
+def _allow_digest_generation(install_key: str, now_mono: float) -> bool:
+    return _allow_sliding_window(_install_gen_timestamps, install_key, now_mono, DIGEST_RATE_LIMIT_MAX_PER_HOUR)
 
 
 def deterministic_digest_fallback(req: DigestRequest) -> DigestResponse:
@@ -184,22 +193,7 @@ def deterministic_digest_fallback(req: DigestRequest) -> DigestResponse:
 
 
 def _allow_transcribe_generation(key: str, now_mono: float) -> bool:
-    cutoff = now_mono - DIGEST_RATE_LIMIT_WINDOW_SEC
-    with _state_lock:
-        dq = _transcribe_gen_timestamps.get(key)
-        if dq is None:
-            dq = deque()
-            _transcribe_gen_timestamps[key] = dq
-        else:
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            _transcribe_gen_timestamps.move_to_end(key)
-        while len(_transcribe_gen_timestamps) > DIGEST_RATE_LIMIT_MAX_INSTALLS:
-            _transcribe_gen_timestamps.popitem(last=False)
-        if len(dq) >= _TRANSCRIBE_RATE_LIMIT_PER_HOUR:
-            return False
-        dq.append(now_mono)
-        return True
+    return _allow_sliding_window(_transcribe_gen_timestamps, key, now_mono, _TRANSCRIBE_RATE_LIMIT_PER_HOUR)
 
 
 async def generate_digest_copy(

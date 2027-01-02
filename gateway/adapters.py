@@ -210,16 +210,19 @@ class GeminiRestAdapter:
         clients[loop_id] = (loop, client)
         return client
 
-    async def generate_content(
+    async def _post_json(
         self,
         *,
+        url: str,
         model: str,
         payload: Dict[str, Any],
         timeout_sec: float,
+        timeout_msg: str,
+        connection_label: str,
+        malformed_msg: str,
     ) -> Dict[str, Any]:
         api_key = self._require_key()
         hx = _get_httpx()
-        url = f"{GEMINI_MODELS_BASE}/{model}:generateContent"
         try:
             client = self._get_async_client(timeout_sec)
             resp = await client.post(
@@ -234,7 +237,7 @@ class GeminiRestAdapter:
         except hx.TimeoutException as exc:
             raise GatewayError(
                 GatewayErrorKind.TIMEOUT,
-                f"Upstream model timed out after {timeout_sec}s.",
+                timeout_msg,
                 retryable=True,
                 model=model,
                 provider=self.provider_id,
@@ -242,7 +245,7 @@ class GeminiRestAdapter:
         except hx.HTTPError as exc:
             raise GatewayError(
                 GatewayErrorKind.CONNECTION_ERROR,
-                f"Upstream connection failed: {type(exc).__name__}",
+                f"{connection_label}: {type(exc).__name__}",
                 retryable=True,
                 model=model,
                 provider=self.provider_id,
@@ -263,11 +266,28 @@ class GeminiRestAdapter:
         except Exception as exc:
             raise GatewayError(
                 GatewayErrorKind.SCHEMA_MISMATCH,
-                "Upstream returned malformed JSON response.",
+                malformed_msg,
                 retryable=False,
                 model=model,
                 provider=self.provider_id,
             ) from exc
+
+    async def generate_content(
+        self,
+        *,
+        model: str,
+        payload: Dict[str, Any],
+        timeout_sec: float,
+    ) -> Dict[str, Any]:
+        return await self._post_json(
+            url=f"{GEMINI_MODELS_BASE}/{model}:generateContent",
+            model=model,
+            payload=payload,
+            timeout_sec=timeout_sec,
+            timeout_msg=f"Upstream model timed out after {timeout_sec}s.",
+            connection_label="Upstream connection failed",
+            malformed_msg="Upstream returned malformed JSON response.",
+        )
 
     async def embed_content(
         self,
@@ -276,57 +296,15 @@ class GeminiRestAdapter:
         payload: Dict[str, Any],
         timeout_sec: float,
     ) -> Dict[str, Any]:
-        api_key = self._require_key()
-        hx = _get_httpx()
-        url = f"{GEMINI_MODELS_BASE}/{model}:embedContent"
-        try:
-            client = self._get_async_client(timeout_sec)
-            resp = await client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-                json=payload,
-                timeout=timeout_sec,
-            )
-        except hx.TimeoutException as exc:
-            raise GatewayError(
-                GatewayErrorKind.TIMEOUT,
-                f"Embedding model timed out after {timeout_sec}s.",
-                retryable=True,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
-        except hx.HTTPError as exc:
-            raise GatewayError(
-                GatewayErrorKind.CONNECTION_ERROR,
-                f"Embedding connection failed: {type(exc).__name__}",
-                retryable=True,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
-
-        if not resp.is_success:
-            raise classify_http_error(
-                resp.status_code,
-                resp.text,
-                model=model,
-                provider=self.provider_id,
-                retry_after_sec=parse_retry_after_header(resp.headers.get("Retry-After")),
-                secret_to_redact=api_key,
-            )
-
-        try:
-            return resp.json()
-        except Exception as exc:
-            raise GatewayError(
-                GatewayErrorKind.SCHEMA_MISMATCH,
-                "Embedding API returned malformed JSON response.",
-                retryable=False,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
+        return await self._post_json(
+            url=f"{GEMINI_MODELS_BASE}/{model}:embedContent",
+            model=model,
+            payload=payload,
+            timeout_sec=timeout_sec,
+            timeout_msg=f"Embedding model timed out after {timeout_sec}s.",
+            connection_label="Embedding connection failed",
+            malformed_msg="Embedding API returned malformed JSON response.",
+        )
 
     async def decide(
         self,
@@ -335,54 +313,12 @@ class GeminiRestAdapter:
         payload: Dict[str, Any],
         timeout_sec: float,
     ) -> Dict[str, Any]:
-        api_key = self._require_key()
-        hx = _get_httpx()
-        body = {"model": model, **payload}
-        try:
-            client = self._get_async_client(timeout_sec)
-            resp = await client.post(
-                GEMINI_DECISIONS_URL,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-                json=body,
-                timeout=timeout_sec,
-            )
-        except hx.TimeoutException as exc:
-            raise GatewayError(
-                GatewayErrorKind.TIMEOUT,
-                f"Decisions API timed out after {timeout_sec}s.",
-                retryable=True,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
-        except hx.HTTPError as exc:
-            raise GatewayError(
-                GatewayErrorKind.CONNECTION_ERROR,
-                f"Decisions API connection failed: {type(exc).__name__}",
-                retryable=True,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
-
-        if not resp.is_success:
-            raise classify_http_error(
-                resp.status_code,
-                resp.text,
-                model=model,
-                provider=self.provider_id,
-                retry_after_sec=parse_retry_after_header(resp.headers.get("Retry-After")),
-                secret_to_redact=api_key,
-            )
-
-        try:
-            return resp.json()
-        except Exception as exc:
-            raise GatewayError(
-                GatewayErrorKind.SCHEMA_MISMATCH,
-                "Decisions API returned malformed JSON payload.",
-                retryable=False,
-                model=model,
-                provider=self.provider_id,
-            ) from exc
+        return await self._post_json(
+            url=GEMINI_DECISIONS_URL,
+            model=model,
+            payload={"model": model, **payload},
+            timeout_sec=timeout_sec,
+            timeout_msg=f"Decisions API timed out after {timeout_sec}s.",
+            connection_label="Decisions API connection failed",
+            malformed_msg="Decisions API returned malformed JSON payload.",
+        )

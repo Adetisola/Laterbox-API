@@ -826,32 +826,55 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
                 logger.warning("inbox.resolve.spotify spotify_unavailable track_id=%s err=%s", track_id, exc)
                 return _unsupported("spotify_api_unavailable")
 
+            def _piped_get_json(
+                url: str,
+                *,
+                params: Optional[Dict[str, str]] = None,
+                log_prefix: str,
+                extra_log: str = "",
+            ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+                try:
+                    resp = client.get(
+                        url,
+                        params=params,
+                        headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
+                        timeout=_PIPED_TIMEOUT_SEC,
+                    )
+                    if resp.status_code >= 500:
+                        logger.warning(
+                            "inbox.resolve.spotify %s_5xx track_id=%s%s status=%s",
+                            log_prefix, track_id, extra_log, resp.status_code,
+                        )
+                        return None, "upstream_timeout"
+                    if resp.status_code != 200:
+                        logger.warning(
+                            "inbox.resolve.spotify %s_status track_id=%s%s status=%s",
+                            log_prefix, track_id, extra_log, resp.status_code,
+                        )
+                        return None, "no_youtube_match"
+                    payload = resp.json()
+                    return (payload, None) if isinstance(payload, dict) else (None, "no_youtube_match")
+                except hx.TimeoutException:
+                    logger.warning("inbox.resolve.spotify %s_timeout track_id=%s%s", log_prefix, track_id, extra_log)
+                    return None, "upstream_timeout"
+                except Exception as exc:
+                    logger.warning(
+                        "inbox.resolve.spotify %s_error track_id=%s%s err=%s",
+                        log_prefix, track_id, extra_log, type(exc).__name__,
+                    )
+                    return None, "no_youtube_match"
+
             # 2. Search YouTube via Piped (8s timeout)
             piped_base = _get_piped_api_base()
             primary_artist = artist_names[0] if artist_names else spotify_meta["artist"]
             search_query = f"{primary_artist} {spotify_meta['title']}".strip()
-            try:
-                search_resp = client.get(
-                    f"{piped_base}/search",
-                    params={"q": search_query, "filter": "videos"},
-                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
-                    timeout=_PIPED_TIMEOUT_SEC,
-                )
-                if search_resp.status_code >= 500:
-                    logger.warning("inbox.resolve.spotify piped_search_5xx track_id=%s status=%s", track_id, search_resp.status_code)
-                    return _unsupported("upstream_timeout", spotify_meta)
-                if search_resp.status_code != 200:
-                    logger.warning("inbox.resolve.spotify piped_search_status track_id=%s status=%s", track_id, search_resp.status_code)
-                    return _unsupported("no_youtube_match", spotify_meta)
-                search_json = search_resp.json()
-                if not isinstance(search_json, dict):
-                    return _unsupported("no_youtube_match", spotify_meta)
-            except hx.TimeoutException:
-                logger.warning("inbox.resolve.spotify piped_search_timeout track_id=%s", track_id)
-                return _unsupported("upstream_timeout", spotify_meta)
-            except Exception as exc:
-                logger.warning("inbox.resolve.spotify piped_search_error track_id=%s err=%s", track_id, type(exc).__name__)
-                return _unsupported("no_youtube_match", spotify_meta)
+            search_json, err_reason = _piped_get_json(
+                f"{piped_base}/search",
+                params={"q": search_query, "filter": "videos"},
+                log_prefix="piped_search",
+            )
+            if search_json is None:
+                return _unsupported(err_reason or "no_youtube_match", spotify_meta)
 
             matched = _select_best_youtube_match(
                 items=search_json.get("items") or [],
@@ -864,27 +887,13 @@ def resolve_spotify(body: ResolveUrlRequest, response: Response) -> Dict[str, An
 
             # 3. Resolve best audio stream via Piped streams endpoint (8s timeout)
             video_id = matched["video_id"]
-            try:
-                stream_resp = client.get(
-                    f"{piped_base}/streams/{video_id}",
-                    headers={"User-Agent": _BROWSER_USER_AGENT, "Accept": "application/json"},
-                    timeout=_PIPED_TIMEOUT_SEC,
-                )
-                if stream_resp.status_code >= 500:
-                    logger.warning("inbox.resolve.spotify piped_streams_5xx track_id=%s video_id=%s status=%s", track_id, video_id, stream_resp.status_code)
-                    return _unsupported("upstream_timeout", spotify_meta)
-                if stream_resp.status_code != 200:
-                    logger.warning("inbox.resolve.spotify piped_streams_status track_id=%s video_id=%s status=%s", track_id, video_id, stream_resp.status_code)
-                    return _unsupported("no_youtube_match", spotify_meta)
-                stream_json = stream_resp.json()
-                if not isinstance(stream_json, dict):
-                    return _unsupported("no_youtube_match", spotify_meta)
-            except hx.TimeoutException:
-                logger.warning("inbox.resolve.spotify piped_streams_timeout track_id=%s video_id=%s", track_id, video_id)
-                return _unsupported("upstream_timeout", spotify_meta)
-            except Exception as exc:
-                logger.warning("inbox.resolve.spotify piped_streams_error track_id=%s video_id=%s err=%s", track_id, video_id, type(exc).__name__)
-                return _unsupported("no_youtube_match", spotify_meta)
+            stream_json, err_reason = _piped_get_json(
+                f"{piped_base}/streams/{video_id}",
+                log_prefix="piped_streams",
+                extra_log=f" video_id={video_id}",
+            )
+            if stream_json is None:
+                return _unsupported(err_reason or "no_youtube_match", spotify_meta)
 
             audio_streams = [
                 s

@@ -173,10 +173,17 @@ def _client_ip(request: Request) -> str:
     return security.resolve_trusted_client_ip(request)
 
 
-def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
+def _verify_firebase_admin_credential(
+    token: str,
+    *,
+    cache_prefix: str,
+    verifier_attr: str,
+    error_detail: str,
+    log_label: str,
+) -> AdminPrincipal:
     _, fb_auth_mod, _ = _ensure_firebase_sdk()
     app = get_firebase_app()
-    cache_key = "id:" + hashlib.sha256(f"{id(app)}:{id(fb_auth_mod)}:{id_token}".encode("utf-8")).hexdigest()
+    cache_key = cache_prefix + hashlib.sha256(f"{id(app)}:{id(fb_auth_mod)}:{token}".encode("utf-8")).hexdigest()
     now_mono = time.monotonic()
     with _SESSION_COOKIE_CACHE_LOCK:
         cached = _SESSION_COOKIE_CACHE.get(cache_key)
@@ -185,19 +192,19 @@ def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
         if cached is not None:
             _SESSION_COOKIE_CACHE.pop(cache_key, None)
     try:
-        claims = fb_auth_mod.verify_id_token(id_token, app=app, check_revoked=True)
+        claims = getattr(fb_auth_mod, verifier_attr)(token, app=app, check_revoked=True)
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Firebase ID token verification failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=401, detail="Invalid, expired, or revoked authentication token.") from exc
+        logger.warning("Firebase %s verification failed: %s", log_label, type(exc).__name__)
+        raise HTTPException(status_code=401, detail=error_detail) from exc
     principal = _principal_from_claims(claims)
     exp_mono = time.monotonic() + _SESSION_COOKIE_CACHE_TTL_SEC
     token_exp = claims.get("exp") if isinstance(claims, dict) else None
     if isinstance(token_exp, (int, float)):
         remaining = float(token_exp) - time.time()
         if remaining <= 0:
-            raise HTTPException(status_code=401, detail="Invalid, expired, or revoked authentication token.")
+            raise HTTPException(status_code=401, detail=error_detail)
         exp_mono = min(exp_mono, time.monotonic() + remaining)
     with _SESSION_COOKIE_CACHE_LOCK:
         if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
@@ -209,44 +216,26 @@ def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
                 _SESSION_COOKIE_CACHE.pop(oldest_key, None)
         _SESSION_COOKIE_CACHE[cache_key] = (exp_mono, principal.model_copy(deep=True))
     return principal
+
+
+def verify_firebase_admin_id_token(id_token: str) -> AdminPrincipal:
+    return _verify_firebase_admin_credential(
+        id_token,
+        cache_prefix="id:",
+        verifier_attr="verify_id_token",
+        error_detail="Invalid, expired, or revoked authentication token.",
+        log_label="ID token",
+    )
 
 
 def verify_firebase_admin_session_cookie(session_cookie: str) -> AdminPrincipal:
-    _, fb_auth_mod, _ = _ensure_firebase_sdk()
-    app = get_firebase_app()
-    cache_key = hashlib.sha256(f"{id(app)}:{id(fb_auth_mod)}:{session_cookie}".encode("utf-8")).hexdigest()
-    now_mono = time.monotonic()
-    with _SESSION_COOKIE_CACHE_LOCK:
-        cached = _SESSION_COOKIE_CACHE.get(cache_key)
-        if cached is not None and cached[0] > now_mono:
-            return cached[1].model_copy(deep=True)
-        if cached is not None:
-            _SESSION_COOKIE_CACHE.pop(cache_key, None)
-    try:
-        claims = fb_auth_mod.verify_session_cookie(session_cookie, app=app, check_revoked=True)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Firebase session cookie verification failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=401, detail="Invalid, expired, or revoked admin session.") from exc
-    principal = _principal_from_claims(claims)
-    exp_mono = time.monotonic() + _SESSION_COOKIE_CACHE_TTL_SEC
-    token_exp = claims.get("exp") if isinstance(claims, dict) else None
-    if isinstance(token_exp, (int, float)):
-        remaining = float(token_exp) - time.time()
-        if remaining <= 0:
-            raise HTTPException(status_code=401, detail="Invalid, expired, or revoked admin session.")
-        exp_mono = min(exp_mono, time.monotonic() + remaining)
-    with _SESSION_COOKIE_CACHE_LOCK:
-        if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
-            expired_keys = [k for k, (e, _p) in _SESSION_COOKIE_CACHE.items() if e <= time.monotonic()]
-            for ek in expired_keys:
-                _SESSION_COOKIE_CACHE.pop(ek, None)
-            if len(_SESSION_COOKIE_CACHE) >= _SESSION_COOKIE_CACHE_MAX_ENTRIES:
-                oldest_key = min(_SESSION_COOKIE_CACHE, key=lambda k: _SESSION_COOKIE_CACHE[k][0])
-                _SESSION_COOKIE_CACHE.pop(oldest_key, None)
-        _SESSION_COOKIE_CACHE[cache_key] = (exp_mono, principal.model_copy(deep=True))
-    return principal
+    return _verify_firebase_admin_credential(
+        session_cookie,
+        cache_prefix="",
+        verifier_attr="verify_session_cookie",
+        error_detail="Invalid, expired, or revoked admin session.",
+        log_label="session cookie",
+    )
 
 
 def _principal_from_claims(claims: Dict[str, Any]) -> AdminPrincipal:

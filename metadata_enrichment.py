@@ -155,34 +155,69 @@ def _tmdb_request_args(api_key: str) -> tuple[Dict[str, str], Dict[str, str]]:
     return {"Accept": "application/json"}, {"api_key": clean}
 
 
+def _clean_optional_str(value: Any) -> Optional[str]:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _run_with_enrichment_client(
+    http_client_factory: Optional[Callable[[], httpx.Client]],
+    fn: Callable[[httpx.Client], Any],
+) -> Any:
+    if http_client_factory is not None:
+        with http_client_factory() as client:
+            return fn(client)
+    return fn(_get_shared_enrichment_client())
+
+
+def _find_tmdb_id_by_imdb(
+    client: httpx.Client,
+    imdb_id: str,
+    *,
+    result_bucket: str,
+    cache_prefix: str,
+    headers: Dict[str, str],
+    base_params: Dict[str, str],
+) -> Optional[int]:
+    id_cache_key = f"{cache_prefix}:{imdb_id}"
+    cached_ids = _cache_get(_imdb_lookup_cache, id_cache_key)
+    if isinstance(cached_ids, dict):
+        raw_cached = cached_ids.get("tmdb_id")
+        return raw_cached if isinstance(raw_cached, int) and raw_cached > 0 else None
+
+    tmdb_id: Optional[int] = None
+    find_params = {**base_params, "external_source": "imdb_id"}
+    resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
+    if resp.status_code == 200:
+        data = resp.json() if resp.content else {}
+        bucket = data.get(result_bucket) or []
+        if bucket and isinstance(bucket[0], dict):
+            raw_id = bucket[0].get("id")
+            if isinstance(raw_id, int) and raw_id > 0:
+                tmdb_id = raw_id
+    _cache_set(
+        _imdb_lookup_cache,
+        id_cache_key,
+        {"tmdb_id": tmdb_id},
+        _CACHE_HIT_TTL_SEC if tmdb_id else _CACHE_MISS_TTL_SEC,
+    )
+    return tmdb_id
+
+
 def _fetch_tmdb_season_episodes(
     client: httpx.Client,
     imdb_id: str,
     season: int,
     tmdb_key: str,
 ) -> Dict[int, Dict[str, Any]]:
-    id_cache_key = f"tmdb_id:{imdb_id}"
-    cached_ids = _cache_get(_imdb_lookup_cache, id_cache_key)
-    tmdb_id: Optional[int] = cached_ids.get("tmdb_id") if isinstance(cached_ids, dict) else None
-
     headers, base_params = _tmdb_request_args(tmdb_key)
-    if tmdb_id is None and cached_ids is None:
-        find_params = {**base_params, "external_source": "imdb_id"}
-        resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
-        if resp.status_code == 200:
-            data = resp.json() if resp.content else {}
-            tv_results = data.get("tv_results") or []
-            if tv_results and isinstance(tv_results[0], dict):
-                raw_id = tv_results[0].get("id")
-                if isinstance(raw_id, int) and raw_id > 0:
-                    tmdb_id = raw_id
-        _cache_set(
-            _imdb_lookup_cache,
-            id_cache_key,
-            {"tmdb_id": tmdb_id},
-            _CACHE_HIT_TTL_SEC if tmdb_id else _CACHE_MISS_TTL_SEC,
-        )
-
+    tmdb_id = _find_tmdb_id_by_imdb(
+        client,
+        imdb_id,
+        result_bucket="tv_results",
+        cache_prefix="tmdb_id",
+        headers=headers,
+        base_params=base_params,
+    )
     if not tmdb_id:
         return {}
 
@@ -195,9 +230,8 @@ def _fetch_tmdb_season_episodes(
         return {}
 
     season_data = season_resp.json() if season_resp.content else {}
-    episodes_raw = season_data.get("episodes") or []
     by_ep: Dict[int, Dict[str, Any]] = {}
-    for ep in episodes_raw:
+    for ep in season_data.get("episodes") or []:
         if not isinstance(ep, dict):
             continue
         ep_num = ep.get("episode_number")
@@ -210,20 +244,13 @@ def _fetch_tmdb_season_episodes(
             else None
         )
         runtime = ep.get("runtime")
-        runtime_min = int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None
-        air_date = ep.get("air_date")
-        clean_air = air_date.strip() if isinstance(air_date, str) and air_date.strip() else None
-        overview = ep.get("overview")
-        clean_overview = overview.strip() if isinstance(overview, str) and overview.strip() else None
-        name = ep.get("name")
-        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
         by_ep[ep_num] = {
             "season": season,
             "episode": ep_num,
-            "title": clean_name,
-            "overview": clean_overview,
-            "runtime_minutes": runtime_min,
-            "air_date": clean_air,
+            "title": _clean_optional_str(ep.get("name")),
+            "overview": _clean_optional_str(ep.get("overview")),
+            "runtime_minutes": int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None,
+            "air_date": _clean_optional_str(ep.get("air_date")),
             "still_url": still_url,
             "source": "tmdb",
         }
@@ -278,18 +305,13 @@ def _fetch_tvmaze_season_episodes(
         if not isinstance(still_url, str) or not still_url.startswith("http"):
             still_url = None
         runtime = ep.get("runtime")
-        runtime_min = int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None
-        airdate = ep.get("airdate")
-        clean_air = airdate.strip() if isinstance(airdate, str) and airdate.strip() else None
-        name = ep.get("name")
-        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
         by_ep[ep_num] = {
             "season": season,
             "episode": ep_num,
-            "title": clean_name,
+            "title": _clean_optional_str(ep.get("name")),
             "overview": _strip_html(ep.get("summary")),
-            "runtime_minutes": runtime_min,
-            "air_date": clean_air,
+            "runtime_minutes": int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None,
+            "air_date": _clean_optional_str(ep.get("airdate")),
             "still_url": still_url,
             "source": "tvmaze",
         }
@@ -366,11 +388,7 @@ def resolve_season_episode_metadata(
             except Exception:
                 pass
 
-    if http_client_factory is not None:
-        with http_client_factory() as client:
-            _run_season_fetch(client)
-    else:
-        _run_season_fetch(_get_shared_enrichment_client())
+    _run_with_enrichment_client(http_client_factory, _run_season_fetch)
 
     ordered = [merged[ep] for ep in sorted(merged.keys())]
     payload = {
@@ -408,27 +426,14 @@ def _lookup_tmdb_movie_runtime(
     resolved_tmdb_id: Optional[int] = tmdb_id if isinstance(tmdb_id, int) and tmdb_id > 0 else None
 
     if resolved_tmdb_id is None and imdb_id:
-        id_cache_key = f"tmdb_movie_id:{imdb_id}"
-        cached = _cache_get(_imdb_lookup_cache, id_cache_key)
-        if isinstance(cached, dict):
-            raw_cached = cached.get("tmdb_id")
-            resolved_tmdb_id = raw_cached if isinstance(raw_cached, int) and raw_cached > 0 else None
-        else:
-            find_params = {**base_params, "external_source": "imdb_id"}
-            resp = client.get(f"{_TMDB_API_BASE}/find/{imdb_id}", headers=headers, params=find_params)
-            if resp.status_code == 200:
-                data = resp.json() if resp.content else {}
-                movie_results = data.get("movie_results") or []
-                if movie_results and isinstance(movie_results[0], dict):
-                    raw_id = movie_results[0].get("id")
-                    if isinstance(raw_id, int) and raw_id > 0:
-                        resolved_tmdb_id = raw_id
-            _cache_set(
-                _imdb_lookup_cache,
-                id_cache_key,
-                {"tmdb_id": resolved_tmdb_id},
-                _CACHE_HIT_TTL_SEC if resolved_tmdb_id else _CACHE_MISS_TTL_SEC,
-            )
+        resolved_tmdb_id = _find_tmdb_id_by_imdb(
+            client,
+            imdb_id,
+            result_bucket="movie_results",
+            cache_prefix="tmdb_movie_id",
+            headers=headers,
+            base_params=base_params,
+        )
 
     if resolved_tmdb_id is None and not imdb_id:
         norm_title = _normalize_match_title(title)
@@ -610,26 +615,17 @@ def resolve_movie_runtime_minutes(
 
     runtime_minutes: Optional[int] = None
     try:
-        if http_client_factory is not None:
-            with http_client_factory() as client:
-                runtime_minutes = _lookup_tmdb_movie_runtime(
-                    client,
-                    tmdb_key=tmdb_key,
-                    imdb_id=norm_imdb,
-                    tmdb_id=valid_tmdb,
-                    title=title,
-                    release_year=valid_year,
-                )
-        else:
-            client = _get_shared_enrichment_client()
-            runtime_minutes = _lookup_tmdb_movie_runtime(
+        runtime_minutes = _run_with_enrichment_client(
+            http_client_factory,
+            lambda client: _lookup_tmdb_movie_runtime(
                 client,
                 tmdb_key=tmdb_key,
                 imdb_id=norm_imdb,
                 tmdb_id=valid_tmdb,
                 title=title,
                 release_year=valid_year,
-            )
+            ),
+        )
     except Exception:
         runtime_minutes = None
     finally:
@@ -776,11 +772,7 @@ def resolve_tmdb_origin_metadata(
                         "original_title": str(d.get("original_name") or d.get("original_title") or "").strip(),
                     }
 
-        if http_client_factory is not None:
-            with http_client_factory() as client:
-                _fetch_origin(client)
-        else:
-            _fetch_origin(_get_shared_enrichment_client())
+        _run_with_enrichment_client(http_client_factory, _fetch_origin)
     except Exception:
         out = {}
 
@@ -854,17 +846,10 @@ def resolve_imdb_id_for_title(
 
     if not resolved_imdb and mtype == "tv":
         try:
-            def _fetch_tvmaze_imdb(client: httpx.Client):
-                return client.get(
-                    f"{_TVMAZE_API_BASE}/singlesearch/shows",
-                    params={"q": search_title},
-                )
-
-            if http_client_factory is not None:
-                with http_client_factory() as client:
-                    resp = _fetch_tvmaze_imdb(client)
-            else:
-                resp = _fetch_tvmaze_imdb(_get_shared_enrichment_client())
+            resp = _run_with_enrichment_client(
+                http_client_factory,
+                lambda client: client.get(f"{_TVMAZE_API_BASE}/singlesearch/shows", params={"q": search_title}),
+            )
             if resp.status_code == 200 and resp.content:
                     data = resp.json()
                     if isinstance(data, dict):

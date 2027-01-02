@@ -117,6 +117,15 @@ def _extract_duration_ms_from_details(details: Optional[Dict[str, Any]]) -> Opti
     return None
 
 
+def _run_repo_call(request: Request, fn: Callable[[Any, str], Any]) -> Any:
+    repo = get_watch_party_repository()
+    identity_key = _resolve_caller_identity_key(request)
+    try:
+        return fn(repo, identity_key)
+    except WatchPartyError as exc:
+        _raise_http(exc)
+
+
 @router.post("/rooms", response_model=WatchPartyRoomResponse, status_code=201)
 def create_watch_party_room(request: Request, payload: CreateWatchPartyRequest) -> WatchPartyRoomResponse:
     repo = get_watch_party_repository()
@@ -174,10 +183,13 @@ def create_watch_party_room(request: Request, payload: CreateWatchPartyRequest) 
 
 @router.get("/rooms/my-active", response_model=MyActiveRoomsResponse)
 def list_my_active_rooms(request: Request) -> MyActiveRoomsResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    rooms = repo.get_my_active_rooms(identity_key=identity_key)
-    return MyActiveRoomsResponse(rooms=rooms, server_time_ms=repo.now_ms())
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: MyActiveRoomsResponse(
+            rooms=repo.get_my_active_rooms(identity_key=identity_key),
+            server_time_ms=repo.now_ms(),
+        ),
+    )
 
 
 @router.get("/rooms/history", response_model=MyWatchPartyHistoryResponse)
@@ -186,26 +198,22 @@ def list_my_watch_party_history(
     limit: int = Query(default=15, ge=1, le=50),
     cursor: Optional[str] = Query(default=None),
 ) -> MyWatchPartyHistoryResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.get_my_history_rooms(
-            identity_key=identity_key,
-            limit=limit,
-            cursor=cursor,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.get_my_history_rooms(
+            identity_key=identity_key, limit=limit, cursor=cursor
+        ),
+    )
 
 
 @router.get("/rooms/{invite_token}", response_model=WatchPartyRoomResponse)
 def get_watch_party_preview(invite_token: str, request: Request) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.get_room_preview(invite_token=invite_token, caller_identity_key=identity_key)
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.get_room_preview(
+            invite_token=invite_token, caller_identity_key=identity_key
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/join", response_model=WatchPartyRoomResponse)
@@ -214,19 +222,17 @@ def join_watch_party_room(
     payload: JoinWatchPartyRequest,
     request: Request,
 ) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
     client_ip = _resolve_client_ip(request)
-    try:
-        return repo.join_room(
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.join_room(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             client_ip=client_ip,
             alias=payload.alias,
             passcode=payload.passcode,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/verify-passcode", response_model=VerifyPasscodeResponse)
@@ -235,29 +241,28 @@ def verify_watch_party_passcode(
     payload: VerifyPasscodeRequest,
     request: Request,
 ) -> VerifyPasscodeResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
     client_ip = _resolve_client_ip(request)
-    try:
-        valid = repo.verify_room_passcode(
-            invite_token=invite_token,
-            passcode=payload.passcode,
-            caller_identity_key=identity_key,
-            client_ip=client_ip,
-        )
-        return VerifyPasscodeResponse(valid=valid)
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: VerifyPasscodeResponse(
+            valid=repo.verify_room_passcode(
+                invite_token=invite_token,
+                passcode=payload.passcode,
+                caller_identity_key=identity_key,
+                client_ip=client_ip,
+            )
+        ),
+    )
 
 
 @router.get("/rooms/{invite_token}/state", response_model=WatchPartyRoomResponse)
 def get_watch_party_state(invite_token: str, request: Request) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.get_room_state(invite_token=invite_token, caller_identity_key=identity_key)
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.get_room_state(
+            invite_token=invite_token, caller_identity_key=identity_key
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/heartbeat", response_model=WatchPartyRoomResponse)
@@ -266,40 +271,44 @@ def watch_party_heartbeat(
     payload: HeartbeatRequest,
     request: Request,
 ) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.heartbeat(
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.heartbeat(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             reported_duration_ms=payload.reported_duration_ms,
             session_id=payload.session_id,
             queue_position=payload.queue_position,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+        ),
+    )
 
 
 @router.put("/rooms/{invite_token}/queue", response_model=WatchPartyRoomResponse)
 def update_watch_party_queue(invite_token: str, payload: QueueUpdateRequest, request: Request) -> WatchPartyRoomResponse:
-    try:
-        return get_watch_party_repository().change_queue(
-            invite_token=invite_token, host_identity=_resolve_caller_identity_key(request),
-            expected_revision=payload.expected_revision, items=payload.queue, session_id=payload.session_id,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.change_queue(
+            invite_token=invite_token,
+            host_identity=identity_key,
+            expected_revision=payload.expected_revision,
+            items=payload.queue,
+            session_id=payload.session_id,
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/queue/advance", response_model=WatchPartyRoomResponse)
 def advance_watch_party_queue(invite_token: str, payload: QueueAdvanceRequest, request: Request) -> WatchPartyRoomResponse:
-    try:
-        return get_watch_party_repository().change_queue(
-            invite_token=invite_token, host_identity=_resolve_caller_identity_key(request),
-            expected_revision=payload.expected_revision, items=None, session_id=payload.session_id,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.change_queue(
+            invite_token=invite_token,
+            host_identity=identity_key,
+            expected_revision=payload.expected_revision,
+            items=None,
+            session_id=payload.session_id,
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/leave", response_model=WatchPartyRoomResponse)
@@ -308,26 +317,24 @@ def leave_watch_party_room(
     request: Request,
     payload: Optional[LeaveWatchPartyRequest] = Body(default=None),
 ) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.leave_room(
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.leave_room(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             session_id=payload.session_id if payload is not None else None,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/cancel", response_model=WatchPartyRoomResponse)
 def cancel_watch_party_room(invite_token: str, request: Request) -> WatchPartyRoomResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.cancel_room(invite_token=invite_token, caller_identity_key=identity_key)
-    except WatchPartyError as exc:
-        _raise_http(exc)
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.cancel_room(
+            invite_token=invite_token, caller_identity_key=identity_key
+        ),
+    )
 
 
 @router.post("/rooms/{invite_token}/reactions", response_model=WatchPartyReactionEvent, status_code=201)
@@ -336,17 +343,15 @@ def send_watch_party_reaction(
     payload: SendReactionRequest,
     request: Request,
 ) -> WatchPartyReactionEvent:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.send_reaction(
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.send_reaction(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             reaction_id=payload.reaction_id,
             session_id=payload.session_id,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+        ),
+    )
 
 
 @router.get("/rooms/{invite_token}/reactions", response_model=WatchPartyReactionsResponse)
@@ -358,19 +363,17 @@ def list_watch_party_reactions(
     limit: int = Query(default=50, ge=1, le=100),
     session_id: Optional[str] = Query(default=None),
 ) -> WatchPartyReactionsResponse:
-    repo = get_watch_party_repository()
-    identity_key = _resolve_caller_identity_key(request)
-    try:
-        return repo.list_reactions(
+    return _run_repo_call(
+        request,
+        lambda repo, identity_key: repo.list_reactions(
             invite_token=invite_token,
             caller_identity_key=identity_key,
             after_id=after_id,
             since_ms=since_ms,
             limit=limit,
             session_id=session_id,
-        )
-    except WatchPartyError as exc:
-        _raise_http(exc)
+        ),
+    )
 
 
 @router.get("/rooms/{invite_token}/reactions/stream")

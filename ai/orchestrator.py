@@ -320,18 +320,29 @@ def redact_sensitive_text(text: str, api_key: Optional[str] = None) -> str:
     return cleaned
 
 
+_ACTION_REQUIRED_ALL_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "OPEN_MOVIE_DETAIL": ("titleId",),
+    "OPEN_MOVIE_PLAYER": ("titleId",),
+    "TOGGLE_MOVIE_WATCHLIST": ("titleId",),
+    "MARK_MOVIE_WATCHED": ("titleId",),
+    "MUTE_SERIES_REMINDERS": ("titleId",),
+    "ADD_MOVIE_TO_COLLECTION": ("titleId", "collectionName"),
+    "OPEN_LINK_DETAIL": ("linkId",),
+    "RETRY_INSPECTION": ("linkId",),
+    "REFRESH_METADATA": ("linkId",),
+    "RETRY_DOWNLOAD": ("taskId",),
+    "SEARCH_LINKS": ("query",),
+    "SEARCH_MOVIES": ("query",),
+    "RENAME_CONVERSATION": ("newTitle",),
+    "REMEMBER_MEMORY": ("note",),
+}
+
+
 def _is_valid_action_entry(action_type: str, entry: Dict[str, Any]) -> bool:
     """Validate required fields for each allowlisted action type."""
-    if action_type in {
-        "OPEN_MOVIE_DETAIL",
-        "OPEN_MOVIE_PLAYER",
-        "TOGGLE_MOVIE_WATCHLIST",
-        "MARK_MOVIE_WATCHED",
-        "MUTE_SERIES_REMINDERS",
-    }:
-        return bool(str(entry.get("titleId") or "").strip())
-    if action_type == "ADD_MOVIE_TO_COLLECTION":
-        return bool(str(entry.get("titleId") or "").strip() and str(entry.get("collectionName") or "").strip())
+    required = _ACTION_REQUIRED_ALL_FIELDS.get(action_type)
+    if required is not None:
+        return all(bool(str(entry.get(field) or "").strip()) for field in required)
     if action_type == "SCHEDULE_MOVIE_REMINDER":
         tid = str(entry.get("titleId") or "").strip()
         try:
@@ -339,23 +350,12 @@ def _is_valid_action_entry(action_type: str, entry: Dict[str, Any]) -> bool:
         except Exception:
             trig = 0
         return bool(tid and trig > 0)
-    if action_type in {"OPEN_LINK_DETAIL", "RETRY_INSPECTION", "REFRESH_METADATA"}:
-        return bool(str(entry.get("linkId") or "").strip())
-    if action_type == "RETRY_DOWNLOAD":
-        return bool(str(entry.get("taskId") or "").strip())
     if action_type == "DELETE_DOWNLOAD":
         return bool(str(entry.get("taskId") or "").strip() or str(entry.get("assetId") or "").strip())
-    if action_type in {"SEARCH_LINKS", "SEARCH_MOVIES"}:
-        return bool(str(entry.get("query") or "").strip())
-    if action_type == "RENAME_CONVERSATION":
-        return bool(str(entry.get("newTitle") or "").strip())
-    if action_type == "REMEMBER_MEMORY":
-        return bool(str(entry.get("note") or "").strip())
     if action_type == "OPEN_SETTINGS":
         route = str(entry.get("route") or "settings").strip()
         if route not in _ALLOWED_SETTINGS_ROUTES:
             entry["route"] = "settings"
-        return True
     return True
 
 
