@@ -243,6 +243,7 @@ async def generate_digest_copy(
             options=GatewayRequestOptions(
                 task="routine_extraction",
                 priority=TaskPriority.USER_UNDERSTANDING,
+                enforceWallClockDeadline=True,
             ),
             system_instruction=system_prompt,
             contents=[{"role": "user", "parts": [{"text": "\n".join(prompt_parts)}]}],

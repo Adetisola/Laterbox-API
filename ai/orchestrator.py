@@ -1170,8 +1170,23 @@ async def stream_chat_events(request: ChatStreamRequest, *, scope_key: str = "an
                                         model_thinking_level = None
                                         continue
 
-                                    # If a model rejects google_search tool (HTTP 400/403), retry this same model without web search.
-                                    if model_web_search and resp.status_code in (400, 403):
+                                    # If a model rejects google_search tool (HTTP 400/403) or hits search-grounding-specific
+                                    # 429 quota, cool down search grounding and retry this same model ungrounded without
+                                    # poisoning model circuit breakers.
+                                    err_lower = (err_body or "").lower()
+                                    is_grounding_429 = resp.status_code == 429 and any(
+                                        marker in err_lower
+                                        for marker in (
+                                            "google_search",
+                                            "search_grounding",
+                                            "grounding_with_google_search",
+                                            "grounding",
+                                            "web_search",
+                                        )
+                                    )
+                                    if model_web_search and (resp.status_code in (400, 403) or is_grounding_429):
+                                        if is_grounding_429:
+                                            _GOOGLE_SEARCH_COOLDOWN_UNTIL = _time.monotonic() + _GOOGLE_SEARCH_COOLDOWN_SEC
                                         model_web_search = False
                                         continue
 
@@ -1669,6 +1684,7 @@ async def summarize_conversation(
             options=GatewayRequestOptions(
                 task="routine_extraction",
                 priority=TaskPriority.CATALOGUE_BACKGROUND,
+                enforceWallClockDeadline=True,
             ),
             contents=[{"role": "user", "parts": [{"text": "\n".join(transcript_lines)}]}],
             system_instruction=system_prompt,

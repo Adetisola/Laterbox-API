@@ -1082,9 +1082,23 @@ class ModelGateway:
 
             last_err: Optional[GatewayError] = None
             attempts = 1 + max(0, policy.maxRetriesPerModel)
+            wall_deadline_mono = (
+                time.monotonic() + max(route.timeoutSec * 2.0, 10.0)
+                if options.priority == TaskPriority.USER_FACING or options.enforceWallClockDeadline
+                else None
+            )
             async with sem:
+                wall_budget_exhausted = False
                 for idx, model in enumerate(models):
                     now_loop = time.monotonic()
+                    if wall_deadline_mono is not None and (wall_deadline_mono - now_loop) < 1.5:
+                        last_err = last_err or GatewayError(
+                            GatewayErrorKind.TIMEOUT,
+                            f"Decision wall-clock budget exhausted for task '{options.task}'.",
+                            retryable=False,
+                            provider=provider_id,
+                        )
+                        break
                     if now_loop < self._project_quota_open_until:
                         wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
                         last_err = GatewayError(
@@ -1115,6 +1129,20 @@ class ModelGateway:
                         continue
 
                     for attempt in range(attempts):
+                        call_timeout = route.timeoutSec
+                        if wall_deadline_mono is not None:
+                            rem = wall_deadline_mono - time.monotonic()
+                            if rem < 1.5:
+                                wall_budget_exhausted = True
+                                last_err = last_err or GatewayError(
+                                    GatewayErrorKind.TIMEOUT,
+                                    f"Decision wall-clock budget exhausted for task '{options.task}'.",
+                                    retryable=False,
+                                    model=model,
+                                    provider=provider_id,
+                                )
+                                break
+                            call_timeout = min(route.timeoutSec, max(1.5, rem))
                         if not await asyncio.to_thread(
                             self.admit_attempt, model, options.task,
                             background=options.priority > TaskPriority.USER_FACING,
@@ -1129,7 +1157,7 @@ class ModelGateway:
                             raw = await adapter.decide(
                                 model=model,
                                 payload=req_payload,
-                                timeout_sec=route.timeoutSec,
+                                timeout_sec=call_timeout,
                             )
                             latency_ms = int((time.monotonic() - started) * 1000)
                             validated = validate_decisions_response(raw, questions, model=model)
@@ -1167,9 +1195,15 @@ class ModelGateway:
                                 break
                             if exc.retryable and attempt + 1 < attempts:
                                 base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
-                                await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
+                                sleep_sec = min(3.5, base_delay + random.uniform(0.05, 0.2))
+                                if wall_deadline_mono is not None and (wall_deadline_mono - time.monotonic()) <= sleep_sec + 1.5:
+                                    wall_budget_exhausted = True
+                                    break
+                                await asyncio.sleep(sleep_sec)
                                 continue
                             break
+                    if wall_budget_exhausted:
+                        break
 
             if last_err is not None:
                 raise last_err
@@ -1238,9 +1272,24 @@ class ModelGateway:
             last_err: Optional[GatewayError] = None
             primary_attempted = models[0]
             attempt_errors: List[str] = []
+            wall_deadline_mono = (
+                time.monotonic() + max(route.timeoutSec * 2.0, 12.0)
+                if options.priority == TaskPriority.USER_FACING or options.enforceWallClockDeadline
+                else None
+            )
             async with sem:
+                wall_budget_exhausted = False
                 for idx, model in enumerate(models):
                     now_loop = time.monotonic()
+                    if wall_deadline_mono is not None and (wall_deadline_mono - now_loop) < 1.5:
+                        last_err = last_err or GatewayError(
+                            GatewayErrorKind.TIMEOUT,
+                            f"Embedding wall-clock budget exhausted for task '{options.task}'.",
+                            retryable=False,
+                            provider=provider_id,
+                        )
+                        attempt_errors.append(f"{model}:WALL_TIMEOUT")
+                        break
                     if now_loop < self._project_quota_open_until:
                         wait_left = max(1.0, round(self._project_quota_open_until - now_loop, 1))
                         last_err = GatewayError(
@@ -1265,6 +1314,21 @@ class ModelGateway:
 
                     attempts = 1 + max(0, policy.maxRetriesPerModel)
                     for attempt in range(attempts):
+                        call_timeout = route.timeoutSec
+                        if wall_deadline_mono is not None:
+                            rem = wall_deadline_mono - time.monotonic()
+                            if rem < 1.5:
+                                wall_budget_exhausted = True
+                                last_err = last_err or GatewayError(
+                                    GatewayErrorKind.TIMEOUT,
+                                    f"Embedding wall-clock budget exhausted for task '{options.task}'.",
+                                    retryable=False,
+                                    model=model,
+                                    provider=provider_id,
+                                )
+                                attempt_errors.append(f"{model}:WALL_TIMEOUT")
+                                break
+                            call_timeout = min(route.timeoutSec, max(1.5, rem))
                         if not await asyncio.to_thread(
                             self.admit_attempt, model, options.task,
                             background=options.priority > TaskPriority.USER_FACING,
@@ -1279,7 +1343,7 @@ class ModelGateway:
                             raw = await adapter.embed_content(
                                 model=model,
                                 payload=req_payload,
-                                timeout_sec=route.timeoutSec,
+                                timeout_sec=call_timeout,
                             )
                             latency_ms = int((time.monotonic() - started) * 1000)
                             emb = raw.get("embedding") if isinstance(raw.get("embedding"), dict) else {}
@@ -1346,9 +1410,15 @@ class ModelGateway:
                                 break
                             if exc.retryable and attempt + 1 < attempts:
                                 base_delay = exc.retry_after_sec or (0.35 * (2**attempt))
-                                await asyncio.sleep(min(3.5, base_delay + random.uniform(0.05, 0.2)))
+                                sleep_sec = min(3.5, base_delay + random.uniform(0.05, 0.2))
+                                if wall_deadline_mono is not None and (wall_deadline_mono - time.monotonic()) <= sleep_sec + 1.5:
+                                    wall_budget_exhausted = True
+                                    break
+                                await asyncio.sleep(sleep_sec)
                                 continue
                             break
+                    if wall_budget_exhausted:
+                        break
 
             if last_err is not None:
                 raise last_err

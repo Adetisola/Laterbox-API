@@ -743,13 +743,32 @@ def resolve_tmdb_origin_metadata(
                 r = client.get(f"{_TMDB_API_BASE}/search/{media_kind}", headers=headers, params=search_params)
                 if r.status_code == 200 and r.content:
                     results = r.json().get("results") or []
-                    for cand in results[:5]:
-                        if not isinstance(cand, dict):
+                    date_field = "first_air_date" if media_kind == "tv" else "release_date"
+                    exact_matches: List[Dict[str, Any]] = []
+                    year_exact: List[Dict[str, Any]] = []
+                    year_unknown: List[Dict[str, Any]] = []
+                    for cand in results[:8]:
+                        if not isinstance(cand, dict) or not isinstance(cand.get("id"), int):
                             continue
                         cand_title = _normalize_match_title(cand.get("name") if media_kind == "tv" else cand.get("title"))
-                        if cand_title == norm_title and isinstance(cand.get("id"), int):
-                            resolved_id = cand["id"]
-                            break
+                        if cand_title != norm_title:
+                            continue
+                        if valid_year is not None:
+                            cand_date = str(cand.get(date_field) or "").strip()
+                            cand_yr = int(cand_date[:4]) if len(cand_date) >= 4 and cand_date[:4].isdigit() else None
+                            if cand_yr == valid_year:
+                                year_exact.append(cand)
+                            elif cand_yr is None:
+                                year_unknown.append(cand)
+                        else:
+                            exact_matches.append(cand)
+                    if valid_year is not None:
+                        if year_exact:
+                            resolved_id = year_exact[0]["id"]
+                        elif len(year_unknown) == 1:
+                            resolved_id = year_unknown[0]["id"]
+                    elif len(exact_matches) == 1:
+                        resolved_id = exact_matches[0]["id"]
             if resolved_id:
                 d_resp = client.get(
                     f"{_TMDB_API_BASE}/{media_kind}/{resolved_id}",

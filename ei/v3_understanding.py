@@ -1041,6 +1041,7 @@ async def synthesize_user_understanding_v3(
                 priority=priority,
                 cacheKey=cache_key,
                 cacheTtlSec=300.0,
+                enforceWallClockDeadline=True,
             ),
             system_instruction=sys_inst,
             contents=[{"role": "user", "parts": [{"text": json.dumps(digest, ensure_ascii=False)}]}],

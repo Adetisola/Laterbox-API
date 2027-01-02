@@ -949,6 +949,7 @@ async def stream_published_config_events(
     last_known_revision: Optional[int] = None,
     max_duration_sec: Optional[float] = None,
     poll_interval_sec: float = 0.5,
+    is_disconnected: Optional[Callable[[], Any]] = None,
 ):
     """Lightweight SSE stream pushing remote config revision updates to foreground Android clients in <500ms."""
     import asyncio
@@ -984,7 +985,25 @@ async def stream_published_config_events(
     last_emitted_rev = rev
 
     while (time.monotonic() - started) < duration_cap:
+        if is_disconnected is not None:
+            try:
+                disconnected = is_disconnected()
+                if asyncio.iscoroutine(disconnected):
+                    disconnected = await disconnected
+                if disconnected:
+                    break
+            except Exception:
+                break
         await asyncio.sleep(max(0.1, poll_interval_sec))
+        if is_disconnected is not None:
+            try:
+                disconnected = is_disconnected()
+                if asyncio.iscoroutine(disconnected):
+                    disconnected = await disconnected
+                if disconnected:
+                    break
+            except Exception:
+                break
         now = time.monotonic()
         with _state_lock:
             stamp_bumped = _sync_cross_worker_stamp_locked(allow_with_override=False)

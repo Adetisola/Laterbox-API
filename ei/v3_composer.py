@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -1117,6 +1118,9 @@ async def compose_homepage_v3(
             leaseActive=(lease_reason == "lease_held"),
         )
 
+    compose_budget_sec = max(6.0, float(os.getenv("LATERBOX_EI_V3_COMPOSE_BUDGET_SEC", "20.0") or 20.0))
+    compose_deadline = time.monotonic() + compose_budget_sec
+
     try:
         # Step 1-2: Ensure User Understanding is up to date if dirty
         if existing_profile is None or existing_profile.dirty:
@@ -1240,13 +1244,18 @@ async def compose_homepage_v3(
             candidates
             and policy.streamVerificationEnabled
             and policy.streamVerificationMaxChecksPerCompose > 0
+            and (compose_deadline - time.monotonic()) >= 4.0
         ):
             try:
                 from ei.v3_ingestion import spot_verify_catalog_streams
 
-                sv_res = await spot_verify_catalog_streams(
-                    candidates[: max(6, policy.streamVerificationMaxChecksPerCompose * 2)],
-                    max_checks=policy.streamVerificationMaxChecksPerCompose,
+                sv_timeout = min(4.0, max(1.0, compose_deadline - time.monotonic() - 2.0))
+                sv_res = await asyncio.wait_for(
+                    spot_verify_catalog_streams(
+                        candidates[: max(6, policy.streamVerificationMaxChecksPerCompose * 2)],
+                        max_checks=policy.streamVerificationMaxChecksPerCompose,
+                    ),
+                    timeout=sv_timeout,
                 )
                 if sv_res.get("checked", 0) > 0:
                     refreshed: List[CatalogRecordV3] = []
@@ -1772,7 +1781,7 @@ async def compose_homepage_v3(
                     )
 
         # Decision 1 safety & fit validation on top selected titles when cloud composition ran
-        if validated_rails and top_keys_for_validation and not policy.globalPaused:
+        if validated_rails and top_keys_for_validation and not policy.globalPaused and (compose_deadline - time.monotonic()) >= 2.5:
             try:
                 questions: Dict[str, Any] = {}
                 for idx, mk in enumerate(top_keys_for_validation):
@@ -1807,6 +1816,7 @@ async def compose_homepage_v3(
                         priority=TaskPriority.USER_UNDERSTANDING,
                         cacheKey=d1_cache_key,
                         cacheTtlSec=180.0,
+                        enforceWallClockDeadline=True,
                     ),
                     shared_input=d1_input,
                     questions=questions,

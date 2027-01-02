@@ -792,6 +792,8 @@ _FORBIDDEN_SIGN_HEADER_KEYS = frozenset({
 _SAFE_DETAIL_PATH_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
 _SAFE_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_PREFERRED_LANG_RE = re.compile(r"^[A-Za-z0-9 _-]{1,32}$")
+_UNSAFE_PARAM_CHARS_RE = re.compile(r'[\x00-\x1f\x7f;<>\"\\?#&=]')
+_GENERIC_LANG_TOKENS = frozenset({"original", "default", "auto", "unknown", "und", "none", "primary", "main", "audio"})
 
 _LANG_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("en", "english"),
@@ -847,15 +849,35 @@ def _matches_preferred_lang(preferred: str, *candidates: Optional[str]) -> bool:
     return False
 
 
+def _is_generic_lang_label(value: str) -> bool:
+    tokens = [tok for tok in re.split(r"[\s_-]+", value.strip().lower()) if tok]
+    return bool(tokens) and all(tok in _GENERIC_LANG_TOKENS for tok in tokens)
+
+
 def _validate_preferred_lang(raw: Optional[str]) -> Optional[str]:
     if raw is None:
         return None
     cleaned = raw.strip()
     if not cleaned:
         return ""
-    if not _SAFE_PREFERRED_LANG_RE.fullmatch(cleaned):
+    if _UNSAFE_PARAM_CHARS_RE.search(cleaned) or "'" in cleaned or "%" in cleaned:
         return None
-    return cleaned
+    if _SAFE_PREFERRED_LANG_RE.fullmatch(cleaned):
+        return "" if _is_generic_lang_label(cleaned) else cleaned
+    # Sanitize benign client audio track display labels (e.g. "English · 2ch", "Español (Dub)", "Hindi/Tamil")
+    folded = unicodedata.normalize("NFKD", cleaned).encode("ascii", "ignore").decode("ascii")
+    # Strip parenthetical/bracketed qualifiers and middle-dot / bullet suffixes
+    folded = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", folded)
+    folded = re.split(r"[·•|/,:+]", folded, maxsplit=1)[0]
+    folded = re.sub(r"\b\d+(?:\.\d+)?\s*(?:ch|channels?|kbps|hz)\b", " ", folded, flags=re.IGNORECASE)
+    folded = re.sub(r"\s+", " ", folded).strip(" -_")[:32].strip()
+    if not folded:
+        return ""
+    if _is_generic_lang_label(folded):
+        return ""
+    if not _SAFE_PREFERRED_LANG_RE.fullmatch(folded):
+        return None
+    return folded
 
 
 def _validate_detail_path(raw: Optional[str]) -> Optional[str]:
@@ -864,8 +886,11 @@ def _validate_detail_path(raw: Optional[str]) -> Optional[str]:
     cleaned = raw.strip()
     if not cleaned:
         return ""
-    if ".." in cleaned or not _SAFE_DETAIL_PATH_RE.fullmatch(cleaned):
+    if ".." in cleaned or _UNSAFE_PARAM_CHARS_RE.search(cleaned):
         return None
+    if not _SAFE_DETAIL_PATH_RE.fullmatch(cleaned):
+        # Benign upstream slug with spaces/accents/apostrophes/long length: degrade gracefully to server-side detail lookup
+        return ""
     return cleaned
 
 
@@ -6665,8 +6690,8 @@ def get_streams(
     background_tasks: BackgroundTasks,
     se: int = Query(0, ge=0, le=200),
     ep: int = Query(0, ge=0, le=2000),
-    detail_path: Optional[str] = Query(None, max_length=256),
-    preferred_lang: Optional[str] = Query(None, max_length=32),
+    detail_path: Optional[str] = Query(None, max_length=512),
+    preferred_lang: Optional[str] = Query(None, max_length=128),
 ):
     clean_id = security.validate_subject_id(subject_id)
     validated_detail_path: Optional[str] = None
@@ -6674,6 +6699,8 @@ def get_streams(
         validated_detail_path = _validate_detail_path(detail_path)
         if validated_detail_path is None:
             raise HTTPException(status_code=400, detail="Invalid detail_path parameter.")
+        if not validated_detail_path:
+            validated_detail_path = None
     validated_preferred_lang: Optional[str] = None
     if preferred_lang is not None:
         validated_preferred_lang = _validate_preferred_lang(preferred_lang)
