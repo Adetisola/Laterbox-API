@@ -1,47 +1,18 @@
-import json
-import time
-
 import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi.testclient import TestClient
 
 import api
 import security
-
-
-def _generate_rsa_jwk(kid: str = "test-kid-1"):
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
-    public_jwk["kid"] = kid
-    public_jwk["use"] = "sig"
-    public_jwk["alg"] = "RS256"
-    return private_key, public_jwk
-
-
-def _mint_appcheck_token(
-    private_key,
-    kid: str = "test-kid-1",
-    project_number: str = "936855916350",
-    app_id: str = "1:936855916350:android:faef1568ffc100c3a4a66f",
-    exp_offset: int = 3600,
-    aud=None,
-    iss: str = None,
-) -> str:
-    now = int(time.time())
-    payload = {
-        "sub": app_id,
-        "aud": aud if aud is not None else [f"projects/{project_number}", "projects/laterbox-test"],
-        "iss": iss if iss is not None else f"https://firebaseappcheck.googleapis.com/{project_number}",
-        "iat": now,
-        "exp": now + exp_offset,
-    }
-    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": kid})
+from tests.test_support import (
+    generate_rsa_jwk as _generate_rsa_jwk,
+    make_test_client,
+    mint_appcheck_token as _mint_appcheck_token,
+)
 
 
 def test_health_is_public_and_does_not_leak_proxy_details(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_API_KEY", "secret-client-key")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     resp = client.get("/health")
     assert resp.status_code == 200
@@ -52,7 +23,7 @@ def test_health_is_public_and_does_not_leak_proxy_details(monkeypatch):
 def test_diagnostics_disabled_by_default(monkeypatch):
     monkeypatch.delenv("MOVIEBOX_ENABLE_DIAGNOSTICS", raising=False)
     monkeypatch.setenv("MOVIEBOX_API_KEY", "secret-client-key")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     resp = client.get("/diagnostics/egress", headers={"X-API-Key": "secret-client-key"})
     assert resp.status_code == 404
@@ -62,7 +33,7 @@ def test_diagnostics_requires_admin_token_when_enabled(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_ENABLE_DIAGNOSTICS", "1")
     monkeypatch.delenv("MOVIEBOX_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Fails closed if enabled without any admin/api token
     assert client.get("/diagnostics/egress").status_code == 403
@@ -80,7 +51,7 @@ def test_api_key_protection_and_fail_closed(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
     monkeypatch.delenv("FIREBASE_PROJECT_NUMBER", raising=False)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     assert client.get("/detail/123").status_code == 503
 
@@ -126,7 +97,7 @@ def test_appcheck_verification_claims_and_jwks_caching(monkeypatch):
     eng = api.MovieBoxEngine.get_instance()
     monkeypatch.setattr(eng, "search", lambda query, page=1, per_page=20: {"query": query, "page": page, "results": []})
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # 1. Valid App Check token -> 200 without Deprecation header; caches JWKS across calls
     valid_token = _mint_appcheck_token(priv1, kid="kid-1")
@@ -193,7 +164,7 @@ def test_dual_accept_legacy_deprecation_and_strict_appcheck_cutover(monkeypatch)
     eng = api.MovieBoxEngine.get_instance()
     monkeypatch.setattr(eng, "search", lambda query, page=1, per_page=20: {"query": query, "page": page, "results": []})
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Neither App Check nor legacy key -> 401
     assert client.get("/search?q=avatar").status_code == 401
@@ -272,7 +243,7 @@ def test_firebase_guest_auth_allowlist_separation_and_error_classification(monke
         monkeypatch.setattr(eng, "get_streams", lambda sid, season=0, episode=0, detail_path=None: [])
         monkeypatch.setattr(eng, "get_playback_markers", lambda sid, season=0, episode=0: {})
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         # Allowed endpoints succeed with firebase_guest header
         ok_search = client.get("/search?q=batman", headers={"X-Firebase-Auth": "guest-ok"})
@@ -481,7 +452,7 @@ def test_firebase_guest_rate_limits_abuse_controls_updates_and_version_426(monke
     )
     monkeypatch.setattr(updates, "_resolve_asset_redirect_url", lambda repo, asset_id: "https://objects.githubusercontent.com/test.apk")
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Updater metadata and asset download-url succeed with guest auth and respect per-UID and per-IP limits
     assert client.get("/updates/laterbox/latest", headers={"X-Firebase-Auth": "uid:guest1", "X-Real-IP": "1.2.3.4"}).status_code == 200
@@ -549,7 +520,7 @@ def test_guest_ai_routes_enforce_dedicated_rate_limits(monkeypatch):
         lambda tok: {"uid": tok.split(":", 1)[1], "firebase": {"sign_in_provider": "anonymous"}},
     )
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     headers = {"X-Firebase-Auth": "uid:ai-guest-1", "X-Real-IP": "5.6.7.8"}
 
     # Closed AI routes fail closed with 403 before consuming guest rate limits

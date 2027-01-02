@@ -9,8 +9,6 @@ import json
 import time
 from typing import Any, Dict
 
-from fastapi.testclient import TestClient
-
 import api
 from ei import v3_catalog
 from ei.repository import InMemoryEiRepository, set_ei_repository_for_testing
@@ -18,6 +16,7 @@ from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
 from gateway import ModelGateway, reset_model_gateway_for_testing
 from gateway.models import GatewayError, GatewayErrorKind
 from tests.test_model_gateway import _MockAdapter
+from tests.test_support import make_test_client
 
 
 import pytest  # noqa: E402
@@ -36,7 +35,7 @@ def _setup_test_env(monkeypatch, *, adapter=None):
     return repo_v3, gw, {"X-API-Key": "test-api-key", "X-Laterbox-Install-Id": "inst-test-1"}
 
 
-def _opt_in(client: TestClient, headers: Dict[str, str]) -> None:
+def _opt_in(client: Any, headers: Dict[str, str]) -> None:
     r = client.post(
         "/ei/v3/consent",
         headers=headers,
@@ -48,7 +47,7 @@ def _opt_in(client: TestClient, headers: Dict[str, str]) -> None:
 def test_v3_ingest_idempotency_partial_batch_and_no_inline_gemini(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     _opt_in(client, headers)
 
     now = int(time.time() * 1000)
@@ -118,7 +117,7 @@ def test_v3_ingest_idempotency_partial_batch_and_no_inline_gemini(monkeypatch):
 def test_v3_permanent_consent_and_cascade_deletion_enforcement(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, gw, headers = _setup_test_env(monkeypatch, adapter=adapter)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     now = int(time.time() * 1000)
 
     # Unset scope defaults to cloudPersonalizationConsent=True (no opt-in call needed)
@@ -291,7 +290,7 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
     adapter.gen_handler = smart_gen
     adapter.decide_handler = smart_decide
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     _opt_in(client, headers)
 
     # Index catalog titles passively (without any client candidate submission!)
@@ -390,7 +389,7 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
 def test_v3_gemini_failure_retains_last_valid_snapshot_and_v2_stays_operational(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     _opt_in(client, headers)
 
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
@@ -437,7 +436,7 @@ def test_v3_gemini_failure_retains_last_valid_snapshot_and_v2_stays_operational(
 def test_cron_requires_auth_and_isolation_between_users(monkeypatch):
     _, _, headers_a = _setup_test_env(monkeypatch)
     headers_b = {"X-API-Key": "test-api-key", "X-Laterbox-Install-Id": "inst-test-2"}
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     monkeypatch.setenv("CRON_SECRET", "cron-secret-123")
     assert client.post("/ei/v3/internal/cron").status_code == 403
@@ -462,7 +461,7 @@ def test_cron_requires_auth_and_isolation_between_users(monkeypatch):
 def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypatch):
     adapter = _MockAdapter()
     repo_v3, _, headers = _setup_test_env(monkeypatch, adapter=adapter)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     _opt_in(client, headers)
 
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]

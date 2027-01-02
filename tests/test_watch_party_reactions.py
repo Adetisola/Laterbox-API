@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 import security
-from storage.sqlite_firestore import SqliteFirestoreClient
+from tests.test_support import FakeMsClock as _FakeClock, make_sqlite_client, make_test_client
 from watch_party import routes as watch_party_routes
 from watch_party.repository import (
     MAX_REACTIONS_PER_ROOM,
@@ -27,25 +25,9 @@ from watch_party.validation import ALLOWED_REACTION_IDS
 BASE_NOW_MS = 1_766_700_000_000
 
 
-class _FakeClock:
-    def __init__(self, start_ms: int = BASE_NOW_MS) -> None:
-        self._lock = threading.Lock()
-        self.now_ms = int(start_ms)
-
-    def __call__(self) -> int:
-        with self._lock:
-            return self.now_ms
-
-    def advance(self, delta_ms: int) -> int:
-        with self._lock:
-            self.now_ms += int(delta_ms)
-            return self.now_ms
-
-
 @pytest.fixture()
 def rx_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_path = str(tmp_path / "wp_reactions.db")
-    db = SqliteFirestoreClient(db_path)
+    db = make_sqlite_client(tmp_path=tmp_path, filename="wp_reactions.db")
     clock = _FakeClock(BASE_NOW_MS)
     repo = WatchPartyRepository(client=db, now_ms_fn=clock, immediate_lead_seconds=60, stale_presence_ms=45_000)
     set_watch_party_repository_for_testing(repo)
@@ -57,7 +39,7 @@ def rx_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("FIREBASE_PROJECT_NUMBER", raising=False)
     monkeypatch.setattr(watch_party_routes, "_runtime_lookup_fn", None)
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     try:
         yield {"db": db, "clock": clock, "repo": repo, "client": client}
     finally:
@@ -69,7 +51,7 @@ def _headers(install_id: str) -> Dict[str, str]:
     return {"X-Laterbox-Install-Id": install_id}
 
 
-def _create_live_room(client: TestClient, clock: _FakeClock, host_id: str = "inst_rx_host") -> Dict[str, Any]:
+def _create_live_room(client: Any, clock: _FakeClock, host_id: str = "inst_rx_host") -> Dict[str, Any]:
     res = client.post(
         "/watch-party/v1/rooms",
         json={

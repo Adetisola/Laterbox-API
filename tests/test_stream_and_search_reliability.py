@@ -4,22 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 import api
-
-
-class _MockResp:
-    def __init__(self, status_code=200, json_data=None, headers=None, url="https://h5-api.aoneroom.com/", text=""):
-        self.status_code = status_code
-        self._json = json_data if json_data is not None else {}
-        self.headers = headers or {"Content-Type": "application/json"}
-        self.url = url
-        self.history = []
-        self.text = text
-
-    def json(self):
-        return self._json
+from tests.test_support import MockHttpResponse as _MockResp, make_test_client
 
 
 def _fresh_engine():
@@ -328,7 +315,7 @@ def test_search_suggest_caches_and_preserves_multiple_keyword_items(monkeypatch)
 
         monkeypatch.setattr(eng, "_create_session", lambda: _SuggestSess())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp1 = client.get("/search/suggest?q=avatar")
         assert resp1.status_code == 200
@@ -399,7 +386,7 @@ def test_search_suggest_propagates_429_and_survives_non_200(monkeypatch):
 
         monkeypatch.setattr(eng, "_create_session", lambda: _ErrSess())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         next_status = 502
         r502 = client.get("/search/suggest?q=err_test")
@@ -814,7 +801,7 @@ def test_stream_endpoint_auto_falls_back_to_playable_dub_when_primary_empty(monk
         )
         monkeypatch.setattr(eng, "get_playback_markers", lambda *a, **kw: {"intro_start_ms": None, "intro_end_ms": None, "recap_start_ms": None, "recap_end_ms": None})
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get("/api/stream/1512813957701091280")
         assert resp.status_code == 200
         body = resp.json()
@@ -850,7 +837,7 @@ def test_stream_endpoint_keeps_working_primary_streams_without_fallback(monkeypa
         monkeypatch.setattr(eng, "get_details", fail_if_called)
         monkeypatch.setattr(eng, "get_playback_markers", lambda *a, **kw: {"intro_start_ms": None, "intro_end_ms": None, "recap_start_ms": None, "recap_end_ms": None})
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get("/api/stream/999001")
         assert resp.status_code == 200
         body = resp.json()
@@ -872,7 +859,7 @@ def test_captions_endpoint_returns_empty_without_opensubtitles_when_native_unava
         monkeypatch.setenv("OPENSUBTITLES_API_KEY", "unused-key")
         monkeypatch.setattr(eng, "_is_native_region_blocked", lambda: True)
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get("/api/stream/555111/captions")
         assert resp.status_code == 200
         body = resp.json()

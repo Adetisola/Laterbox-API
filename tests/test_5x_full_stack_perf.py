@@ -21,13 +21,13 @@ from ei.v3_catalog import cosine_similarity
 from ei.v3_models import CatalogRecordV3, ProviderPresenceV3
 from ei.v3_repository import CatalogIndexEntry, EiV3Repository
 from gateway import service as gateway_service
-from storage.sqlite_firestore import SqliteFirestoreClient
+from tests.test_support import make_sqlite_client
 from watch_party.models import WatchPartyReactionEvent
 from watch_party.repository import WatchPartyRepository
 
 
 def test_sqlite_batched_get_all_and_indexed_prune_and_zero_copy(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "perf.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="perf.db")
     try:
         col = db.collection("perf_items")
         now_dt = datetime.now(timezone.utc)
@@ -79,7 +79,7 @@ def test_sqlite_batched_get_all_and_indexed_prune_and_zero_copy(tmp_path: Path):
 
 
 def test_ei_v3_sqlite_exact_shard_index_and_inplace_patch(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "ei_perf.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_perf.db")
     try:
         repo = EiV3Repository(prefix="perf", db_override=db)
         recs = []
@@ -146,7 +146,7 @@ def test_ei_v3_sqlite_exact_shard_index_and_inplace_patch(tmp_path: Path):
 
 
 def test_watch_party_reaction_ring_buffer_zero_db_fanout(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "wp_perf.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="wp_perf.db")
     try:
         repo = WatchPartyRepository(client=db)
         ev1 = WatchPartyReactionEvent(event_id=1, participant_id="p1", reaction_id="fire", created_at_ms=1000)

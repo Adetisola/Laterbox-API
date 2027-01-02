@@ -7,13 +7,12 @@ import time
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi.testclient import TestClient
 import httpx
 import jwt
 
 import api
 import security
-from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+from tests.test_support import FakeGitHubClient, make_test_client, setup_appcheck_env
 import updates
 
 
@@ -27,24 +26,12 @@ def _generate_pem_keypair():
     return private_key, pem
 
 
-class _FakeGitHubClient:
-    def __init__(self, handler):
-        self._handler = handler
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def request(self, method, url, headers=None, **kwargs):
-        return self._handler(method, url, headers or {}, kwargs)
-
-    def get(self, url, headers=None, **kwargs):
-        return self._handler("GET", url, headers or {}, kwargs)
-
-    def post(self, url, headers=None, **kwargs):
-        return self._handler("POST", url, headers or {}, kwargs)
+def _patch_github(monkeypatch, handler, *, request_object: bool = False):
+    monkeypatch.setattr(
+        updates,
+        "_create_github_http_client",
+        lambda follow_redirects=False: FakeGitHubClient(handler, request_object=request_object),
+    )
 
 
 def _sample_release_json(tag="v1.0.54", asset_id=9001, manifest_asset_id=9002):
@@ -108,17 +95,7 @@ def _sample_manifest_json(version="1.0.54"):
 
 
 def _configure_appcheck_env(monkeypatch):
-    security.reset_jwks_cache()
-    priv, jwk = _generate_rsa_jwk("kid-updates")
-    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
-    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
-    monkeypatch.setenv(
-        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
-        "1:936855916350:android:faef1568ffc100c3a4a66f",
-    )
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
-    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
-    return _mint_appcheck_token(priv, kid="kid-updates")
+    return setup_appcheck_env(monkeypatch, kid="kid-updates")
 
 
 def test_updates_endpoints_require_appcheck_when_enabled(monkeypatch):
@@ -141,8 +118,8 @@ def test_updates_endpoints_require_appcheck_when_enabled(monkeypatch):
             return httpx.Response(200, json=_sample_manifest_json(), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     assert client.get("/updates/laterbox/latest").status_code == 401
     assert client.get("/updates/laterbox/assets/9001/download-url").status_code == 401
@@ -165,7 +142,7 @@ def test_missing_github_credentials_fails_closed_as_auth_error(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     resp = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 503
     assert resp.json()["detail"]["code"] == "github_auth_failed"
@@ -206,8 +183,8 @@ def test_private_repo_pat_release_and_asset_download_never_leak_token(monkeypatc
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     rel = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert rel.status_code == 200
@@ -247,8 +224,8 @@ def test_public_repo_unauthenticated_opt_in(monkeypatch):
             return httpx.Response(200, json=_sample_manifest_json(), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     resp = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 200
@@ -300,8 +277,8 @@ def test_github_app_jwt_exchange_caching_and_401_refresh(monkeypatch):
             return httpx.Response(200, json=_sample_manifest_json(), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     resp = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 200
@@ -328,8 +305,8 @@ def test_private_repo_404_without_permission_returns_auth_error_not_no_release(m
             return httpx.Response(404, json={"message": "Not Found"}, request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     resp = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 502
@@ -349,8 +326,8 @@ def test_accessible_repo_with_no_releases_returns_404_release_not_found(monkeypa
             return httpx.Response(200, json=[], request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     resp = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 404
@@ -386,8 +363,8 @@ def test_etag_revalidation_cache_hit_new_release_invalidation_and_webhook(monkey
             return httpx.Response(200, json=_sample_manifest_json(version=ver), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     # 1. Cold cache miss
     r1 = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
@@ -455,8 +432,8 @@ def test_rate_limit_serves_stale_cache_when_warm_and_returns_429_when_cold(monke
             return httpx.Response(200, json=_sample_manifest_json(), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     # Cold cache + rate limit -> 429 with Retry-After and github_rate_limited
     cold = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
@@ -499,8 +476,8 @@ def test_single_flight_deduplicates_concurrent_release_checks(monkeypatch):
             return httpx.Response(200, json=_sample_manifest_json(), request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     def _call():
         return client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": token})
@@ -521,8 +498,8 @@ def test_unexpected_asset_redirect_host_is_rejected(monkeypatch):
         req = httpx.Request(method, url)
         return httpx.Response(302, headers={"Location": "https://evil.example.com/payload.apk"}, request=req)
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     resp = client.get("/updates/laterbox/assets/9001/download-url", headers={"X-Firebase-AppCheck": token})
     assert resp.status_code == 502
@@ -589,8 +566,8 @@ def test_installation_token_supports_both_legacy_and_stateless_formats(monkeypat
                 return httpx.Response(200, json=_sample_manifest_json(), request=req)
             raise AssertionError(f"Unexpected URL: {url}")
 
-        monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-        client = TestClient(api.app)
+        _patch_github(monkeypatch, handler)
+        client = make_test_client(api.app)
 
         rel = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
         assert rel.status_code == 200
@@ -667,8 +644,8 @@ def test_stateless_and_legacy_token_expiration_triggers_fresh_exchange(monkeypat
                 return httpx.Response(200, json=_sample_manifest_json(), request=req)
             raise AssertionError(f"Unexpected URL: {url}")
 
-        monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-        client = TestClient(api.app)
+        _patch_github(monkeypatch, handler)
+        client = make_test_client(api.app)
 
         # While >300s remains on token, both /releases/latest and manifest resolution reuse near_expiry_tok
         r1 = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
@@ -777,8 +754,8 @@ def test_rolling_manifest_serialization_and_updated_at_refresh_invalidation(monk
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     r1 = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
     assert r1.status_code == 200
@@ -848,8 +825,8 @@ def test_distribution_cutover_rotates_asset_ids_and_clears_stale_cache(monkeypat
             return httpx.Response(404, json={"message": "Not Found"}, request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler)
+    client = make_test_client(api.app)
 
     before = client.get("/updates/laterbox/latest", headers={"X-Firebase-AppCheck": appcheck})
     assert before.status_code == 200
@@ -918,20 +895,8 @@ def test_admin_release_catalogue_resolves_real_version_codes_without_guessing(mo
             return httpx.Response(200, json={"targetVersion": "1.0.65", "targetVersionCode": 198}, request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    class _FakeGitHubClient:
-        def __init__(self, fn):
-            self._fn = fn
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def request(self, method, url, headers=None):
-            return self._fn(httpx.Request(method, url, headers=headers))
-        def get(self, url, headers=None):
-            return self._fn(httpx.Request("GET", url, headers=headers))
-
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient(handler))
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler, request_object=True)
+    client = make_test_client(api.app)
 
     # Unauthenticated blocked
     assert client.get("/config/v1/admin/releases").status_code == 401
@@ -984,18 +949,8 @@ def test_updates_latest_supports_specific_tag_query(monkeypatch):
             return httpx.Response(404, json={"message": "Not Found"}, request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    class _FakeGitHubClient:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def request(self, method, url, headers=None):
-            return handler(httpx.Request(method, url, headers=headers))
-        def get(self, url, headers=None):
-            return self.request("GET", url, headers=headers)
-
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient())
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler, request_object=True)
+    client = make_test_client(api.app)
 
     bad = client.get("/updates/laterbox/latest?tag=v1.0.65/../../etc", headers={"X-API-Key": "test-key"})
     assert bad.status_code == 400
@@ -1068,18 +1023,8 @@ def test_internal_channel_resolves_staging_prerelease_debug_manifest_and_downloa
             return httpx.Response(200, json=delta_manifest_payload, request=req)
         raise AssertionError(f"Unexpected URL: {url}")
 
-    class _FakeGitHubClient:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def request(self, method, url, headers=None, **kwargs):
-            return handler(httpx.Request(method, url, headers=headers))
-        def get(self, url, headers=None, **kwargs):
-            return self.request("GET", url, headers=headers)
-
-    monkeypatch.setattr(updates, "_create_github_http_client", lambda follow_redirects=False: _FakeGitHubClient())
-    client = TestClient(api.app)
+    _patch_github(monkeypatch, handler, request_object=True)
+    client = make_test_client(api.app)
 
     bad_ch = client.get("/updates/laterbox/latest?channel=beta", headers={"X-API-Key": "test-key"})
     assert bad_ch.status_code == 400

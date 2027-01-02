@@ -7,9 +7,9 @@ import sqlite3
 from unittest.mock import MagicMock, patch
 
 from fastapi.responses import StreamingResponse
-from fastapi.testclient import TestClient
 import pytest
 
+from tests.test_support import InMemoryFirestoreDb, make_test_client
 from traffic.classifier import classify_request, resolve_deployment_environment
 from traffic.models import SERVICE_DEF_BY_ID
 from traffic.store import TrafficStore, set_traffic_store_for_testing
@@ -218,75 +218,8 @@ def test_store_range_bucketing_and_retention_cleanup(tmp_path):
 
 def test_store_firestore_hybrid_flush_and_remote_env_read(tmp_path):
     """Verifies disjoint lifecycle M -> P -> C (zero double-counting) and remote staging reads."""
-    fs_docs: dict[str, dict[str, dict]] = {}
-
-    class FakeSnap:
-        def __init__(self, doc_id: str, data: dict | None):
-            self.id = doc_id
-            self._data = data
-            self.exists = data is not None
-
-        def to_dict(self):
-            return dict(self._data) if self._data is not None else None
-
-    def _deep_merge(dst: dict, src: dict):
-        for k, v in src.items():
-            if isinstance(v, dict):
-                dst.setdefault(k, {})
-                _deep_merge(dst[k], v)
-            else:
-                raw = getattr(v, "value", v)
-                if type(v).__name__ == "Increment":
-                    dst[k] = dst.get(k, 0) + raw
-                elif type(v).__name__ == "Maximum":
-                    dst[k] = max(dst.get(k, 0), raw)
-                else:
-                    dst[k] = v
-
-    class FakeDocRef:
-        def __init__(self, col: str, doc_id: str):
-            self.col = col
-            self.id = doc_id
-
-        def get(self):
-            return FakeSnap(self.id, fs_docs.get(self.col, {}).get(self.id))
-
-    class FakeBatch:
-        def __init__(self):
-            self.ops = []
-
-        def set(self, ref: FakeDocRef, payload: dict, merge: bool = False):
-            self.ops.append((ref, payload, merge))
-
-        def commit(self):
-            for ref, payload, merge in self.ops:
-                col_map = fs_docs.setdefault(ref.col, {})
-                if merge and ref.id in col_map:
-                    _deep_merge(col_map[ref.id], payload)
-                else:
-                    target: dict = {}
-                    _deep_merge(target, payload)
-                    col_map[ref.id] = target
-
-    class FakeCol:
-        def __init__(self, name: str):
-            self.name = name
-
-        def document(self, doc_id: str):
-            return FakeDocRef(self.name, doc_id)
-
-    class FakeDb:
-        def collection(self, name: str):
-            return FakeCol(name)
-
-        def batch(self):
-            return FakeBatch()
-
-        def get_all(self, refs):
-            return [r.get() for r in refs]
-
     now_ms = int(datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
-    fake_db = FakeDb()
+    fake_db = InMemoryFirestoreDb()
 
     prod_store = TrafficStore(
         db_path=str(tmp_path / "prod.db"),
@@ -350,7 +283,7 @@ def test_middleware_counts_once_including_streaming_maintenance_and_failures(tmp
             return StreamingResponse(_gen(), media_type="text/plain")
 
     try:
-        client = TestClient(api.app, raise_server_exceptions=False)
+        client = make_test_client(api.app, raise_server_exceptions=False)
         # Normal / health / unmatched 404 / streaming
         assert client.get("/health").status_code == 200
         assert client.get(route_path).status_code == 200
@@ -393,7 +326,7 @@ def test_admin_traffic_endpoint_auth_and_schema(tmp_path):
     )
     set_traffic_store_for_testing(test_store)
     try:
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         # Must reject unauthenticated callers
         unauth = client.get("/config/v1/admin/traffic/overview")
         assert unauth.status_code in (401, 403)
@@ -458,7 +391,7 @@ def test_watch_party_sse_records_ttfb_not_full_stream_duration(tmp_path):
 
             return StreamingResponse(_gen(), media_type="text/event-stream")
 
-        client = TestClient(mini_app)
+        client = make_test_client(mini_app)
         t0 = _time.monotonic()
         resp = client.get("/watch-party/v1/rooms/token123456789012/reactions/stream")
         elapsed_ms = (_time.monotonic() - t0) * 1000.0

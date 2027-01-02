@@ -5,13 +5,12 @@ from __future__ import annotations
 import threading
 import time
 
-from fastapi.testclient import TestClient
-
 import api
 from config import service as config_service
 from config.models import AdminPrincipal, default_config_payload
 from config.repository import InMemoryConfigRepository
 import security
+from tests.test_support import make_test_client
 
 
 def _setup_appcheck(monkeypatch) -> str:
@@ -25,7 +24,7 @@ def test_public_config_45s_ttl_and_diagnostic_headers_on_200_and_304(monkeypatch
     config_service.set_config_repository_for_testing(repo)
     _setup_appcheck(monkeypatch)
     try:
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp1 = client.get("/config/v1/published?versionCode=98")
         assert resp1.status_code == 200
         assert resp1.headers["X-Laterbox-Config-Cache"] == "miss"
@@ -135,7 +134,7 @@ def test_stale_fallback_sets_stale_header_even_on_forced_refresh(monkeypatch):
     config_service.set_config_repository_for_testing(repo)
     _setup_appcheck(monkeypatch)
     try:
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp1 = client.get("/config/v1/published?versionCode=98")
         assert resp1.status_code == 200
         etag = resp1.headers["ETag"]
@@ -167,7 +166,7 @@ def test_cross_worker_stamp_and_revision_header_and_sse_stream(monkeypatch, tmp_
     config_service.set_config_repository_for_testing(repo)
     _setup_appcheck(monkeypatch)
     try:
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp1 = client.get("/config/v1/published?versionCode=98")
         assert resp1.status_code == 200
         rev0 = resp1.json()["revision"]

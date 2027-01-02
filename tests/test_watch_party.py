@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 import security
-from storage.sqlite_firestore import SqliteFirestoreClient
+from tests.test_support import FakeMsClock as _FakeClock, make_sqlite_client, make_test_client
 from watch_party import routes as watch_party_routes
 from watch_party.repository import (
     FALLBACK_EPISODE_DURATION_MS,
@@ -37,25 +36,9 @@ from watch_party.validation import (
 BASE_NOW_MS = 1_766_620_000_000
 
 
-class _FakeClock:
-    def __init__(self, start_ms: int = BASE_NOW_MS) -> None:
-        self._lock = threading.Lock()
-        self.now_ms = int(start_ms)
-
-    def __call__(self) -> int:
-        with self._lock:
-            return self.now_ms
-
-    def advance(self, delta_ms: int) -> int:
-        with self._lock:
-            self.now_ms += int(delta_ms)
-            return self.now_ms
-
-
 @pytest.fixture()
 def wp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_path = str(tmp_path / "watch_party.db")
-    db = SqliteFirestoreClient(db_path)
+    db = make_sqlite_client(tmp_path=tmp_path, filename="watch_party.db")
     clock = _FakeClock(BASE_NOW_MS)
     repo = WatchPartyRepository(client=db, now_ms_fn=clock, immediate_lead_seconds=60, stale_presence_ms=45_000)
     set_watch_party_repository_for_testing(repo)
@@ -68,7 +51,7 @@ def wp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("LATERBOX_SHARE_METADATA_KEY", raising=False)
     monkeypatch.setattr(watch_party_routes, "_runtime_lookup_fn", None)
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     try:
         yield {"db": db, "clock": clock, "repo": repo, "client": client}
     finally:
@@ -1194,7 +1177,7 @@ def test_start_mode_migration_on_legacy_sqlite_table(tmp_path: Path):
     conn.commit()
     conn.close()
 
-    client_db = SqliteFirestoreClient(legacy_db)
+    client_db = make_sqlite_client(legacy_db)
     try:
         cols = {row[1] for row in client_db._conn.execute("PRAGMA table_info(lb_watch_party_rooms);").fetchall()}
         assert "start_mode" in cols

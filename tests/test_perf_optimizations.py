@@ -8,12 +8,11 @@ import threading
 import time
 from typing import Any, Dict
 
-from fastapi.testclient import TestClient
-
 import api
 from config import service as config_service
 from config.models import AdminPrincipal
 from config.repository import InMemoryConfigRepository
+from tests.test_support import MockHttpResponse, make_test_client
 
 
 def _bypass_auth(monkeypatch) -> None:
@@ -36,94 +35,45 @@ def test_home_gzip_and_v1_0_80_additive_safe_slimming(monkeypatch) -> None:
     eng = api._get_engine()
     eng._home_cache = None
 
-    class _FakeResp:
-        status_code = 200
-
-        def json(self) -> Dict[str, Any]:
-            subjects = [
-                {
-                    "subjectId": str(1000 + i),
-                    "subjectType": 1,
-                    "title": f"Movie {i}",
-                    "detailPath": f"movie-{i}",
-                    "description": "Synopsis text " * 6,
-                    "releaseDate": "2025-02-01",
-                    "duration": 7200,
-                    "imdbRatingValue": "8.1",
-                    "imdbRatingCount": 99999,
-                    "genre": "Action,Drama",
-                    "language": "English",
-                    "countryName": "United States",
-                    "imdbId": f"tt10000{i}",
-                    "hasResource": True,
-                    "cover": {
-                        "url": f"https://cdn.example/c{i}.jpg",
-                        "width": 400,
-                        "height": 600,
-                        "blurHash": "L00",
-                        "avgHueLight": "#111",
-                        "avgHueDark": "#222",
-                        "gif": None,
-                    },
-                    "stills": {
-                        "url": f"https://cdn.example/s{i}.jpg",
-                        "width": 1280,
-                        "height": 720,
-                        "blurHash": "L01",
-                    },
-                    "trailer": {
-                        "cover": {"url": "https://cdn.example/tc.jpg", "width": 1280, "height": 720},
-                        "videoAddress": {
-                            "url": "https://cdn.example/t.mp4",
-                            "videoId": "vid-1",
-                            "codecName": "h264",
-                            "size": 12345,
-                            "duration": 90,
-                        },
-                    },
-                    "ops": '{"bloat":true}',
-                    "corner": "HD",
-                    "postTitle": "Extra",
-                    "subtitles": "en,fr",
-                    "resourceDetial": {"mirrors": [1, 2, 3]},
-                    "staffList": [{"name": "Ignored"}],
-                }
-                for i in range(1, 12)
+    subjects = [
+        {
+            "subjectId": str(1000 + i),
+            "subjectType": 1,
+            "title": f"Movie {i}",
+            "detailPath": f"movie-{i}",
+            "description": "Synopsis text " * 6,
+            "releaseDate": "2025-02-01",
+            "duration": 7200,
+            "imdbRatingValue": "8.1",
+            "imdbRatingCount": 99999,
+            "genre": "Action,Drama",
+            "language": "English",
+            "countryName": "United States",
+            "imdbId": f"tt10000{i}",
+            "hasResource": True,
+            "cover": {"url": f"https://cdn.example/c{i}.jpg", "width": 400, "height": 600, "blurHash": "L00", "avgHueLight": "#111", "avgHueDark": "#222", "gif": None},
+            "stills": {"url": f"https://cdn.example/s{i}.jpg", "width": 1280, "height": 720, "blurHash": "L01"},
+            "trailer": {"cover": {"url": "https://cdn.example/tc.jpg", "width": 1280, "height": 720}, "videoAddress": {"url": "https://cdn.example/t.mp4", "videoId": "vid-1", "codecName": "h264", "size": 12345, "duration": 90}},
+            "ops": '{"bloat":true}',
+            "corner": "HD",
+            "postTitle": "Extra",
+            "subtitles": "en,fr",
+            "resourceDetial": {"mirrors": [1, 2, 3]},
+            "staffList": [{"name": "Ignored"}],
+        }
+        for i in range(1, 12)
+    ]
+    payload = {
+        "code": 0,
+        "data": {
+            "operatingList": [
+                {"type": "BANNER", "title": "Hero", "banner": {"items": [{"id": "b1", "subjectId": "1001", "subjectType": 1, "title": "Movie 1", "image": {"url": "https://cdn.example/hero.jpg", "width": 1920, "height": 1080, "blurHash": "LHERO"}, "subject": subjects[0], "ops": '{"banner":true}'}]}},
+                {"type": "SUBJECTS_MOVIE", "opId": "trending", "title": "Trending", "subTitle": "Top picks", "subjects": subjects},
             ]
-            return {
-                "code": 0,
-                "data": {
-                    "operatingList": [
-                        {
-                            "type": "BANNER",
-                            "title": "Hero",
-                            "banner": {
-                                "items": [
-                                    {
-                                        "id": "b1",
-                                        "subjectId": "1001",
-                                        "subjectType": 1,
-                                        "title": "Movie 1",
-                                        "image": {"url": "https://cdn.example/hero.jpg", "width": 1920, "height": 1080, "blurHash": "LHERO"},
-                                        "subject": subjects[0],
-                                        "ops": '{"banner":true}',
-                                    }
-                                ]
-                            },
-                        },
-                        {
-                            "type": "SUBJECTS_MOVIE",
-                            "opId": "trending",
-                            "title": "Trending",
-                            "subTitle": "Top picks",
-                            "subjects": subjects,
-                        },
-                    ]
-                },
-            }
-
-    monkeypatch.setattr(eng, "_http_get", lambda *a, **kw: _FakeResp())
-    client = TestClient(api.app)
+        },
+    }
+    monkeypatch.setattr(eng, "_http_get", lambda *a, **kw: MockHttpResponse(200, payload))
+    client = make_test_client(api.app)
     resp = client.get("/home", headers={"Accept-Encoding": "gzip"})
     assert resp.status_code == 200
     assert resp.headers.get("content-encoding") == "gzip"
@@ -213,7 +163,7 @@ def test_parallel_detail_and_cache_control_headers(monkeypatch) -> None:
     monkeypatch.setattr(eng, "get_playback_markers", lambda *a, **kw: {})
     monkeypatch.setattr(eng, "get_subtitles", lambda *a, **kw: [])
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     detail_resp = client.get("/detail/777001")
     assert detail_resp.status_code == 200
     assert active["max"] >= 2, "Expected native + h5_detail + h5_related to execute concurrently"

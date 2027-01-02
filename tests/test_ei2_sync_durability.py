@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import copy
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 import security
@@ -19,207 +18,12 @@ from ei.repository import (
     _safe_doc_id,
     set_ei_repository_for_testing,
 )
+from tests.test_support import InMemoryFirestoreDb, make_test_client
+
+_FakeFirestoreDb = InMemoryFirestoreDb
 
 
-class _FakeDocSnap:
-    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]], ref: "_FakeDocRef") -> None:
-        self.id = doc_id
-        self._data = copy.deepcopy(data) if data is not None else None
-        self.exists = data is not None
-        self.reference = ref
-
-    def to_dict(self) -> Optional[Dict[str, Any]]:
-        return copy.deepcopy(self._data) if self._data is not None else None
-
-
-class _FakeDocRef:
-    def __init__(self, db: "_FakeFirestoreDb", path: Tuple[str, ...]) -> None:
-        self._db = db
-        self._path = path
-        self.id = path[-1]
-
-    def collection(self, name: str) -> "_FakeCollectionRef":
-        return _FakeCollectionRef(self._db, self._path + (name,))
-
-    def get(self) -> _FakeDocSnap:
-        self._db._maybe_fail("get", self._path)
-        return _FakeDocSnap(self.id, self._db._docs.get(self._path), self)
-
-    def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-        self._db._maybe_fail("set", self._path)
-        self._db._set_path(self._path, data, merge=merge)
-
-    def delete(self) -> None:
-        self._db._maybe_fail("delete", self._path)
-        self._db._docs.pop(self._path, None)
-
-
-class _FakeQuery:
-    def __init__(
-        self,
-        db: "_FakeFirestoreDb",
-        path: Tuple[str, ...],
-        filters: Optional[List[Tuple[str, str, Any]]] = None,
-        order_field: Optional[str] = None,
-        order_dir: str = "ASCENDING",
-        limit_n: Optional[int] = None,
-        start_after_id: Optional[str] = None,
-    ) -> None:
-        self._db = db
-        self._path = path
-        self._filters = list(filters or [])
-        self._order_field = order_field
-        self._order_dir = order_dir
-        self._limit_n = limit_n
-        self._start_after_id = start_after_id
-
-    def where(self, field: str, op: str, value: Any) -> "_FakeQuery":
-        return _FakeQuery(
-            self._db,
-            self._path,
-            self._filters + [(field, op, value)],
-            self._order_field,
-            self._order_dir,
-            self._limit_n,
-            self._start_after_id,
-        )
-
-    def order_by(self, field: str, direction: str = "ASCENDING") -> "_FakeQuery":
-        return _FakeQuery(
-            self._db,
-            self._path,
-            self._filters,
-            field,
-            direction,
-            self._limit_n,
-            self._start_after_id,
-        )
-
-    def limit(self, n: int) -> "_FakeQuery":
-        return _FakeQuery(
-            self._db,
-            self._path,
-            self._filters,
-            self._order_field,
-            self._order_dir,
-            n,
-            self._start_after_id,
-        )
-
-    def start_after(self, snap: _FakeDocSnap) -> "_FakeQuery":
-        return _FakeQuery(
-            self._db,
-            self._path,
-            self._filters,
-            self._order_field,
-            self._order_dir,
-            self._limit_n,
-            snap.id,
-        )
-
-    def stream(self):
-        self._db._maybe_fail("stream", self._path)
-        prefix_len = len(self._path) + 1
-        matched: List[Tuple[Tuple[str, ...], Dict[str, Any]]] = []
-        for path, doc in self._db._docs.items():
-            if len(path) != prefix_len or path[:-1] != self._path:
-                continue
-            ok = True
-            for field, op, value in self._filters:
-                val = doc.get(field)
-                if op == "==":
-                    ok = val == value
-                elif op == ">":
-                    ok = val is not None and val > value
-                elif op == ">=":
-                    ok = val is not None and val >= value
-                else:
-                    ok = False
-                if not ok:
-                    break
-            if ok:
-                matched.append((path, doc))
-
-        if self._order_field:
-            reverse = str(self._order_dir).upper().endswith("DESCENDING")
-            matched.sort(
-                key=lambda pair: (pair[1].get(self._order_field, 0), pair[0][-1]),
-                reverse=reverse,
-            )
-
-        if self._start_after_id is not None:
-            for idx, (path, _) in enumerate(matched):
-                if path[-1] == self._start_after_id:
-                    matched = matched[idx + 1 :]
-                    break
-
-        if self._limit_n is not None:
-            matched = matched[: self._limit_n]
-
-        return [_FakeDocSnap(path[-1], doc, _FakeDocRef(self._db, path)) for path, doc in matched]
-
-
-class _FakeCollectionRef(_FakeQuery):
-    def __init__(self, db: "_FakeFirestoreDb", path: Tuple[str, ...]) -> None:
-        super().__init__(db, path)
-
-    def document(self, doc_id: str) -> _FakeDocRef:
-        return _FakeDocRef(self._db, self._path + (doc_id,))
-
-
-class _FakeBatch:
-    def __init__(self, db: "_FakeFirestoreDb") -> None:
-        self._db = db
-        self._ops: List[Tuple[str, Tuple[str, ...], Optional[Dict[str, Any]], bool]] = []
-
-    def set(self, ref: _FakeDocRef, data: Dict[str, Any], merge: bool = False) -> None:
-        self._ops.append(("set", ref._path, copy.deepcopy(data), merge))
-
-    def delete(self, ref: _FakeDocRef) -> None:
-        self._ops.append(("delete", ref._path, None, False))
-
-    def commit(self) -> None:
-        self._db._maybe_fail("batch_commit", ())
-        self._db.batch_commit_sizes.append(len(self._ops))
-        for kind, path, data, merge in self._ops:
-            if kind == "set" and data is not None:
-                self._db._set_path(path, data, merge=merge)
-            elif kind == "delete":
-                self._db._docs.pop(path, None)
-
-
-class _FakeFirestoreDb:
-    def __init__(self) -> None:
-        self._docs: Dict[Tuple[str, ...], Dict[str, Any]] = {}
-        self.fail_on_op: Optional[str] = None
-        self.get_all_calls: List[int] = []
-        self.batch_commit_sizes: List[int] = []
-
-    def _maybe_fail(self, op: str, path: Tuple[str, ...]) -> None:
-        if self.fail_on_op == op or self.fail_on_op == "*":
-            raise RuntimeError(f"Injected Firestore failure on {op}: {path}")
-
-    def _set_path(self, path: Tuple[str, ...], data: Dict[str, Any], merge: bool = False) -> None:
-        if merge and path in self._docs:
-            merged = copy.deepcopy(self._docs[path])
-            merged.update(copy.deepcopy(data))
-            self._docs[path] = merged
-        else:
-            self._docs[path] = copy.deepcopy(data)
-
-    def collection(self, name: str) -> _FakeCollectionRef:
-        return _FakeCollectionRef(self, (name,))
-
-    def get_all(self, refs: List[_FakeDocRef]) -> List[_FakeDocSnap]:
-        self._maybe_fail("get_all", ())
-        self.get_all_calls.append(len(refs))
-        return [_FakeDocSnap(ref.id, self._docs.get(ref._path), ref) for ref in refs]
-
-    def batch(self) -> _FakeBatch:
-        return _FakeBatch(self)
-
-
-def _setup_api_env(monkeypatch, repo) -> TestClient:
+def _setup_api_env(monkeypatch, repo):
     monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
     monkeypatch.delenv("MOVIEBOX_REQUIRE_APPCHECK", raising=False)
     monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
@@ -227,7 +31,7 @@ def _setup_api_env(monkeypatch, repo) -> TestClient:
     monkeypatch.delenv("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", raising=False)
     monkeypatch.delenv("K_SERVICE", raising=False)
     set_ei_repository_for_testing(repo)
-    return TestClient(api.app)
+    return make_test_client(api.app)
 
 
 def _sync_envelope(entity_type: str, entity_id: str, updated_at_ms: int, deleted: bool = False) -> SyncEntityEnvelope:
@@ -455,8 +259,7 @@ def test_link_guest_to_account_and_delete_scope_data_beyond_500() -> None:
 
     assert repo.delete_scope_data(guest_scope) is True
     guest_prefix = ("test_ei_profiles", _safe_doc_id(guest_scope))
-    leftovers = [path for path in fake_db._docs if path[:2] == guest_prefix]
-    assert leftovers == []
+    assert fake_db.docs_under(guest_prefix) == []
 
 
 def test_firestore_configure_rest_transport_sets_host_and_bounded_timeout(monkeypatch) -> None:

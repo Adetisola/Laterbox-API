@@ -6,11 +6,11 @@ import json
 from typing import Any, Dict
 
 import httpx
-from fastapi.testclient import TestClient
 
 import api
 import inbox_resolver
 import security
+from tests.test_support import make_test_client
 
 
 def _bypass_auth(monkeypatch) -> None:
@@ -71,7 +71,7 @@ def test_twitter_syndication_token_and_multi_video_variants(monkeypatch) -> None
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     resp = client.post("/api/inbox/resolve/twitter", json={"url": "https://x.com/TwitterDev/status/1460323737035677698"})
     assert resp.status_code == 200
     body = resp.json()
@@ -112,7 +112,7 @@ def test_twitter_retries_with_token_on_4xx_and_returns_404_if_both_fail(monkeypa
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     resp = client.post("/api/inbox/resolve/twitter", json={"url": "https://x.com/NASA/status/1460323737035677698"})
     assert resp.status_code == 200
     assert len(seen_urls) == 2
@@ -149,7 +149,7 @@ def test_twitter_returns_404_no_media_for_photo_or_text_only(monkeypatch) -> Non
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     resp = client.post("/api/inbox/resolve/twitter", json={"url": "https://twitter.com/SpaceX/status/736313781907685376"})
     assert resp.status_code == 404
     assert resp.json()["detail"] == "no_media"
@@ -198,7 +198,7 @@ def test_instagram_parses_video_carousel_and_photo(monkeypatch) -> None:
         "TimeoutException": httpx.TimeoutException,
     })())
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     r_vid = client.post("/api/inbox/resolve/instagram", json={"url": "https://www.instagram.com/reel/REEL1/"})
     assert r_vid.status_code == 200
     assert r_vid.json() == {
@@ -234,7 +234,7 @@ def test_instagram_parses_video_carousel_and_photo(monkeypatch) -> None:
 def test_instagram_download_endpoint_redirects_without_proxying_bytes(monkeypatch) -> None:
     _bypass_auth(monkeypatch)
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     bad_host = client.get("/api/inbox/download/instagram", params={"url": "https://evil.example.com/payload.mp4"}, follow_redirects=False)
     assert bad_host.status_code == 400
 
@@ -273,7 +273,7 @@ def test_spotify_resolves_via_spotify_metadata_and_piped_youtube_match(monkeypat
     monkeypatch.setenv("SPOTIFY_CLIENT_ID", "sp_test_id")
     monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "sp_test_secret")
     monkeypatch.setenv("PIPED_API_BASE_URL", "https://piped.video/api/v1")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     orig_client = httpx.Client
     seen_verify: list[object] = []
@@ -372,7 +372,7 @@ def test_spotify_returns_no_youtube_match_or_timeout_with_spotify_metadata(monke
     inbox_resolver._reset_spotify_token_cache()
     monkeypatch.setenv("SPOTIFY_CLIENT_ID", "sp_test_id")
     monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "sp_test_secret")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     orig_client = httpx.Client
 

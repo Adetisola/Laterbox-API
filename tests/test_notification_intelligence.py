@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from fastapi.testclient import TestClient
 
 import api
 from config import auth as config_auth
@@ -15,22 +14,11 @@ from notifications_intel.repository import (
     InMemoryNotificationsRepository,
     set_notifications_repository_for_testing,
 )
-from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+from tests.test_support import make_test_client, setup_appcheck_env
 
 
 def _setup_appcheck(monkeypatch) -> str:
-    security_mod = __import__("security")
-    security_mod.reset_jwks_cache()
-    priv, jwk = _generate_rsa_jwk("kid-notif")
-    monkeypatch.setattr(security_mod, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
-    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
-    monkeypatch.setenv(
-        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
-        "1:936855916350:android:faef1568ffc100c3a4a66f",
-    )
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
-    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
-    return _mint_appcheck_token(priv, kid="kid-notif")
+    return setup_appcheck_env(monkeypatch, kid="kid-notif")
 
 
 def test_notification_intelligence_config_exposed_validated_and_diffed(monkeypatch):
@@ -67,7 +55,7 @@ def test_notification_intelligence_config_exposed_validated_and_diffed(monkeypat
         )
         config_service.reset_config_cache()
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get(
             "/config/v1/published?versionCode=228",
             headers={"X-Firebase-AppCheck": appcheck},
@@ -95,7 +83,7 @@ def test_notification_events_ingest_dedupe_and_admin_overview(monkeypatch):
         uid="admin-1", email="admin@laterbox.app"
     )
     now_ms = int(time.time() * 1000)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     try:
         ingest_resp = client.post(
@@ -213,7 +201,7 @@ def test_notification_events_ingest_dedupe_and_admin_overview(monkeypatch):
 def test_notification_events_require_api_auth_and_overview_requires_admin(monkeypatch):
     _setup_appcheck(monkeypatch)
     set_notifications_repository_for_testing(InMemoryNotificationsRepository())
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     try:
         r1 = client.post(
             "/notifications/v1/events",

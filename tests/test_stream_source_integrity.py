@@ -7,20 +7,13 @@ import time
 from typing import Any, Dict, List
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
+from tests.test_support import MockHttpResponse, make_test_client
 
 
-class _MockResp:
-    def __init__(self, status_code: int, payload: Any = None, headers: Dict[str, str] | None = None):
-        self.status_code = status_code
-        self._payload = payload if payload is not None else {}
-        self.headers = headers or {}
-        self.content = b"{}" if status_code == 200 else b""
-
-    def json(self):
-        return self._payload
+def _MockResp(status_code: int, payload: Any = None, headers: Dict[str, str] | None = None):
+    return MockHttpResponse(status_code, payload, headers=headers or {})
 
 
 def _fresh_engine() -> api.MovieBoxEngine:
@@ -1047,7 +1040,7 @@ def test_stream_endpoint_includes_additive_identity_metadata(monkeypatch):
         eng.session = _EmptyH5Sess()
         monkeypatch.setattr(eng, "api_request", fake_api)
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get(f"/api/stream/{sid}?detail_path=dune")
         assert resp.status_code == 200
         body = resp.json()

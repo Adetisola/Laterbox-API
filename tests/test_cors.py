@@ -1,7 +1,6 @@
-from fastapi.testclient import TestClient
-
 import api
 import security
+from tests.test_support import make_test_client
 
 SITE_CUSTOM = "https://laterbox.xyz"
 SITE_WWW = "https://www.laterbox.xyz"
@@ -33,7 +32,7 @@ def test_dev_origins_are_opt_in_and_separate(monkeypatch):
 
 
 def test_preflight_allowed_origin_for_website_routes():
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     for origin in DEFAULT_ORIGINS:
         for path in ("/home", "/search", "/detail/123"):
             resp = client.options(
@@ -54,7 +53,7 @@ def test_preflight_allowed_origin_for_website_routes():
 
 
 def test_preflight_control_centre_admin_routes_and_session_header():
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     for path, method in (
         ("/config/v1/admin/overview", "GET"),
         ("/config/v1/admin/publish", "POST"),
@@ -79,7 +78,7 @@ def test_preflight_control_centre_admin_routes_and_session_header():
 
 
 def test_preflight_post_allowed():
-    resp = TestClient(api.app).options(
+    resp = make_test_client(api.app).options(
         "/movies/metadata/runtimes",
         headers={"Origin": SITE, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"},
     )
@@ -88,7 +87,7 @@ def test_preflight_post_allowed():
 
 
 def test_preflight_untrusted_origin_rejected():
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     for bad_origin in (
         EVIL,
         "http://laterbox.xyz",
@@ -106,7 +105,7 @@ def test_preflight_untrusted_origin_rejected():
 
 
 def test_success_response_has_cors_only_for_trusted_origin():
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     for origin in DEFAULT_ORIGINS:
         ok = client.get("/health", headers={"Origin": origin})
         assert ok.status_code == 200
@@ -118,7 +117,7 @@ def test_success_response_has_cors_only_for_trusted_origin():
 def test_error_response_has_cors_and_auth_still_enforced(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("MOVIEBOX_API_KEY", "my-api-key")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     for origin in DEFAULT_ORIGINS:
         for path in ("/home", "/search?q=avatar"):
@@ -139,7 +138,7 @@ def test_error_response_has_cors_and_auth_still_enforced(monkeypatch):
 def test_android_style_requests_without_origin_unaffected(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
     monkeypatch.setenv("MOVIEBOX_API_KEY", "my-api-key")
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     resp = client.get("/detail/not$valid", headers={"X-API-Key": "my-api-key"})
     assert resp.status_code == 400  # auth passed; no Origin header needed
     assert "access-control-allow-origin" not in resp.headers

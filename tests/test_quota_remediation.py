@@ -2,92 +2,31 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
-from fastapi.testclient import TestClient
+import pytest
 
 import api
-from analytics.models import AnalyticsEventInput
 from analytics.repository import FirestoreAnalyticsRepository
 from config import auth as config_auth
 from config.models import AdminPrincipal
 from ei import v3_catalog, v3_ingestion
-from ei.v3_models import CatalogRecordV3, CatalogShardV3, ProviderPresenceV3
+from ei.v3_models import CatalogRecordV3, ProviderPresenceV3
 from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
 from notifications_intel.repository import FirestoreNotificationsRepository
-
-
-import pytest  # noqa: E402
+from tests.test_support import (
+    InMemoryFirestoreDb,
+    NonTransactionalFirestore,
+    make_analytics_event,
+    make_test_client,
+)
 
 pytestmark = pytest.mark.usefixtures("passive_index_enabled")
 
 
-class _FakeSnap:
-    def __init__(self, doc_id: str, data: Dict[str, Any] | None) -> None:
-        self.id = doc_id
-        self._data = data
-        self.exists = data is not None
-
-    def to_dict(self) -> Dict[str, Any] | None:
-        return dict(self._data) if self._data is not None else None
-
-
-class _CountingSubCollection:
-    def __init__(self, docs: Dict[str, Dict[str, Any]]) -> None:
-        self._docs = docs
-        self.stream_calls = 0
-
-    def document(self, doc_id: str) -> "_CountingDocRef":
-        return _CountingDocRef(self._docs, doc_id)
-
-    def stream(self) -> List[_FakeSnap]:
-        self.stream_calls += 1
-        return [_FakeSnap(k, v) for k, v in self._docs.items()]
-
-
-class _CountingDocRef:
-    def __init__(self, store: Dict[str, Dict[str, Any]], doc_id: str, subcols: Dict[str, _CountingSubCollection] | None = None) -> None:
-        self._store = store
-        self.id = doc_id
-        self._subcols = subcols if subcols is not None else {}
-
-    def get(self) -> _FakeSnap:
-        return _FakeSnap(self.id, self._store.get(self.id))
-
-    def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-        if merge and self.id in self._store:
-            self._store[self.id].update(data)
-        else:
-            self._store[self.id] = dict(data)
-
-    def collection(self, name: str) -> _CountingSubCollection:
-        return self._subcols.setdefault(name, _CountingSubCollection({}))
-
-
-class _FakeCatalogCollection:
-    def __init__(self) -> None:
-        self.docs: Dict[str, Dict[str, Any]] = {}
-        self.subcols: Dict[str, Dict[str, _CountingSubCollection]] = {}
-
-    def document(self, doc_id: str) -> _CountingDocRef:
-        return _CountingDocRef(self.docs, doc_id, self.subcols.setdefault(doc_id, {}))
-
-
-class _FakeCatalogDb:
-    def __init__(self) -> None:
-        self.cols: Dict[str, _FakeCatalogCollection] = {}
-
-    def collection(self, name: str) -> _FakeCatalogCollection:
-        return self.cols.setdefault(name, _FakeCatalogCollection())
-
-    def get_all(self, refs: List[_CountingDocRef]) -> List[_FakeSnap]:
-        return [r.get() for r in refs]
-
-
 def test_ei_v3_cold_resolve_and_stream_outcome_avoid_subcollection_streams():
-    db = _FakeCatalogDb()
-    repo = EiV3Repository(prefix="testlb", db_override=db)
+    db = InMemoryFirestoreDb()
+    repo = EiV3Repository(prefix="testlb", db_override=NonTransactionalFirestore(db))
     rec = CatalogRecordV3(
         canonicalId="imdb:tt0133093",
         mediaKey="moviebox:matrix1",
@@ -109,10 +48,9 @@ def test_ei_v3_cold_resolve_and_stream_outcome_avoid_subcollection_streams():
     # Simulate a cold Vercel serverless instance (clear all in-memory caches)
     repo.invalidate_catalog_cache()
     repo._fs_full_scans = 0
-    cat_col = db.collection("testlb_ei_v3_catalog")
-    for subs in cat_col.subcols.values():
-        for sc in subs.values():
-            sc.stream_calls = 0
+    for path, col in db.cols.items():
+        if len(path) > 1 and path[0] == "testlb_ei_v3_catalog":
+            col.stream_calls = 0
 
     # Cold lookup by provider key and stream outcome must NOT call sub_col.stream()
     resolved = repo.resolve_catalog_record("moviebox:matrix1")
@@ -126,10 +64,7 @@ def test_ei_v3_cold_resolve_and_stream_outcome_avoid_subcollection_streams():
     stats = repo.get_catalog_index_stats()
     assert stats.totalRecords == 1
 
-    total_stream_calls = sum(
-        sc.stream_calls for subs in cat_col.subcols.values() for sc in subs.values()
-    )
-    assert total_stream_calls == 0
+    assert db.subcollection_stream_calls("testlb_ei_v3_catalog") == 0
     op_stats = repo.get_operational_stats()
     assert op_stats["firestoreFullScans"] == 0
 
@@ -158,90 +93,23 @@ def test_ei_v3_passive_index_and_stream_outcome_cooldown_debounce():
 
 
 def test_analytics_batch_ingest_and_bounded_overview_and_quota_fallback(monkeypatch):
-    class _BoundQuery:
-        def __init__(self, docs: Dict[str, Dict[str, Any]]) -> None:
-            self._docs = docs
-            self.limit_applied: int | None = None
+    import time as _time
 
-        def where(self, *args: Any, **kwargs: Any) -> "_BoundQuery":
-            return self
-
-        def limit(self, n: int) -> "_BoundQuery":
-            self.limit_applied = n
-            return self
-
-        def stream(self) -> List[_FakeSnap]:
-            items = list(self._docs.items())
-            if self.limit_applied is not None:
-                items = items[: self.limit_applied]
-            return [_FakeSnap(k, v) for k, v in items]
-
-    class _Batch:
-        def __init__(self) -> None:
-            self.ops: List[tuple[_CountingDocRef, Dict[str, Any], bool]] = []
-
-        def set(self, ref: _CountingDocRef, data: Dict[str, Any], merge: bool = False) -> None:
-            self.ops.append((ref, data, merge))
-
-        @staticmethod
-        def _apply_merge(dst: Dict[str, Any], src: Dict[str, Any]) -> Dict[str, Any]:
-            out = dict(dst)
-            for k, v in src.items():
-                if hasattr(v, "value") and type(v).__name__ == "Increment":
-                    out[k] = int(out.get(k, 0) or 0) + int(v.value)
-                elif isinstance(v, dict) and isinstance(out.get(k), dict):
-                    out[k] = _Batch._apply_merge(out[k], v)
-                elif isinstance(v, dict):
-                    out[k] = _Batch._apply_merge({}, v)
-                else:
-                    out[k] = v
-            return out
-
-        def commit(self) -> None:
-            for ref, data, merge in self.ops:
-                if merge:
-                    ref._store[ref.id] = self._apply_merge(ref._store.get(ref.id, {}), data)
-                else:
-                    ref._store[ref.id] = self._apply_merge({}, data)
-
-    class _BatchCol(_BoundQuery):
-        def __init__(self) -> None:
-            super().__init__({})
-
-        def document(self, doc_id: str) -> _CountingDocRef:
-            return _CountingDocRef(self._docs, doc_id)
-
-    class _BatchDb:
-        def __init__(self) -> None:
-            self.cols: Dict[str, _BatchCol] = {}
-            self.batches_committed = 0
-
-        def collection(self, name: str) -> _BatchCol:
-            return self.cols.setdefault(name, _BatchCol())
-
-        def get_all(self, refs: List[_CountingDocRef]) -> List[_FakeSnap]:
-            return [r.get() for r in refs]
-
-        def batch(self) -> _Batch:
-            self.batches_committed += 1
-            return _Batch()
-
-    db = _BatchDb()
+    db = InMemoryFirestoreDb()
     repo = FirestoreAnalyticsRepository(prefix="testlb")
     monkeypatch.setattr(repo, "_db", lambda: db)
 
-    import time as _time
     now_ms = int(_time.time() * 1000)
     events = [
-        AnalyticsEventInput(
-            eventId=f"event-id-{i:04d}",
-            installId="install-id-1",
-            sessionId="session-id-1",
-            eventType="app_session_started" if i == 0 else "screen_viewed",
-            screenId=None if i == 0 else "inbox",
-            timestampMs=now_ms - 5000 + i * 1000,
-            versionName="1.0.94",
-            versionCode=230,
+        make_analytics_event(
+            f"event-id-{i:04d}",
+            "app_session_started" if i == 0 else "screen_viewed",
+            ts_ms=now_ms - 5000 + i * 1000,
+            install_id="install-id-1",
+            session_id="session-id-1",
+            screen_id=None if i == 0 else "inbox",
+            version_name="1.0.94",
+            version_code=230,
         )
         for i in range(4)
     ]
@@ -258,9 +126,9 @@ def test_analytics_batch_ingest_and_bounded_overview_and_quota_fallback(monkeypa
     # Overview applies .limit() to live/installs/windows queries
     overview = repo.get_overview(range_key="4d")
     assert overview["kpis"]["totalEvents"] == 4
-    assert db.collection("testlb_analytics_installs").limit_applied == 2000
-    assert db.collection("testlb_analytics_live_sessions").limit_applied == 500
-    assert db.collection("testlb_analytics_session_windows").limit_applied == 2000
+    assert 2000 in db.limits_by_col.get("testlb_analytics_installs", [])
+    assert 500 in db.limits_by_col.get("testlb_analytics_live_sessions", [])
+    assert 2000 in db.limits_by_col.get("testlb_analytics_session_windows", [])
 
     # Quota exhaustion returns stale overview instead of crashing
     class ResourceExhausted(Exception):
@@ -293,7 +161,7 @@ def test_notifications_repo_uses_configured_database_id_and_routes_surface_503(m
         uid="admin-1", email="admin@laterbox.xyz", claims={"admin": True}
     )
     try:
-        resp = TestClient(api.app).get("/config/v1/admin/notifications/overview")
+        resp = make_test_client(api.app).get("/config/v1/admin/notifications/overview")
         assert resp.status_code == 503
         assert resp.json()["detail"]["code"] == "firestore_quota_exceeded"
     finally:

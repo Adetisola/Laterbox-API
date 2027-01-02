@@ -1,5 +1,6 @@
 import copy
-from fastapi.testclient import TestClient
+
+import pytest
 
 import api
 import security
@@ -8,21 +9,15 @@ from config import service as config_service
 from config.models import AdminPrincipal, default_config_payload
 from config.repository import FirestoreConfigRepository, InMemoryConfigRepository
 from config.validation import validate_config_payload
-from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+from tests.test_support import (
+    InMemoryFirestoreDb,
+    make_test_client,
+    setup_appcheck_env,
+)
 
 
 def _setup_appcheck(monkeypatch):
-    security.reset_jwks_cache()
-    priv, jwk = _generate_rsa_jwk("kid-rc")
-    monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
-    monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
-    monkeypatch.setenv(
-        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
-        "1:936855916350:android:faef1568ffc100c3a4a66f",
-    )
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
-    monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
-    return _mint_appcheck_token(priv, kid="kid-rc")
+    return setup_appcheck_env(monkeypatch, kid="kid-rc")
 
 
 def _reset_env(repo=None):
@@ -30,86 +25,12 @@ def _reset_env(repo=None):
     config_service.set_config_repository_for_testing(repo or InMemoryConfigRepository())
 
 
-# ---------------------------------------------------------------------------
-# Fake Firestore DB for testing FirestoreConfigRepository transactions
-# ---------------------------------------------------------------------------
-
-
-class _FakeSnap:
-    def __init__(self, doc_id: str, data):
-        self.id = doc_id
-        self._data = copy.deepcopy(data) if data is not None else None
-        self.exists = data is not None
-
-    def to_dict(self):
-        return copy.deepcopy(self._data)
-
-
-class _FakeDocRef:
-    def __init__(self, store: dict, col_name: str, doc_id: str):
-        self._store = store
-        self._col_name = col_name
-        self._doc_id = doc_id
-
-    def get(self, transaction=None):
-        _ = transaction
-        return _FakeSnap(self._doc_id, self._store.setdefault(self._col_name, {}).get(self._doc_id))
-
-    def set(self, data):
-        self._store.setdefault(self._col_name, {})[self._doc_id] = copy.deepcopy(data)
-
-
-class _FakeQuery:
-    def __init__(self, docs, field, direction, limit_n=None):
-        self._docs = docs
-        self._field = field
-        self._desc = str(direction).upper().startswith("DESC")
-        self._limit = limit_n
-
-    def limit(self, n):
-        return _FakeQuery(self._docs, self._field, "DESCENDING" if self._desc else "ASCENDING", n)
-
-    def stream(self):
-        items = sorted(self._docs.items(), key=lambda kv: kv[1].get(self._field, 0), reverse=self._desc)
-        if self._limit:
-            items = items[: self._limit]
-        return [_FakeSnap(k, v) for k, v in items]
-
-
-class _FakeCollection:
-    def __init__(self, store: dict, name: str):
-        self._store = store
-        self._name = name
-
-    def document(self, doc_id: str):
-        return _FakeDocRef(self._store, self._name, doc_id)
-
-    def order_by(self, field: str, direction: str = "ASCENDING"):
-        return _FakeQuery(self._store.get(self._name, {}), field, direction)
-
-
-class _FakeTransaction:
-    def __init__(self, store: dict):
-        self._store = store
-        self._ops = []
-
-    def set(self, doc_ref: _FakeDocRef, data: dict):
-        self._ops.append((doc_ref, copy.deepcopy(data)))
-
-    def commit(self):
-        for ref, data in self._ops:
-            ref.set(data)
-
-
-class _FakeFirestoreDb:
-    def __init__(self):
-        self.store = {}
-
-    def collection(self, name: str):
-        return _FakeCollection(self.store, name)
-
-    def transaction(self):
-        return _FakeTransaction(self.store)
+def _mock_admin_cookie(monkeypatch, uid: str = "admin-1", email: str = "ops@laterbox.app"):
+    monkeypatch.setattr(
+        config_auth,
+        "verify_firebase_admin_session_cookie",
+        lambda c: AdminPrincipal(uid=uid, email=email, claims={"admin": True}),
+    )
 
 
 class _TransactionalFirestoreRepo(FirestoreConfigRepository):
@@ -127,37 +48,27 @@ class _TransactionalFirestoreRepo(FirestoreConfigRepository):
             raise self._translate_firestore_error(operation, exc) from exc
 
 
-def test_validation_rejects_invalid_and_unsafe_configurations():
-    base = default_config_payload().model_dump(mode="json")
-
-    bad_feat = copy.deepcopy(base)
-    bad_feat["features"]["arbitrary_unknown_flag"] = False
-    model, errs = validate_config_payload(bad_feat)
-    assert model is None and any(e["field"] == "features" for e in errs)
-
-    bad_ui = copy.deepcopy(base)
-    bad_ui["ui"]["components"].append({"id": "bad", "type": "custom_html_widget", "surface": "inbox"})
-    model, errs = validate_config_payload(bad_ui)
+@pytest.mark.parametrize(
+    "mutator,field_substr",
+    [
+        (lambda c: c["features"].__setitem__("arbitrary_unknown_flag", False), "features"),
+        (lambda c: c["ui"]["components"].append({"id": "bad", "type": "custom_html_widget", "surface": "inbox"}), ""),
+        (lambda c: c.__setitem__("maintenance", {"enabled": True, "mode": "partial", "title": "<script>alert(1)</script>", "message": "ok", "allowLocalOfflineAccess": True}), "maintenance"),
+        (lambda c: c.__setitem__("versionPolicy", {"minimumSupportedVersionCode": 70, "recommendedVersionCode": 65, "enforcementEnabled": True, "recommendedTag": "", "updateMessage": ""}), "minimumSupportedVersionCode"),
+        (lambda c: c.__setitem__("announcements", [{"id": "a1", "title": "Hi", "message": "Msg", "actionDestination": "javascript:alert(1)"}]), "actionDestination"),
+    ],
+)
+def test_validation_rejects_invalid_and_unsafe_configurations(mutator, field_substr):
+    payload = default_config_payload().model_dump(mode="json")
+    mutator(payload)
+    model, errs = validate_config_payload(payload)
     assert model is None and errs
-
-    bad_xss = copy.deepcopy(base)
-    bad_xss["maintenance"] = {"enabled": True, "mode": "partial", "title": "<script>alert(1)</script>", "message": "ok", "allowLocalOfflineAccess": True}
-    model, errs = validate_config_payload(bad_xss)
-    assert model is None and any("maintenance" in e["field"] for e in errs)
-
-    bad_ver = copy.deepcopy(base)
-    bad_ver["versionPolicy"] = {"minimumSupportedVersionCode": 70, "recommendedVersionCode": 65, "enforcementEnabled": True, "recommendedTag": "", "updateMessage": ""}
-    model, errs = validate_config_payload(bad_ver)
-    assert model is None and any("minimumSupportedVersionCode" in e["field"] for e in errs)
-
-    bad_dest = copy.deepcopy(base)
-    bad_dest["announcements"] = [{"id": "a1", "title": "Hi", "message": "Msg", "actionDestination": "javascript:alert(1)"}]
-    model, errs = validate_config_payload(bad_dest)
-    assert model is None and any("actionDestination" in e["field"] for e in errs)
+    if field_substr:
+        assert any(field_substr in e["field"] for e in errs)
 
 
 def test_firestore_repository_transactions_revisions_and_rollback():
-    db = _FakeFirestoreDb()
+    db = InMemoryFirestoreDb()
     repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
     admin = AdminPrincipal(uid="admin-1", email="admin@example.com")
 
@@ -207,7 +118,7 @@ def test_firestore_repository_transactions_revisions_and_rollback():
 def test_public_endpoint_requires_appcheck_and_supports_etag_and_capability_filtering(monkeypatch):
     _reset_env()
     appcheck = _setup_appcheck(monkeypatch)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Missing App Check rejected
     assert client.get("/config/v1/published").status_code == 401
@@ -234,7 +145,7 @@ def test_public_endpoint_requires_appcheck_and_supports_etag_and_capability_filt
 def test_admin_endpoints_enforce_firebase_admin_claims_distinct_from_appcheck(monkeypatch):
     _reset_env()
     appcheck = _setup_appcheck(monkeypatch)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # App Check alone must NOT grant admin access
     assert client.get("/config/v1/admin/overview", headers={"X-Firebase-AppCheck": appcheck}).status_code == 401
@@ -275,7 +186,7 @@ def test_admin_draft_validate_publish_rollback_and_cache_invalidation(monkeypatc
         lambda c: AdminPrincipal(uid="admin-9", email="ops@example.com", claims={"admin": True}),
     )
     headers = {"X-Firebase-Session": "admin-cookie"}
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Prime public cache
     p0 = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
@@ -319,7 +230,7 @@ def test_firestore_outage_serves_stale_cache_when_warm_and_503_when_cold(monkeyp
     _reset_env()
     try:
         appcheck = _setup_appcheck(monkeypatch)
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         # Warm cache
         assert client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck}).status_code == 200
@@ -359,7 +270,7 @@ def test_admin_direct_atomic_publish_and_concurrent_conflict_protection(monkeypa
         ),
     )
     headers = {"X-Firebase-Session": "admin-cookie"}
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     # Admin A and Admin B both start from published revision 0
     pub_initial = client.get("/config/v1/admin/published", headers=headers).json()
@@ -554,12 +465,8 @@ def test_checkpoint3_schema_multi_surface_hero_carousel_and_featured_limit():
 
 def test_hero_asset_upload_validation_and_serving(monkeypatch):
     _reset_env()
-    monkeypatch.setattr(
-        config_auth,
-        "verify_firebase_admin_session_cookie",
-        lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
-    )
-    client = TestClient(api.app)
+    _mock_admin_cookie(monkeypatch)
+    client = make_test_client(api.app)
     headers = {"X-Firebase-Session": "admin-cookie"}
 
     # Unauthenticated upload blocked
@@ -610,7 +517,7 @@ def test_maintenance_mode_gates_online_endpoints_while_preserving_config_and_hea
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         cfg = default_config_payload().model_dump(mode="json")
         cfg["maintenance"] = {
@@ -652,7 +559,7 @@ def test_published_config_headers_default_interval_and_five_second_ttl(monkeypat
     try:
         monkeypatch.delenv("LATERBOX_CONFIG_CACHE_TTL_SEC", raising=False)
         appcheck = _setup_appcheck(monkeypatch)
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         # Default payload advertises 15s minRefreshIntervalSeconds for responsive propagation
         resp = client.get("/config/v1/published", headers={"X-Firebase-AppCheck": appcheck})
@@ -693,7 +600,7 @@ def test_notice_inclusive_version_boundaries_67_to_68_all_six_surfaces_and_maint
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         admin_headers = {"X-Firebase-Session": "admin-cookie"}
         all_surfaces = ["inbox", "collections", "movies", "downloads", "archive", "assistant"]
         caps = ",".join(["multi_surface", "ui:floating_notice"] + [f"surface:{s}" for s in all_surfaces])
@@ -790,7 +697,7 @@ def test_notice_inclusive_version_boundaries_67_to_68_all_six_surfaces_and_maint
 
 
 def test_publish_app_version_enforcement_63_to_72_and_immediate_readback(monkeypatch):
-    db = _FakeFirestoreDb()
+    db = InMemoryFirestoreDb()
     repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
     _reset_env(repo)
     try:
@@ -800,7 +707,7 @@ def test_publish_app_version_enforcement_63_to_72_and_immediate_readback(monkeyp
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         admin_headers = {"X-Firebase-Session": "admin-cookie"}
 
         # 1. Publish blocking policy for CI release codes 194 (v1.0.63) -> 206 (v1.0.72) alongside notices & maintenance
@@ -901,7 +808,7 @@ def test_publish_app_version_enforcement_63_to_72_and_immediate_readback(monkeyp
 def test_publish_firestore_failures_return_structured_errors_without_partial_writes(monkeypatch):
     from google.api_core import exceptions as api_core_exceptions
 
-    db = _FakeFirestoreDb()
+    db = InMemoryFirestoreDb()
     repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
     _reset_env(repo)
     try:
@@ -910,7 +817,7 @@ def test_publish_firestore_failures_return_structured_errors_without_partial_wri
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         admin_headers = {"X-Firebase-Session": "admin-cookie"}
 
         # Seed initial valid published revision 1
@@ -934,10 +841,12 @@ def test_publish_firestore_failures_return_structured_errors_without_partial_wri
             "updateMessage": "Blocking update.",
         }
 
-        class _FailingTx(_FakeTransaction):
-            def __init__(self, store, exc_factory):
-                super().__init__(store)
+        class _FailingTx:
+            def __init__(self, exc_factory):
                 self._exc_factory = exc_factory
+
+            def set(self, *args, **kwargs):
+                pass
 
             def commit(self):
                 raise self._exc_factory()
@@ -950,7 +859,7 @@ def test_publish_firestore_failures_return_structured_errors_without_partial_wri
         for exc_factory, expected_status, expected_code in cases:
             repo._cached_db = db
             repo._cached_db_id = ""
-            monkeypatch.setattr(db, "transaction", lambda f=exc_factory: _FailingTx(db.store, f))
+            monkeypatch.setattr(db, "transaction", lambda f=exc_factory: _FailingTx(f))
             resp = client.post(
                 "/config/v1/admin/publish",
                 json={"expectedBaseRevision": 1, "summary": "Should fail safely", "confirm": True, "config": failing_cfg},
@@ -971,7 +880,7 @@ def test_publish_firestore_failures_return_structured_errors_without_partial_wri
 def test_admin_publish_rejects_invalid_payload_and_unauthenticated_requests(monkeypatch):
     _reset_env()
     try:
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         # Unauthenticated request must fail with 401/403, never 500
         unauth = client.post(
@@ -1021,7 +930,7 @@ def test_analytics_overview_firestore_failure_returns_structured_503(monkeypatch
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp = client.get("/config/v1/admin/analytics/overview", headers={"X-Firebase-Session": "admin-cookie"})
         assert resp.status_code == 503
         body = resp.json()
@@ -1036,7 +945,7 @@ def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(mo
     from google.auth.credentials import AnonymousCredentials
     from google.cloud import firestore_v1
 
-    db = _FakeFirestoreDb()
+    db = InMemoryFirestoreDb()
     repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
     _reset_env(repo)
     try:
@@ -1045,7 +954,7 @@ def test_admin_publish_partial_maintenance_and_rest_transport_bounded_timeout(mo
             "verify_firebase_admin_session_cookie",
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         admin_headers = {"X-Firebase-Session": "admin-cookie"}
 
         cfg = default_config_payload().model_dump(mode="json")
@@ -1119,7 +1028,7 @@ def test_notice_duration_timers_and_notices_endpoint_filter_expired(monkeypatch)
             lambda c: AdminPrincipal(uid="admin-1", email="ops@laterbox.app", claims={"admin": True}),
         )
         admin_headers = {"X-Firebase-Session": "admin-cookie"}
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         base_now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -1242,7 +1151,7 @@ def test_notice_duration_timers_and_notices_endpoint_filter_expired(monkeypatch)
 def test_experience_intelligence_kill_switches_validation_and_filtering(monkeypatch):
     _reset_env()
     appcheck = _setup_appcheck(monkeypatch)
-    db = _FakeFirestoreDb()
+    db = InMemoryFirestoreDb()
     repo = _TransactionalFirestoreRepo(db_client=db, prefix="laterbox")
     config_service.set_config_repository_for_testing(repo)
     config_service.reset_config_cache()
@@ -1263,7 +1172,7 @@ def test_experience_intelligence_kill_switches_validation_and_filtering(monkeypa
         )
         config_service.reset_config_cache()
 
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
         resp_old = client.get(
             "/config/v1/published?versionCode=83&capabilities=feature:experience_intelligence_enabled,feature:contextual_notification_governor_enabled",
             headers={"X-Firebase-AppCheck": appcheck},
@@ -1395,57 +1304,32 @@ def test_festive_experience_defaults_and_backward_compatibility():
     assert fe.newYear.celebration.headlineLine2 == "NEW YEAR"
 
 
-def test_festive_experience_validation_bounds_and_schedules():
-    from config.models import default_config_payload
-    from config.validation import validate_config_payload
-
-    # Invalid snow intensity
-    bad_snow = default_config_payload().model_dump(mode="json")
-    bad_snow["festiveExperience"]["winterAtmosphere"]["snowIntensity"] = 101
-    parsed, errs = validate_config_payload(bad_snow)
+@pytest.mark.parametrize(
+    "path,value,field_substr",
+    [
+        (("winterAtmosphere", "snowIntensity"), 101, ""),
+        (("newYear", "celebration", "fireworksIntensity"), -5, ""),
+        (("winterAtmosphere", "startMonthDay"), "02-30", "startMonthDay"),
+        (("winterAtmosphere", "startMonthDay"), "13-01", "startMonthDay"),
+        (("winterAtmosphere", "startMonthDay"), "12/25", "startMonthDay"),
+        (("winterAtmosphere", "startMonthDay"), "2026-12-25", "startMonthDay"),
+        (("newYear", "countdown", "leadDays"), 0, ""),
+        (("newYear", "countdown", "headerRotationIntervalSeconds"), 2, ""),
+        (("christmas", "modal", "message"), "<script>alert(1)</script>", "christmas.modal.message"),
+        (("christmas", "modal", "message"), "A" * 401, ""),
+        (("valentines",), {"enabled": True}, ""),
+    ],
+)
+def test_festive_experience_validation_bounds_and_schedules(path, value, field_substr):
+    payload = default_config_payload().model_dump(mode="json")
+    target = payload["festiveExperience"]
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    parsed, errs = validate_config_payload(payload)
     assert parsed is None and errs
-
-    # Invalid fireworks intensity
-    bad_fw = default_config_payload().model_dump(mode="json")
-    bad_fw["festiveExperience"]["newYear"]["celebration"]["fireworksIntensity"] = -5
-    parsed, errs = validate_config_payload(bad_fw)
-    assert parsed is None and errs
-
-    # Invalid calendar MM-DD dates (02-30, 13-01, bad format)
-    for bad_date in ("02-30", "13-01", "12/25", "2026-12-25"):
-        bad_sched = default_config_payload().model_dump(mode="json")
-        bad_sched["festiveExperience"]["winterAtmosphere"]["startMonthDay"] = bad_date
-        parsed, errs = validate_config_payload(bad_sched)
-        assert parsed is None and any("startMonthDay" in e["field"] for e in errs), f"Expected error for {bad_date}"
-
-    # Invalid countdown leadDays and rotation interval
-    bad_lead = default_config_payload().model_dump(mode="json")
-    bad_lead["festiveExperience"]["newYear"]["countdown"]["leadDays"] = 0
-    parsed, errs = validate_config_payload(bad_lead)
-    assert parsed is None and errs
-
-    bad_rot = default_config_payload().model_dump(mode="json")
-    bad_rot["festiveExperience"]["newYear"]["countdown"]["headerRotationIntervalSeconds"] = 2
-    parsed, errs = validate_config_payload(bad_rot)
-    assert parsed is None and errs
-
-    # Unsafe HTML/script markup rejected
-    bad_html = default_config_payload().model_dump(mode="json")
-    bad_html["festiveExperience"]["christmas"]["modal"]["message"] = "<script>alert(1)</script>"
-    parsed, errs = validate_config_payload(bad_html)
-    assert parsed is None and any("christmas.modal.message" in e["field"] for e in errs)
-
-    # Message length boundary rejected
-    bad_len = default_config_payload().model_dump(mode="json")
-    bad_len["festiveExperience"]["christmas"]["modal"]["message"] = "A" * 401
-    parsed, errs = validate_config_payload(bad_len)
-    assert parsed is None and errs
-
-    # Unknown campaign/property rejected (extra="forbid")
-    bad_extra = default_config_payload().model_dump(mode="json")
-    bad_extra["festiveExperience"]["valentines"] = {"enabled": True}
-    parsed, errs = validate_config_payload(bad_extra)
-    assert parsed is None and errs
+    if field_substr:
+        assert any(field_substr in e["field"] for e in errs)
 
 
 def test_festive_experience_publish_readback_diff_and_rollback():

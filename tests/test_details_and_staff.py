@@ -1,15 +1,9 @@
-from fastapi.testclient import TestClient
-
 import api
+from tests.test_support import MockHttpResponse, make_test_client
 
 
-class _MockResp:
-    def __init__(self, status_code=200, json_data=None):
-        self.status_code = status_code
-        self._json = json_data if json_data is not None else {}
-
-    def json(self):
-        return self._json
+def _MockResp(status_code=200, json_data=None):
+    return MockHttpResponse(status_code, json_data, headers={})
 
 
 def test_detail_enriches_stars_stills_seasons_all_ep_and_related(monkeypatch):
@@ -116,7 +110,7 @@ def test_detail_enriches_stars_stills_seasons_all_ep_and_related(monkeypatch):
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/detail/6207982430134357800")
         assert resp.status_code == 200
@@ -177,7 +171,7 @@ def test_episodes_merges_h5_all_ep_and_falls_back_when_native_403(monkeypatch):
         monkeypatch.setattr(eng, "api_request", failing_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/episodes/6207982430134357800")
         assert resp.status_code == 200
@@ -232,7 +226,7 @@ def test_staff_titles_validates_id_and_filters_subject_types(monkeypatch):
 
         monkeypatch.setattr(eng, "_create_session", lambda: _StaffSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         assert client.get("/staff/not-numeric/titles").status_code == 400
 
@@ -287,7 +281,7 @@ def test_detail_falls_back_to_h5_when_native_fails(monkeypatch):
         monkeypatch.setattr(eng, "api_request", failing_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/detail/8906247916759695608")
         assert resp.status_code == 200
@@ -361,7 +355,7 @@ def test_episode_sizes_resolves_progressive_qualities_and_caches_streams(monkeyp
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _NoWebSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/episodes/6207982430134357800/sizes?se=1&detail_path=breaking-bad")
         assert resp.status_code == 200
@@ -431,7 +425,7 @@ def test_detail_extracts_normalized_trailer_and_rejects_mismatched_subject(monke
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         ok_resp = client.get("/detail/101")
         assert ok_resp.status_code == 200
@@ -490,7 +484,7 @@ def test_stream_passes_through_optional_intro_recap_markers_and_returns_none_whe
         monkeypatch.setattr(eng, "_create_session", lambda: _NoWebSession())
         eng.reset_session()
         eng.bearer_token = "tok"
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         with_markers = client.get("/api/stream/101?se=1&ep=2&detail_path=sample")
         assert with_markers.status_code == 200
@@ -585,7 +579,7 @@ def test_detail_preserves_h5_trailer_when_native_trailer_empty_or_mismatched_and
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _H5Session())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         res1 = client.get("/detail/501")
         assert res1.status_code == 200
@@ -680,7 +674,7 @@ def test_get_streams_filters_stub_clips_adds_hls_and_safe_hakunaymatata_headers(
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         monkeypatch.setattr(eng, "_create_session", lambda: _PlaySession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/api/stream/9901?detail_path=avatar-sample")
         assert resp.status_code == 200

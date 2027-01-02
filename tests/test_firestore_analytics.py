@@ -5,132 +5,21 @@ from __future__ import annotations
 import copy
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
 
 import pytest
-from firebase_admin import firestore as fb_firestore
 
 from analytics.models import AnalyticsEventInput, RETENTION_DAYS
 from analytics.repository import FirestoreAnalyticsRepository
+from tests.test_support import InMemoryFirestoreDb, make_analytics_event
 
 
-class _FakeSnapshot:
-    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]]) -> None:
-        self.id = doc_id
-        self._data = copy.deepcopy(data) if data is not None else None
-        self.exists = self._data is not None
+class _FakeFirestoreDb(InMemoryFirestoreDb):
+    """Transaction-only Firestore double (hides batch() to exercise atomic tx path)."""
 
-    def to_dict(self) -> Optional[Dict[str, Any]]:
-        return copy.deepcopy(self._data) if self._data is not None else None
-
-
-class _FakeDocumentRef:
-    def __init__(self, store: Dict[str, Dict[str, Dict[str, Any]]], col_name: str, doc_id: str) -> None:
-        self._store = store
-        self.col_name = col_name
-        self.id = doc_id
-
-    def get(self, transaction: Any = None) -> _FakeSnapshot:
-        if transaction is not None:
-            return transaction.get_doc(self)
-        data = self._store.get(self.col_name, {}).get(self.id)
-        return _FakeSnapshot(self.id, data)
-
-
-class _FakeQuery:
-    def __init__(self, docs: Dict[str, Dict[str, Any]], field: str, op: str, value: Any) -> None:
-        self._docs = docs
-        self._field = field
-        self._op = op
-        self._value = value
-
-    def stream(self) -> List[_FakeSnapshot]:
-        out = []
-        for doc_id, data in self._docs.items():
-            val = data.get(self._field)
-            if self._op == ">=" and val is not None and val >= self._value:
-                out.append(_FakeSnapshot(doc_id, data))
-        return out
-
-
-class _FakeCollectionRef:
-    def __init__(self, store: Dict[str, Dict[str, Dict[str, Any]]], name: str) -> None:
-        self._store = store
-        self.name = name
-
-    def document(self, doc_id: str) -> _FakeDocumentRef:
-        return _FakeDocumentRef(self._store, self.name, doc_id)
-
-    def where(self, field: str, op: str, value: Any) -> _FakeQuery:
-        return _FakeQuery(self._store.get(self.name, {}), field, op, value)
-
-
-class _FakeTransaction:
-    def __init__(self, db: "_FakeFirestoreDb") -> None:
-        self._db = db
-        self._ops: List[tuple[str, _FakeDocumentRef, Dict[str, Any], bool]] = []
-        self._wrote = False
-
-    def get_doc(self, ref: _FakeDocumentRef) -> _FakeSnapshot:
-        if self._wrote:
-            raise AssertionError("Firestore transactions require all reads before writes")
-        if self._db.fail_on_read_col == ref.col_name:
-            raise RuntimeError("Simulated Firestore read failure")
-        data = self._db.store.get(ref.col_name, {}).get(ref.id)
-        return _FakeSnapshot(ref.id, data)
-
-    def set(self, ref: _FakeDocumentRef, payload: Dict[str, Any], merge: bool = False) -> None:
-        self._wrote = True
-        self._ops.append(("set", ref, copy.deepcopy(payload), merge))
-
-    def run(self, fn: Any) -> Any:
-        result = fn(self)
-        if self._db.fail_on_commit_event_id and any(
-            op[1].col_name.endswith("_analytics_events") and op[1].id == self._db.fail_on_commit_event_id
-            for op in self._ops
-        ):
-            raise RuntimeError("Simulated commit failure")
-        for _, ref, payload, merge in self._ops:
-            col = self._db.store.setdefault(ref.col_name, {})
-            existing = copy.deepcopy(col.get(ref.id, {})) if merge else {}
-            _apply_merge_update(existing, payload)
-            col[ref.id] = existing
-        return result
-
-
-def _apply_merge_update(target: Dict[str, Any], payload: Dict[str, Any]) -> None:
-    """
-    Accurately mirrors real Firestore `document.set(payload, merge=True)`:
-    - Nested dicts are merged recursively into nested maps.
-    - Dotted string keys are stored as literal top-level field names (NOT split on '.').
-    """
-    for key, val in payload.items():
-        if isinstance(val, fb_firestore.Increment):
-            target[key] = int(target.get(key, 0) or 0) + int(val.value)
-        elif isinstance(val, dict):
-            existing = target.get(key)
-            if not isinstance(existing, dict):
-                existing = {}
-                target[key] = existing
-            _apply_merge_update(existing, val)
-        else:
-            target[key] = copy.deepcopy(val)
-
-
-class _FakeFirestoreDb:
-    def __init__(self) -> None:
-        self.store: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        self.fail_on_read_col: Optional[str] = None
-        self.fail_on_commit_event_id: Optional[str] = None
-
-    def collection(self, name: str) -> _FakeCollectionRef:
-        return _FakeCollectionRef(self.store, name)
-
-    def transaction(self) -> _FakeTransaction:
-        return _FakeTransaction(self)
-
-    def get_all(self, refs: List[_FakeDocumentRef]) -> List[_FakeSnapshot]:
-        return [ref.get() for ref in refs]
+    def __getattribute__(self, name: str):
+        if name == "batch":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
 
 
 def _make_event(
@@ -142,21 +31,21 @@ def _make_event(
     session_id: str = "sess_aaaaaaaa",
     version_code: int = 64,
     version_name: str = "1.0.64",
-    screen_id: Optional[str] = None,
-    feature_id: Optional[str] = None,
+    screen_id: str | None = None,
+    feature_id: str | None = None,
     offline_replay: bool = False,
-) -> AnalyticsEventInput:
-    return AnalyticsEventInput(
-        eventId=event_id,
-        eventType=event_type,
-        installId=install_id,
-        sessionId=session_id,
-        versionCode=version_code,
-        versionName=version_name,
-        screenId=screen_id,
-        featureId=feature_id,
-        timestampMs=ts_ms,
-        isOfflineReplay=offline_replay,
+):
+    return make_analytics_event(
+        event_id,
+        event_type,
+        ts_ms=ts_ms,
+        install_id=install_id,
+        session_id=session_id,
+        version_code=version_code,
+        version_name=version_name,
+        screen_id=screen_id,
+        feature_id=feature_id,
+        is_offline_replay=offline_replay,
     )
 
 

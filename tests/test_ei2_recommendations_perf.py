@@ -26,6 +26,7 @@ from gateway import (
     ModelGateway,
     reset_model_gateway_for_testing,
 )
+from tests.test_support import InMemoryFirestoreDb
 
 
 class _CountingBatchRepo(InMemoryEiRepository):
@@ -45,41 +46,8 @@ class _CountingBatchRepo(InMemoryEiRepository):
         return super().get_media_profiles_batch(media_keys)
 
 
-class _FakeSnap:
-    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]]) -> None:
-        self.id = doc_id
-        self._data = data
-        self.exists = data is not None
-
-    def to_dict(self) -> Optional[Dict[str, Any]]:
-        return self._data
-
-
-class _FakeDocRef:
-    def __init__(self, doc_id: str) -> None:
-        self.id = doc_id
-
-
-class _FakeCollection:
-    def __init__(self, docs: Dict[str, Dict[str, Any]]) -> None:
-        self._docs = docs
-
-    def document(self, doc_id: str) -> _FakeDocRef:
-        return _FakeDocRef(doc_id)
-
-
-class _FakeFirestoreDb:
-    def __init__(self, docs_by_id: Dict[str, Dict[str, Any]]) -> None:
-        self._docs = docs_by_id
-        self.get_all_calls: List[int] = []
-
-    def collection(self, name: str) -> _FakeCollection:
-        _ = name
-        return _FakeCollection(self._docs)
-
-    def get_all(self, refs: List[_FakeDocRef]) -> List[_FakeSnap]:
-        self.get_all_calls.append(len(refs))
-        return [_FakeSnap(r.id, self._docs.get(r.id)) for r in refs]
+def _seeded_fs_db(collection: str, docs_by_id: Dict[str, Dict[str, Any]]) -> InMemoryFirestoreDb:
+    return InMemoryFirestoreDb({collection: docs_by_id} if docs_by_id else {})
 
 
 class _TrackingModelAdapter:
@@ -201,7 +169,7 @@ def test_firestore_batch_media_profile_uses_get_all_chunked_and_warms_cache() ->
         ).model_dump(mode="json")
         for i in range(250)
     }
-    fake_db = _FakeFirestoreDb(docs)
+    fake_db = _seeded_fs_db("laterbox_ei_media_profiles", docs)
     fs_repo = FirestoreEiRepository()
     fs_repo._client = fake_db
     keys = [f"moviebox:item_{i}" for i in range(250)]
@@ -327,7 +295,7 @@ def test_cold_user_recommendations_skip_candidate_firestore_reads_and_repo_cache
     asyncio.run(_run())
 
     # Negative-cache verification on FirestoreEiRepository
-    fake_db = _FakeFirestoreDb({})
+    fake_db = _seeded_fs_db("laterbox_ei_media_profiles", {})
     fs_repo = FirestoreEiRepository()
     fs_repo._client = fake_db
     miss_keys = [f"moviebox:missing_{i}" for i in range(50)]
@@ -383,124 +351,10 @@ def test_synthesize_user_understanding_skips_signal_scan_when_cloud_disabled() -
 
 
 def test_firestore_recommendation_read_counts_invalidation_isolation_and_concurrency() -> None:
-    import copy
     from concurrent.futures import ThreadPoolExecutor
     from ei.models import EiSignalEvent, UserFacetRecord
 
-    class _CountingSnap:
-        def __init__(self, doc_id: str, data: Optional[Dict[str, Any]], ref: "_CountingDocRef") -> None:
-            self.id = doc_id
-            self._data = copy.deepcopy(data) if data is not None else None
-            self.exists = data is not None
-            self.reference = ref
-
-        def to_dict(self) -> Optional[Dict[str, Any]]:
-            return copy.deepcopy(self._data) if self._data is not None else None
-
-    class _CountingDocRef:
-        def __init__(self, db: "_CountingFsDb", path: tuple[str, ...]) -> None:
-            self._db = db
-            self._path = path
-            self.id = path[-1]
-
-        def collection(self, name: str) -> "_CountingColRef":
-            return _CountingColRef(self._db, self._path + (name,))
-
-        def get(self) -> _CountingSnap:
-            self._db.single_gets += 1
-            return _CountingSnap(self.id, self._db.docs.get(self._path), self)
-
-        def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-            self._db.writes += 1
-            if merge and self._path in self._db.docs:
-                merged = copy.deepcopy(self._db.docs[self._path])
-                merged.update(copy.deepcopy(data))
-                self._db.docs[self._path] = merged
-            else:
-                self._db.docs[self._path] = copy.deepcopy(data)
-
-        def delete(self) -> None:
-            self._db.docs.pop(self._path, None)
-
-    class _CountingQuery:
-        def __init__(self, db: "_CountingFsDb", path: tuple[str, ...], limit_n: Optional[int] = None) -> None:
-            self._db = db
-            self._path = path
-            self._limit_n = limit_n
-
-        def order_by(self, field: str, direction: str = "ASCENDING") -> "_CountingQuery":
-            _ = (field, direction)
-            return self
-
-        def limit(self, n: int) -> "_CountingQuery":
-            return _CountingQuery(self._db, self._path, limit_n=n)
-
-        def stream(self):
-            matched = [
-                _CountingSnap(p[-1], data, _CountingDocRef(self._db, p))
-                for p, data in self._db.docs.items()
-                if len(p) == len(self._path) + 1 and p[:-1] == self._path
-            ]
-            if self._limit_n is not None:
-                matched = matched[: self._limit_n]
-            self._db.query_reads += max(1, len(matched))
-            return matched
-
-    class _CountingColRef:
-        def __init__(self, db: "_CountingFsDb", path: tuple[str, ...]) -> None:
-            self._db = db
-            self._path = path
-
-        def document(self, doc_id: str) -> _CountingDocRef:
-            return _CountingDocRef(self._db, self._path + (doc_id,))
-
-        def order_by(self, field: str, direction: str = "ASCENDING") -> _CountingQuery:
-            return _CountingQuery(self._db, self._path).order_by(field, direction=direction)
-
-        def limit(self, n: int) -> _CountingQuery:
-            return _CountingQuery(self._db, self._path).limit(n)
-
-    class _CountingBatch:
-        def __init__(self, db: "_CountingFsDb") -> None:
-            self._db = db
-            self._ops: List[tuple[str, _CountingDocRef, Any, bool]] = []
-
-        def set(self, ref: _CountingDocRef, data: Dict[str, Any], merge: bool = False) -> None:
-            self._ops.append(("set", ref, data, merge))
-
-        def delete(self, ref: _CountingDocRef) -> None:
-            self._ops.append(("delete", ref, None, False))
-
-        def commit(self) -> None:
-            for kind, ref, data, merge in self._ops:
-                if kind == "set":
-                    ref.set(data, merge=merge)
-                else:
-                    ref.delete()
-
-    class _CountingFsDb:
-        def __init__(self) -> None:
-            self.docs: Dict[tuple[str, ...], Dict[str, Any]] = {}
-            self.single_gets = 0
-            self.batch_get_refs = 0
-            self.query_reads = 0
-            self.writes = 0
-
-        @property
-        def total_reads(self) -> int:
-            return self.single_gets + self.batch_get_refs + self.query_reads
-
-        def collection(self, name: str) -> _CountingColRef:
-            return _CountingColRef(self, (name,))
-
-        def get_all(self, refs: List[_CountingDocRef]) -> List[_CountingSnap]:
-            self.batch_get_refs += len(refs)
-            return [_CountingSnap(r.id, self.docs.get(r._path), r) for r in refs]
-
-        def batch(self) -> _CountingBatch:
-            return _CountingBatch(self)
-
-    fs_db = _CountingFsDb()
+    fs_db = InMemoryFirestoreDb()
     fs_repo = FirestoreEiRepository(collection_prefix="t", db_override=fs_db)
     adapter = _TrackingModelAdapter()
     gw = ModelGateway(

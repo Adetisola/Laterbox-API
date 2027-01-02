@@ -3,29 +3,16 @@ import logging
 
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
 import api
 import main
+from tests.test_support import MockHttpResponse, make_test_client
 
 
-class _FakeResp:
-    def __init__(
-        self,
-        status_code=200,
-        headers=None,
-        json_data=None,
-        url="",
-        history=None,
-    ):
-        self.status_code = status_code
-        self.headers = headers or {}
-        self._json = json_data if json_data is not None else {}
-        self.url = url
+class _FakeResp(MockHttpResponse):
+    def __init__(self, status_code=200, headers=None, json_data=None, url="", history=None, text=""):
+        super().__init__(status_code, json_data, headers=headers or {}, url=url, text=text)
         self.history = history or []
-
-    def json(self):
-        return self._json
 
 
 def _fresh_engine():
@@ -330,7 +317,7 @@ def test_appcheck_auth_failures_stay_401_distinct_from_upstream_502(monkeypatch)
     try:
         monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "1")
         monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-        client = TestClient(main.app)
+        client = make_test_client(main.app)
 
         # Missing auth -> 401 from security layer
         assert client.get("/api/stream/8906247916759695608").status_code == 401
@@ -382,6 +369,7 @@ def test_search_falls_back_to_h5_when_native_api_returns_403_and_refreshes_token
                         status_code=400,
                         url=url,
                         json_data={"code": 400, "reason": "PARAMS_ERROR", "message": "invalid token"},
+                        text="invalid token",
                     )
                 return _FakeResp(
                     status_code=200,
@@ -407,8 +395,6 @@ def test_search_falls_back_to_h5_when_native_api_returns_403_and_refreshes_token
                     },
                 )
 
-        # Ensure _FakeResp supports .text for invalid token detection
-        _FakeResp.text = "invalid token"
         eng.session = _SearchSess()
         items = eng.search("Inception", page=1, per_page=5)
         assert len(items) == 1
@@ -418,8 +404,6 @@ def test_search_falls_back_to_h5_when_native_api_returns_403_and_refreshes_token
         assert any(c[0] == "POST" and f"{api.API_BASE}/subject/search" in c[1] for c in calls)
         assert calls[-1][2] == "Bearer fresh-h5-token"
     finally:
-        if hasattr(_FakeResp, "text"):
-            delattr(_FakeResp, "text")
         api.MovieBoxEngine.reset_instance()
 
 
