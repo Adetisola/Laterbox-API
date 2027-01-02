@@ -1429,7 +1429,8 @@ class SqliteFirestoreClient:
         while docs_deleted < _PRUNE_MAX_DELETES:
             batch_limit = min(_PRUNE_SCAN_CHUNK, _PRUNE_MAX_DELETES - docs_deleted)
             with self._lock:
-                self._conn.execute("BEGIN IMMEDIATE")
+                sp_name = self._tx_begin_locked()
+                committed = False
                 try:
                     cur = self._conn.execute(
                         "DELETE FROM lb_docs WHERE rowid IN ("
@@ -1437,14 +1438,13 @@ class SqliteFirestoreClient:
                         ")",
                         (current_ms, batch_limit),
                     )
-                    self._conn.execute("COMMIT")
+                    self._tx_commit_locked(sp_name)
+                    committed = True
                     deleted_now = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
                     docs_deleted += deleted_now
-                except Exception:
-                    try:
-                        self._conn.execute("ROLLBACK")
-                    except sqlite3.OperationalError:
-                        pass
+                except BaseException:
+                    if not committed:
+                        self._tx_rollback_locked(sp_name)
                     raise
             if deleted_now < batch_limit:
                 break
@@ -1452,7 +1452,8 @@ class SqliteFirestoreClient:
         cutoff_ms = current_ms - _NOTIF_RETENTION_MS
         cutoff_day = datetime.fromtimestamp(cutoff_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            sp_name = self._tx_begin_locked()
+            committed = False
             try:
                 cur1 = self._conn.execute(
                     "DELETE FROM lb_notif_instances WHERE updated_at_ms < ?",
@@ -1493,12 +1494,11 @@ class SqliteFirestoreClient:
                         "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at_ms = excluded.updated_at_ms",
                         (_META_LAST_PRUNED_AT_MS, str(current_ms), current_ms),
                     )
-                self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.OperationalError:
-                    pass
+                self._tx_commit_locked(sp_name)
+                committed = True
+            except BaseException:
+                if not committed:
+                    self._tx_rollback_locked(sp_name)
                 raise
 
         return {

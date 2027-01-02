@@ -1214,7 +1214,20 @@ async def run_catalog_sync_cycle(
         if state.status != "RATE_LIMITED":
             if stopped_reason:
                 state.status = "PARTIAL"
-                state.lastError = stopped_reason
+                made_progress = bool(
+                    pages_processed > 0
+                    or details_hydrated > 0
+                    or enriched_count > 0
+                    or embedded_count > 0
+                    or streams_checked > 0
+                )
+                if stopped_reason == "time_budget" and made_progress:
+                    # Normal bounded checkpoint: record progress freshness and clear error string
+                    # so admin dashboards do not mistake a healthy incremental run for a stale failure.
+                    state.lastSuccessfulSyncAtMs = int(time.time() * 1000)
+                    state.lastError = ""
+                else:
+                    state.lastError = stopped_reason
             else:
                 state.status = "COMPLETED"
                 state.lastSuccessfulSyncAtMs = int(time.time() * 1000)

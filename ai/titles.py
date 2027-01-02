@@ -157,17 +157,22 @@ def generate_conversation_title(
                         return sanitized, "gemini"
             else:
                 try:
-                    from gateway import GatewayErrorKind, get_model_gateway
-                    err_kind = (
-                        GatewayErrorKind.RATE_LIMITED
-                        if resp.status_code == 429
-                        else GatewayErrorKind.SERVER_ERROR
+                    from gateway import get_model_gateway
+                    from gateway.adapters import classify_http_error, parse_retry_after_header
+
+                    classified = classify_http_error(
+                        resp.status_code,
+                        resp.text,
+                        model=model,
+                        retry_after_sec=parse_retry_after_header(resp.headers.get("retry-after")),
+                        secret_to_redact=api_key,
                     )
                     get_model_gateway().record_external_call(
                         task="title_generation",
                         model=model,
                         latency_ms=int((_time.monotonic() - t_attempt) * 1000),
-                        error_kind=err_kind,
+                        error_kind=classified.kind,
+                        retry_after_sec=classified.retry_after_sec,
                     )
                 except Exception:
                     pass

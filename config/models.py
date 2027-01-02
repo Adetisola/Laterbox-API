@@ -445,6 +445,7 @@ class IntelligenceGatewayControlConfig(BaseModel):
 
     # EI 3.0 Cloud Intelligence & Refresh Policies (managed via Control Centre, kept internal to backend)
     eiV3Enabled: bool = True
+    includeTonightsThreeInCompose: bool = False
     userUnderstandingRefreshIntervalSec: int = Field(default=1800, ge=60, le=604800)
     userUnderstandingMinSignalsForRefresh: int = Field(default=3, ge=1, le=100)
     homepageCompositionTtlSec: int = Field(default=1800, ge=60, le=604800)

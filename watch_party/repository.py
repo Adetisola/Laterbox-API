@@ -691,7 +691,9 @@ class WatchPartyRepository:
             participants = self._fetch_participants_locked(conn, room["room_id"])
             self._validate_member_session(participants, host_identity, session_id, require_session=True)
             room, participants = self._evaluate_room_state_locked(conn, room, participants, now_ms)
-            if room["state"] not in ("SCHEDULED", "LIVE"):
+            if room["state"] == "EXPIRED":
+                pending_err = WatchPartyError("room_expired", "This Watch Party has expired.", 410)
+            elif room["state"] not in ("SCHEDULED", "LIVE"):
                 pending_err = WatchPartyError("room_ended", "This Watch Party has ended.", 409)
             elif room["queue_revision"] != expected_revision:
                 pending_err = WatchPartyError(
@@ -1049,8 +1051,19 @@ class WatchPartyRepository:
                     )
 
         if validated["passcode"] is not None:
-            with _SCRYPT_SEMAPHORE:
+            acquired = _SCRYPT_SEMAPHORE.acquire(timeout=0.25)
+            if not acquired:
+                self._create_limiter.release_last(host_identity_key, current_ms)
+                raise WatchPartyError(
+                    "rate_limited",
+                    "Passcode processing is busy. Please try again momentarily.",
+                    429,
+                    headers={"Retry-After": "1"},
+                )
+            try:
                 passcode_hash = hash_passcode(validated["passcode"])
+            finally:
+                _SCRYPT_SEMAPHORE.release()
         else:
             passcode_hash = None
         room_id = f"wp_r_{uuid.uuid4().hex}"
@@ -1221,6 +1234,7 @@ class WatchPartyRepository:
                     )
         if needs_write:
             results = []
+            terminal_rooms: List[Dict[str, Any]] = []
             with client.sql_transaction() as conn:
                 rows = conn.execute(
                     f"""
@@ -1249,6 +1263,10 @@ class WatchPartyRepository:
                                 now_ms=current_ms,
                             )
                         )
+                    else:
+                        terminal_rooms.append(room)
+            for t_room in terminal_rooms:
+                self._sync_terminal_room_state(t_room)
 
         results.sort(
             key=lambda r: (
@@ -1307,6 +1325,7 @@ class WatchPartyRepository:
                     break
 
         if needs_eval_write:
+            terminal_history_rooms: List[Dict[str, Any]] = []
             with client.sql_transaction() as conn:
                 active_rows = conn.execute(
                     f"""
@@ -1325,7 +1344,11 @@ class WatchPartyRepository:
                 for row in active_rows:
                     room = _row_to_dict(_ROOM_COLUMNS, row)
                     participants = self._fetch_participants_locked(conn, room["room_id"])
-                    self._evaluate_room_state_locked(conn, room, participants, current_ms)
+                    room, _ = self._evaluate_room_state_locked(conn, room, participants, current_ms)
+                    if room["state"] not in ("SCHEDULED", "LIVE"):
+                        terminal_history_rooms.append(room)
+            for t_room in terminal_history_rooms:
+                self._sync_terminal_room_state(t_room)
 
         sort_expr = "COALESCE(completed_at_ms, updated_at_ms, scheduled_start_at_ms, created_at_ms)"
         params: List[Any] = [identity_key, identity_key]
@@ -1519,6 +1542,7 @@ class WatchPartyRepository:
             state = room["state"]
             passcode_hash = room["passcode_hash"]
 
+        self._sync_terminal_room_state(room)
         if state == "EXPIRED":
             raise WatchPartyError("room_expired", "This watch party has expired.", 410)
         if state == "CANCELLED":
@@ -1558,6 +1582,10 @@ class WatchPartyRepository:
         token = invite_token.strip()
         requested_alias = validate_alias(alias)
         current_ms = self.now_ms()
+
+        # Check passcode rate-limit BEFORE acquiring SQLite write lock to protect the DB from brute-force storms.
+        if passcode is not None:
+            self._check_passcode_rate_limit(caller_identity_key, client_ip, token, current_ms)
 
         client = self._get_client()
         # First check room state and whether caller already belongs to the room (no scrypt inside write lock if avoidable,

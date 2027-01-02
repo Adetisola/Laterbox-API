@@ -147,17 +147,22 @@ def _run_tts_attempts_with_client(
 
         if not resp.is_success:
             try:
-                from gateway import GatewayErrorKind, get_model_gateway
-                err_kind = (
-                    GatewayErrorKind.RATE_LIMITED
-                    if resp.status_code == 429
-                    else GatewayErrorKind.SERVER_ERROR
+                from gateway import get_model_gateway
+                from gateway.adapters import classify_http_error, parse_retry_after_header
+
+                classified = classify_http_error(
+                    resp.status_code,
+                    resp.text,
+                    model=tts_model,
+                    retry_after_sec=parse_retry_after_header(resp.headers.get("retry-after")),
+                    secret_to_redact=api_key,
                 )
                 get_model_gateway().record_external_call(
                     task="assistant_tts",
                     model=tts_model,
                     latency_ms=int((time.monotonic() - t_attempt) * 1000),
-                    error_kind=err_kind,
+                    error_kind=classified.kind,
+                    retry_after_sec=classified.retry_after_sec,
                 )
             except Exception:
                 pass
