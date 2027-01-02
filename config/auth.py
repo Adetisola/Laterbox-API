@@ -142,6 +142,23 @@ def get_firebase_app():
             ) from exc
 
 
+def _enforce_rate_limit_exceeded(bucket_key: str, *, max_requests: int, window_seconds: float) -> None:
+    """Reject immediately if bucket_key has already reached max_requests, without recording a new entry."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _rate_lock:
+        entries = [ts for ts in _rate_buckets.get(bucket_key, []) if ts > cutoff]
+        if len(entries) >= max_requests:
+            _rate_buckets[bucket_key] = entries
+            _rate_buckets.move_to_end(bucket_key)
+            retry_after = max(1, int(window_seconds - (now - entries[0]) + 0.999))
+            raise HTTPException(
+                status_code=429,
+                detail="Too many administrative requests. Please wait and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
 def check_rate_limit(bucket_key: str, *, max_requests: int, window_seconds: float) -> None:
     now = time.monotonic()
     cutoff = now - window_seconds
@@ -297,6 +314,10 @@ def require_admin_auth(request: Request) -> AdminPrincipal:
     """
     ip = _client_ip(request)
     is_write = request.method.upper() in ("POST", "PUT", "PATCH", "DELETE")
+
+    # Enforce auth-failure backoff BEFORE calling Firebase Admin verification
+    # so credential-stuffing floods cannot amplify outbound Firebase calls.
+    _enforce_rate_limit_exceeded(f"admin:auth_fail:{ip}", max_requests=60, window_seconds=60.0)
 
     auth_header = request.headers.get("authorization", "").strip()
     bearer_token = ""

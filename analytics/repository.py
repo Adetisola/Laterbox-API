@@ -828,7 +828,15 @@ def _build_watch_retention_response(
         v_code = int(qr.get("versionCode", 0) or 0)
         cold_flag = int(qr.get("coldStart", -1))
 
-        if fcat:
+        # Non-terminal fallback switch metrics indicate recovered fallbacks, not terminal playback failures.
+        is_non_terminal_fallback_metric = m_name in (
+            "stream_fallback_switch_count",
+            "fallback_attempt",
+            "fallback_success",
+        )
+        is_failure_row = bool(fcat) and not is_non_terminal_fallback_metric
+
+        if is_failure_row:
             failure_categories[fcat] = failure_categories.get(fcat, 0) + cnt
         if m_name == "stream_fallback_switch_count":
             fallback_attempts += s_ms
@@ -857,11 +865,11 @@ def _build_watch_retention_response(
                 for bk, bv in buckets.items():
                     warm_buckets[str(bk)] = warm_buckets.get(str(bk), 0) + int(bv or 0)
 
-        is_playback_attempt_row = bool(fcat) or m_name == "player_first_frame_ms"
+        is_playback_attempt_row = is_failure_row or m_name == "player_first_frame_ms"
         if api_lvl > 0 and is_playback_attempt_row:
             al = api_level_stats.setdefault(api_lvl, {"count": 0, "failures": 0, "buckets": {}})
             al["count"] += cnt
-            if fcat:
+            if is_failure_row:
                 al["failures"] += cnt
             if m_name == "player_first_frame_ms":
                 for bk, bv in buckets.items():
@@ -869,7 +877,7 @@ def _build_watch_retention_response(
         if v_code > 0 and is_playback_attempt_row:
             av = app_ver_stats.setdefault(v_code, {"count": 0, "failures": 0, "buckets": {}})
             av["count"] += cnt
-            if fcat:
+            if is_failure_row:
                 av["failures"] += cnt
             if m_name == "player_first_frame_ms":
                 for bk, bv in buckets.items():
@@ -1489,7 +1497,12 @@ class InMemoryAnalyticsRepository:
         if ev.eventType == "performance_metric" and ev.metricName and ev.durationMs is not None:
             dur = int(ev.durationMs)
             bkt = perf_histogram_bucket_key(dur, metric_name=ev.metricName)
-            q_key = (local_day, ev.metricName, media_kind, ev.resolveSource or "", ev.failureCategory or "", int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
+            metric_fcat = (
+                ""
+                if ev.metricName in ("stream_fallback_switch_count", "fallback_attempt", "fallback_success")
+                else (ev.failureCategory or "")
+            )
+            q_key = (local_day, ev.metricName, media_kind, ev.resolveSource or "", metric_fcat, int(ev.apiLevel or 0), int(ev.versionCode or 0), cold_flag)
             q_entry = self._playback_qos_daily.setdefault(q_key, {"count": 0, "sumMs": 0, "buckets": {}})
             q_entry["count"] += 1
             q_entry["sumMs"] += dur

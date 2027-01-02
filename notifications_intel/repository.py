@@ -418,6 +418,28 @@ def _build_overview_from_daily_docs(
     instance_non_positive = 0
     instance_engaged_or_dismissed = 0
     instance_positive_engaged = 0
+    domain_inst_stats: Dict[str, Dict[str, int]] = {}
+    category_inst_stats: Dict[str, Dict[str, int]] = {}
+    tier_inst_stats: Dict[str, Dict[str, int]] = {}
+
+    def _bump_inst_slice(bucket_map: Dict[str, Dict[str, int]], key: str, *, p: bool, o: bool, a: bool, pos_a: bool, non_pos: bool) -> None:
+        if not key:
+            return
+        st = bucket_map.setdefault(
+            key,
+            {"posted": 0, "opened": 0, "actioned": 0, "non_positive": 0, "positive_engaged": 0},
+        )
+        if p:
+            st["posted"] += 1
+            if o or pos_a:
+                st["positive_engaged"] += 1
+        if o:
+            st["opened"] += 1
+        if a:
+            st["actioned"] += 1
+        if non_pos:
+            st["non_positive"] += 1
+
     for inst in joined_instances.values():
         p = bool(inst.get("posted"))
         o = bool(inst.get("opened"))
@@ -425,6 +447,7 @@ def _build_overview_from_daily_docs(
         d = bool(inst.get("dismissed"))
         pos_a = bool(inst.get("positive_actioned"))
         neg_a = bool(inst.get("negative_actioned"))
+        non_pos_a = bool(inst.get("non_positive_actioned")) or neg_a or (a and not pos_a)
         if p:
             instance_posted += 1
             if o or a or d:
@@ -437,15 +460,23 @@ def _build_overview_from_daily_docs(
             instance_actioned += 1
         if d:
             instance_dismissed += 1
-        if neg_a or (a and not pos_a):
+        if non_pos_a:
             instance_non_positive += 1
+
+        inst_dom = str(inst.get("domain") or "").strip()
+        inst_cat = str(inst.get("category") or "").strip()
+        inst_tier = inst.get("tier")
+        _bump_inst_slice(domain_inst_stats, inst_dom, p=p, o=o, a=a, pos_a=pos_a, non_pos=non_pos_a)
+        _bump_inst_slice(category_inst_stats, inst_cat, p=p, o=o, a=a, pos_a=pos_a, non_pos=non_pos_a)
+        if inst_tier in (1, 2, 3):
+            _bump_inst_slice(tier_inst_stats, f"tier_{inst_tier}", p=p, o=o, a=a, pos_a=pos_a, non_pos=non_pos_a)
 
     # Fallback non-instance counts for legacy events without notificationInstanceId
     legacy_posted = max(0, totals["posted"] - instance_posted)
     legacy_opened = max(0, totals["opened"] - instance_opened)
     legacy_actioned = max(0, totals["actioned"] - instance_actioned)
     legacy_dismissed = max(0, totals["dismissed"] - instance_dismissed)
-    legacy_non_positive = max(0, totals["nonPositiveActions"] - instance_non_positive)
+    legacy_non_positive = min(legacy_actioned, max(0, totals["nonPositiveActions"] - instance_non_positive))
     legacy_positive_actioned = max(0, legacy_actioned - legacy_non_positive)
     legacy_unengaged = max(0, legacy_posted - legacy_opened - legacy_actioned - legacy_dismissed)
 
@@ -458,6 +489,20 @@ def _build_overview_from_daily_docs(
             int(stats.get("nonPositiveActions", 0) or 0),
             int(stats.get("negativeActions", 0) or 0),
         )
+
+    def _slice_engaged(
+        raw_opened: int,
+        raw_actioned: int,
+        raw_non_pos: int,
+        inst_slice: Optional[Dict[str, int]],
+    ) -> int:
+        if not inst_slice or inst_slice.get("posted", 0) <= 0:
+            return raw_opened + max(0, raw_actioned - raw_non_pos)
+        rem_opened = max(0, raw_opened - inst_slice["opened"])
+        rem_actioned = max(0, raw_actioned - inst_slice["actioned"])
+        rem_non_pos = min(rem_actioned, max(0, raw_non_pos - inst_slice["non_positive"]))
+        rem_pos_actioned = max(0, rem_actioned - rem_non_pos)
+        return inst_slice["positive_engaged"] + rem_opened + rem_pos_actioned
 
     by_domain: List[Dict[str, Any]] = []
     for dom in sorted(
@@ -475,6 +520,7 @@ def _build_overview_from_daily_docs(
         d_non_pos = _row_non_positive(stats)
         d_dismissed = int(stats.get("dismissed", 0) or 0)
         d_suppressed = int(stats.get("suppressed", 0) or 0)
+        d_engaged = _slice_engaged(d_opened, d_actioned, d_non_pos, domain_inst_stats.get(dom))
         by_domain.append(
             {
                 "domain": dom,
@@ -488,7 +534,7 @@ def _build_overview_from_daily_docs(
                 "dismissed": d_dismissed,
                 "suppressed": d_suppressed,
                 "deferred": int(stats.get("deferred", 0) or 0),
-                "openRate": _safe_rate(d_opened + max(0, d_actioned - d_non_pos), d_posted),
+                "openRate": _safe_rate(d_engaged, d_posted),
                 "dismissalRate": _safe_rate(d_dismissed, d_posted),
             }
         )
@@ -505,6 +551,7 @@ def _build_overview_from_daily_docs(
         c_non_pos = _row_non_positive(stats)
         c_dismissed = int(stats.get("dismissed", 0) or 0)
         c_suppressed = int(stats.get("suppressed", 0) or 0)
+        c_engaged = _slice_engaged(c_opened, c_actioned, c_non_pos, category_inst_stats.get(cat_key))
         by_category.append(
             {
                 "category": cat_key,
@@ -525,7 +572,7 @@ def _build_overview_from_daily_docs(
                 "attributedPlaybackStarts": int(stats.get("resulting_playback", 0) or 0),
                 "attributedQualifiedWatches": int(stats.get("resulting_qualified_watch", 0) or 0),
                 "returnWatchingAfterNotif": int(stats.get("return_watch", 0) or 0),
-                "openRate": _safe_rate(c_opened + max(0, c_actioned - c_non_pos), c_posted),
+                "openRate": _safe_rate(c_engaged, c_posted),
                 "dismissalRate": _safe_rate(c_dismissed, c_posted),
             }
         )
@@ -560,13 +607,15 @@ def _build_overview_from_daily_docs(
 
     by_tier: List[Dict[str, Any]] = []
     for tier_num in (1, 2, 3):
-        stats = tier_totals.get(f"tier_{tier_num}") or {}
+        tier_key = f"tier_{tier_num}"
+        stats = tier_totals.get(tier_key) or {}
         t_posted = int(stats.get("posted", 0) or 0)
         t_opened = int(stats.get("opened", 0) or 0)
         t_actioned = int(stats.get("actioned", 0) or 0)
         t_non_pos = _row_non_positive(stats)
         t_dismissed = int(stats.get("dismissed", 0) or 0)
         t_suppressed = int(stats.get("suppressed", 0) or 0)
+        t_engaged = _slice_engaged(t_opened, t_actioned, t_non_pos, tier_inst_stats.get(tier_key))
         by_tier.append(
             {
                 "tier": tier_num,
@@ -576,7 +625,7 @@ def _build_overview_from_daily_docs(
                 "actioned": t_actioned,
                 "dismissed": t_dismissed,
                 "suppressed": t_suppressed,
-                "openRate": _safe_rate(t_opened + max(0, t_actioned - t_non_pos), t_posted),
+                "openRate": _safe_rate(t_engaged, t_posted),
             }
         )
 
@@ -685,6 +734,11 @@ def _build_overview_from_daily_docs(
             "globalSuppressed": totals["suppressed"],
             "domainSuppressedSum": domain_suppressed_sum,
             "reconciled": totals["suppressed"] == domain_suppressed_sum,
+            "funnelMonotonic": (
+                totals["evaluated"] >= totals["eligible"]
+                and totals["eligible"] >= totals["posted"]
+            ),
+            "directPostedWithoutEval": max(0, totals["posted"] - totals["eligible"]),
         },
         "effectivePolicy": effective_policy,
         "telemetryCapabilities": {

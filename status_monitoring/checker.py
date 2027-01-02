@@ -816,6 +816,15 @@ def run_status_check(
     elif syn_res is not None and syn_res[0]:
         sr_lat_eff = sr_avg_ms if sr_avg_ms is not None else syn_res[1]
         sr_sr = (100.0 - (sr_errs / sr_total * 100.0)) if sr_total > 0 else None
+        if sr_total > 0 and sr_sr is not None:
+            client_note = (
+                f" Client telemetry: {sr_sr:.1f}% success across {sr_total} attempts (avg {sr_avg_ms}ms)."
+                if sr_avg_ms is not None
+                else f" Client telemetry: {sr_sr:.1f}% success across {sr_total} attempts."
+            )
+            sr_diag = f"{syn_res[2]}{client_note}"
+        else:
+            sr_diag = syn_res[2]
         results["streaming_resolution"] = _finalize_service(
             service_id="streaming_resolution",
             raw_status="degraded" if (syn_res[1] is not None and syn_res[1] > 5000) else "operational",
@@ -824,7 +833,7 @@ def run_status_check(
             latency_ms=sr_lat_eff,
             success_rate=sr_sr,
             sample_count=sr_total or 1,
-            diagnostic=syn_res[2],
+            diagnostic=sr_diag,
             source="synthetic_and_telemetry" if sr_total > 0 else "synthetic_probe",
         )
     elif sr_total > 0:

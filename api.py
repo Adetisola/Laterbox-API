@@ -2910,7 +2910,7 @@ class MovieBoxEngine:
                     "imdb_id": sub.get("imdbId") or sub.get("imdb_id"),
                     "original_title": sub.get("originalTitle"),
                     "is_dub": sub.get("isDub") is True or sub.get("isDubbed") is True,
-                    "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
+                    "year": str(sub.get("releaseDate"))[:4] if sub.get("releaseDate") else None,
                     "release_date": sub.get("releaseDate"),
                     "duration": sub.get("duration"),
                     "language": sub.get("language"),
@@ -6360,7 +6360,12 @@ def get_detail(
                             kind="movie",
                         )
                 if runtime_min is not None and runtime_min > 0:
-                    details = {**details, "runtime_minutes": runtime_min, "duration": runtime_min * 60}
+                    details = {
+                        **details,
+                        "runtime_minutes": runtime_min,
+                        "duration": runtime_min * 60,
+                        "duration_sec": runtime_min * 60,
+                    }
                     snapshot = _apply_detail_runtime(eng, clean_id, snapshot, runtime_min)
             except Exception:
                 pass
@@ -7704,7 +7709,7 @@ def _fetch_filter_catalogue(
                 "rating": s.get("imdbRatingValue") or s.get("rating"),
                 "rating_count": ei_v3_catalog.catalog_rating_count(s),
                 "popularity": s.get("popularity") or s.get("heat") or s.get("hotScore"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+                "year": str(s.get("releaseDate"))[:4] if s.get("releaseDate") else None,
                 "release_date": s.get("releaseDate"),
                 "duration": s.get("duration"),
                 "language": s.get("language"),
@@ -7722,7 +7727,7 @@ def _fetch_filter_catalogue(
         response_body = {
             "page": page,
             "per_page": per_page,
-            "total": data.get("pager", {}).get("totalCount") or len(deduped_items),
+            "total": (data.get("pager") or {}).get("totalCount") or len(deduped_items),
             "filters_applied": {
                 "channel_id": channel_id,
                 "sort": validated_sort,

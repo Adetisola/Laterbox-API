@@ -111,10 +111,17 @@ def get_admin_notifications_overview(
     notif_ctl = config_service.get_notifications_control_if_configured()
     repo = get_notifications_repository()
     try:
-        try:
-            overview = repo.get_overview(range_key=range, force_refresh=refresh, policy_cfg=notif_ctl)
-        except TypeError:
-            overview = repo.get_overview(range_key=range)
+        import inspect
+
+        get_overview_fn = repo.get_overview
+        sig_params = inspect.signature(get_overview_fn).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        call_kwargs: Dict[str, Any] = {"range_key": range}
+        if accepts_var_kw or "force_refresh" in sig_params:
+            call_kwargs["force_refresh"] = refresh
+        if accepts_var_kw or "policy_cfg" in sig_params:
+            call_kwargs["policy_cfg"] = notif_ctl
+        overview = get_overview_fn(**call_kwargs)
     except HTTPException:
         raise
     except Exception as exc:

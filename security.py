@@ -1522,6 +1522,8 @@ def require_api_auth(request: Request, response: Response) -> None:
                 status_code=401,
                 detail="Unauthorized: Firebase App Check verifier is not configured on the server",
             )
+        client_ip = _guest_client_ip(request)
+        _check_auth_failure_rate_limit(client_ip)
         try:
             verify_app_check_token(
                 app_check_token,
@@ -1537,8 +1539,11 @@ def require_api_auth(request: Request, response: Response) -> None:
                 },
             ) from exc
         except ValueError as exc:
+            _record_auth_failure(client_ip)
             raise HTTPException(status_code=401, detail=f"Unauthorized: {exc}") from exc
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(client_ip)
             raise
         except Exception as exc:
             raise HTTPException(
@@ -1550,10 +1555,20 @@ def require_api_auth(request: Request, response: Response) -> None:
             ) from exc
 
         if user_auth_token:
-            claims = verify_firebase_user_id_token(user_auth_token)
+            try:
+                claims = verify_firebase_user_id_token(user_auth_token)
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    _record_auth_failure(client_ip)
+                raise
             _attach_verified_user_claims(request, response, claims)
         elif guest_auth_token:
-            gclaims = verify_firebase_guest_id_token(guest_auth_token)
+            try:
+                gclaims = verify_firebase_guest_id_token(guest_auth_token)
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    _record_auth_failure(client_ip)
+                raise
             guid = str(gclaims.get("uid") or gclaims.get("sub") or "").strip()
             request.state.guest_uid = guid
             request.state.auth_uid = guid
