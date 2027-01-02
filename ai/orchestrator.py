@@ -668,7 +668,9 @@ def _fetch_catalog_context_with_sources(
                     title = _sanitize_catalog_attr(item.get("title"))
                     if not sid or not title:
                         continue
-                    release = _sanitize_catalog_attr(item.get("release_date") or item.get("releaseDate"))[:4]
+                    _raw_release = _sanitize_catalog_attr(item.get("release_date") or item.get("releaseDate") or item.get("year"))
+                    _yr_match = re.search(r"(?<!\d)(18\d{2}|19\d{2}|20\d{2}|2100)(?!\d)", _raw_release)
+                    release = _yr_match.group(1) if (_yr_match and 1888 <= int(_yr_match.group(1)) <= 2100) else ""
                     raw_stype = str(item.get("subject_type") or item.get("subjectType") or "").strip()
                     raw_type_label = str(item.get("type") or "").strip().lower()
                     is_series = raw_stype == "2" or raw_type_label in ("series", "tv", "tv_series", "tv series")
@@ -741,7 +743,9 @@ def _fetch_catalog_context_with_sources(
                             raw_year = doc.get("year")
                             if isinstance(raw_year, list):
                                 raw_year = raw_year[0] if raw_year else ""
-                            year = _sanitize_catalog_attr(raw_year)[:4]
+                            _raw_year_clean = _sanitize_catalog_attr(raw_year)
+                            _ia_yr_match = re.search(r"(?<!\d)(18\d{2}|19\d{2}|20\d{2}|2100)(?!\d)", _raw_year_clean)
+                            year = _ia_yr_match.group(1) if (_ia_yr_match and 1888 <= int(_ia_yr_match.group(1)) <= 2100) else ""
                             out_sources.append({
                                 "kind": "title",
                                 "providerId": "ia",
