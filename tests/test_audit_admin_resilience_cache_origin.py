@@ -25,10 +25,13 @@ from status_monitoring.repository import (
     set_status_repository_for_testing,
 )
 from tests.test_support import (
+    InMemoryFirestoreDb,
     JsonResponseStub,
+    ResourceExhausted,
     make_ei_v3_repository,
     make_sqlite_client,
     make_test_client,
+    reset_testing_repos,
 )
 
 
@@ -40,47 +43,21 @@ def test_admin_catalog_status_degrades_gracefully_under_quota_breaker_and_caches
     monkeypatch,
 ) -> None:
     """GET /ei/v3/admin/catalog/status must not return 429 when quota breaker is open and must not double-read sync_state."""
-    read_calls = {"sync_state": 0}
-
-    class _FakeSnap:
-        exists = True
-
-        def to_dict(self) -> Dict[str, Any]:
-            return CatalogIngestionStatusV3(
-                status="IDLE",
-                pagesProcessedTotal=7,
-                enrichedCompletedCount=42,
-                embeddedCount=40,
-            ).model_dump(mode="json")
-
-    class _FakeDocRef:
-        def get(self):
-            read_calls["sync_state"] += 1
-            return _FakeSnap()
-
-    class _FakeCol:
-        def document(self, doc_id: str):
-            if doc_id == "sync_state":
-                return _FakeDocRef()
-            raise AssertionError(f"Unexpected doc {doc_id}")
-
-        def stream(self):
-            return []
-
-    class _FakeDb:
-        def collection(self, name: str):
-            return _FakeCol()
-
+    sync_doc = CatalogIngestionStatusV3(
+        status="IDLE",
+        pagesProcessedTotal=7,
+        enrichedCompletedCount=42,
+        embeddedCount=40,
+    ).model_dump(mode="json")
+    db = InMemoryFirestoreDb()
     repo = make_ei_v3_repository()
-    monkeypatch.setattr(repo, "_require_db", lambda: _FakeDb())
+    repo._catalog_col(db).document("sync_state").set(sync_doc)
+    monkeypatch.setattr(repo, "_require_db", lambda: db)
     load_manifests = MagicMock(return_value={})
     monkeypatch.setattr(repo, "_load_catalog_manifests_only", load_manifests)
-    reset_ei_v3_repository_for_testing(repo)
-    api.app.dependency_overrides[config_auth.require_admin_auth] = _fake_admin
     monkeypatch.setattr("storage.sqlite_firestore.is_sqlite_backend_enabled", lambda: False)
-    firestore_telemetry.reset_firestore_quota_breaker()
 
-    try:
+    with reset_testing_repos(ei_v3=repo, admin_override=_fake_admin, reset_quota_breaker=True):
         client = make_test_client()
         # First call reads sync_state once (not twice via get_catalog_index_stats).
         res1 = client.get("/ei/v3/admin/catalog/status")
@@ -88,12 +65,12 @@ def test_admin_catalog_status_degrades_gracefully_under_quota_breaker_and_caches
         body1 = res1.json()
         assert body1["status"]["pagesProcessedTotal"] == 7
         assert body1["indexStats"]["enrichedRecords"] == 42
-        assert read_calls["sync_state"] == 1
+        assert db.single_gets == 1
 
         # Second call within TTL hits the in-memory sync_state cache (0 additional reads).
         res2 = client.get("/ei/v3/admin/catalog/status")
         assert res2.status_code == 200
-        assert read_calls["sync_state"] == 1
+        assert db.single_gets == 1
 
         # Even with Firestore quota breaker open and cache expired, endpoint returns 200 degraded instead of 429.
         repo._catalog_sync_status_exp = 0.0
@@ -105,69 +82,32 @@ def test_admin_catalog_status_degrades_gracefully_under_quota_breaker_and_caches
         assert body3["degraded"] is True
         assert body3["quotaThrottled"] is True
         assert body3["retryAfterSeconds"] > 0
-        assert read_calls["sync_state"] == 1
+        assert db.single_gets == 1
         assert load_manifests.call_count == 2
-    finally:
-        firestore_telemetry.reset_firestore_quota_breaker()
-        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
-        reset_ei_v3_repository_for_testing(None)
 
 
 def test_status_overview_serves_stale_cache_on_quota_or_store_failure_and_429_when_cold(
     monkeypatch,
 ) -> None:
     """FirestoreStatusRepository serves stale cached overview on transient/quota errors and route returns 429 when cold."""
-
-    class _ResourceExhausted(Exception):
-        pass
-
     fail_mode = {"mode": None}
-    day_reads = []
+    db = InMemoryFirestoreDb({
+        "test_status_meta": {"latest": {"incidents": [], "lastRefreshAtMs": int(time.time() * 1000)}}
+    })
 
-    class _FakeSnap:
-        def __init__(self, payload: Dict[str, Any] | None):
-            self.exists = payload is not None
-            self._payload = payload or {}
+    def _inject_failure(op: str, _path: tuple[str, ...]) -> None:
+        if op not in ("get", "get_all"):
+            return
+        if fail_mode["mode"] == "quota":
+            raise ResourceExhausted("429 Quota exceeded")
+        if fail_mode["mode"] == "timeout":
+            raise RuntimeError("deadline exceeded")
 
-        def to_dict(self) -> Dict[str, Any]:
-            return dict(self._payload)
-
-    class _FakeDoc:
-        def __init__(self, payload: Dict[str, Any] | None):
-            self._payload = payload
-
-        def get(self, timeout=None):
-            if fail_mode["mode"] == "quota":
-                raise _ResourceExhausted("429 Quota exceeded")
-            if fail_mode["mode"] == "timeout":
-                raise RuntimeError("deadline exceeded")
-            return _FakeSnap(self._payload)
-
-    class _FakeCol:
-        def document(self, doc_id: str):
-            if doc_id == "latest":
-                return _FakeDoc({"incidents": [], "lastRefreshAtMs": int(time.time() * 1000)})
-            return _FakeDoc(None)
-
-    class _FakeDb:
-        def collection(self, name: str):
-            return _FakeCol()
-
-        def get_all(self, refs, timeout=None):
-            day_reads.append(len(refs))
-            if fail_mode["mode"] == "quota":
-                raise _ResourceExhausted("429 Quota exceeded")
-            if fail_mode["mode"] == "timeout":
-                raise RuntimeError("deadline exceeded")
-            return [_FakeSnap(None) for _ in refs]
-
-    repo = FirestoreStatusRepository(prefix="test", db_override=_FakeDb())
-    set_status_repository_for_testing(repo)
-    api.app.dependency_overrides[config_auth.require_admin_auth] = _fake_admin
+    db._maybe_fail = _inject_failure  # type: ignore[method-assign]
+    repo = FirestoreStatusRepository(prefix="test", db_override=db)
     monkeypatch.setattr("storage.sqlite_firestore.is_sqlite_backend_enabled", lambda: False)
-    firestore_telemetry.reset_firestore_quota_breaker()
 
-    try:
+    with reset_testing_repos(status=repo, admin_override=_fake_admin, reset_quota_breaker=True):
         client = make_test_client()
         # Warm cache
         res_ok = client.get("/config/v1/admin/status/overview?range=24h")
@@ -192,14 +132,10 @@ def test_status_overview_serves_stale_cache_on_quota_or_store_failure_and_429_wh
         assert res_quota.status_code == 429
         assert "retry-after" in {k.lower() for k in res_quota.headers.keys()}
         assert res_quota.json()["detail"]["code"] == "firestore_quota_exceeded"
-        before_retry = list(day_reads)
+        before_retry = list(db.get_all_calls)
         fail_mode["mode"] = None
         assert client.get("/config/v1/admin/status/overview?range=24h").status_code == 429
-        assert day_reads == before_retry
-    finally:
-        firestore_telemetry.reset_firestore_quota_breaker()
-        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
-        set_status_repository_for_testing(None)
+        assert db.get_all_calls == before_retry
 
 
 def test_cache_warmer_does_not_poison_full_detail_cache_when_tmdb_configured(monkeypatch) -> None:
@@ -454,19 +390,16 @@ def test_cold_admin_storage_init_failures_preserve_503(monkeypatch):
     monkeypatch.setattr("status_monitoring.repository.get_status_firestore_client", lambda: None)
     repo = make_ei_v3_repository()
     monkeypatch.setattr(repo, "_get_db", lambda: None)
-    reset_ei_v3_repository_for_testing(repo)
-    set_status_repository_for_testing(FirestoreStatusRepository(prefix="test"))
-    api.app.dependency_overrides[config_auth.require_admin_auth] = _fake_admin
-    firestore_telemetry.trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3")
-    try:
+    with reset_testing_repos(
+        ei_v3=repo,
+        status=FirestoreStatusRepository(prefix="test"),
+        admin_override=_fake_admin,
+        reset_quota_breaker=True,
+    ):
+        firestore_telemetry.trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3")
         client = make_test_client()
         assert client.get("/ei/v3/admin/catalog/status").status_code == 503
         assert client.get("/config/v1/admin/status/overview").status_code == 503
-    finally:
-        firestore_telemetry.reset_firestore_quota_breaker()
-        reset_ei_v3_repository_for_testing(None)
-        set_status_repository_for_testing(None)
-        api.app.dependency_overrides.pop(config_auth.require_admin_auth, None)
 
 
 @pytest.mark.parametrize("warmer", [False, True])

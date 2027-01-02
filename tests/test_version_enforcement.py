@@ -19,7 +19,14 @@ from config import service as config_service
 from config.models import AdminPrincipal, default_config_payload
 from config.repository import InMemoryConfigRepository
 from security import _canonicalize_query
-from tests.test_support import FakeGitHubClient, make_test_client, setup_appcheck_env
+from tests.test_support import (
+    FakeGitHubClient,
+    InMemoryFirestoreDb,
+    make_test_client,
+    mint_appcheck_token,
+    reset_testing_repos,
+    setup_appcheck_env,
+)
 
 
 def _publish_version_policy(
@@ -321,27 +328,23 @@ def test_release_catalogue_reads_release_manifest_version_code_first(monkeypatch
 
 
 def test_appcheck_valid_token_with_unsupported_version_returns_426_not_401(monkeypatch):
-    from tests.test_support import generate_rsa_jwk, mint_appcheck_token
+    from tests.test_support import generate_rsa_jwk
 
     security.reset_jwks_cache()
     priv, jwk = generate_rsa_jwk("kid-426")
     monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
     monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
-    monkeypatch.setenv(
-        "MOVIEBOX_APPCHECK_ALLOWED_APP_IDS",
-        "1:936855916350:android:faef1568ffc100c3a4a66f",
-    )
+    monkeypatch.setenv("MOVIEBOX_APPCHECK_ALLOWED_APP_IDS", "1:936855916350:android:faef1568ffc100c3a4a66f")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
     monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "0")
 
-    cfg_repo = InMemoryConfigRepository()
-    config_service.set_config_repository_for_testing(cfg_repo)
-    analytics_repo = InMemoryAnalyticsRepository()
-    set_analytics_repository_for_testing(analytics_repo)
-    updates.reset_update_caches()
-
-    try:
+    with reset_testing_repos(
+        config=InMemoryConfigRepository(),
+        analytics=InMemoryAnalyticsRepository(),
+        reset_updates=True,
+        reset_jwks=True,
+    ):
         _publish_version_policy(
             min_code=200,
             min_tag="v1.0.67",
@@ -403,24 +406,18 @@ def test_appcheck_valid_token_with_unsupported_version_returns_426_not_401(monke
             },
         ).status_code == 200
         assert client.get("/health").status_code == 200
-    finally:
-        set_analytics_repository_for_testing(None)
-        config_service.set_config_repository_for_testing(None)
-        updates.reset_update_caches()
-        security.reset_jwks_cache()
 
 
 def test_version_enforcement_boundary_62_to_73_and_unicode_digit_header(monkeypatch):
     token = setup_appcheck_env(monkeypatch, kid="kid-63-72")
     monkeypatch.setenv("LATERBOX_POLICY_CACHE_TTL_SEC", "0")
 
-    cfg_repo = InMemoryConfigRepository()
-    config_service.set_config_repository_for_testing(cfg_repo)
-    analytics_repo = InMemoryAnalyticsRepository()
-    set_analytics_repository_for_testing(analytics_repo)
-    updates.reset_update_caches()
-
-    try:
+    with reset_testing_repos(
+        config=InMemoryConfigRepository(),
+        analytics=InMemoryAnalyticsRepository(),
+        reset_updates=True,
+        reset_jwks=True,
+    ):
         _publish_version_policy(
             min_code=63,
             min_tag="v1.0.63",
@@ -477,33 +474,14 @@ def test_version_enforcement_boundary_62_to_73_and_unicode_digit_header(monkeypa
         )
         assert r_malformed.status_code == 426
         assert r_malformed.json()["detail"]["reason"] == "malformed_version"
-    finally:
-        set_analytics_repository_for_testing(None)
-        config_service.set_config_repository_for_testing(None)
-        updates.reset_update_caches()
-        security.reset_jwks_cache()
 
 
 def test_analytics_enforcement_flush_error_is_non_blocking_and_resets_cache(monkeypatch, caplog):
     from analytics.repository import FirestoreAnalyticsRepository
 
-    class _FailingDoc:
-        def set(self, payload, merge=True, timeout=None):
-            _ = (payload, merge, timeout)
-            raise RuntimeError("simulated grpc transport drop")
-
-    class _FailingCol:
-        def document(self, doc_id):
-            _ = doc_id
-            return _FailingDoc()
-
-    class _FailingDb:
-        def collection(self, name):
-            _ = name
-            return _FailingCol()
-
+    fake_db = InMemoryFirestoreDb()
+    fake_db.fail_on_op = "set"
     repo = FirestoreAnalyticsRepository(prefix="laterbox")
-    fake_db = _FailingDb()
     repo._cached_db = fake_db
     repo._cached_db_id = ""
     monkeypatch.setattr(repo, "_db", lambda: fake_db)
@@ -539,47 +517,29 @@ def _make_web_service_header(
     return f"v1={ts}.{nonce}.{'0' * 64 if tamper else sig}"
 
 
-def _publish_enforce_policy(monkeypatch, min_code: int = 100):
-    cfg_repo = InMemoryConfigRepository()
-    config_service.set_config_repository_for_testing(cfg_repo)
-    analytics_repo = InMemoryAnalyticsRepository()
-    set_analytics_repository_for_testing(analytics_repo)
-    updates.reset_update_caches()
-    cfg = default_config_payload().model_dump(mode="json")
-    cfg["versionPolicy"] = {
-        "minimumSupportedVersionCode": min_code,
-        "recommendedVersionCode": min_code + 10,
-        "enforcementEnabled": True,
-        "enforcementMode": "enforce",
-        "minimumSupportedTag": f"v{min_code}.0.0",
-        "recommendedTag": f"v{min_code + 10}.0.0",
-        "updateMessage": "Please update",
-    }
-    return config_service.publish_draft(
-        raw_config=cfg,
-        expected_base_revision=0,
-        summary="Set enforce policy",
-        actor=AdminPrincipal(uid="admin_1", email="admin@laterbox.app"),
-    )
-
-
-def _reset_test_env():
-    set_analytics_repository_for_testing(None)
-    config_service.set_config_repository_for_testing(None)
-    updates.reset_update_caches()
-    security.nonce_store.clear()
-
-
 @pytest.fixture()
 def web_hmac_client(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
     monkeypatch.setenv("LATERBOX_WEB_SERVICE_KEY", "test-web-service-secret")
-    _publish_enforce_policy(monkeypatch, min_code=100)
-    try:
-        yield make_test_client(api.app)
-    finally:
-        _reset_test_env()
+    with reset_testing_repos(
+        config=InMemoryConfigRepository(),
+        analytics=InMemoryAnalyticsRepository(),
+        reset_updates=True,
+    ):
+        _publish_version_policy(
+            min_code=100,
+            min_tag="v100.0.0",
+            rec_code=110,
+            rec_tag="v110.0.0",
+            mode="enforce",
+            enforce_flag=True,
+            update_message="Please update",
+        )
+        try:
+            yield make_test_client(api.app)
+        finally:
+            security.nonce_store.clear()
 
 
 def _web_headers(client_type: str = "web", web_sig: str | None = None, **extra: str) -> dict[str, str]:

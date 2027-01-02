@@ -59,6 +59,9 @@ def test_c1_01_detail_path_and_stream_id_validation_and_hpp_safety(monkeypatch):
     assert api._validate_detail_path("../etc/passwd") is None
     assert api._validate_stream_id("stream_123-abc") == "stream_123-abc"
     assert api._validate_stream_id("123&x=1") is None
+    assert api._validated_stream_option("   ", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) is None
+    assert api._validated_stream_option("", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) is None
+    assert api._validated_stream_option("hi", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) == "hi"
 
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "0")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "0")

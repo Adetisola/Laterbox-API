@@ -407,3 +407,78 @@ def test_watch_party_sse_records_ttfb_not_full_stream_duration(tmp_path):
         assert wp["avgLatencyMs"] < 120.0
     finally:
         set_traffic_store_for_testing(None)
+
+
+def test_cloud_flush_batch_targets_avoid_duplicate_day_writes_and_handle_hour_only_or_empty(tmp_path):
+    """Regression for API-R1 blocker: exact batch write targets for day+hour, hour-only, and empty flushes."""
+    from traffic.store import _assemble_cloud_writes
+
+    now_ms = int(datetime(2026, 12, 19, 15, 30, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    # (a) End-to-end day+hour flush writes each hour, day, and meta doc exactly once (no duplicate day write)
+    db = InMemoryFirestoreDb()
+    store = TrafficStore(
+        db_path=str(tmp_path / "flush_exact.db"),
+        environment="production",
+        enable_background_thread=False,
+        firestore_db_factory=lambda: db,
+        clock_ms=lambda: now_ms,
+    )
+    store.record_request(method="GET", path="/home", status_code=200, latency_ms=25.0, timestamp_ms=now_ms)
+    store.flush_local()
+    assert store.flush_cloud_if_leader(force=True) is True
+    assert db.batch_commit_sizes == [3]
+    assert db.writes_by_col == {
+        "laterbox_traffic_hours": 1,
+        "laterbox_traffic_days": 1,
+        "laterbox_traffic_meta": 1,
+    }
+
+    # (b) Hour-only flush writes ONLY to hours_col + meta_ref (never writes hour payload to days_col)
+    db_hour = InMemoryFirestoreDb()
+    hours_col = db_hour.collection("laterbox_traffic_hours")
+    days_col = db_hour.collection("laterbox_traffic_days")
+    meta_ref = db_hour.collection("laterbox_traffic_meta").document("production")
+    hour_only_writes = _assemble_cloud_writes(
+        hours_col,
+        days_col,
+        {"production_20261219_15": {"env": "production", "hourStartMs": 1, "m": {"30": {}}, "mi": {}}},
+        {},
+        meta_ref,
+        {"env": "production", "schemaVersion": 1},
+    )
+    assert [(ref.col_name, ref.id) for ref, _ in hour_only_writes] == [
+        ("laterbox_traffic_hours", "production_20261219_15"),
+        ("laterbox_traffic_meta", "production"),
+    ]
+    assert "mi" not in hour_only_writes[0][1]
+
+    # (c) Empty flush produces only meta write without UnboundLocalError (both direct and via zero-count pending row)
+    empty_writes = _assemble_cloud_writes(
+        hours_col, days_col, {}, {}, meta_ref, {"env": "production", "schemaVersion": 1}
+    )
+    assert [(ref.col_name, ref.id) for ref, _ in empty_writes] == [
+        ("laterbox_traffic_meta", "production"),
+    ]
+
+    db_zero = InMemoryFirestoreDb()
+    zero_db_path = str(tmp_path / "flush_zero.db")
+    zero_store = TrafficStore(
+        db_path=zero_db_path,
+        environment="production",
+        enable_background_thread=False,
+        firestore_db_factory=lambda: db_zero,
+        clock_ms=lambda: now_ms,
+    )
+    zero_store._ensure_schema()
+    conn = sqlite3.connect(zero_db_path)
+    conn.execute(
+        "INSERT INTO traffic_cloud_pending(environment, minute_ms, service_id, status_class, count, latency_sum_ms, latency_max_ms, hist_json) "
+        "VALUES ('production', ?, 'discovery_catalogue', '2xx', 0, 0.0, 0.0, '[]')",
+        (now_ms,),
+    )
+    conn.commit()
+    conn.close()
+    assert zero_store.flush_cloud_if_leader(force=True) is True
+    assert db_zero.batch_commit_sizes == [1]
+    assert db_zero.writes_by_col == {"laterbox_traffic_meta": 1}

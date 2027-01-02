@@ -795,9 +795,21 @@ _FORBIDDEN_SIGN_HEADER_KEYS = frozenset({
     "x-forwarded-for",
     "x-real-ip",
 })
+_SAFE_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _SAFE_DETAIL_PATH_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
 _SAFE_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_PREFERRED_LANG_RE = re.compile(r"^[A-Za-z0-9 _-]{1,32}$")
+
+
+def _sign_header_key_value(sign_header_key: Any, sign_cookie: str) -> Optional[Tuple[str, str]]:
+    key = str(sign_header_key or "").strip()
+    if key and key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS and _SAFE_HEADER_TOKEN_RE.fullmatch(key):
+        return key, sign_cookie
+    return None
+
+
+def _has_progressive_stream(stream_items: List[Dict[str, Any]], *, default_format: str = "") -> bool:
+    return any(str(s.get("format") or default_format).upper() not in ("DASH", "HLS") for s in stream_items)
 
 _LANG_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("en", "english"),
@@ -1525,12 +1537,9 @@ class MovieBoxEngine:
             "Origin": ref_origin,
         }
         if cookie_val:
-            if (
-                header_key
-                and header_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS
-                and re.match(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$", header_key)
-            ):
-                headers[header_key] = cookie_val
+            pair = _sign_header_key_value(header_key, cookie_val)
+            if pair is not None:
+                headers[pair[0]] = pair[1]
             headers["Cookie"] = cookie_val
         return headers
 
@@ -2260,18 +2269,14 @@ class MovieBoxEngine:
             return []
         norm_q = clean_q.lower()
         cache_key = (norm_q, int(page), int(per_page))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._search_cache.get(cache_key), now)
-            if cached is not None:
-                return [dict(item) for item in cached[1]]
+        cached = _cache_get_copy(self._meta_cache_lock, self._search_cache, cache_key)
+        if cached is not None:
+            return cached
 
         def _fetch() -> List[Dict[str, Any]]:
-            now_inner = time.monotonic()
-            with self._meta_cache_lock:
-                cached_inner = _fresh_cache_entry(self._search_cache.get(cache_key), now_inner)
-                if cached_inner is not None:
-                    return [dict(item) for item in cached_inner[1]]
+            cached_inner = _cache_get_copy(self._meta_cache_lock, self._search_cache, cache_key)
+            if cached_inner is not None:
+                return cached_inner
 
             if self._is_native_region_blocked():
                 items = self._search_h5(clean_q, page=page, per_page=per_page)
@@ -2295,10 +2300,7 @@ class MovieBoxEngine:
                     except Exception:
                         raise native_exc
 
-            cache_now = time.monotonic()
-            with self._meta_cache_lock:
-                _evict_cache_if_full(self._search_cache, cache_now, 256, trim_to_limit=False)
-                self._search_cache[cache_key] = (cache_now + 60.0, [dict(item) for item in items])
+            _cache_put(self._meta_cache_lock, self._search_cache, cache_key, items, 60.0, 256)
             return items
 
         res, _ = self._search_sf.run(cache_key, _fetch)
@@ -2462,12 +2464,10 @@ class MovieBoxEngine:
         return dict(res)
 
     def _get_details_uncached(self, subject_id: str, *, force_refresh: bool = False) -> Dict[str, Any]:
-        now = time.monotonic()
         if not force_refresh:
-            with self._meta_cache_lock:
-                cached = _fresh_cache_entry(self._detail_cache.get(subject_id), now)
-                if cached is not None:
-                    return dict(cached[1])
+            cached = _cache_get_copy(self._meta_cache_lock, self._detail_cache, subject_id)
+            if cached is not None:
+                return cached
 
         def _fetch_native_detail() -> tuple[Dict[str, Any], Optional[HTTPException]]:
             if self._is_native_region_blocked():
@@ -2675,19 +2675,14 @@ class MovieBoxEngine:
             "seasons": seasons,
             "related": related,
         }
-        cache_now = time.monotonic()
-        with self._meta_cache_lock:
-            _evict_cache_if_full(self._detail_cache, cache_now, 256, trim_to_limit=False)
-            self._detail_cache[str(subject_id)] = (cache_now + self._DETAIL_CACHE_TTL_SEC, dict(result))
+        _cache_put(self._meta_cache_lock, self._detail_cache, str(subject_id), result, self._DETAIL_CACHE_TTL_SEC, 256)
         return result
 
     def get_episodes(self, subject_id: str) -> List[Dict[str, Any]]:
         sid = str(subject_id)
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._episodes_cache.get(sid), now)
-            if cached is not None:
-                return [dict(item) for item in cached[1]]
+        cached = _cache_get_copy(self._meta_cache_lock, self._episodes_cache, sid)
+        if cached is not None:
+            return cached
 
         res, _ = self._episodes_sf.run(sid, lambda: self._get_episodes_uncached(sid))
         return [dict(item) for item in res]
@@ -2779,26 +2774,21 @@ class MovieBoxEngine:
                 "all_ep": all_ep,
                 "resolutions": resolutions,
             })
-        cache_now = time.monotonic()
-        with self._meta_cache_lock:
-            _evict_cache_if_full(self._episodes_cache, cache_now, 256, trim_to_limit=False)
-            self._episodes_cache[str(subject_id)] = (cache_now + self._EPISODES_CACHE_TTL_SEC, [dict(item) for item in season_list])
+        _cache_put(
+            self._meta_cache_lock, self._episodes_cache, str(subject_id), season_list, self._EPISODES_CACHE_TTL_SEC, 256
+        )
         return season_list
 
     def get_staff_titles(self, staff_id: str, page: int = 1, per_page: int = 24) -> Dict[str, Any]:
         cache_key = (str(staff_id), int(page), int(per_page))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._staff_cache.get(cache_key), now)
-            if cached is not None:
-                return dict(cached[1])
+        cached = _cache_get_copy(self._meta_cache_lock, self._staff_cache, cache_key)
+        if cached is not None:
+            return cached
 
         def _fetch() -> Dict[str, Any]:
-            now_inner = time.monotonic()
-            with self._meta_cache_lock:
-                cached_inner = _fresh_cache_entry(self._staff_cache.get(cache_key), now_inner)
-                if cached_inner is not None:
-                    return dict(cached_inner[1])
+            cached_inner = _cache_get_copy(self._meta_cache_lock, self._staff_cache, cache_key)
+            if cached_inner is not None:
+                return cached_inner
 
             def fetch_page(upstream_page: int, upstream_size: int) -> Dict[str, Any]:
                 query = urlencode({"staffId": staff_id, "page": upstream_page, "perPage": upstream_size})
@@ -2900,10 +2890,7 @@ class MovieBoxEngine:
                 "items": items,
                 "person": person,
             }
-            cache_now = time.monotonic()
-            with self._meta_cache_lock:
-                _evict_cache_if_full(self._staff_cache, cache_now, 128, trim_to_limit=False)
-                self._staff_cache[cache_key] = (cache_now + 300.0, dict(result))
+            _cache_put(self._meta_cache_lock, self._staff_cache, cache_key, result, 300.0, 128)
             return result
 
         res, _ = self._staff_sf.run(cache_key, _fetch)
@@ -2973,13 +2960,8 @@ class MovieBoxEngine:
         season: int = 0,
         episode: int = 0,
     ) -> Dict[str, Optional[int]]:
-        cache_key = _playback_key(subject_id, season, episode)
-        now = time.monotonic()
-        with self._stream_cache_lock:
-            cached = _fresh_cache_entry(self._marker_cache.get(cache_key), now)
-            if cached is not None:
-                return dict(cached[1])
-        return dict(_EMPTY_PLAYBACK_MARKERS)
+        cached = _cache_get_copy(self._stream_cache_lock, self._marker_cache, _playback_key(subject_id, season, episode))
+        return cached if cached is not None else dict(_EMPTY_PLAYBACK_MARKERS)
 
     @staticmethod
     def _extract_stream_quality(st: Dict[str, Any], default_tag: str = "unknown") -> Tuple[int, str]:
@@ -3046,20 +3028,20 @@ class MovieBoxEngine:
             safe_dp = _validate_detail_path(detail_path)
             detail_path = safe_dp if safe_dp is not None else ""
         cache_key = _playback_key(sid, season, episode)
-        now = time.monotonic()
         if use_cache:
-            with self._stream_cache_lock:
-                cached = _fresh_cache_entry(self._stream_cache.get(cache_key), now)
-                if cached is not None:
-                    logger.info(
-                        "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
-                        _current_request_id(),
-                        sid,
-                        season,
-                        episode,
-                        len(cached[1]),
-                    )
-                    return [_clone_stream_item(item) for item in cached[1]]
+            cached = _cache_get_copy(
+                self._stream_cache_lock, self._stream_cache, cache_key, clone_items=_clone_stream_item
+            )
+            if cached is not None:
+                logger.info(
+                    "stream resolve req_id=%s subject_id=%s se=%d ep=%d cache_hit=True count=%d",
+                    _current_request_id(),
+                    sid,
+                    season,
+                    episode,
+                    len(cached),
+                )
+                return cached
 
         def resolve() -> List[Dict[str, Any]]:
             return self._get_streams_uncached(
@@ -3089,12 +3071,12 @@ class MovieBoxEngine:
             safe_dp = _validate_detail_path(detail_path)
             detail_path = safe_dp if safe_dp is not None else ""
         cache_key = _playback_key(sid, season, episode)
-        now = time.monotonic()
         if use_cache:
-            with self._stream_cache_lock:
-                cached = _fresh_cache_entry(self._stream_cache.get(cache_key), now)
-                if cached is not None:
-                    return [_clone_stream_item(item) for item in cached[1]]
+            cached = _cache_get_copy(
+                self._stream_cache_lock, self._stream_cache, cache_key, clone_items=_clone_stream_item
+            )
+            if cached is not None:
+                return cached
 
         expected_title, expected_duration_sec = self._get_cached_stream_expectation(
             sid, season=season, episode=episode
@@ -3135,6 +3117,89 @@ class MovieBoxEngine:
 
         streams: List[Dict[str, Any]] = []
         seen_urls = set()
+        _OMIT = object()
+
+        def _append_stream_entry(
+            url: str,
+            source: str,
+            fmt: str,
+            quality: str,
+            quality_value: int,
+            resolution_tag: str,
+            codec: Any,
+            duration_sec: Any,
+            v_tier: str,
+            v_meta: Dict[str, Any],
+            origin_pathway: str,
+            headers: Dict[str, str],
+            *,
+            size_bytes: int = 0,
+            item_id: Any = _OMIT,
+            cookie: Any = _OMIT,
+        ) -> None:
+            entry: Dict[str, Any] = {"id": item_id} if item_id is not _OMIT else {}
+            entry.update({
+                "source": source,
+                "format": fmt,
+                "quality": quality,
+                "quality_value": quality_value,
+                "resolution_tag": resolution_tag,
+                "url": url,
+                "size_mb": round(size_bytes / (1024 * 1024), 1) if size_bytes > 0 else 0,
+                "size_bytes": size_bytes,
+                "codec": codec,
+                "duration_sec": duration_sec,
+            })
+            if cookie is not _OMIT:
+                entry["cookie"] = cookie
+            entry.update({
+                "subject_id": sid,
+                **v_meta,
+                "verification_tier": v_tier,
+                "origin_pathway": origin_pathway,
+                "headers": headers,
+            })
+            streams.append(entry)
+
+        def _append_web_candidate(
+            item: Dict[str, Any],
+            data_obj: Dict[str, Any],
+            pathway: str,
+            target_domain: str,
+            url: str,
+            source: str,
+            fmt: str,
+            quality: str,
+            quality_value: int,
+            resolution_tag: str,
+            *,
+            codec: Any = None,
+            duration_sec: Any = None,
+            size_bytes: int = 0,
+            item_id: Any = _OMIT,
+            cookie: Any = _OMIT,
+            policy_extracted: bool = False,
+            track_first_id: bool = False,
+        ) -> bool:
+            nonlocal first_stream_id
+            accepted, v_tier, v_meta = _check_candidate(
+                item, data_obj, pathway, expected_duration_sec, policy_extracted=policy_extracted
+            )
+            if not accepted:
+                return False
+            if track_first_id and first_stream_id is None and item.get("id"):
+                first_stream_id = str(item["id"])
+            if url in seen_urls:
+                return True
+            seen_urls.add(url)
+            sig_cookie = item.get("signCookie") if cookie is _OMIT else cookie
+            _append_stream_entry(
+                url, source, fmt, quality, quality_value, resolution_tag, codec, duration_sec,
+                v_tier, v_meta, pathway,
+                self._build_stream_headers(target_domain, url, item.get("signHeaderKey"), sig_cookie),
+                size_bytes=size_bytes, item_id=item_id, cookie=cookie,
+            )
+            return True
         first_stream_id: Optional[str] = None
         markers: Dict[str, Optional[int]] = dict(_EMPTY_PLAYBACK_MARKERS)
         domain_timeout = _web_domain_timeout()
@@ -3415,42 +3480,15 @@ class MovieBoxEngine:
                         dur_sec = st.get("duration")
                         if not url or self._is_known_stub_stream(url, size_bytes, dur_sec):
                             continue
-                        accepted, v_tier, v_meta = _check_candidate(
-                            st, data, "web_play_streams", expected_duration_sec
-                        )
-                        if not accepted:
-                            continue
-                        domain_added = True
-                        if first_stream_id is None and st.get("id"):
-                            first_stream_id = str(st["id"])
-                        if url in seen_urls:
-                            continue
-                        seen_urls.add(url)
                         quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
-                        size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
-                        streams.append({
-                            "id": str(st["id"]) if st.get("id") else None,
-                            "source": f"Web CDN ({domain})",
-                            "format": st.get("format", "MP4"),
-                            "quality": f"{quality_val}p" if quality_val else res_str,
-                            "quality_value": quality_val,
-                            "resolution_tag": res_str,
-                            "url": url,
-                            "size_mb": round(size_mb, 1),
-                            "size_bytes": size_bytes,
-                            "codec": st.get("codecName"),
-                            "duration_sec": dur_sec,
-                            "subject_id": sid,
-                            **v_meta,
-                            "verification_tier": v_tier,
-                            "origin_pathway": "web_play_streams",
-                            "headers": self._build_stream_headers(
-                                domain,
-                                url,
-                                st.get("signHeaderKey"),
-                                st.get("signCookie"),
-                            ),
-                        })
+                        if _append_web_candidate(
+                            st, data, "web_play_streams", domain, url, f"Web CDN ({domain})",
+                            st.get("format", "MP4"), f"{quality_val}p" if quality_val else res_str,
+                            quality_val, res_str, codec=st.get("codecName"), duration_sec=dur_sec,
+                            size_bytes=size_bytes, item_id=str(st["id"]) if st.get("id") else None,
+                            track_first_id=True,
+                        ):
+                            domain_added = True
 
                     for d in dash_items:
                         if not isinstance(d, dict):
@@ -3459,43 +3497,18 @@ class MovieBoxEngine:
                         cookie = d.get("signCookie")
                         has_valid_url = bool(url) and not self._is_known_stub_stream(url)
                         extracted_mpd = extract_policy_resource(cookie) if (cookie and not has_valid_url) else None
-                        is_policy = bool((not has_valid_url) and extracted_mpd)
                         final_url = url if has_valid_url else extracted_mpd
                         if not final_url or self._is_known_stub_stream(final_url):
                             continue
-                        accepted, v_tier, v_meta = _check_candidate(
-                            d, data, "web_play_dash", expected_duration_sec, policy_extracted=is_policy
-                        )
-                        if not accepted:
-                            continue
-                        domain_added = True
-                        if final_url in seen_urls:
-                            continue
-                        seen_urls.add(final_url)
                         res_tag = str(d.get("resolutions", "adaptive"))
-                        streams.append({
-                            "source": f"Web DASH ({domain})",
-                            "format": "DASH",
-                            "quality": "1080p (Adaptive)" if "1080" in res_tag else "Adaptive",
-                            "quality_value": 1080 if "1080" in res_tag else 999,
-                            "resolution_tag": res_tag,
-                            "url": final_url,
-                            "size_mb": 0,
-                            "size_bytes": 0,
-                            "codec": "hevc/h264",
-                            "duration_sec": None,
-                            "cookie": cookie,
-                            "subject_id": sid,
-                            **v_meta,
-                            "verification_tier": v_tier,
-                            "origin_pathway": "web_play_dash",
-                            "headers": self._build_stream_headers(
-                                domain,
-                                final_url,
-                                d.get("signHeaderKey"),
-                                cookie,
-                            ),
-                        })
+                        if _append_web_candidate(
+                            d, data, "web_play_dash", domain, final_url, f"Web DASH ({domain})", "DASH",
+                            "1080p (Adaptive)" if "1080" in res_tag else "Adaptive",
+                            1080 if "1080" in res_tag else 999, res_tag,
+                            codec="hevc/h264", cookie=cookie,
+                            policy_extracted=bool((not has_valid_url) and extracted_mpd),
+                        ):
+                            domain_added = True
 
                     for h in hls_items:
                         if not isinstance(h, dict):
@@ -3503,39 +3516,14 @@ class MovieBoxEngine:
                         url = h.get("url")
                         if not url or self._is_known_stub_stream(url):
                             continue
-                        accepted, v_tier, v_meta = _check_candidate(
-                            h, data, "web_play_hls", expected_duration_sec
-                        )
-                        if not accepted:
-                            continue
-                        domain_added = True
-                        if url in seen_urls:
-                            continue
-                        seen_urls.add(url)
                         quality_val, res_str = self._extract_stream_quality(h, default_tag="adaptive")
-                        streams.append({
-                            "source": f"Web HLS ({domain})",
-                            "format": "HLS",
-                            "quality": f"{quality_val}p (Adaptive)" if quality_val else (res_str or "Adaptive"),
-                            "quality_value": quality_val or 999,
-                            "resolution_tag": res_str,
-                            "url": url,
-                            "size_mb": 0,
-                            "size_bytes": 0,
-                            "codec": h.get("codecName"),
-                            "duration_sec": h.get("duration"),
-                            "cookie": h.get("signCookie"),
-                            "subject_id": sid,
-                            **v_meta,
-                            "verification_tier": v_tier,
-                            "origin_pathway": "web_play_hls",
-                            "headers": self._build_stream_headers(
-                                domain,
-                                url,
-                                h.get("signHeaderKey"),
-                                h.get("signCookie"),
-                            ),
-                        })
+                        if _append_web_candidate(
+                            h, data, "web_play_hls", domain, url, f"Web HLS ({domain})", "HLS",
+                            f"{quality_val}p (Adaptive)" if quality_val else (res_str or "Adaptive"),
+                            quality_val or 999, res_str, codec=h.get("codecName"),
+                            duration_sec=h.get("duration"), cookie=h.get("signCookie"),
+                        ):
+                            domain_added = True
                     if domain_added:
                         break
             except Exception as exc:
@@ -3551,9 +3539,7 @@ class MovieBoxEngine:
                 continue
 
         # Probe H5 progressive download endpoint only when progressive MP4s are missing and upstream isn't 429-throttled.
-        has_progressive_mp4 = any(
-            str(s.get("format") or "MP4").upper() not in ("DASH", "HLS") for s in streams
-        )
+        has_progressive_mp4 = _has_progressive_stream(streams, default_format="MP4")
         remaining_dl = deadline - time.monotonic()
         if not skip_web_probe and not has_progressive_mp4 and not saw_429 and remaining_dl > 1.5:
             dl_domain = working_domain or WEB_DOMAINS[0]
@@ -3578,46 +3564,20 @@ class MovieBoxEngine:
                         dl_data = dl_resp.json().get("data", {})
                         if not isinstance(dl_data, dict):
                             dl_data = {}
-                        dl_items = dl_data.get("downloads", [])
-                        for st in dl_items:
+                        for st in dl_data.get("downloads", []):
                             if not isinstance(st, dict):
                                 continue
                             url = st.get("url")
                             size_bytes = _coerce_int(st.get("size")) or 0
                             if not url or self._is_known_stub_stream(url, size_bytes, None):
                                 continue
-                            accepted, v_tier, v_meta = _check_candidate(
-                                st, dl_data, "h5_download", expected_duration_sec
-                            )
-                            if not accepted:
-                                continue
-                            if url in seen_urls:
-                                continue
-                            seen_urls.add(url)
                             quality_val, res_str = self._extract_stream_quality(st, default_tag="unknown")
-                            size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
-                            streams.append({
-                                "source": f"Web Download CDN ({dl_domain})",
-                                "format": "MP4",
-                                "quality": f"{quality_val}p" if quality_val else res_str,
-                                "quality_value": quality_val,
-                                "resolution_tag": res_str,
-                                "url": url,
-                                "size_mb": round(size_mb, 1),
-                                "size_bytes": size_bytes,
-                                "codec": st.get("codecName"),
-                                "duration_sec": None,
-                                "subject_id": sid,
-                                **v_meta,
-                                "verification_tier": v_tier,
-                                "origin_pathway": "h5_download",
-                                "headers": self._build_stream_headers(
-                                    dl_domain,
-                                    url,
-                                    st.get("signHeaderKey"),
-                                    st.get("signCookie"),
-                                ),
-                            })
+                            _append_web_candidate(
+                                st, dl_data, "h5_download", dl_domain, url,
+                                f"Web Download CDN ({dl_domain})", "MP4",
+                                f"{quality_val}p" if quality_val else res_str,
+                                quality_val, res_str, codec=st.get("codecName"), size_bytes=size_bytes,
+                            )
                     elif dl_resp.status_code == 429:
                         ra = self._parse_retry_after_sec(getattr(dl_resp, "headers", None), max_wait=30.0)
                         cd = self._record_host_rate_limit(dl_domain, ra)
@@ -3760,15 +3720,11 @@ class MovieBoxEngine:
                         if clean_cookie or is_adaptive:
                             native_headers["Referer"] = f"{native_host_used}/"
                             native_headers["Origin"] = native_host_used
+                    sign_pair = _sign_header_key_value(st.get("signHeaderKey"), clean_cookie) if clean_cookie else None
                     if clean_cookie:
                         native_headers["Cookie"] = clean_cookie
-                        sign_key = str(st.get("signHeaderKey") or "").strip()
-                        if (
-                            sign_key
-                            and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS
-                            and re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", sign_key)
-                        ):
-                            native_headers[sign_key] = clean_cookie
+                        if sign_pair is not None:
+                            native_headers[sign_pair[0]] = sign_pair[1]
 
                     if final_url in seen_urls:
                         for existing in streams:
@@ -3776,13 +3732,8 @@ class MovieBoxEngine:
                                 if clean_cookie and not existing.get("cookie"):
                                     existing_headers = dict(existing.get("headers") or {})
                                     existing_headers.setdefault("Cookie", clean_cookie)
-                                    sign_key = str(st.get("signHeaderKey") or "").strip()
-                                    if (
-                                        sign_key
-                                        and sign_key.lower() not in _FORBIDDEN_SIGN_HEADER_KEYS
-                                        and re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", sign_key)
-                                    ):
-                                        existing_headers.setdefault(sign_key, clean_cookie)
+                                    if sign_pair is not None:
+                                        existing_headers.setdefault(sign_pair[0], sign_pair[1])
                                     existing["headers"] = existing_headers
                                     existing["cookie"] = clean_cookie
                                 if _STREAM_VERIFICATION_TIER_PRIORITY.get(v_tier, 0) > _STREAM_VERIFICATION_TIER_PRIORITY.get(
@@ -3805,28 +3756,15 @@ class MovieBoxEngine:
                             if q_parsed:
                                 quality_val = q_parsed
                                 res_str = f"{q_parsed}p"
-                    size_mb = size_bytes / (1024 * 1024) if size_bytes > 0 else 0
-                    entry: Dict[str, Any] = {
-                        "id": str(item_id) if item_id is not None else None,
-                        "source": source_label,
-                        "format": stream_format,
-                        "quality": f"{quality_val}p" if quality_val else (res_str or "Default"),
-                        "quality_value": quality_val,
-                        "resolution_tag": res_str,
-                        "url": final_url,
-                        "size_mb": round(size_mb, 1),
-                        "size_bytes": size_bytes,
-                        "codec": st.get("codecName"),
-                        "duration_sec": dur_sec,
-                        "subject_id": sid,
-                        **v_meta,
-                        "verification_tier": v_tier,
-                        "origin_pathway": origin_pathway,
-                        "headers": native_headers,
-                    }
-                    if clean_cookie:
-                        entry["cookie"] = clean_cookie
-                    streams.append(entry)
+                    _append_stream_entry(
+                        final_url, source_label, stream_format,
+                        f"{quality_val}p" if quality_val else (res_str or "Default"),
+                        quality_val, res_str, st.get("codecName"), dur_sec,
+                        v_tier, v_meta, origin_pathway, native_headers,
+                        size_bytes=size_bytes,
+                        item_id=str(item_id) if item_id is not None else None,
+                        cookie=clean_cookie if clean_cookie else _OMIT,
+                    )
                     return True
 
                 native_added = False
@@ -4091,9 +4029,7 @@ class MovieBoxEngine:
                             native_added = True
 
                 # 2. /play-info/v2 (omits se/ep for movies; preserves adaptive DASH signCookie + markers).
-                has_progressive_now = any(
-                    str(s.get("format") or "").upper() not in ("DASH", "HLS") for s in streams
-                )
+                has_progressive_now = _has_progressive_stream(streams)
                 try:
                     if _fut_play_v2 is not None:
                         play_timeout = (0.0 if _fut_play_v2.done() else 0.4) if has_progressive_now else 12.0
@@ -4133,7 +4069,7 @@ class MovieBoxEngine:
                         native_added = True
 
                 # 3. /subject-api/get resourceDetectors fallback when no progressive MP4 has been added yet.
-                if not any(str(s.get("format") or "").upper() not in ("DASH", "HLS") for s in streams):
+                if not _has_progressive_stream(streams):
                     try:
                         det_payload = _call_native_v4("GET", f"/wefeed-mobile-bff/subject-api/get?subjectId={sid}")
                         det_data = det_payload.get("data", {}) if isinstance(det_payload, dict) else {}
@@ -4366,29 +4302,14 @@ class MovieBoxEngine:
             and (expected_title is None or expected_duration_sec is None)
             and not use_monkeypatched_api
         ):
-            if _fut_details is not None:
-                if _fut_details.done():
-                    try:
-                        hyd_details = _fut_details.result()
-                    except Exception:
-                        hyd_details = None
-                    expected_title, expected_duration_sec = _extract_details_expectations(
-                        hyd_details, expected_title, expected_duration_sec
-                    )
-                    if expected_title is not None or expected_duration_sec is not None:
-                        streams, rejected_candidates = _revalidate_stream_list(
-                            streams, expected_title, expected_duration_sec
-                        )
-                    else:
-                        uncorroborated_request_scoped = True
-                else:
-                    # Do NOT block foreground return waiting for slow get_details(); cache with
-                    # short 30s TTL now and asynchronously revalidate/promote/evict when done.
-                    uncorroborated_request_scoped = True
-                    defer_async_revalidation = True
+            if _fut_details is not None and not _fut_details.done():
+                # Do NOT block foreground return waiting for slow get_details(); cache with
+                # short 30s TTL now and asynchronously revalidate/promote/evict when done.
+                uncorroborated_request_scoped = True
+                defer_async_revalidation = True
             else:
                 try:
-                    hyd_details = self.get_details(sid)
+                    hyd_details = _fut_details.result() if _fut_details is not None else self.get_details(sid)
                 except Exception:
                     hyd_details = None
                 expected_title, expected_duration_sec = _extract_details_expectations(
@@ -4407,23 +4328,23 @@ class MovieBoxEngine:
         if uncorroborated_request_scoped:
             cache_ttl = min(cache_ttl, 30.0)
         stored_exp = cache_now + cache_ttl
+
+        def _store_stream_cache_locked(cache: Dict[Any, Any], value: Any) -> None:
+            if cache_key not in cache:
+                _evict_cache_if_full(cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
+            cache[cache_key] = (stored_exp, value)
+
         with self._stream_cache_lock:
             if rejected_candidates:
                 self._clear_stream_lookups_locked(cache_key)
                 self._stream_cache.pop(cache_key, None)
                 first_stream_id = next((st["id"] for st in streams if st.get("id")), None)
             else:
-                if cache_key not in self._marker_cache:
-                    _evict_cache_if_full(self._marker_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-                self._marker_cache[cache_key] = (stored_exp, dict(markers))
+                _store_stream_cache_locked(self._marker_cache, dict(markers))
             if first_stream_id:
-                if cache_key not in self._stream_id_cache:
-                    _evict_cache_if_full(self._stream_id_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-                self._stream_id_cache[cache_key] = (stored_exp, first_stream_id)
+                _store_stream_cache_locked(self._stream_id_cache, first_stream_id)
             if streams:
-                if cache_key not in self._stream_cache:
-                    _evict_cache_if_full(self._stream_cache, cache_now, self._STREAM_CACHE_MAX_ENTRIES)
-                self._stream_cache[cache_key] = (stored_exp, [_clone_stream_item(item) for item in streams])
+                _store_stream_cache_locked(self._stream_cache, [_clone_stream_item(item) for item in streams])
 
         if defer_async_revalidation and _fut_details is not None and streams:
             snapshot_streams = [_clone_stream_item(item) for item in streams]
@@ -4514,11 +4435,9 @@ class MovieBoxEngine:
             target_episodes = sorted(target_episodes)[:12]
 
         cache_key = (str(subject_id), int(season), tuple(target_episodes))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._sizes_cache.get(cache_key), now)
-            if cached is not None:
-                return dict(cached[1])
+        cached = _cache_get_copy(self._meta_cache_lock, self._sizes_cache, cache_key)
+        if cached is not None:
+            return cached
 
         res, _ = self._sizes_sf.run(
             cache_key,
@@ -4539,11 +4458,9 @@ class MovieBoxEngine:
         detail_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         cache_key = (str(subject_id), int(season), tuple(target_episodes))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._sizes_cache.get(cache_key), now)
-            if cached is not None:
-                return dict(cached[1])
+        cached = _cache_get_copy(self._meta_cache_lock, self._sizes_cache, cache_key)
+        if cached is not None:
+            return cached
 
         resolved_dp = detail_path
         if resolved_dp is None:
@@ -4706,10 +4623,7 @@ class MovieBoxEngine:
             "episodes": episode_entries,
         }
         if all_qualities and not had_sizes_error_or_timeout and rate_limit_exc is None:
-            cache_now = time.monotonic()
-            with self._meta_cache_lock:
-                _evict_cache_if_full(self._sizes_cache, cache_now, 256, trim_to_limit=False)
-                self._sizes_cache[cache_key] = (cache_now + self._SIZES_CACHE_TTL_SEC, dict(result))
+            _cache_put(self._meta_cache_lock, self._sizes_cache, cache_key, result, self._SIZES_CACHE_TTL_SEC, 256)
         return result
 
     @staticmethod
@@ -4963,18 +4877,15 @@ class MovieBoxEngine:
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
         stream_key = _playback_key(subject_id, season, episode)
         cache_key = (*stream_key, str(stream_id or ""))
-        now = time.monotonic()
-        with self._meta_cache_lock:
-            cached = _fresh_cache_entry(self._subtitle_cache.get(cache_key), now)
-            if cached is not None:
-                return [dict(item) for item in cached[1]]
+        cached = _cache_get_copy(self._meta_cache_lock, self._subtitle_cache, cache_key)
+        if cached is not None:
+            return cached
 
         def _fetch_subs() -> List[Dict[str, Any]]:
             now_inner = time.monotonic()
-            with self._meta_cache_lock:
-                cached_inner = _fresh_cache_entry(self._subtitle_cache.get(cache_key), now_inner)
-                if cached_inner is not None:
-                    return [dict(item) for item in cached_inner[1]]
+            cached_inner = _cache_get_copy(self._meta_cache_lock, self._subtitle_cache, cache_key, now=now_inner)
+            if cached_inner is not None:
+                return cached_inner
 
             subs: List[Dict[str, Any]] = []
             seen_urls = set()
@@ -5801,18 +5712,14 @@ def search_suggest(response: Response, q: str = Query(..., min_length=1, max_len
     if not clean_q:
         return {"suggestions": []}
     norm_q = clean_q.lower()
-    now_mono = time.monotonic()
-    with current_engine._meta_cache_lock:
-        cached = _fresh_cache_entry(current_engine._suggest_cache.get(norm_q), now_mono)
-        if cached is not None:
-            return {"suggestions": [dict(item) for item in cached[1]]}
+    cached = _cache_get_copy(current_engine._meta_cache_lock, current_engine._suggest_cache, norm_q)
+    if cached is not None:
+        return {"suggestions": cached}
 
     def _fetch_suggestions() -> List[Dict[str, Any]]:
-        inner_now = time.monotonic()
-        with current_engine._meta_cache_lock:
-            inner_cached = _fresh_cache_entry(current_engine._suggest_cache.get(norm_q), inner_now)
-            if inner_cached is not None:
-                return [dict(item) for item in inner_cached[1]]
+        inner_cached = _cache_get_copy(current_engine._meta_cache_lock, current_engine._suggest_cache, norm_q)
+        if inner_cached is not None:
+            return inner_cached
 
         url = f"{API_BASE}/subject/search-suggest"
         headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
@@ -5871,10 +5778,14 @@ def search_suggest(response: Response, q: str = Query(..., min_length=1, max_len
                 })
 
         if suggestions:
-            cache_now = time.monotonic()
-            with current_engine._meta_cache_lock:
-                _evict_cache_if_full(current_engine._suggest_cache, cache_now, 256, trim_to_limit=False)
-                current_engine._suggest_cache[norm_q] = (cache_now + current_engine._SUGGEST_CACHE_TTL_SEC, [dict(s) for s in suggestions])
+            _cache_put(
+                current_engine._meta_cache_lock,
+                current_engine._suggest_cache,
+                norm_q,
+                suggestions,
+                current_engine._SUGGEST_CACHE_TTL_SEC,
+                256,
+            )
         return suggestions
 
     suggestions, _ = current_engine._suggest_sf.run(norm_q, _fetch_suggestions)
@@ -6356,14 +6267,18 @@ def _playback_payload(
 
 
 def _validated_stream_option(
-    value: Optional[str], validator: Callable[[str], Optional[str]], name: str
+    value: Optional[str],
+    validator: Callable[[str], Optional[str]],
+    name: str,
+    *,
+    empty_to_none: bool = False,
 ) -> Optional[str]:
     if value is None:
         return None
     validated = validator(value)
     if validated is None:
         raise HTTPException(status_code=400, detail=f"Invalid {name} parameter.")
-    return validated
+    return None if empty_to_none and not validated else validated
 
 
 @app.get("/api/stream/{subject_id}", dependencies=[Depends(security.require_api_auth)])
@@ -6378,7 +6293,9 @@ def get_streams(
 ):
     clean_id = security.validate_subject_id(subject_id)
     validated_detail_path = _validated_stream_option(detail_path, _validate_detail_path, "detail_path")
-    validated_preferred_lang = _validated_stream_option(preferred_lang, _validate_preferred_lang, "preferred_lang")
+    validated_preferred_lang = _validated_stream_option(
+        preferred_lang, _validate_preferred_lang, "preferred_lang", empty_to_none=True
+    )
     current_engine = _get_engine()
     resolve_kwargs: Dict[str, Any] = {
         "season": se,
@@ -6805,6 +6722,50 @@ def _fresh_cache_entry(
     entry: Optional[Tuple[float, _CacheValue]], now: float
 ) -> Optional[Tuple[float, _CacheValue]]:
     return entry if entry is not None and entry[0] > now else None
+
+
+def _copy_cached_value(value: Any, *, clone_items: Optional[Callable[[Any], Any]] = None) -> Any:
+    if clone_items is not None:
+        return [clone_items(item) for item in value]
+    if isinstance(value, list):
+        return [dict(item) for item in value]
+    if isinstance(value, dict):
+        return dict(value)
+    return value
+
+
+def _cache_get_copy(
+    lock: threading.Lock,
+    cache: Dict[Any, Tuple[float, Any]],
+    key: Any,
+    *,
+    now: Optional[float] = None,
+    clone_items: Optional[Callable[[Any], Any]] = None,
+) -> Any:
+    ts = time.monotonic() if now is None else now
+    with lock:
+        cached = _fresh_cache_entry(cache.get(key), ts)
+        if cached is None:
+            return None
+        return _copy_cached_value(cached[1], clone_items=clone_items)
+
+
+def _cache_put(
+    lock: threading.Lock,
+    cache: Dict[Any, Tuple[float, Any]],
+    key: Any,
+    value: Any,
+    ttl_sec: float,
+    max_entries: int,
+    *,
+    trim_to_limit: bool = False,
+    copy_value: bool = True,
+) -> None:
+    now = time.monotonic()
+    stored = _copy_cached_value(value) if copy_value else value
+    with lock:
+        _evict_cache_if_full(cache, now, max_entries, trim_to_limit=trim_to_limit)
+        cache[key] = (now + ttl_sec, stored)
 
 
 def _evict_cache_if_full(
@@ -7410,11 +7371,9 @@ def _fetch_filter_catalogue(
         return [raw_by_record[id(rec)] for rec in ranked]
 
     def _compute_catalogue() -> Dict[str, Any]:
-        now_inner = time.monotonic()
-        with current_engine._catalogue_cache_lock:
-            cached_inner = _fresh_cache_entry(current_engine._catalogue_cache.get(cache_key), now_inner)
-            if cached_inner is not None:
-                return dict(cached_inner[1])
+        cached_inner = _cache_get_copy(current_engine._catalogue_cache_lock, current_engine._catalogue_cache, cache_key)
+        if cached_inner is not None:
+            return cached_inner
 
         try:
             if top_rated:
@@ -7487,10 +7446,15 @@ def _fetch_filter_catalogue(
             "items": deduped_items,
         }
         if deduped_items or top_rated:
-            cache_now = time.monotonic()
-            with current_engine._catalogue_cache_lock:
-                _evict_cache_if_full(current_engine._catalogue_cache, cache_now, 200, trim_to_limit=False)
-                current_engine._catalogue_cache[cache_key] = (cache_now + (120.0 if deduped_items else 20.0), response_body)
+            _cache_put(
+                current_engine._catalogue_cache_lock,
+                current_engine._catalogue_cache,
+                cache_key,
+                response_body,
+                120.0 if deduped_items else 20.0,
+                200,
+                copy_value=False,
+            )
         return response_body
 
     if can_serve_cat_swr and stale_fallback is not None:

@@ -52,8 +52,11 @@ from watch_party.repository import (
     set_watch_party_repository_for_testing,
 )
 from tests.test_support import (
+    FakeAsyncStreamResponse,
+    InMemoryFirestoreDb,
     make_catalog_record,
     make_ei_v3_repository,
+    make_fake_httpx,
     make_sqlite_client,
     make_test_client,
 )
@@ -116,20 +119,9 @@ class PlatformAuditFixesTests(unittest.TestCase):
                 engine._create_httpx_session()
             self.assertNotIn("http2", captured_kwargs)
 
-            class FakeRemoteProtocolError(Exception):
-                pass
-
-            FakeRemoteProtocolError.__name__ = "RemoteProtocolError"
-
-            class FakePoolTimeout(Exception):
-                pass
-
-            FakePoolTimeout.__name__ = "PoolTimeout"
-
-            class FakeLocalProtocolError(Exception):
-                pass
-
-            FakeLocalProtocolError.__name__ = "LocalProtocolError"
+            FakeRemoteProtocolError = type("RemoteProtocolError", (Exception,), {})
+            FakePoolTimeout = type("PoolTimeout", (Exception,), {})
+            FakeLocalProtocolError = type("LocalProtocolError", (Exception,), {})
 
             ok_resp = MagicMock(status_code=200)
             bad_sess = MagicMock(is_closed=False)
@@ -512,39 +504,19 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertEqual(recent_by_id["playback_rebuffer_count"]["unit"], "count")
 
         # Firestore fallback branch matches InMemory/SQLite qualifiedWatch deduplication
-        written_stages = {}
-
-        class _FakeDoc:
-            def __init__(self, col_name: str, doc_id: str):
-                self._col = col_name
-                self._id = doc_id
-
-            def set(self, payload, merge=False):
-                if self._col.endswith("_watch_retention_daily"):
-                    written_stages[self._id] = payload.get("stages", {})
-
-        class _FakeCol:
-            def __init__(self, name: str):
-                self._name = name
-
-            def document(self, doc_id: str):
-                return _FakeDoc(self._name, doc_id)
-
-        class _FakeFirestoreDb:
-            def collection(self, name: str):
-                return _FakeCol(name)
-
+        fs_db = InMemoryFirestoreDb()
         fs_repo = FirestoreAnalyticsRepository(prefix="testfs")
         with patch("analytics.repository._ensure_watch_rollup_tables", return_value=False), patch(
             "analytics.repository._get_fb_firestore", return_value=None
         ):
             fs_repo._persist_watch_retention_rollups(
-                _FakeFirestoreDb(),
+                fs_db,
                 [(events[2], now_ms + 180_000), (events[3], now_ms + 300_000)],
                 now_ms + 300_000,
             )
-        self.assertEqual(len(written_stages), 1)
-        only_stages = next(iter(written_stages.values()))
+        written_docs = fs_db.collection("testfs_watch_retention_daily").docs
+        self.assertEqual(len(written_docs), 1)
+        only_stages = next(iter(written_docs.values())).get("stages", {})
         self.assertEqual(only_stages.get("qualifiedWatch"), 1)
         self.assertEqual(only_stages.get("meaningfulWatch"), 1)
         self.assertEqual(only_stages.get("completion"), 1)
@@ -1051,42 +1023,10 @@ class PlatformAuditFixesTests(unittest.TestCase):
             )
         )
 
-        class _EmptyResp:
-            status_code = 200
-            headers = {}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def aiter_lines(self):
-                chunk = json.dumps({"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}]})
-                yield f"data: {chunk}"
-
-        class _EmptyClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            def stream(self, *a, **kw):
-                return _EmptyResp()
-
-        class _FakeHttpx:
-            TimeoutException = TimeoutError
-            HTTPError = RuntimeError
-
-            class Timeout:
-                def __init__(self, *a, **kw):
-                    pass
-
-            AsyncClient = _EmptyClient
+        empty_chunk = json.dumps({"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}]})
+        fake_httpx_empty = make_fake_httpx(
+            lambda *a, **kw: FakeAsyncStreamResponse(200, lines=[f"data: {empty_chunk}"])
+        )
 
         req = ai_orchestrator.ChatStreamRequest(
             conversationId="conv-empty-1",
@@ -1095,13 +1035,10 @@ class PlatformAuditFixesTests(unittest.TestCase):
         )
 
         async def _run_empty():
-            out = []
-            async for ev in ai_orchestrator.stream_chat_events(req):
-                out.append(ev)
-            return "".join(out)
+            return "".join([ev async for ev in ai_orchestrator.stream_chat_events(req)])
 
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch.object(
-            ai_orchestrator, "_get_httpx", return_value=_FakeHttpx
+            ai_orchestrator, "_get_httpx", return_value=fake_httpx_empty
         ), patch.object(
             ai_orchestrator, "_fetch_catalog_context_with_sources", return_value=("", [])
         ), patch("gateway.get_model_gateway", return_value=gw_empty):
@@ -1124,38 +1061,16 @@ class PlatformAuditFixesTests(unittest.TestCase):
             )
         )
 
-        class _Quota429Resp:
-            status_code = 429
-            headers = {"retry-after": "60"}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def aread(self):
-                return b'{"error":{"message":"You exceeded your current quota, please check your plan and billing details"}}'
-
-        class _QuotaClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            def stream(self, method, url, *a, **kw):
-                seen_urls.append(url)
-                return _Quota429Resp()
-
-        class _FakeHttpxQuota(_FakeHttpx):
-            AsyncClient = _QuotaClient
+        def _quota_stream(_method, url, *a, **kw):
+            seen_urls.append(url)
+            return FakeAsyncStreamResponse(
+                429,
+                headers={"retry-after": "60"},
+                body=b'{"error":{"message":"You exceeded your current quota, please check your plan and billing details"}}',
+            )
 
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch.object(
-            ai_orchestrator, "_get_httpx", return_value=_FakeHttpxQuota
+            ai_orchestrator, "_get_httpx", return_value=make_fake_httpx(_quota_stream)
         ), patch.object(
             ai_orchestrator, "_fetch_catalog_context_with_sources", return_value=("", [])
         ), patch("gateway.get_model_gateway", return_value=gw_quota):

@@ -6,7 +6,8 @@ import copy
 import json
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -197,9 +198,25 @@ class FirestoreDocRef:
         self._db._maybe_fail("set", self._path)
         self._db._write_path(self._path, data, merge=merge)
 
+    def create(self, data: Mapping[str, Any], timeout: Any = None) -> None:
+        _ = timeout
+        self._db._maybe_fail("create", self._path)
+        bucket = self._db._bucket(self._path[:-1])
+        if self.id in bucket:
+            raise AlreadyExists(f"Document already exists: {self._path}")
+        self._db._write_path(self._path, data, merge=False)
+
     def delete(self) -> None:
         self._db._maybe_fail("delete", self._path)
         self._db._bucket(self._path[:-1]).pop(self.id, None)
+
+
+class AlreadyExists(Exception):
+    """Lightweight stand-in for google.api_core.exceptions.AlreadyExists."""
+
+
+class ResourceExhausted(Exception):
+    """Lightweight stand-in for google.api_core.exceptions.ResourceExhausted."""
 
 
 class FirestoreQuery:
@@ -238,8 +255,6 @@ class FirestoreQuery:
 
     def limit(self, n: int) -> FirestoreQuery:
         self.limit_applied = n
-        col = self._path[-1]
-        self._db.limits_by_col.setdefault(col, []).append(n)
         return FirestoreQuery(
             self._db, self._path, self._filters, self._order_field, self._order_dir, n, self._start_after_id
         )
@@ -249,8 +264,11 @@ class FirestoreQuery:
             self._db, self._path, self._filters, self._order_field, self._order_dir, self._limit_n, snap.id
         )
 
-    def stream(self) -> list[FirestoreSnapshot]:
+    def stream(self, timeout: Any = None) -> list[FirestoreSnapshot]:
+        _ = timeout
         self._db._maybe_fail("stream", self._path)
+        col = self._path[-1]
+        self._db.limits_by_col.setdefault(col, []).append(self._limit_n)
         bucket = self._db._bucket(self._path)
         matched: list[tuple[str, dict[str, Any]]] = []
         for doc_id, doc in list(bucket.items()):
@@ -266,7 +284,6 @@ class FirestoreQuery:
                     break
         if self._limit_n is not None:
             matched = matched[: self._limit_n]
-        col = self._path[-1]
         self._db.reads_by_col[col] = self._db.reads_by_col.get(col, 0) + len(matched)
         self._db.query_reads += len(matched)
         return [
@@ -308,9 +325,9 @@ class FirestoreCollectionRef(FirestoreQuery):
     def document(self, doc_id: str) -> FirestoreDocRef:
         return FirestoreDocRef(self._db, self._path + (doc_id,))
 
-    def stream(self) -> list[FirestoreSnapshot]:
+    def stream(self, timeout: Any = None) -> list[FirestoreSnapshot]:
         self.stream_calls += 1
-        return super().stream()
+        return super().stream() if timeout is None else super().stream(timeout=timeout)
 
 
 class FirestoreBatch:
@@ -320,18 +337,24 @@ class FirestoreBatch:
         self._db = db
         self._ops: list[tuple[str, FirestoreDocRef, dict[str, Any] | None, bool]] = []
 
+    def create(self, ref: FirestoreDocRef, data: Mapping[str, Any]) -> None:
+        self._ops.append(("create", ref, copy.deepcopy(dict(data)), False))
+
     def set(self, ref: FirestoreDocRef, data: Mapping[str, Any], merge: bool = False) -> None:
         self._ops.append(("set", ref, copy.deepcopy(dict(data)), merge))
 
     def delete(self, ref: FirestoreDocRef) -> None:
         self._ops.append(("delete", ref, None, False))
 
-    def commit(self) -> None:
+    def commit(self, timeout: Any = None) -> None:
+        _ = timeout
         self._db._maybe_fail("batch_commit", ())
         self._db.batches_committed += 1
         self._db.batch_commit_sizes.append(len(self._ops))
+        if self._db.on_batch_commit is not None:
+            self._db.on_batch_commit(self._db.batches_committed, self._ops)
         for kind, ref, data, merge in self._ops:
-            if kind == "set" and data is not None:
+            if kind in ("set", "create") and data is not None:
                 self._db._write_path(ref._path, data, merge=merge)
             elif kind == "delete":
                 self._db._bucket(ref._path[:-1]).pop(ref.id, None)
@@ -390,7 +413,7 @@ class InMemoryFirestoreDb:
         self.cols: dict[tuple[str, ...], FirestoreCollectionRef] = {}
         self.reads_by_col: dict[str, int] = {}
         self.writes_by_col: dict[str, int] = {}
-        self.limits_by_col: dict[str, list[int]] = {}
+        self.limits_by_col: dict[str, list[int | None]] = {}
         self.single_gets = 0
         self.batch_get_refs = 0
         self.query_reads = 0
@@ -401,6 +424,7 @@ class InMemoryFirestoreDb:
         self.fail_on_op: str | None = None
         self.fail_on_read_col: str | None = None
         self.fail_on_commit_event_id: str | None = None
+        self.on_batch_commit: Callable[[int, list[Any]], None] | None = None
 
     @property
     def total_reads(self) -> int:
@@ -440,7 +464,8 @@ class InMemoryFirestoreDb:
     def collection(self, name: str) -> FirestoreCollectionRef:
         return self._collection_for_path((name,))
 
-    def get_all(self, refs: list[FirestoreDocRef]) -> list[FirestoreSnapshot]:
+    def get_all(self, refs: list[FirestoreDocRef], timeout: Any = None) -> list[FirestoreSnapshot]:
+        _ = timeout
         self._maybe_fail("get_all", ())
         ref_list = list(refs)
         self.get_all_calls.append(len(ref_list))
@@ -746,9 +771,10 @@ def catalog_shard_seed(
     record_count: int | None = None,
     migrated: bool = False,
     version: int = 1,
+    publish_generation: int | None = None,
 ) -> dict[str, Any]:
     """Build a stored shard, with overrides for deliberately stale metadata."""
-    return {
+    doc: dict[str, Any] = {
         "shardId": shard_id,
         "schemaVersion": 3,
         "version": version,
@@ -757,3 +783,114 @@ def catalog_shard_seed(
         "canonicalIds": list(records) if canonical_ids is None else canonical_ids,
         "records": records,
     }
+    if publish_generation is not None:
+        doc["publishGeneration"] = publish_generation
+    return doc
+
+
+def make_notification_event(
+    event_id: str,
+    outcome: str = "posted",
+    *,
+    ts_ms: int,
+    install_id: str = "inst_notif_1",
+    domain: str = "movies_tv",
+    category: str = "movies_resume",
+    tier: int = 3,
+    **extra: Any,
+) -> Any:
+    """Build a NotificationEventInput with compact defaults."""
+    from notifications_intel.models import NotificationEventInput
+
+    return NotificationEventInput(
+        eventId=event_id,
+        installId=install_id,
+        domain=domain,
+        category=category,
+        tier=tier,
+        outcome=outcome,
+        timestampMs=ts_ms,
+        **extra,
+    )
+
+
+_UNSET = object()
+
+
+@contextmanager
+def reset_testing_repos(
+    *,
+    analytics: Any = _UNSET,
+    config: Any = _UNSET,
+    notifications: Any = _UNSET,
+    status: Any = _UNSET,
+    traffic: Any = _UNSET,
+    ei_v3: Any = _UNSET,
+    watch_party: Any = _UNSET,
+    admin_override: Any = _UNSET,
+    api_auth_override: Any = _UNSET,
+    reset_quota_breaker: bool = False,
+    reset_updates: bool = False,
+    reset_jwks: bool = False,
+    reset_guest_limits: bool = False,
+) -> Iterator[None]:
+    """Install testing repository/dependency overrides and restore cleanly."""
+    import api
+    import firestore_telemetry
+    import security
+    import updates
+    from analytics.repository import set_analytics_repository_for_testing
+    from config import auth as config_auth
+    from config import service as config_service
+    from ei.v3_repository import reset_ei_v3_repository_for_testing
+    from notifications_intel.repository import set_notifications_repository_for_testing
+    from status_monitoring.repository import set_status_repository_for_testing
+    from traffic.store import set_traffic_store_for_testing
+    from watch_party.repository import set_watch_party_repository_for_testing
+
+    saved_overrides: dict[Any, Any] = {}
+    targets = [
+        (analytics, set_analytics_repository_for_testing, None),
+        (config, config_service.set_config_repository_for_testing, config_service.reset_config_cache),
+        (notifications, set_notifications_repository_for_testing, None),
+        (status, set_status_repository_for_testing, None),
+        (traffic, set_traffic_store_for_testing, None),
+        (ei_v3, reset_ei_v3_repository_for_testing, None),
+        (watch_party, set_watch_party_repository_for_testing, None),
+    ]
+    for value, setter, extra_reset in targets:
+        if value is not _UNSET:
+            setter(value)
+            if extra_reset:
+                extra_reset()
+    for dep, fn in ((config_auth.require_admin_auth, admin_override), (security.require_api_auth, api_auth_override)):
+        if fn is not _UNSET:
+            saved_overrides[dep] = api.app.dependency_overrides.get(dep, _UNSET)
+            api.app.dependency_overrides[dep] = fn
+    if reset_quota_breaker:
+        firestore_telemetry.reset_firestore_quota_breaker()
+    if reset_updates:
+        updates.reset_update_caches()
+    if reset_guest_limits:
+        security.reset_guest_rate_limits()
+    try:
+        yield
+    finally:
+        for dep, prev in saved_overrides.items():
+            if prev is _UNSET:
+                api.app.dependency_overrides.pop(dep, None)
+            else:
+                api.app.dependency_overrides[dep] = prev
+        for value, setter, extra_reset in targets:
+            if value is not _UNSET:
+                setter(None)
+                if extra_reset:
+                    extra_reset()
+        if reset_quota_breaker:
+            firestore_telemetry.reset_firestore_quota_breaker()
+        if reset_updates:
+            updates.reset_update_caches()
+        if reset_jwks:
+            security.reset_jwks_cache()
+        if reset_guest_limits:
+            security.reset_guest_rate_limits()

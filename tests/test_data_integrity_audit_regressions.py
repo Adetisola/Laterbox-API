@@ -37,9 +37,13 @@ from status_monitoring.repository import (
 from traffic.classifier import classify_request
 from traffic.store import TrafficStore
 from tests.test_support import (
-    FirestoreSnapshot,
+    AlreadyExists,
+    InMemoryFirestoreDb,
+    make_analytics_event,
     make_ei_v3_repository,
+    make_notification_event,
     make_test_client,
+    reset_testing_repos,
 )
 
 
@@ -68,23 +72,13 @@ def test_analytics_excludes_lifecycle_events_and_handles_zero_error_rate():
     # Only lifecycle/version events -> rawSignalsCount=2, eventsCount=0, errorRatePercent=None
     repo.ingest_events(
         [
-            AnalyticsEventInput(
-                eventId="evt_end_001",
-                eventType="app_session_ended",
-                installId="inst_lc_1",
-                sessionId="sess_lc_1",
-                versionCode=1100,
-                versionName="1.1.0",
-                timestampMs=base_ms - 10_000,
+            make_analytics_event(
+                "evt_end_001", "app_session_ended", ts_ms=base_ms - 10_000,
+                install_id="inst_lc_1", session_id="sess_lc_1", version_code=1100, version_name="1.1.0",
             ),
-            AnalyticsEventInput(
-                eventId="evt_ver_001",
-                eventType="application_version_seen",
-                installId="inst_lc_1",
-                sessionId="sess_lc_1",
-                versionCode=1100,
-                versionName="1.1.0",
-                timestampMs=base_ms - 5_000,
+            make_analytics_event(
+                "evt_ver_001", "application_version_seen", ts_ms=base_ms - 5_000,
+                install_id="inst_lc_1", session_id="sess_lc_1", version_code=1100, version_name="1.1.0",
             ),
         ],
         now_ms=base_ms,
@@ -102,34 +96,16 @@ def test_analytics_inmemory_out_of_order_first_seen_does_not_double_count_days()
     day1_ms = int(day1.timestamp() * 1000)
 
     repo = InMemoryAnalyticsRepository(clock_ms=lambda: day2_ms)
-    repo.ingest_events(
-        [
-            AnalyticsEventInput(
-                eventId="evt_ooo_d2",
-                eventType="app_session_started",
-                installId="inst_ooo_1",
-                sessionId="sess_ooo_2",
-                versionCode=1100,
-                versionName="1.1.0",
-                timestampMs=day2_ms - 1000,
-            )
-        ],
-        now_ms=day2_ms,
-    )
-    repo.ingest_events(
-        [
-            AnalyticsEventInput(
-                eventId="evt_ooo_d1",
-                eventType="app_session_started",
-                installId="inst_ooo_1",
-                sessionId="sess_ooo_1",
-                versionCode=1100,
-                versionName="1.1.0",
-                timestampMs=day1_ms,
-            )
-        ],
-        now_ms=day2_ms,
-    )
+    for eid, sid, ts in (("evt_ooo_d2", "sess_ooo_2", day2_ms - 1000), ("evt_ooo_d1", "sess_ooo_1", day1_ms)):
+        repo.ingest_events(
+            [
+                make_analytics_event(
+                    eid, "app_session_started", ts_ms=ts,
+                    install_id="inst_ooo_1", session_id=sid, version_code=1100, version_name="1.1.0",
+                )
+            ],
+            now_ms=day2_ms,
+        )
     hist = repo.get_installs_history("7d", now_ms=day2_ms)
     assert hist["totalInRange"] == 1
     assert hist["trackedTotal"] == 1
@@ -142,38 +118,6 @@ def test_analytics_firestore_4d_enforcement_strips_kind_prefix_and_reports_other
     now_dt = datetime.now(timezone.utc)
     today_key = now_dt.strftime("%Y-%m-%d")
     now_ms = int(now_dt.timestamp() * 1000)
-
-    class _DocRef:
-        def __init__(self, col_name, doc_id):
-            self.col_name = col_name
-            self.id = doc_id
-
-        def get(self):
-            return FirestoreSnapshot(self.id, store.get(self.col_name, {}).get(self.id))
-
-    class _Query:
-        def __init__(self, docs):
-            self._docs = docs
-
-        def order_by(self, *args, **kwargs):
-            return self
-
-        def limit(self, n):
-            return _Query(self._docs[:n])
-
-        def stream(self):
-            return iter(self._docs)
-
-    class _Col:
-        def __init__(self, name):
-            self.name = name
-
-        def document(self, doc_id):
-            return _DocRef(self.name, doc_id)
-
-        def where(self, *args, **kwargs):
-            return _Query([FirestoreSnapshot(k, v) for k, v in store.get(self.name, {}).items()])
-
     installs = {
         f"inst_{i}": {
             "installId": f"inst_{i}",
@@ -184,7 +128,7 @@ def test_analytics_firestore_4d_enforcement_strips_kind_prefix_and_reports_other
         }
         for i in range(10)
     }
-    store = {
+    db = InMemoryFirestoreDb({
         "p_analytics_daily": {
             today_key: {
                 "eventsCount": 10,
@@ -195,17 +139,9 @@ def test_analytics_firestore_4d_enforcement_strips_kind_prefix_and_reports_other
         "p_analytics_meta": {
             "lifetime_counters": {"seededAtMs": now_ms, "totalInstalls": 10}
         },
-    }
-
-    class _Db:
-        def collection(self, name):
-            return _Col(name)
-
-        def get_all(self, refs):
-            return [r.get() for r in refs]
-
+    })
     repo = FirestoreAnalyticsRepository(prefix="p")
-    repo._cached_db = _Db()
+    repo._cached_db = db
     repo._cached_db_id = ""
     ov = repo.get_overview("4d", now_ms=now_ms, force_refresh=True)
     assert ov["versionEnforcementSummary"]["supported"] == 4
@@ -228,17 +164,13 @@ def test_analytics_route_does_not_mutate_cached_overview_dict():
     fake_repo.get_overview.return_value = cached
     fake_repo.get_operational_stats.return_value = {"firestoreReads": 1}
 
-    api.app.dependency_overrides[analytics_routes.config_auth.require_admin_auth] = lambda: AdminPrincipal(
-        uid="u1", email="a@laterbox.xyz", authTime=0
-    )
-    try:
-        with patch.object(analytics_routes, "get_analytics_repository", return_value=fake_repo):
-            client = make_test_client()
-            resp = client.get("/config/v1/admin/analytics/overview?range=4d")
-            assert resp.status_code == 200
-            assert "operationalStats" not in cached
-    finally:
-        api.app.dependency_overrides.pop(analytics_routes.config_auth.require_admin_auth, None)
+    with (
+        reset_testing_repos(admin_override=lambda: AdminPrincipal(uid="u1", email="a@laterbox.xyz", authTime=0)),
+        patch.object(analytics_routes, "get_analytics_repository", return_value=fake_repo),
+    ):
+        resp = make_test_client().get("/config/v1/admin/analytics/overview?range=4d")
+        assert resp.status_code == 200
+        assert "operationalStats" not in cached
 
 
 def test_installs_history_no_false_gap_when_all_lifetime_installs_tracked():
@@ -254,60 +186,14 @@ def test_installs_history_no_false_gap_when_all_lifetime_installs_tracked():
 
 
 def test_analytics_batch_clears_cache_on_activity_and_retries_already_exists():
-    class _AlreadyExists(Exception):
-        pass
+    db = InMemoryFirestoreDb()
 
-    class _DocRef:
-        def __init__(self, col_name, doc_id, docs):
-            self.col_name = col_name
-            self.id = doc_id
-            self._docs = docs
+    def _fail_first_commit(commit_num, _ops):
+        if commit_num == 1:
+            db.store.setdefault("t_analytics_events", {})["ev_race_1"] = {"state": "applied"}
+            raise AlreadyExists("Document already exists")
 
-        def get(self):
-            return FirestoreSnapshot(self.id, self._docs.get(self.col_name, {}).get(self.id))
-
-    class _Batch:
-        def __init__(self, db):
-            self._db = db
-            self._ops = []
-
-        def create(self, ref, data):
-            self._ops.append(("create", ref, data))
-
-        def set(self, ref, data, merge=False):
-            self._ops.append(("set", ref, data))
-
-        def commit(self):
-            self._db.commits += 1
-            if self._db.commits == 1:
-                self._db.docs.setdefault("t_analytics_events", {})["ev_race_1"] = {"state": "applied"}
-                raise _AlreadyExists("Document already exists")
-            for kind, ref, data in self._ops:
-                self._db.docs.setdefault(ref.col_name, {})[ref.id] = data
-
-    class _Col:
-        def __init__(self, name, docs):
-            self.name = name
-            self._docs = docs
-
-        def document(self, doc_id):
-            return _DocRef(self.name, doc_id, self._docs)
-
-    class _Db:
-        def __init__(self):
-            self.docs = {}
-            self.commits = 0
-
-        def collection(self, name):
-            return _Col(name, self.docs)
-
-        def get_all(self, refs):
-            return [r.get() for r in refs]
-
-        def batch(self):
-            return _Batch(self)
-
-    db = _Db()
+    db.on_batch_commit = _fail_first_commit
     repo = FirestoreAnalyticsRepository(prefix="t")
     repo._cached_db = db
     repo._cached_db_id = ""
@@ -316,30 +202,20 @@ def test_analytics_batch_clears_cache_on_activity_and_retries_already_exists():
 
     res = repo.ingest_events(
         [
-            AnalyticsEventInput(
-                eventId="ev_race_1",
-                eventType="screen_viewed",
-                screenId="inbox",
-                installId="inst_r_1",
-                sessionId="sess_r_1",
-                versionName="1.1.0",
-                versionCode=1100,
-                timestampMs=now_ms,
+            make_analytics_event(
+                "ev_race_1", "screen_viewed", ts_ms=now_ms,
+                install_id="inst_r_1", session_id="sess_r_1", screen_id="inbox",
+                version_name="1.1.0", version_code=1100,
             ),
-            AnalyticsEventInput(
-                eventId="ev_race_2",
-                eventType="screen_viewed",
-                screenId="movies",
-                installId="inst_r_1",
-                sessionId="sess_r_1",
-                versionName="1.1.0",
-                versionCode=1100,
-                timestampMs=now_ms + 1000,
+            make_analytics_event(
+                "ev_race_2", "screen_viewed", ts_ms=now_ms + 1000,
+                install_id="inst_r_1", session_id="sess_r_1", screen_id="movies",
+                version_name="1.1.0", version_code=1100,
             ),
         ],
         now_ms=now_ms + 2000,
     )
-    assert db.commits == 2
+    assert db.batches_committed == 2
     assert res["acceptedCount"] == 1
     assert res["skippedDuplicates"] == 1
     assert "4d" not in repo._overview_cache
@@ -586,53 +462,22 @@ def test_ei_v3_completed_flag_only_counts_playback_actions_and_exposes_scope():
 
 
 def test_notifications_models_and_negative_action_exclusion():
-    ev_sup = NotificationEventInput(
-        eventId="nev_sup_1",
-        installId="inst_n1",
-        domain="movies_tv",
-        category="movies_resume",
-        tier=3,
-        outcome="suppressed",
-        timestampMs=1_765_000_000_000,
-    )
+    ev_sup = make_notification_event("nev_sup_1", "suppressed", ts_ms=1_765_000_000_000, install_id="inst_n1")
     assert ev_sup.suppressionReason == "unspecified"
 
     with pytest.raises(Exception):
-        NotificationEventInput(
-            eventId="nev_bad_act",
-            installId="inst_n1",
-            domain="movies_tv",
-            category="movies_resume",
-            tier=3,
-            outcome="actioned",
-            actionType="not_a_real_action",
-            timestampMs=1_765_000_000_000,
+        make_notification_event(
+            "nev_bad_act", "actioned", ts_ms=1_765_000_000_000, install_id="inst_n1", actionType="not_a_real_action"
         )
 
     repo = InMemoryNotificationsRepository()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     repo.ingest_events(
         [
-            NotificationEventInput(
-                eventId="nev_p1",
-                installId="inst_n1",
-                domain="movies_tv",
-                category="movies_resume",
-                tier=3,
-                outcome="posted",
-                localHour=14,
-                timestampMs=now_ms,
-            ),
-            NotificationEventInput(
-                eventId="nev_neg1",
-                installId="inst_n1",
-                domain="movies_tv",
-                category="movies_resume",
-                tier=3,
-                outcome="actioned",
-                actionType="not_interested",
-                localHour=14,
-                timestampMs=now_ms + 1000,
+            make_notification_event("nev_p1", "posted", ts_ms=now_ms, install_id="inst_n1", localHour=14),
+            make_notification_event(
+                "nev_neg1", "actioned", ts_ms=now_ms + 1000, install_id="inst_n1",
+                actionType="not_interested", localHour=14,
             ),
         ],
         now_ms=now_ms + 2000,
@@ -840,65 +685,25 @@ def test_admin_session_cookie_cache_coalesces_and_invalidates_on_revoke_and_rese
 def test_analytics_overview_coalesces_concurrent_cold_calls(monkeypatch):
     import threading
     import time
-    from types import SimpleNamespace
-    from analytics.repository import FirestoreAnalyticsRepository
 
     scan_started = threading.Event()
     release_scan = threading.Event()
     stream_calls = 0
     stream_lock = threading.Lock()
+    db = InMemoryFirestoreDb()
 
-    class _FakeSnap:
-        def __init__(self, doc_id, data):
-            self.id = doc_id
-            self.exists = True
-            self._data = data
-
-        def to_dict(self):
-            return dict(self._data)
-
-    class _FakeQuery:
-        def where(self, *args, **kwargs):
-            return self
-
-        def order_by(self, *args, **kwargs):
-            return self
-
-        def limit(self, *args, **kwargs):
-            return self
-
-        def stream(self, timeout=None):
-            nonlocal stream_calls
+    def _blocking_maybe_fail(op: str, path: tuple[str, ...]) -> None:
+        nonlocal stream_calls
+        if op == "stream":
             with stream_lock:
                 stream_calls += 1
                 if stream_calls == 1:
                     scan_started.set()
             release_scan.wait(timeout=2.0)
-            return []
 
-    class _FakeDoc:
-        def __init__(self, doc_id):
-            self._id = doc_id
-
-        def get(self, timeout=None):
-            return SimpleNamespace(exists=False, id=self._id, to_dict=lambda: {})
-
-    class _FakeCol:
-        def where(self, *args, **kwargs):
-            return _FakeQuery()
-
-        def document(self, doc_id):
-            return _FakeDoc(doc_id)
-
-    class _FakeDb:
-        def collection(self, name):
-            return _FakeCol()
-
-        def get_all(self, refs, timeout=None):
-            return [_FakeSnap(r._id, {}) for r in refs]
-
+    db._maybe_fail = _blocking_maybe_fail  # type: ignore[method-assign]
     repo = FirestoreAnalyticsRepository(prefix="test")
-    monkeypatch.setattr(repo, "_db", lambda: _FakeDb())
+    monkeypatch.setattr(repo, "_db", lambda: db)
 
     results = []
     errors = []

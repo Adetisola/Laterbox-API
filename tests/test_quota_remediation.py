@@ -123,12 +123,18 @@ def test_analytics_batch_ingest_and_bounded_overview_and_quota_fallback(monkeypa
     assert res_dup["acceptedCount"] == 0
     assert res_dup["skippedDuplicates"] == 4
 
-    # Overview applies .limit() to live/installs/windows queries
+    # Overview applies .limit() to every executed live/installs/windows query (never unbounded or discarded)
     overview = repo.get_overview(range_key="4d")
     assert overview["kpis"]["totalEvents"] == 4
-    assert 2000 in db.limits_by_col.get("testlb_analytics_installs", [])
-    assert 500 in db.limits_by_col.get("testlb_analytics_live_sessions", [])
-    assert 2000 in db.limits_by_col.get("testlb_analytics_session_windows", [])
+    assert db.limits_by_col.get("testlb_analytics_installs") == [2000]
+    assert db.limits_by_col.get("testlb_analytics_live_sessions") == [500]
+    assert db.limits_by_col.get("testlb_analytics_session_windows") == [2000]
+
+    # Verify a discarded .limit() query followed by an unbounded .stream() is accurately tracked as [None]
+    discarded_col = db.collection("testlb_discard_probe")
+    _ = discarded_col.limit(10)
+    discarded_col.stream()
+    assert db.limits_by_col.get("testlb_discard_probe") == [None]
 
     # Quota exhaustion returns stale overview instead of crashing
     class ResourceExhausted(Exception):
