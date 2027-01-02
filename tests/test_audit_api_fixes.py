@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 import api
-from storage.sqlite_firestore import SqliteFirestoreClient
 from watch_party.models import WatchPartyReactionEvent
 from watch_party.repository import MAX_REACTIONS_PER_ROOM, WatchPartyRepository
+from tests.test_support import make_sqlite_client
 
 
 class AuditApiFixesTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class AuditApiFixesTests(unittest.TestCase):
 
     def test_sqlite_filter_pushdown_mixed_types_with_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            client = SqliteFirestoreClient(os.path.join(tmpdir, "mixed.db"))
+            client = make_sqlite_client(os.path.join(tmpdir, "mixed.db"))
             try:
                 col = client.collection("mixed_items")
                 col.document("text_row").set({"v": "text_gt_int", "tag": "ok"})
@@ -49,7 +49,7 @@ class AuditApiFixesTests(unittest.TestCase):
     def test_watch_party_fast_cache_leave_rejoin_and_after_zero_eviction(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "wp.db")
-            client = SqliteFirestoreClient(db_path)
+            client = make_sqlite_client(db_path)
             now = [1_700_000_000_000]
             try:
                 repo = WatchPartyRepository(client=client, now_ms_fn=lambda: now[0])

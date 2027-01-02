@@ -10,9 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 
-import api
 import firestore_telemetry
 import metadata_enrichment
 import security
@@ -28,7 +26,6 @@ from ei.v3_models import (
     EiV3Event,
     UserUnderstandingProfileV3,
 )
-from ei.v3_repository import EiV3Repository
 from ei.v3_understanding import apply_events_deterministic_v3
 from notifications_intel.models import NotificationEventInput
 from notifications_intel.repository import (
@@ -36,9 +33,15 @@ from notifications_intel.repository import (
     InMemoryNotificationsRepository,
     set_notifications_repository_for_testing,
 )
-from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
 from traffic.classifier import resolve_deployment_environment
 from traffic.store import TrafficStore, set_traffic_store_for_testing
+from tests.test_support import (
+    generate_rsa_jwk,
+    make_ei_v3_repository,
+    make_test_client,
+    mint_appcheck_token,
+    request_headers,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +105,7 @@ def test_ei_v3_apply_events_and_save_profile_respect_single_cap():
     assert len(updated.processedEventIds) == MAX_PROCESSED_EVENT_IDS
     assert updated.processedEventIds[-1] == f"evt_{MAX_PROCESSED_EVENT_IDS + 39:04d}"
 
-    repo = EiV3Repository(db_override=None)
+    repo = make_ei_v3_repository()
     oversized_copy = updated.model_copy(deep=True)
     oversized_copy.processedEventIds = [f"x_{i}" for i in range(MAX_PROCESSED_EVENT_IDS + 25)]
     saved = repo.save_profile("install:captest", oversized_copy)
@@ -169,7 +172,7 @@ def test_ei_v2_translates_quota_errors_to_429_and_non_quota_to_503():
 
 def test_movie_runtimes_accepts_subject_type_and_rejects_extra_fields(monkeypatch):
     security.reset_jwks_cache()
-    priv, jwk = _generate_rsa_jwk("kid-rt")
+    priv, jwk = generate_rsa_jwk("kid-rt")
     monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
     monkeypatch.setenv("FIREBASE_PROJECT_NUMBER", "936855916350")
     monkeypatch.setenv(
@@ -178,7 +181,7 @@ def test_movie_runtimes_accepts_subject_type_and_rejects_extra_fields(monkeypatc
     )
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
     monkeypatch.setenv("MOVIEBOX_ALLOW_LEGACY_API_KEY", "0")
-    token = _mint_appcheck_token(priv, kid="kid-rt")
+    headers = request_headers(app_check=mint_appcheck_token(priv, kid="kid-rt"))
 
     captured = []
 
@@ -187,11 +190,11 @@ def test_movie_runtimes_accepts_subject_type_and_rejects_extra_fields(monkeypatc
         return {it["subject_id"]: (118 if it.get("kind") == "movie" else None) for it in items}
 
     monkeypatch.setattr(metadata_enrichment, "resolve_movie_runtimes_batch", _fake_batch)
-    client = TestClient(api.app)
+    client = make_test_client()
 
     ok_resp = client.post(
         "/movies/metadata/runtimes",
-        headers={"X-Firebase-AppCheck": token},
+        headers=headers,
         json={
             "items": [
                 {"subject_id": "mb_movie", "title": "Alpha", "release_year": 2024, "subject_type": 1},
@@ -206,7 +209,7 @@ def test_movie_runtimes_accepts_subject_type_and_rejects_extra_fields(monkeypatc
 
     bad_resp = client.post(
         "/movies/metadata/runtimes",
-        headers={"X-Firebase-AppCheck": token},
+        headers=headers,
         json={"items": [{"subject_id": "mb_bad", "unknown_field": "nope"}]},
     )
     assert bad_resp.status_code == 422
@@ -249,7 +252,10 @@ def test_notifications_events_allow_guest_auth_rate_limit_and_exempt_version_che
     firestore_telemetry.reset_firestore_telemetry_for_testing()
     monkeypatch.setitem(security._GUEST_CATEGORY_LIMITS, "notifications", (2, 4, 60.0))
 
-    client = TestClient(api.app)
+    client = make_test_client()
+    headers = request_headers(
+        firebase_auth="guest-ok", extra={"X-Laterbox-Version-Code": "200"}
+    )
     now_ms = int(time.time() * 1000)
 
     def _payload(idx: int):
@@ -271,7 +277,7 @@ def test_notifications_events_allow_guest_auth_rate_limit_and_exempt_version_che
     try:
         r1 = client.post(
             "/notifications/v1/events",
-            headers={"X-Firebase-Auth": "guest-ok", "X-Laterbox-Version-Code": "200"},
+            headers=headers,
             json=_payload(1),
         )
         assert r1.status_code == 200
@@ -280,14 +286,14 @@ def test_notifications_events_allow_guest_auth_rate_limit_and_exempt_version_che
 
         r2 = client.post(
             "/notifications/v1/events",
-            headers={"X-Firebase-Auth": "guest-ok", "X-Laterbox-Version-Code": "200"},
+            headers=headers,
             json=_payload(2),
         )
         assert r2.status_code == 200
 
         r3 = client.post(
             "/notifications/v1/events",
-            headers={"X-Firebase-Auth": "guest-ok", "X-Laterbox-Version-Code": "200"},
+            headers=headers,
             json=_payload(3),
         )
         assert r3.status_code == 429
@@ -426,21 +432,22 @@ def test_notification_suppression_groups_and_capabilities_reconcile():
     assert ov["telemetryCapabilities"]["collectionsImplemented"] is False
 
 
+class _NotificationSnapshot:
+    def __init__(self, doc_id: str, data=None):
+        self.id = doc_id
+        self.exists = data is not None
+        self._data = data
+
+    def to_dict(self):
+        return self._data
+
+
 def test_firestore_notifications_survives_two_already_exists_collisions_and_invalidates_cache():
     class AlreadyExists(Exception):
         pass
 
     commit_calls = {"n": 0}
     daily_docs = {}
-
-    class _FakeSnap:
-        def __init__(self, doc_id: str, data=None):
-            self.id = doc_id
-            self.exists = data is not None
-            self._data = data
-
-        def to_dict(self):
-            return self._data
 
     class _FakeDocRef:
         def __init__(self, col_name: str, doc_id: str):
@@ -480,9 +487,9 @@ def test_firestore_notifications_survives_two_already_exists_collisions_and_inva
             out = []
             for r in refs:
                 if r.col_name.endswith("notification_daily"):
-                    out.append(_FakeSnap(r.id, daily_docs.get(r.id)))
+                    out.append(_NotificationSnapshot(r.id, daily_docs.get(r.id)))
                 else:
-                    out.append(_FakeSnap(r.id, None))
+                    out.append(_NotificationSnapshot(r.id, None))
             return out
 
         def batch(self):
@@ -511,15 +518,6 @@ def test_firestore_notifications_survives_two_already_exists_collisions_and_inva
 
 
 def test_firestore_notifications_stale_overview_does_not_overwrite_newer_ingest():
-    class _Snap:
-        def __init__(self, doc_id: str, data=None):
-            self.id = doc_id
-            self.exists = data is not None
-            self._data = data
-
-        def to_dict(self):
-            return self._data
-
     class _Col:
         def __init__(self, name: str):
             self.name = name
@@ -538,7 +536,7 @@ def test_firestore_notifications_stale_overview_does_not_overwrite_newer_ingest(
             r = repo_ref["repo"]
             with r._overview_lock:
                 r._cache_generation += 1
-            return [_Snap(ref.id, None) for ref in refs]
+            return [_NotificationSnapshot(ref.id, None) for ref in refs]
 
     repo = FirestoreNotificationsRepository(client=_RaceDb())
     repo_ref["repo"] = repo

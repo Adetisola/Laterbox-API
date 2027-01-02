@@ -11,8 +11,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fastapi.testclient import TestClient
-
 import api
 import firestore_telemetry
 import metadata_enrichment
@@ -21,10 +19,16 @@ from config.models import AdminPrincipal
 from ei import v3_regional, v3_repository
 from ei.repository import EiPersistenceError
 from ei.v3_models import CatalogIngestionStatusV3
-from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
+from ei.v3_repository import reset_ei_v3_repository_for_testing
 from status_monitoring.repository import (
     FirestoreStatusRepository,
     set_status_repository_for_testing,
+)
+from tests.test_support import (
+    JsonResponseStub,
+    make_ei_v3_repository,
+    make_sqlite_client,
+    make_test_client,
 )
 
 
@@ -67,7 +71,7 @@ def test_admin_catalog_status_degrades_gracefully_under_quota_breaker_and_caches
         def collection(self, name: str):
             return _FakeCol()
 
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     monkeypatch.setattr(repo, "_require_db", lambda: _FakeDb())
     load_manifests = MagicMock(return_value={})
     monkeypatch.setattr(repo, "_load_catalog_manifests_only", load_manifests)
@@ -77,7 +81,7 @@ def test_admin_catalog_status_degrades_gracefully_under_quota_breaker_and_caches
     firestore_telemetry.reset_firestore_quota_breaker()
 
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         # First call reads sync_state once (not twice via get_catalog_index_stats).
         res1 = client.get("/ei/v3/admin/catalog/status")
         assert res1.status_code == 200
@@ -164,7 +168,7 @@ def test_status_overview_serves_stale_cache_on_quota_or_store_failure_and_429_wh
     firestore_telemetry.reset_firestore_quota_breaker()
 
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         # Warm cache
         res_ok = client.get("/config/v1/admin/status/overview?range=24h")
         assert res_ok.status_code == 200
@@ -218,13 +222,6 @@ def test_cache_warmer_does_not_poison_full_detail_cache_when_tmdb_configured(mon
         },
     }
 
-    class _FakeResp:
-        status_code = 200
-        headers: Dict[str, str] = {}
-
-        def json(self) -> Dict[str, Any]:
-            return sample_home
-
     def _fake_get_details(sid: str) -> Dict[str, Any]:
         doc = {"subject_id": sid, "title": "Unenriched Movie", "subject_type": 1, "duration": 0}
         with eng._meta_cache_lock:
@@ -233,7 +230,7 @@ def test_cache_warmer_does_not_poison_full_detail_cache_when_tmdb_configured(mon
 
     monkeypatch.setattr(eng, "_v4_visitor_login", lambda **kw: "tok")
     monkeypatch.setattr(eng, "bootstrap_token", lambda **kw: "web")
-    monkeypatch.setattr(eng, "_http_get", lambda *a, **kw: _FakeResp())
+    monkeypatch.setattr(eng, "_http_get", lambda *a, **kw: JsonResponseStub(sample_home))
     monkeypatch.setattr(eng, "get_details", _fake_get_details)
     monkeypatch.setattr(metadata_enrichment, "get_cached_movie_runtime_minutes", lambda **kw: (False, None))
     monkeypatch.setattr(metadata_enrichment, "resolve_movie_runtime_minutes", lambda **kw: 118)
@@ -289,7 +286,7 @@ def test_get_detail_does_not_poison_encoded_cache_when_runtime_callback_finishes
 
     api.app.dependency_overrides[api.security.require_api_auth] = lambda: None
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         res1 = client.get("/detail/7771")
         assert res1.status_code == 200
         assert res1.json()["runtime_minutes"] == 124
@@ -435,7 +432,7 @@ def test_recommendation_origin_preference_ignores_three_letter_iso_title_substri
 def test_persisted_catalog_lease_does_not_write_after_transaction_failure(monkeypatch):
     db = MagicMock()
     db.transaction.side_effect = RuntimeError("quota exceeded")
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     monkeypatch.setattr(repo, "_require_db", lambda: db)
     monkeypatch.setattr(v3_repository, "_get_fb_firestore", lambda: MagicMock())
     stale_read = MagicMock(return_value=CatalogIngestionStatusV3(lockOwner="ours"))
@@ -455,14 +452,14 @@ def test_cold_admin_storage_init_failures_preserve_503(monkeypatch):
     monkeypatch.setattr("storage.sqlite_firestore.is_sqlite_backend_enabled", lambda: False)
     monkeypatch.setattr(v3_repository, "_requires_persistent_storage", lambda: True)
     monkeypatch.setattr("status_monitoring.repository.get_status_firestore_client", lambda: None)
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     monkeypatch.setattr(repo, "_get_db", lambda: None)
     reset_ei_v3_repository_for_testing(repo)
     set_status_repository_for_testing(FirestoreStatusRepository(prefix="test"))
     api.app.dependency_overrides[config_auth.require_admin_auth] = _fake_admin
     firestore_telemetry.trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3")
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         assert client.get("/ei/v3/admin/catalog/status").status_code == 503
         assert client.get("/config/v1/admin/status/overview").status_code == 503
     finally:
@@ -492,21 +489,15 @@ def test_detail_encoder_cannot_publish_older_document_under_new_snapshot(monkeyp
 
     monkeypatch.setattr(api, "_preencode_json_bytes", replace_before_encoding)
     if warmer:
-        class HomeResponse:
-            status_code = 200
-            headers = {}
-
-            def json(self):
-                return {"code": 0, "data": {"operatingList": []}}
-
+        home = {"code": 0, "data": {"operatingList": []}}
         monkeypatch.setattr(api, "_extract_trending_subject_ids_from_home", lambda *_: [sid])
         monkeypatch.setattr(eng, "_v4_visitor_login", lambda **_: "tok")
         monkeypatch.setattr(eng, "bootstrap_token", lambda **_: "web")
-        monkeypatch.setattr(eng, "_http_get", lambda *_, **__: HomeResponse())
+        monkeypatch.setattr(eng, "_http_get", lambda *_, **__: JsonResponseStub(home))
 
     api.app.dependency_overrides[api.security.require_api_auth] = lambda: None
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         if warmer:
             api._run_cache_warmer_cycle(eng, threading.Event())
         else:
@@ -518,10 +509,8 @@ def test_detail_encoder_cannot_publish_older_document_under_new_snapshot(monkeyp
 
 
 def test_expired_catalog_worker_cannot_checkpoint_over_a_new_owner(tmp_path, monkeypatch):
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "catalog-sync.db"))
-    repo = EiV3Repository()
+    db = make_sqlite_client(tmp_path=tmp_path, filename="catalog-sync.db")
+    repo = make_ei_v3_repository()
     monkeypatch.setattr(repo, "_require_db", lambda: db)
     acquired, earlier = repo.try_acquire_catalog_sync_lock("earlier", ttl_sec=-1)
     assert acquired

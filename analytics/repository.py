@@ -1352,20 +1352,6 @@ def _finalize_trend_with_session_sanity_and_stats(
     return result, dropped_count, backfilled_count
 
 
-def _finalize_trend_with_session_sanity(
-    raw_buckets: List[Dict[str, Any]],
-    session_windows: List[Dict[str, Any]],
-    *,
-    has_prior_session_before_range: bool = False,
-) -> List[Dict[str, Any]]:
-    result, _, _ = _finalize_trend_with_session_sanity_and_stats(
-        raw_buckets,
-        session_windows,
-        has_prior_session_before_range=has_prior_session_before_range,
-    )
-    return result
-
-
 class AnalyticsRepositoryProtocol(Protocol):
     def ingest_events(
         self,

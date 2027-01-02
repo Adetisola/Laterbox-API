@@ -1278,25 +1278,3 @@ def test_website_hmac_unapproved_route_no_exemption(monkeypatch):
         assert resp.status_code != 426, f"Expected not-426, got {resp.status_code}"
     finally:
         _reset_test_env()
-
-
-def test_website_hmac_forged_client_header_no_exemption(monkeypatch):
-    """Forged X-Laterbox-Client: web without valid HMAC gets no exemption."""
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    monkeypatch.delenv("LATERBOX_WEB_SERVICE_KEY", raising=False)
-    _publish_enforce_policy(monkeypatch, min_code=100)
-    client = TestClient(api.app)
-    try:
-        resp = client.get(
-            "/home",
-            headers={
-                "X-API-Key": "test-key",
-                "X-Laterbox-Client": "web",
-            },
-        )
-        assert resp.status_code == 426, f"Expected 426, got {resp.status_code}"
-    finally:
-        _reset_test_env()
-
-

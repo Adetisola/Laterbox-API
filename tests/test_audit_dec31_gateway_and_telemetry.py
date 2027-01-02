@@ -31,6 +31,11 @@ from notifications_intel.repository import (
     InMemoryNotificationsRepository,
     _build_overview_from_daily_docs,
 )
+from tests.test_support import (
+    FakeMonotonicClock,
+    make_ei_v3_repository,
+    make_sqlite_client,
+)
 
 
 class _NestedItem(BaseModel):
@@ -80,14 +85,54 @@ def test_gateway_injects_compact_json_schema_contract_into_system_instruction():
     assert '"surpriseMediaKey"' in sys_text
 
 
-def test_gateway_caps_schema_mismatch_fallback_cascade_to_two_models():
-    async def bad_json_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
-        return {
-            "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [{"id": ""}]})}]}}],
-            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20},
-        }
+async def _invalid_schema_response(
+    model: str, payload: Dict[str, Any], timeout_sec: float
+) -> Dict[str, Any]:
+    return {
+        "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [{"id": ""}]})}]}}],
+        "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20},
+    }
 
-    adapter = _RecordingAdapter(handler=bad_json_handler)
+
+async def _adapter_schema_error(
+    model: str, payload: Dict[str, Any], timeout_sec: float
+) -> Dict[str, Any]:
+    raise GatewayError(
+        GatewayErrorKind.SCHEMA_MISMATCH,
+        "Upstream returned malformed JSON response.",
+        retryable=False,
+        model=model,
+        provider="google_gemini",
+    )
+
+
+async def _mixed_schema_errors(
+    model: str, payload: Dict[str, Any], timeout_sec: float
+) -> Dict[str, Any]:
+    if model == "gemini-3.5-flash-lite":
+        raise GatewayError(
+            GatewayErrorKind.SCHEMA_MISMATCH,
+            "Malformed JSON body.",
+            retryable=False,
+            model=model,
+            provider="google_gemini",
+        )
+    return {
+        "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [{"id": ""}]})}]}}],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10},
+    }
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        pytest.param(_invalid_schema_response, id="validation"),
+        pytest.param(_adapter_schema_error, id="adapter"),
+        pytest.param(_mixed_schema_errors, id="adapter-and-validation"),
+    ],
+)
+def test_gateway_caps_schema_mismatch_fallback_cascade_to_two_models(handler):
+    adapter = _RecordingAdapter(handler=handler)
     cfg = GatewayRuntimeConfig(
         maxRetriesPerModel=0,
         taskRoutes={
@@ -313,9 +358,8 @@ def test_notifications_by_policy_version_reconciles_unversioned_and_legacy_event
 
 def test_admin_ei_overview_reaction_total_includes_dismissals():
     import ei.routes as ei_routes
-    from ei.v3_repository import EiV3Repository
 
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     repo.record_daily_reaction_rollup("user:u1", action="explicit_like")
     repo.record_daily_reaction_rollup("user:u1", action="explicit_dislike")
     repo.record_daily_reaction_rollup("user:u1", action="dismiss")
@@ -405,17 +449,7 @@ def test_gateway_enforces_wall_clock_budget_across_queue_admit_and_provider(monk
         )
         gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
 
-        class _FakeClock:
-            def __init__(self, start: float) -> None:
-                self.t = start
-
-            def monotonic(self) -> float:
-                return self.t
-
-            def __getattr__(self, name: str) -> Any:
-                return getattr(time, name)
-
-        clock = _FakeClock(100.0)
+        clock = FakeMonotonicClock(100.0)
         monkeypatch.setattr(gw_service, "time", clock)
 
         def slow_admit(model: str, feature: str, *, background: bool) -> bool:
@@ -455,87 +489,11 @@ def test_gateway_enforces_wall_clock_budget_across_queue_admit_and_provider(monk
     asyncio.run(_run_admit_and_provider_budget())
 
 
-def test_gateway_counts_adapter_raised_schema_mismatch_toward_cap():
-    async def adapter_schema_err_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
-        raise GatewayError(
-            GatewayErrorKind.SCHEMA_MISMATCH,
-            "Upstream returned malformed JSON response.",
-            retryable=False,
-            model=model,
-            provider="google_gemini",
-        )
-
-    adapter = _RecordingAdapter(handler=adapter_schema_err_handler)
-    cfg = GatewayRuntimeConfig(
-        maxRetriesPerModel=0,
-        taskRoutes={
-            "homepage_composition": TaskRouteConfig(
-                primaryModel="gemini-3.5-flash-lite",
-                fallbackModels=["gemini-3.8-flash", "gemini-3-flash-preview", "gemini-3.6-flash"],
-                timeoutSec=12.0,
-            )
-        },
-    )
-    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
-    with pytest.raises(GatewayError) as exc_info:
-        asyncio.run(
-            gw.generate_structured(
-                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
-                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
-                response_schema_model=_StructuredContract,
-            )
-        )
-    assert exc_info.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
-    assert [c["model"] for c in adapter.calls] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-
-
-def test_gateway_mixed_adapter_and_validation_schema_mismatch_capped_at_two():
-    async def mixed_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
-        if model == "gemini-3.5-flash-lite":
-            raise GatewayError(
-                GatewayErrorKind.SCHEMA_MISMATCH,
-                "Malformed JSON body.",
-                retryable=False,
-                model=model,
-                provider="google_gemini",
-            )
-        return {
-            "candidates": [{"content": {"parts": [{"text": json.dumps({"rails": [{"id": ""}]})}]}}],
-            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10},
-        }
-
-    adapter = _RecordingAdapter(handler=mixed_handler)
-    cfg = GatewayRuntimeConfig(
-        maxRetriesPerModel=0,
-        taskRoutes={
-            "homepage_composition": TaskRouteConfig(
-                primaryModel="gemini-3.5-flash-lite",
-                fallbackModels=["gemini-3.8-flash", "gemini-3-flash-preview", "gemini-3.6-flash"],
-                timeoutSec=12.0,
-            )
-        },
-    )
-    gw = ModelGateway(adapter=adapter, policy_loader=lambda: cfg)
-    with pytest.raises(GatewayError) as exc_info:
-        asyncio.run(
-            gw.generate_structured(
-                options=GatewayRequestOptions(task="homepage_composition", priority=TaskPriority.USER_FACING),
-                contents=[{"role": "user", "parts": [{"text": "{}"}]}],
-                response_schema_model=_StructuredContract,
-            )
-        )
-    assert exc_info.value.kind == GatewayErrorKind.SCHEMA_MISMATCH
-    assert [c["model"] for c in adapter.calls] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-
-
 def test_ei_v3_cross_worker_dirty_profile_persistence_and_clean_shortcut(tmp_path):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_workers.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_workers.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:cross_worker"
         now_ms = int(time.time() * 1000)
 
@@ -789,13 +747,10 @@ def test_gateway_schema_contract_stops_recursive_refs_without_hiding_siblings():
 
 @pytest.mark.parametrize("delete_document", [True, False], ids=["deleted-document", "missing-profile"])
 def test_ei_v3_missing_profile_evicts_warm_cache_and_scans_events(tmp_path, delete_document):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_missing_profile.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_missing_profile.db")
     try:
-        writer = EiV3Repository(db_override=db, prefix="test_ei")
-        reader = EiV3Repository(db_override=db, prefix="test_ei")
+        writer = make_ei_v3_repository("test_ei", db=db)
+        reader = make_ei_v3_repository("test_ei", db=db)
         scope = "user:missing_profile"
         now_ms = int(time.time() * 1000)
         profile = writer.save_profile(
@@ -940,12 +895,11 @@ def test_composer_plan_accepts_explicit_null_keys_and_reasons():
 )
 def test_watch_retention_overview_requires_recent_sqlite_prune(tmp_path, monkeypatch, prune_offset_ms, confirmed):
     from analytics.repository import FirestoreAnalyticsRepository
-    from storage.sqlite_firestore import SqliteFirestoreClient
 
     now_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
     last_pruned_at_ms = now_ms + prune_offset_ms if prune_offset_ms is not None else None
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
-    db = SqliteFirestoreClient(str(tmp_path / "watch_retention.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="watch_retention.db")
     try:
         repo = FirestoreAnalyticsRepository(prefix="test_analytics")
         monkeypatch.setattr(repo, "_db", lambda: db)
@@ -965,13 +919,10 @@ def test_watch_retention_overview_requires_recent_sqlite_prune(tmp_path, monkeyp
 
 
 def test_ei_v3_synthesis_bypasses_stale_cross_worker_event_cache(tmp_path):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_stale_events.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_stale_events.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:stale_ev_cache"
         t0 = int(time.time() * 1000) - 60_000
 
@@ -1018,13 +969,10 @@ def test_ei_v3_synthesis_bypasses_stale_cross_worker_event_cache(tmp_path):
 
 
 def test_ei_v3_synthesis_preserves_concurrent_signals_and_dirty_state(tmp_path):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_concurrent_synth.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_concurrent_synth.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:concurrent_synth"
         t0 = int(time.time() * 1000) - 30_000
 
@@ -1101,13 +1049,10 @@ def test_ei_v3_synthesis_preserves_concurrent_signals_and_dirty_state(tmp_path):
 
 
 def test_ei_v3_synthesis_respects_cross_worker_and_concurrent_deletion_and_creates_new_users(tmp_path):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_deletion_guards.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_deletion_guards.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
 
         # 1. Forced refresh / dirty cached profile must revalidate against durable state after deletion on Worker A
         scope_dirty = "user:deleted_dirty"
@@ -1198,13 +1143,11 @@ def test_ei_v3_synthesis_respects_cross_worker_and_concurrent_deletion_and_creat
 
 def test_ei_v3_ingest_events_atomic_commit_and_dedup_watermark_repair(tmp_path):
     from ei.repository import _safe_doc_id
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
 
-    db = SqliteFirestoreClient(str(tmp_path / "ei_ingest_repair.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_ingest_repair.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:ingest_repair"
         t0 = int(time.time() * 1000) - 60_000
 
@@ -1275,18 +1218,8 @@ def test_ei_v3_ingest_events_atomic_commit_and_dedup_watermark_repair(tmp_path):
 def test_gateway_adapter_timeout_under_budget_truncation_protects_model_breaker(monkeypatch):
     import gateway.service as gw_service
 
-    class _FakeClock:
-        def __init__(self, start: float) -> None:
-            self.t = start
-
-        def monotonic(self) -> float:
-            return self.t
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(time, name)
-
     async def _run_truncated_adapter_timeout():
-        clock = _FakeClock(200.0)
+        clock = FakeMonotonicClock(200.0)
         monkeypatch.setattr(gw_service, "time", clock)
 
         async def adapter_timeout_handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
@@ -1372,18 +1305,8 @@ def test_gateway_adapter_timeout_under_budget_truncation_protects_model_breaker(
 def test_gateway_skips_same_model_retry_delay_and_continues_fallback_cascade(monkeypatch):
     import gateway.service as gw_service
 
-    class _FakeClock:
-        def __init__(self, start: float) -> None:
-            self.t = start
-
-        def monotonic(self) -> float:
-            return self.t
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(time, name)
-
     async def _run():
-        clock = _FakeClock(300.0)
+        clock = FakeMonotonicClock(300.0)
         monkeypatch.setattr(gw_service, "time", clock)
 
         async def handler(model: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
@@ -1431,13 +1354,10 @@ def test_gateway_skips_same_model_retry_delay_and_continues_fallback_cascade(mon
 
 @pytest.mark.parametrize("durable_dirty_count", [0, 3])
 def test_ei_v3_stale_fallback_preserves_newer_cloud_profile(tmp_path, durable_dirty_count):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_sibling_cloud.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_sibling_cloud.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:sibling_cloud"
         base = UserUnderstandingProfileV3(
             scopeKey=scope,
@@ -1528,13 +1448,10 @@ def test_ei_v3_cloud_synthesis_counts_concurrent_signals(
 
 @pytest.mark.parametrize("refresh_before_retry", [False, True])
 def test_ei_v3_retry_after_cross_worker_deletion_persists_event(tmp_path, refresh_before_retry):
-    from ei.v3_repository import EiV3Repository
-    from storage.sqlite_firestore import SqliteFirestoreClient
-
-    db = SqliteFirestoreClient(str(tmp_path / "ei_deleted_event_retry.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_deleted_event_retry.db")
     try:
-        worker_a = EiV3Repository(db_override=db, prefix="test_ei")
-        worker_b = EiV3Repository(db_override=db, prefix="test_ei")
+        worker_a = make_ei_v3_repository("test_ei", db=db)
+        worker_b = make_ei_v3_repository("test_ei", db=db)
         scope = "user:deleted_event_retry"
         now = int(time.time() * 1000)
         e1 = EiV3Event(eventId="evt_1", signalType="DETAIL_OPEN", targetKey="m:1", createdAtMs=now)

@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 from analytics.models import AnalyticsEventInput
@@ -20,8 +19,7 @@ from config import service as config_service
 from config.models import AdminPrincipal, default_config_payload
 from config.repository import InMemoryConfigRepository
 from config.validation import validate_config_payload
-from ei.v3_models import CatalogRecordV3, ConsentUpdateRequestV3, FeedbackEventV3
-from ei.v3_repository import EiV3Repository
+from ei.v3_models import ConsentUpdateRequestV3, FeedbackEventV3
 from gateway.models import GatewayError, GatewayErrorKind, GatewayRequestOptions
 from gateway.service import ModelGateway
 from notifications_intel.models import NotificationEventInput
@@ -38,6 +36,11 @@ from status_monitoring.repository import (
 )
 from traffic.classifier import classify_request
 from traffic.store import TrafficStore
+from tests.test_support import (
+    FirestoreSnapshot,
+    make_ei_v3_repository,
+    make_test_client,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -140,22 +143,13 @@ def test_analytics_firestore_4d_enforcement_strips_kind_prefix_and_reports_other
     today_key = now_dt.strftime("%Y-%m-%d")
     now_ms = int(now_dt.timestamp() * 1000)
 
-    class _Snap:
-        def __init__(self, doc_id, data):
-            self.id = doc_id
-            self._data = data
-            self.exists = data is not None
-
-        def to_dict(self):
-            return dict(self._data) if self._data is not None else None
-
     class _DocRef:
         def __init__(self, col_name, doc_id):
             self.col_name = col_name
             self.id = doc_id
 
         def get(self):
-            return _Snap(self.id, store.get(self.col_name, {}).get(self.id))
+            return FirestoreSnapshot(self.id, store.get(self.col_name, {}).get(self.id))
 
     class _Query:
         def __init__(self, docs):
@@ -178,7 +172,7 @@ def test_analytics_firestore_4d_enforcement_strips_kind_prefix_and_reports_other
             return _DocRef(self.name, doc_id)
 
         def where(self, *args, **kwargs):
-            return _Query([_Snap(k, v) for k, v in store.get(self.name, {}).items()])
+            return _Query([FirestoreSnapshot(k, v) for k, v in store.get(self.name, {}).items()])
 
     installs = {
         f"inst_{i}": {
@@ -239,7 +233,7 @@ def test_analytics_route_does_not_mutate_cached_overview_dict():
     )
     try:
         with patch.object(analytics_routes, "get_analytics_repository", return_value=fake_repo):
-            client = TestClient(api.app)
+            client = make_test_client()
             resp = client.get("/config/v1/admin/analytics/overview?range=4d")
             assert resp.status_code == 200
             assert "operationalStats" not in cached
@@ -263,15 +257,6 @@ def test_analytics_batch_clears_cache_on_activity_and_retries_already_exists():
     class _AlreadyExists(Exception):
         pass
 
-    class _Snap:
-        def __init__(self, doc_id, data):
-            self.id = doc_id
-            self._data = data
-            self.exists = data is not None
-
-        def to_dict(self):
-            return dict(self._data) if self._data is not None else None
-
     class _DocRef:
         def __init__(self, col_name, doc_id, docs):
             self.col_name = col_name
@@ -279,7 +264,7 @@ def test_analytics_batch_clears_cache_on_activity_and_retries_already_exists():
             self._docs = docs
 
         def get(self):
-            return _Snap(self.id, self._docs.get(self.col_name, {}).get(self.id))
+            return FirestoreSnapshot(self.id, self._docs.get(self.col_name, {}).get(self.id))
 
     class _Batch:
         def __init__(self, db):
@@ -571,7 +556,7 @@ def test_model_gateway_day_rollover_clears_breakdowns_and_marks_scope():
 
 
 def test_ei_v3_completed_flag_only_counts_playback_actions_and_exposes_scope():
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     now_ms = 1_765_000_000_000
     events = [
         FeedbackEventV3(

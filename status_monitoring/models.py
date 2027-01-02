@@ -315,27 +315,3 @@ class TimelineSegment(BaseModel):
     minSuccessRatePercent: Optional[float] = None
     diagnostic: str = ""
     monitoringError: bool = False
-
-
-class ServiceStatusView(BaseModel):
-    id: str
-    name: str
-    category: str
-    criticality: ServiceCriticality
-    description: str
-    signalSources: List[str] = Field(default_factory=list)
-    limitations: Optional[str] = None
-    currentStatus: ServiceStatus
-    lastCheckedAtIso: Optional[str] = None
-    latencyMs: Optional[int] = None
-    successRatePercent: Optional[float] = None
-    sampleCount: Optional[int] = None
-    diagnostic: str = ""
-    failureCategory: Optional[str] = None
-    source: str = "unobserved"
-    monitoringError: bool = False
-    uptimePercent: Optional[float] = None
-    coveragePercent: float = 0.0
-    observedSegments: int = 0
-    totalSegments: int = 0
-    timeline: List[TimelineSegment] = Field(default_factory=list)

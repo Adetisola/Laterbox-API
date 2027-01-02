@@ -214,10 +214,6 @@ class _SlidingWindowLimiter:
             if not entries:
                 self._buckets.pop(key, None)
 
-    def clear(self) -> None:
-        with self._lock:
-            self._buckets.clear()
-
 
 _ROOM_CREATE_WINDOW_MS = 5 * 60 * 1000
 _PASSCODE_FAIL_WINDOW_MS = 5 * 60 * 1000
@@ -261,12 +257,6 @@ class WatchPartyRepository:
 
     def now_ms(self) -> int:
         return int(self._now_ms_fn())
-
-    def reset_rate_limiters(self) -> None:
-        self._create_limiter.clear()
-        self._passcode_identity_limiter.clear()
-        self._passcode_ip_limiter.clear()
-        self._reaction_limiter.clear()
 
     def register_reaction_waiter(
         self,

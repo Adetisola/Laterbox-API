@@ -12,7 +12,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import api
@@ -26,8 +25,7 @@ from config import service as config_service
 from config.models import AdminPrincipal, ConfigPayload, MaintenanceConfig
 from config.repository import FirestoreConfigRepository
 from config.validation import filter_config_for_client
-from ei.v3_models import CatalogRecordV3, CatalogShardV3, ProviderPresenceV3
-from ei.v3_repository import EiV3Repository
+from ei.v3_models import CatalogShardV3, ProviderPresenceV3
 from gateway.adapters import classify_http_error
 from gateway.models import (
     DecisionQuestionNoul,
@@ -47,12 +45,17 @@ from segments.resolver import _verify_mapping
 from status_monitoring import checker as status_checker
 from status_monitoring import repository as status_repo_mod
 from status_monitoring.models import ServiceCheckResult, StatusCheckRun
-from storage.sqlite_firestore import SqliteFirestoreClient
 from watch_party import routes as watch_party_routes
 from watch_party.repository import (
     SOLE_ACTIVE_CALIBRATION_LIVE_MS,
     WatchPartyRepository,
     set_watch_party_repository_for_testing,
+)
+from tests.test_support import (
+    make_catalog_record,
+    make_ei_v3_repository,
+    make_sqlite_client,
+    make_test_client,
 )
 
 
@@ -260,7 +263,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
         # Verify _cache_gen prevents stale concurrent _read_meta from overwriting newer record_check_run
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "status.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "status.db"))
             try:
                 repo = status_repo_mod.FirestoreStatusRepository(prefix="testst", db_override=db)
                 orig_get = repo._meta_ref(db).get
@@ -684,7 +687,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
     def test_config_publish_audit_id_is_deterministic_per_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "cfg.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "cfg.db"))
             try:
                 repo = FirestoreConfigRepository(db_client=db, prefix="testcfg")
                 actor = AdminPrincipal(uid="admin1", email="admin@laterbox.xyz", authMode="test")
@@ -847,7 +850,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
             raw_conn.commit()
             raw_conn.close()
 
-            client = SqliteFirestoreClient(db_path)
+            client = make_sqlite_client(db_path)
             try:
                 bt = client.execute_sql("PRAGMA busy_timeout;")[0][0]
                 jm = str(client.execute_sql("PRAGMA journal_mode;")[0][0]).lower()
@@ -861,7 +864,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
     def test_watch_party_guests_cannot_override_active_host_or_sole_calibrate(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             now = [1_700_000_000_000]
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "wp.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "wp.db"))
             repo = WatchPartyRepository(client=db, now_ms_fn=lambda: now[0], immediate_lead_seconds=10, stale_presence_ms=45_000)
             set_watch_party_repository_for_testing(repo)
             try:
@@ -874,7 +877,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
                     },
                     clear=False,
                 ), patch.object(watch_party_routes, "_runtime_lookup_fn", None):
-                    client = TestClient(api.app)
+                    client = make_test_client()
                     create_resp = client.post(
                         "/watch-party/v1/rooms",
                         headers={"X-Laterbox-Install-Id": "host-install-1"},
@@ -944,12 +947,11 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
     def test_ei_v3_batch_resolve_and_cow_stream_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "ei.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "ei.db"))
             try:
-                repo = EiV3Repository(prefix="testei", db_override=db)
-                rec = CatalogRecordV3(
-                    canonicalId="moviebox:m1",
-                    mediaKey="moviebox:m1",
+                repo = make_ei_v3_repository("testei", db=db)
+                rec = make_catalog_record(
+                    "moviebox:m1",
                     providerId="moviebox",
                     titleId="m1",
                     title="Dune",
@@ -957,7 +959,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
                         "moviebox": ProviderPresenceV3(
                             providerId="moviebox",
                             providerItemId="m1",
-                            mediaKey="moviebox:m1",
+                            media_key="moviebox:m1",
                         )
                     },
                 )
