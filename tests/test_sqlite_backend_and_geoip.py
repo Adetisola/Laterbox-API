@@ -23,10 +23,10 @@ from notifications_intel.models import NotificationEventInput
 from notifications_intel.repository import FirestoreNotificationsRepository
 from status_monitoring.repository import FirestoreStatusRepository
 from storage.sqlite_firestore import (
-    SqliteFirestoreClient,
     _GoogleAlreadyExists,
     reset_sqlite_firestore_clients_for_testing,
 )
+from tests.test_support import make_sqlite_client
 from traffic.store import TrafficStore
 
 
@@ -39,7 +39,7 @@ _FakeIncrement.__name__ = "Increment"
 
 
 def test_sqlite_firestore_client_crud_transforms_subcollections_and_batch(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "test.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="test.db")
     try:
         ref = db.collection("items").document("doc1")
         assert ref.get().exists is False

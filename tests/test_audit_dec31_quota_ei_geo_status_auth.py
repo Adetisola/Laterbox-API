@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import api
@@ -22,7 +21,6 @@ from analytics.repository import FirestoreAnalyticsRepository, set_analytics_rep
 from config import service as config_service
 from config.models import AnalyticsControlConfig
 from ei.v3_models import UserUnderstandingProfileV3
-from ei.v3_repository import EiV3Repository
 from ei.v3_understanding import synthesize_user_understanding_v3
 from gateway.models import GatewayError, GatewayErrorKind, GatewayRequestOptions, TaskPriority
 from gateway.service import ModelGateway
@@ -30,7 +28,11 @@ from gateway.usage import UsageLedger
 from status_monitoring import models as status_models
 from status_monitoring.models import ServiceCheckResult, StatusCheckRun
 from status_monitoring.repository import _assemble_overview_response
-from storage.sqlite_firestore import SqliteFirestoreClient
+from tests.test_support import (
+    make_ei_v3_repository,
+    make_sqlite_client,
+    make_test_client,
+)
 
 
 def test_gateway_daily_exhausted_model_extends_cooldown_and_handles_sqlite_error(monkeypatch):
@@ -77,7 +79,7 @@ def test_gateway_seconds_until_pacific_midnight_near_midnight_and_dst():
 
 
 def test_ei_recent_events_cache_uses_lru_not_clear():
-    repo = EiV3Repository()
+    repo = make_ei_v3_repository()
     repo._require_db = lambda: object()
     collection = MagicMock()
     collection.order_by.return_value.limit.return_value.stream.return_value = []
@@ -138,7 +140,7 @@ def test_ei_v3_paused_shortcuts_only_clean_profiles():
 
 
 def test_analytics_ingest_partial_batch_accepts_valid_events(tmp_path, monkeypatch):
-    db = SqliteFirestoreClient(str(tmp_path / "analytics_partial.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="analytics_partial.db")
     repo = FirestoreAnalyticsRepository(prefix="test")
     monkeypatch.setattr(repo, "_db", lambda: db)
     prev_repo = analytics_repository._analytics_repository
@@ -157,7 +159,7 @@ def test_analytics_ingest_partial_batch_accepts_valid_events(tmp_path, monkeypat
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     try:
-        client = TestClient(api.app)
+        client = make_test_client()
         resp = client.post(
             "/analytics/v1/ingest",
             json={

@@ -2,14 +2,59 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict, List
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
-
 import api
 from ai import orchestrator
+from tests.test_support import (
+    FakeAsyncStreamResponse,
+    MockHttpResponse,
+    make_fake_httpx,
+    make_test_client,
+)
+
+
+def _sse_chunk(text: str, *, finish_reason: str | None = None, **extra: Any) -> str:
+    cand: Dict[str, Any] = {"content": {"parts": [{"text": text}]}, **extra}
+    if finish_reason is not None:
+        cand["finishReason"] = finish_reason
+    return f"data: {json.dumps({'candidates': [cand]})}"
+
+
+def _run_stream_events(req: orchestrator.ChatStreamRequest) -> str:
+    async def _collect() -> List[str]:
+        return [ev async for ev in orchestrator.stream_chat_events(req)]
+
+    return "".join(asyncio.run(_collect()))
+
+
+def _make_sync_http_client(get_fn, timeouts: List[float] | None = None):
+    class _SyncHttpClient:
+        def __init__(self, timeout=None, **kwargs):
+            _ = kwargs
+            if timeouts is not None and timeout is not None:
+                timeouts.append(float(timeout))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None, headers=None):
+            return get_fn(url, params, headers)
+
+    return _SyncHttpClient
+
+
+def _enable_dev_api_key(monkeypatch, *, gemini_key: str | None = None) -> None:
+    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
+    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
+    if gemini_key is not None:
+        monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
 
 
 def _parse_sse_events(body: str) -> List[Dict[str, Any]]:
@@ -66,64 +111,26 @@ def test_casual_greeting_prompt_detection_and_voice_policy():
 
 
 def test_chat_stream_emits_structured_sse_events_and_strips_actions(monkeypatch):
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeTestKey1234567890")
+    _enable_dev_api_key(monkeypatch, gemini_key="AIzaFakeTestKey1234567890")
+    chunk1 = _sse_chunk(
+        "Here is what I found. ",
+        groundingMetadata={"groundingChunks": [{"web": {"uri": "https://www.imdb.com/title/tt1375666/", "title": "Inception - IMDb"}}]},
+    )
+    chunk2 = _sse_chunk(
+        'Try watching Inception tonight.\n\n[ACTIONS]\n[{"type":"TOGGLE_MOVIE_WATCHLIST","providerId":"moviebox","titleId":"99","add":true,"title":"Inception"}]\n[/ACTIONS]',
+        finish_reason="STOP",
+    )
 
-    chunk1 = json.dumps({
-        "candidates": [{
-            "content": {"parts": [{"text": "Here is what I found. "}]},
-            "groundingMetadata": {
-                "groundingChunks": [{"web": {"uri": "https://www.imdb.com/title/tt1375666/", "title": "Inception - IMDb"}}]
-            },
-        }]
-    })
-    chunk2 = json.dumps({
-        "candidates": [{
-            "content": {
-                "parts": [{
-                    "text": 'Try watching Inception tonight.\n\n[ACTIONS]\n[{"type":"TOGGLE_MOVIE_WATCHLIST","providerId":"moviebox","titleId":"99","add":true,"title":"Inception"}]\n[/ACTIONS]'
-                }]
-            },
-            "finishReason": "STOP",
-        }]
-    })
-    sse_lines = [f"data: {chunk1}", f"data: {chunk2}", "data: [DONE]"]
+    def _stream(*args, **kwargs):
+        # Assert Google Search tool is passed cleanly when enableWebSearch=True
+        assert (kwargs.get("json") or {}).get("tools") == [{"google_search": {}}]
+        return FakeAsyncStreamResponse(lines=[chunk1, chunk2, "data: [DONE]"])
 
-    class _FakeStreamResp:
-        status_code = 200
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aiter_lines(self):
-            for l in sse_lines:
-                yield l
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, *args, **kwargs):
-            # Assert Google Search tool is passed cleanly when enableWebSearch=True
-            payload = kwargs.get("json") or {}
-            assert payload.get("tools") == [{"google_search": {}}]
-            return _FakeStreamResp()
-
-    with patch("ai.orchestrator.httpx.AsyncClient", _FakeAsyncClient), patch(
+    fake_httpx = make_fake_httpx(_stream)
+    with patch("ai.orchestrator.httpx.AsyncClient", fake_httpx.AsyncClient), patch(
         "ai.orchestrator._maybe_fetch_catalog_context", return_value=""
     ):
-        client = TestClient(api.app)
-        resp = client.post(
+        resp = make_test_client(api.app).post(
             "/ai/v1/chat/stream",
             headers={"X-API-Key": "test-key"},
             json={
@@ -151,9 +158,8 @@ def test_chat_stream_emits_structured_sse_events_and_strips_actions(monkeypatch)
 
 
 def test_chat_action_result_handshake(monkeypatch):
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    client = TestClient(api.app)
+    _enable_dev_api_key(monkeypatch)
+    client = make_test_client(api.app)
     resp = client.post(
         "/ai/v1/chat/action-result",
         headers={"X-API-Key": "test-key"},
@@ -213,69 +219,28 @@ def test_recent_action_results_survive_backend_restart_via_client_receipts():
 
 
 def test_chat_stream_falls_back_when_google_search_or_model_returns_429_or_503(monkeypatch):
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeTestKey1234567890")
-
+    _enable_dev_api_key(monkeypatch, gemini_key="AIzaFakeTestKey1234567890")
     calls: List[Dict[str, Any]] = []
     sleeps: List[float] = []
 
     async def _fake_sleep(secs: float):
         sleeps.append(secs)
 
-    chunk_ok = json.dumps({
-        "candidates": [{
-            "content": {"parts": [{"text": "Hello from fallback."}]},
-            "finishReason": "STOP",
-        }]
-    })
+    chunk_ok = _sse_chunk("Hello from fallback.", finish_reason="STOP")
 
-    class _FakeResp:
-        def __init__(self, status_code: int, body: str = "", lines: List[str] | None = None):
-            self.status_code = status_code
-            self._body = body.encode()
-            self._lines = lines or []
+    def _stream(method, url, **kwargs):
+        calls.append({"url": url, "has_tools": "tools" in (kwargs.get("json") or {})})
+        if len(calls) == 1:
+            return FakeAsyncStreamResponse(429, body='{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}')
+        if len(calls) == 2:
+            return FakeAsyncStreamResponse(503, body='{"error":{"code":503,"status":"UNAVAILABLE"}}')
+        return FakeAsyncStreamResponse(200, lines=[chunk_ok, "data: [DONE]"])
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aread(self):
-            return self._body
-
-        async def aiter_lines(self):
-            for l in self._lines:
-                yield l
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, **kwargs):
-            payload = kwargs.get("json") or {}
-            calls.append({"url": url, "has_tools": "tools" in payload})
-            idx = len(calls)
-            if idx == 1:
-                # Grounded request hits 429 quota limit -> immediately retries ungrounded
-                return _FakeResp(429, '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}')
-            if idx == 2:
-                # Primary model ungrounded hits transient 503 -> backs off & tries fallback model
-                return _FakeResp(503, '{"error":{"code":503,"status":"UNAVAILABLE"}}')
-            return _FakeResp(200, lines=[f"data: {chunk_ok}", "data: [DONE]"])
-
-    with patch("ai.orchestrator.httpx.AsyncClient", _FakeAsyncClient), patch(
+    fake_httpx = make_fake_httpx(_stream)
+    with patch("ai.orchestrator.httpx.AsyncClient", fake_httpx.AsyncClient), patch(
         "ai.orchestrator.asyncio.sleep", _fake_sleep
     ), patch("ai.orchestrator._maybe_fetch_catalog_context", return_value=""):
-        client = TestClient(api.app)
-        resp = client.post(
+        resp = make_test_client(api.app).post(
             "/ai/v1/chat/stream",
             headers={"X-API-Key": "test-key"},
             json={
@@ -335,9 +300,8 @@ def test_extract_actions_allowlist_normalization_and_cap_of_four():
 
 
 def test_chat_action_result_rejects_unsupported_action_type(monkeypatch):
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    client = TestClient(api.app)
+    _enable_dev_api_key(monkeypatch)
+    client = make_test_client(api.app)
 
     bad_resp = client.post(
         "/ai/v1/chat/action-result",
@@ -401,55 +365,17 @@ def test_maybe_fetch_catalog_context_respects_provider_toggles_and_merges_ia_tvm
     seen_urls: List[str] = []
     fail_ia = {"flag": False}
 
-    class _FakeResp:
-        def __init__(self, status_code: int, payload: Any):
-            self.status_code = status_code
-            self._payload = payload
+    def _fake_get(url: str, params=None, headers=None):
+        seen_urls.append(url)
+        if "archive.org" in url:
+            if fail_ia["flag"]:
+                raise orchestrator._get_httpx().TimeoutException("IA timeout")
+            return MockHttpResponse(200, {"response": {"docs": [{"identifier": "ia-nosferatu", "title": "Nosferatu", "year": "1922"}]}})
+        if "api.tvmaze.com" in url:
+            return MockHttpResponse(200, [{"show": {"id": 170, "name": "Dune Chronicles", "premiered": "2000-12-03"}}])
+        return MockHttpResponse(404, {})
 
-        def json(self):
-            return self._payload
-
-    class _FakeHttpClient:
-        def __init__(self, timeout=None, **kwargs):
-            seen_timeouts.append(float(timeout))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, url: str, params=None, headers=None):
-            seen_urls.append(url)
-            if "archive.org" in url:
-                if fail_ia["flag"]:
-                    raise orchestrator._get_httpx().TimeoutException("IA timeout")
-                return _FakeResp(
-                    200,
-                    {
-                        "response": {
-                            "docs": [
-                                {"identifier": "ia-nosferatu", "title": "Nosferatu", "year": "1922"}
-                            ]
-                        }
-                    },
-                )
-            if "api.tvmaze.com" in url:
-                return _FakeResp(
-                    200,
-                    [
-                        {
-                            "show": {
-                                "id": 170,
-                                "name": "Dune Chronicles",
-                                "premiered": "2000-12-03",
-                            }
-                        }
-                    ],
-                )
-            return _FakeResp(404, {})
-
-    monkeypatch.setattr(orchestrator._get_httpx(), "Client", _FakeHttpClient)
+    monkeypatch.setattr(orchestrator._get_httpx(), "Client", _make_sync_http_client(_fake_get, seen_timeouts))
 
     # 1. All providers enabled -> MovieBox is the primary source of truth (no TVmaze/IA hijacking)
     ctx_all = orchestrator._maybe_fetch_catalog_context(
@@ -501,58 +427,17 @@ def test_maybe_fetch_catalog_context_respects_provider_toggles_and_merges_ia_tvm
 
 
 def test_chat_stream_holds_back_lowercase_and_partial_actions_blocks(monkeypatch):
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeTestKey1234567890")
-
-    chunk1 = json.dumps({
-        "candidates": [{
-            "content": {"parts": [{"text": "Here you go. [Ac"}]},
-        }]
-    })
-    chunk2 = json.dumps({
-        "candidates": [{
-            "content": {
-                "parts": [{
-                    "text": 'tIons]\n[{"type":"OPEN_SETTINGS"}]\n[/actions]'
-                }]
-            },
-            "finishReason": "STOP",
-        }]
-    })
-    sse_lines = [f"data: {chunk1}", f"data: {chunk2}", "data: [DONE]"]
-
-    class _FakeStreamResp:
-        status_code = 200
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aiter_lines(self):
-            for l in sse_lines:
-                yield l
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, *args, **kwargs):
-            return _FakeStreamResp()
-
-    with patch("ai.orchestrator.httpx.AsyncClient", _FakeAsyncClient), patch(
+    _enable_dev_api_key(monkeypatch, gemini_key="AIzaFakeTestKey1234567890")
+    sse_lines = [
+        _sse_chunk("Here you go. [Ac"),
+        _sse_chunk('tIons]\n[{"type":"OPEN_SETTINGS"}]\n[/actions]', finish_reason="STOP"),
+        "data: [DONE]",
+    ]
+    fake_httpx = make_fake_httpx(lambda *a, **kw: FakeAsyncStreamResponse(lines=sse_lines))
+    with patch("ai.orchestrator.httpx.AsyncClient", fake_httpx.AsyncClient), patch(
         "ai.orchestrator._maybe_fetch_catalog_context", return_value=""
     ):
-        client = TestClient(api.app)
-        resp = client.post(
+        resp = make_test_client(api.app).post(
             "/ai/v1/chat/stream",
             headers={"X-API-Key": "test-key"},
             json={
@@ -601,56 +486,14 @@ def test_maybe_fetch_catalog_context_normalizes_newlines_and_tabs(monkeypatch):
 
     monkeypatch.setattr(api, "_get_engine", lambda: _FakeEngine())
 
-    class _FakeResp:
-        def __init__(self, status_code: int, payload: Any):
-            self.status_code = status_code
-            self._payload = payload
+    def _fake_get(url: str, params=None, headers=None):
+        if "archive.org" in url:
+            return MockHttpResponse(200, {"response": {"docs": [{"identifier": "ia-1\tid", "title": 'Archive\n"Film"\r\nInjected', "year": "\t1999"}]}})
+        if "api.tvmaze.com" in url:
+            return MockHttpResponse(200, [{"show": {"id": "170\n", "name": 'Show\r\n"Name"\tTab', "premiered": "\n2021-01-01"}}])
+        return MockHttpResponse(404, {})
 
-        def json(self):
-            return self._payload
-
-    class _FakeHttpClient:
-        def __init__(self, timeout=None, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, url: str, params=None, headers=None):
-            if "archive.org" in url:
-                return _FakeResp(
-                    200,
-                    {
-                        "response": {
-                            "docs": [
-                                {
-                                    "identifier": "ia-1\tid",
-                                    "title": 'Archive\n"Film"\r\nInjected',
-                                    "year": "\t1999",
-                                }
-                            ]
-                        }
-                    },
-                )
-            if "api.tvmaze.com" in url:
-                return _FakeResp(
-                    200,
-                    [
-                        {
-                            "show": {
-                                "id": "170\n",
-                                "name": 'Show\r\n"Name"\tTab',
-                                "premiered": "\n2021-01-01",
-                            }
-                        }
-                    ],
-                )
-            return _FakeResp(404, {})
-
-    monkeypatch.setattr(orchestrator._get_httpx(), "Client", _FakeHttpClient)
+    monkeypatch.setattr(orchestrator._get_httpx(), "Client", _make_sync_http_client(_fake_get))
 
     ctx = orchestrator._maybe_fetch_catalog_context(
         "Recommend a movie like evil",
@@ -835,10 +678,8 @@ def test_conditional_web_search_and_summarize_endpoint(monkeypatch):
     assert orchestrator._should_enable_web_search(True, "When did Inception come out? Add it to my watchlist") is True
     assert orchestrator._should_enable_web_search(True, "What movies are winning Oscars this year?") is True
 
-    monkeypatch.setenv("MOVIEBOX_API_KEY", "test-key")
-    monkeypatch.setenv("MOVIEBOX_REQUIRE_APP_CHECK", "false")
-    client = TestClient(api.app)
-    resp = client.post(
+    _enable_dev_api_key(monkeypatch)
+    resp = make_test_client(api.app).post(
         "/ai/v1/chat/summarize",
         headers={"X-API-Key": "test-key"},
         json={
@@ -878,190 +719,58 @@ def test_query_extraction_natural_status_question_and_display_sanitizer():
 
 
 def test_stream_429_preserves_google_search_across_full_fallback_chain_and_filters_thoughts(monkeypatch):
-    import asyncio
-    import json as _json
-
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
-
     seen_calls = []
 
-    class _FakeResp:
-        def __init__(self, status_code, lines=None, body=""):
-            self.status_code = status_code
-            self._lines = lines or []
-            self._body = body
+    def _stream(method, url, headers=None, json=None):
+        seen_calls.append((url, json))
+        if "gemini-4-hydrogen" in url:
+            return FakeAsyncStreamResponse(429, body="rate limited")
+        if "gemini-3.8-flash" in url:
+            thought_only = {"candidates": [{"content": {"parts": [{"text": "internal thought only", "thought": True}]}, "finishReason": "MAX_TOKENS"}]}
+            return FakeAsyncStreamResponse(200, lines=[f"data: {json_dumps(thought_only)}"])
+        ok_chunk = {"candidates": [{"content": {"parts": [{"text": "hidden chain of thought", "thought": True}, {"text": "**Avengers: Doomsday** is currently in production."}]}, "finishReason": "STOP"}]}
+        return FakeAsyncStreamResponse(200, lines=[f"data: {json_dumps(ok_chunk)}"])
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aread(self):
-            return self._body.encode("utf-8")
-
-        async def aiter_lines(self):
-            for ln in self._lines:
-                yield ln
-
-    class _FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None, json=None):
-            seen_calls.append((url, json))
-            # 1st model: 429 rate limited -> must advance to 2nd model WITH google_search still enabled
-            if "gemini-4-hydrogen" in url:
-                return _FakeResp(429, body="rate limited")
-            # 2nd model: returns only thought parts (0 visible chars) -> must fall back to 3rd model
-            if "gemini-3.8-flash" in url:
-                thought_only = _json.dumps({
-                    "candidates": [{
-                        "content": {"parts": [{"text": "internal thought only", "thought": True}]},
-                        "finishReason": "MAX_TOKENS",
-                    }]
-                })
-                return _FakeResp(200, lines=[f"data: {thought_only}"])
-            # 3rd model: succeeds with thought part (filtered) + visible text
-            ok_chunk = _json.dumps({
-                "candidates": [{
-                    "content": {
-                        "parts": [
-                            {"text": "hidden chain of thought", "thought": True},
-                            {"text": "**Avengers: Doomsday** is currently in production."},
-                        ]
-                    },
-                    "finishReason": "STOP",
-                }]
-            })
-            return _FakeResp(200, lines=[f"data: {ok_chunk}"])
-
-    class _FakeHttpx:
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
-        class Timeout:
-            def __init__(self, *args, **kwargs):
-                pass
-
-        AsyncClient = _FakeClient
-
-    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: _FakeHttpx)
+    json_dumps = json.dumps
+    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: make_fake_httpx(_stream))
     monkeypatch.setattr(orchestrator, "_fetch_catalog_context_with_sources", lambda *a, **kw: ("", []))
-
     req = orchestrator.ChatStreamRequest(
         conversationId="conv-fallback-1",
         messages=[orchestrator.ChatTurnInput(role="user", text="What is the current state of the Doomsday movie?")],
         enableWebSearch=True,
     )
-
-    async def _collect():
-        out = []
-        async for ev in orchestrator.stream_chat_events(req):
-            out.append(ev)
-        return out
-
-    events = asyncio.run(_collect())
-    joined = "".join(events)
+    joined = _run_stream_events(req)
     assert len(seen_calls) == 3
-    # Verify google_search was preserved on all 3 models despite 429 on model 1
     assert all(call[1].get("tools") == [{"google_search": {}}] for call in seen_calls)
-    # Verify maxOutputTokens raised to 4096
     assert all(call[1]["generationConfig"]["maxOutputTokens"] == 4096 for call in seen_calls)
-    # Verify internal thoughts were filtered out and final visible text arrived
     assert "hidden chain of thought" not in joined
     assert "internal thought only" not in joined
     assert "**Avengers: Doomsday** is currently in production." in joined
 
 
 def test_stream_falls_back_to_ungrounded_pass_when_google_search_quota_429_exhausts_all_models(monkeypatch):
-    import asyncio
-    import json as _json
-
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setattr(orchestrator, "_GOOGLE_SEARCH_COOLDOWN_UNTIL", 0.0)
-
     seen_calls = []
 
-    class _FakeResp:
-        def __init__(self, status_code, lines=None, body=""):
-            self.status_code = status_code
-            self._lines = lines or []
-            self._body = body
+    def _stream(method, url, headers=None, json=None):
+        has_search = bool((json or {}).get("tools"))
+        seen_calls.append((url, has_search))
+        if has_search:
+            return FakeAsyncStreamResponse(429, body="quota exceeded for google_search")
+        if "gemini-3.5-flash-lite" in url:
+            return FakeAsyncStreamResponse(200, lines=[_sse_chunk("Fallback ungrounded reply succeeded.", finish_reason="STOP")])
+        return FakeAsyncStreamResponse(429, body="model quota exceeded")
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aread(self):
-            return self._body.encode("utf-8")
-
-        async def aiter_lines(self):
-            for ln in self._lines:
-                yield ln
-
-    class _FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None, json=None):
-            has_search = bool((json or {}).get("tools"))
-            seen_calls.append((url, has_search))
-            # Every grounded request hits 429 (project Google Search quota exhausted)
-            if has_search:
-                return _FakeResp(429, body="quota exceeded for google_search")
-            # On ungrounded pass, gemini-4-hydrogen & gemini-3.8-flash hit 429, gemini-3.5-flash-lite succeeds
-            if "gemini-3.5-flash-lite" in url:
-                ok_chunk = _json.dumps({
-                    "candidates": [{
-                        "content": {"parts": [{"text": "Fallback ungrounded reply succeeded."}]},
-                        "finishReason": "STOP",
-                    }]
-                })
-                return _FakeResp(200, lines=[f"data: {ok_chunk}"])
-            return _FakeResp(429, body="model quota exceeded")
-
-    class _FakeHttpx:
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
-        class Timeout:
-            def __init__(self, *args, **kwargs):
-                pass
-
-        AsyncClient = _FakeClient
-
-    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: _FakeHttpx)
+    monkeypatch.setattr(orchestrator, "_get_httpx", lambda: make_fake_httpx(_stream))
     monkeypatch.setattr(orchestrator, "_fetch_catalog_context_with_sources", lambda *a, **kw: ("", []))
-
     req = orchestrator.ChatStreamRequest(
         conversationId="conv-ungrounded-fallback-1",
         messages=[orchestrator.ChatTurnInput(role="user", text="Do you know about the Marvel Doomsday movie?")],
         enableWebSearch=True,
     )
-
-    async def _collect():
-        out = []
-        async for ev in orchestrator.stream_chat_events(req):
-            out.append(ev)
-        return out
-
-    events = asyncio.run(_collect())
-    joined = "".join(events)
+    joined = _run_stream_events(req)
     assert "Fallback ungrounded reply succeeded." in joined
     assert any(has_search for _, has_search in seen_calls)
     assert any(not has_search for _, has_search in seen_calls)

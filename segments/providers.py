@@ -181,15 +181,6 @@ def _get_shared_segments_client() -> httpx.Client:
         return client
 
 
-def default_http_client_factory() -> httpx.Client:
-    timeout = float(os.getenv("LATERBOX_SEGMENTS_HTTP_TIMEOUT_SEC", "3.5") or "3.5")
-    return _get_httpx().Client(
-        timeout=max(1.0, min(10.0, timeout)),
-        follow_redirects=True,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-    )
-
-
 def _coerce_ms(seg: Dict[str, Any], ms_key: str, sec_key: str) -> Optional[int]:
     val = _coerce_int(seg.get(ms_key))
     if val is not None:

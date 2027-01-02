@@ -17,7 +17,6 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.testclient import TestClient
 
 import metadata_enrichment
 import security
@@ -31,9 +30,13 @@ from notifications_intel.models import NotificationEventInput
 from notifications_intel.repository import FirestoreNotificationsRepository
 from segments.models import MatchClassification, SegmentMarker, SegmentProvider, SegmentType
 from segments.resolver import _validate_and_normalize_marker
-from storage.sqlite_firestore import SqliteFirestoreClient
 from watch_party.models import WatchPartyQueueItem
 from watch_party.repository import WatchPartyError, WatchPartyRepository
+from tests.test_support import (
+    JsonResponseStub,
+    make_sqlite_client,
+    make_test_client,
+)
 
 
 def _now_ms() -> int:
@@ -107,7 +110,7 @@ def test_analytics_accepts_tv_series_short_drama_cold_start_and_watch_party_ids(
 
 def test_sqlite_cohort_retention_does_not_decay_older_cohorts_to_zero(tmp_path, monkeypatch):
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
-    db = SqliteFirestoreClient(str(tmp_path / "cohort.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="cohort.db")
     repo = FirestoreAnalyticsRepository(prefix="test")
     repo._cached_db = db
 
@@ -163,7 +166,7 @@ def test_sqlite_cohort_retention_does_not_decay_older_cohorts_to_zero(tmp_path, 
 
 def test_sqlite_lifetime_installs_seeds_and_wat_tomorrow_events_visible(tmp_path, monkeypatch):
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
-    db = SqliteFirestoreClient(str(tmp_path / "analytics.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="analytics.db")
     repo = FirestoreAnalyticsRepository(prefix="test")
     repo._cached_db = db
 
@@ -230,7 +233,7 @@ def test_sqlite_lifetime_installs_seeds_and_wat_tomorrow_events_visible(tmp_path
 
 
 def test_sqlite_query_desc_ordering_keeps_missing_last_and_supports_doc_id(tmp_path):
-    db = SqliteFirestoreClient(str(tmp_path / "order.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="order.db")
     col = db.collection("items")
     col.document("2026-12-01").set({"val": 10})
     col.document("2026-12-03").set({"val": 30})
@@ -245,7 +248,7 @@ def test_sqlite_query_desc_ordering_keeps_missing_last_and_supports_doc_id(tmp_p
 
 def test_notifications_sqlite_avoids_inline_instances_bloat_and_refreshes_effective_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
-    db = SqliteFirestoreClient(str(tmp_path / "notif.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="notif.db")
     repo = FirestoreNotificationsRepository(client=db, prefix="test")
 
     now_dt = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)
@@ -356,7 +359,7 @@ def test_website_hmac_nonce_ttl_spans_full_clock_skew_window(monkeypatch):
         request.state._raw_body = b""
         return {"ok": security._verify_web_service_request(request, key)}
 
-    client = TestClient(app)
+    client = make_test_client(app)
     hdr = {security.WEBSITE_SERVICE_HEADER: f"{security.WEBSITE_SERVICE_PROTOCOL}={signed_ts}.{nonce}.{sig}"}
 
     security.nonce_store = security.InMemoryNonceStore()
@@ -439,7 +442,7 @@ def test_segment_validation_rejects_intro_beyond_clamp_tolerance():
 
 def test_watch_party_change_queue_commits_auto_advance_and_ring_handles_global_event_id_gaps(tmp_path):
     clock = [1_760_000_000_000]
-    db = SqliteFirestoreClient(str(tmp_path / "wp.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="wp.db")
     repo = WatchPartyRepository(client=db, now_ms_fn=lambda: clock[0], immediate_lead_seconds=5)
 
     # Create Room 1 and send 3 reactions so global AUTOINCREMENT event_id advances past 1
@@ -560,13 +563,9 @@ def test_catalogue_and_search_probes_retry_once_on_remote_protocol_error(monkeyp
     class RemoteProtocolError(Exception):
         pass
 
-    class _FakeResp:
-        def __init__(self, status_code=200, payload=None):
-            self.status_code = status_code
-            self._payload = payload or {"data": {"operatingList": [{"subjects": [{"subjectId": "s1", "subjectType": 1}]}]}}
-
-        def json(self):
-            return self._payload
+    home = {
+        "data": {"operatingList": [{"subjects": [{"subjectId": "s1", "subjectType": 1}]}]}
+    }
 
     class _FakeEngine:
         def __init__(self):
@@ -587,13 +586,13 @@ def test_catalogue_and_search_probes_retry_once_on_remote_protocol_error(monkeyp
             self.get_calls += 1
             if self.get_calls == 1:
                 raise RemoteProtocolError("Server disconnected without sending a response.")
-            return _FakeResp(200)
+            return JsonResponseStub(home)
 
         def _http_post(self, url, **_kwargs):
             self.post_calls += 1
             if self.post_calls == 1:
                 raise RemoteProtocolError("peer closed connection")
-            return _FakeResp(200)
+            return JsonResponseStub(home)
 
     eng = _FakeEngine()
     fake_api = types.SimpleNamespace(
@@ -642,7 +641,7 @@ def test_count_metric_histogram_buckets_and_playback_quality_attempts_and_early_
     assert estimate_histogram_p95_ms({"le_25": 90, "le_500": 10}) == 500
 
     monkeypatch.setenv("LATERBOX_DATA_BACKEND", "sqlite")
-    db = SqliteFirestoreClient(str(tmp_path / "analytics_pq.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="analytics_pq.db")
     repo = FirestoreAnalyticsRepository(prefix="test")
     repo._cached_db = db
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -799,7 +798,7 @@ def _notification_event(event_id, instance_id, now_ms, outcome="posted"):
 
 
 def test_sqlite_notification_attribution_failure_rolls_back_daily_and_dedup(tmp_path, monkeypatch):
-    db = SqliteFirestoreClient(str(tmp_path / "notification-retry.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="notification-retry.db")
     repo = FirestoreNotificationsRepository(client=db, prefix="test")
     now_ms = int(datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp() * 1000)
     ev = _notification_event("notif-retry-1", "instance-retry-1", now_ms)
@@ -834,7 +833,7 @@ def test_inline_notification_cap_preserves_existing_ids_with_concurrent_batches(
     # Exercise the Firestore inline branch with two independent transaction clients.
     monkeypatch.setattr(notifications_repo, "_ensure_notif_instances_table", lambda _: False)
     path = str(tmp_path / "inline-attribution.db")
-    clients = [SqliteFirestoreClient(path), SqliteFirestoreClient(path)]
+    clients = [make_sqlite_client(path), make_sqlite_client(path)]
     repos = [FirestoreNotificationsRepository(client=db, prefix="test") for db in clients]
     now_ms = int(datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp() * 1000)
     daily = clients[0].collection("test_notification_daily").document("2026-12-29")
@@ -865,7 +864,7 @@ def test_lifetime_install_seed_recounts_when_counter_advances_during_count(tmp_p
     from analytics.repository import FirestoreAnalyticsRepository
     from storage.sqlite_firestore import SqliteCollectionRef
 
-    db = SqliteFirestoreClient(str(tmp_path / "lifetime-race.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="lifetime-race.db")
     repo = FirestoreAnalyticsRepository(prefix="test")
     monkeypatch.setattr(repo, "_db", lambda: db)
     installs = db.collection("test_analytics_installs")
@@ -903,7 +902,7 @@ def test_lifetime_install_seed_recounts_when_counter_advances_during_count(tmp_p
 
 
 def test_sqlite_aggregation_respects_query_limit_and_filters(tmp_path):
-    col = SqliteFirestoreClient(str(tmp_path / "aggregation.db")).collection("docs")
+    col = make_sqlite_client(tmp_path=tmp_path, filename="aggregation.db").collection("docs")
     for value in range(7):
         col.document(str(value)).set({"value": value})
     assert col.count().get()[0][0].value == 7
@@ -914,7 +913,7 @@ def test_sqlite_aggregation_respects_query_limit_and_filters(tmp_path):
 def test_reaction_ring_requires_a_contiguous_sequence_from_the_cursor(tmp_path):
     from watch_party.models import WatchPartyReactionEvent
 
-    db = SqliteFirestoreClient(str(tmp_path / "reaction-gap.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="reaction-gap.db")
     repo = WatchPartyRepository(db)
     expires = repo.now_ms() + 60_000
     for event_id in (5, 6, 8):

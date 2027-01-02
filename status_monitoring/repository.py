@@ -705,10 +705,9 @@ class FirestoreStatusRepository:
                 return dict(self._cached_meta)
             gen = self._cache_gen
         db = self._db()
-        try:
-            snap = self._meta_ref(db).get(timeout=10.0)
-        except TypeError:
-            snap = self._meta_ref(db).get()
+        from config.repository import firestore_get_with_timeout
+
+        snap = firestore_get_with_timeout(self._meta_ref(db), timeout=10.0)
         record_firestore_op(repository="status", collection="system_status_meta", op_type="point_read", count=1)
         data = (snap.to_dict() or {}) if getattr(snap, "exists", False) else {}
         with self._lock:

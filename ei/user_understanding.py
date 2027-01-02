@@ -573,9 +573,9 @@ def build_controlled_assistant_context(
     Produces bounded, privacy-safe Assistant EI context strictly respecting the user's
     `assistantPersonalContextEnabled` preference without exposing raw signal logs.
     """
-    if not personal_context_enabled or not remote_intelligence_enabled:
+    def _empty(permitted: bool) -> Dict[str, Any]:
         return {
-            "permitted": False,
+            "permitted": permitted,
             "scopeKey": scope_key,
             "summaryBlock": "",
             "interests": [],
@@ -585,19 +585,13 @@ def build_controlled_assistant_context(
             "profileVersion": 0,
         }
 
+    if not personal_context_enabled or not remote_intelligence_enabled:
+        return _empty(False)
+
     repo = get_ei_repository()
     profile = repo.get_profile(scope_key)
     if profile is None:
-        return {
-            "permitted": True,
-            "scopeKey": scope_key,
-            "summaryBlock": "",
-            "interests": [],
-            "tonalAndNarrativeCues": [],
-            "explicitLikes": [],
-            "explicitDislikes": [],
-            "profileVersion": 0,
-        }
+        return _empty(True)
 
     interest_facets = sorted(
         (

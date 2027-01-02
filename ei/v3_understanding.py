@@ -571,11 +571,12 @@ def apply_events_deterministic_v3(
                         )
 
                 if orig_code:
+                    reg_delta = reg_weight * max(0.5, reg_conf)
                     _bump_regional_entry(
                         updated.originalLanguagePreferences,
                         code=orig_code,
                         label=orig_name or orig_code,
-                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        pos_delta=reg_delta,
                         confidence=reg_conf,
                         source=reg_source,
                         now_ms=ev.createdAtMs or cur_ms,
@@ -585,12 +586,13 @@ def apply_events_deterministic_v3(
                         3,
                     )
 
+                reg_delta = reg_weight * max(0.5, reg_conf)
                 for pc in countries:
                     _bump_regional_entry(
                         updated.productionCountryPreferences,
                         code=pc,
                         label=pc,
-                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        pos_delta=reg_delta,
                         confidence=reg_conf,
                         source=reg_source,
                         now_ms=ev.createdAtMs or cur_ms,
@@ -602,7 +604,7 @@ def apply_events_deterministic_v3(
                         updated.cinemaIndustryPreferences,
                         code=cl,
                         label=cl.replace("_", " ").title(),
-                        pos_delta=reg_weight * max(0.5, reg_conf),
+                        pos_delta=reg_delta,
                         confidence=reg_conf,
                         source=reg_source,
                         now_ms=ev.createdAtMs or cur_ms,
@@ -710,6 +712,24 @@ def apply_feedback_events_to_profile_v3(
     titles_unhidden: set[str] = set()
     cat_map = catalog_by_key or {}
 
+    def _reverse_negative_attribution(target_keys: List[str]) -> None:
+        deltas_to_reverse: Dict[str, float] = {}
+        for k in target_keys:
+            attr = updated.negativeGenreAttribution.pop(k, None)
+            if isinstance(attr, dict):
+                for ct, delta in attr.items():
+                    # Deduplicate alias keys sharing the same dislike attribution by taking max delta per topic.
+                    val = max(0.0, float(delta))
+                    if val > deltas_to_reverse.get(ct, 0.0):
+                        deltas_to_reverse[ct] = val
+        for ct, delta in deltas_to_reverse.items():
+            if ct in updated.negativePreferences:
+                new_w = round(max(0.0, updated.negativePreferences[ct] - delta), 3)
+                if new_w <= 0.0:
+                    updated.negativePreferences.pop(ct, None)
+                else:
+                    updated.negativePreferences[ct] = new_w
+
     for ev in events:
         action = (ev.action or "").strip().lower()
         if action not in ("explicit_like", "explicit_dislike", "dismiss", "reaction_cleared", "unhide"):
@@ -724,24 +744,6 @@ def apply_feedback_events_to_profile_v3(
         topics = list(ev.genres[:6]) + list(ev.themes[:4])
         if not topics and cat_rec is not None:
             topics = list(cat_rec.genres[:4]) + list(cat_rec.themes[:3])
-
-        def _reverse_negative_attribution(target_keys: List[str]) -> None:
-            deltas_to_reverse: Dict[str, float] = {}
-            for k in target_keys:
-                attr = updated.negativeGenreAttribution.pop(k, None)
-                if isinstance(attr, dict):
-                    for ct, delta in attr.items():
-                        # Deduplicate alias keys sharing the same dislike attribution by taking max delta per topic.
-                        val = max(0.0, float(delta))
-                        if val > deltas_to_reverse.get(ct, 0.0):
-                            deltas_to_reverse[ct] = val
-            for ct, delta in deltas_to_reverse.items():
-                if ct in updated.negativePreferences:
-                    new_w = round(max(0.0, updated.negativePreferences[ct] - delta), 3)
-                    if new_w <= 0.0:
-                        updated.negativePreferences.pop(ct, None)
-                    else:
-                        updated.negativePreferences[ct] = new_w
 
         if action == "explicit_like":
             _reverse_negative_attribution(keys)

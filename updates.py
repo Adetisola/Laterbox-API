@@ -103,51 +103,9 @@ class _UpdateUpstreamError(Exception):
         )
 
 
-class _FlightEntry:
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: Any = None
-        self.error: Optional[BaseException] = None
+from concurrency import SingleFlight
 
-
-class _SingleFlight:
-    """Deduplicates concurrent upstream requests on the same key."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._flights: Dict[str, _FlightEntry] = {}
-
-    def do(self, key: str, fn: Callable[[], Any]) -> Any:
-        with self._lock:
-            existing = self._flights.get(key)
-            if existing is None:
-                entry = _FlightEntry()
-                self._flights[key] = entry
-                is_leader = True
-            else:
-                entry = existing
-                is_leader = False
-
-        if not is_leader:
-            entry.event.wait()
-            if entry.error is not None:
-                raise entry.error
-            return entry.result
-
-        try:
-            entry.result = fn()
-            return entry.result
-        except BaseException as exc:
-            entry.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._flights.get(key) is entry:
-                    del self._flights[key]
-            entry.event.set()
-
-
-_single_flight = _SingleFlight()
+_single_flight = SingleFlight()
 _state_lock = threading.Lock()
 
 _installation_token_cache: Dict[str, Any] = {}  # {token, expires_at_epoch, cache_key}
@@ -1590,17 +1548,24 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
             if inner and not force_refresh and (time.monotonic() - inner["fetched_at"]) < cache_ttl:
                 return {**inner["payload"], "cache": {"status": "hit", "cachedAt": inner["cached_epoch"]}}
 
+        def _stale_response() -> Optional[Dict[str, Any]]:
+            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
+                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            return None
+
         url = f"{_GITHUB_API_BASE}/repos/{repo}/releases?per_page=100"
         try:
             resp = _github_request("GET", url, repo=repo)
         except _UpdateUpstreamError:
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise
 
         if resp.status_code != 200:
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",
@@ -1612,8 +1577,9 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
         except Exception:
             parsed_list = None
         if not isinstance(parsed_list, list):
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",

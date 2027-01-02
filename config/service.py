@@ -37,54 +37,14 @@ from config.models import (
 )
 from config.repository import ConfigRepositoryProtocol, FirestoreConfigRepository
 from config.validation import compute_config_diff, filter_config_for_client, is_notice_active_at, validate_config_payload
+from concurrency import SingleFlight
+# Backward-compatible alias for sibling modules importing config.service._SingleFlight.
+_SingleFlight = SingleFlight
 
 logger = logging.getLogger("laterbox_config_service")
 
-
-class _Flight:
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: Any = None
-        self.error: Optional[BaseException] = None
-
-
-class _SingleFlight:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._flights: Dict[str, _Flight] = {}
-
-    def do(self, key: str, fn):
-        with self._lock:
-            existing = self._flights.get(key)
-            if existing is None:
-                flight = _Flight()
-                self._flights[key] = flight
-                is_leader = True
-            else:
-                flight = existing
-                is_leader = False
-
-        if not is_leader:
-            flight.event.wait()
-            if flight.error is not None:
-                raise flight.error
-            return flight.result
-
-        try:
-            flight.result = fn()
-            return flight.result
-        except BaseException as exc:
-            flight.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._flights.get(key) is flight:
-                    del self._flights[key]
-            flight.event.set()
-
-
 _state_lock = threading.RLock()
-_single_flight = _SingleFlight()
+_single_flight = SingleFlight()
 _repo_override: Optional[ConfigRepositoryProtocol] = None
 _default_firestore_repo: Optional[FirestoreConfigRepository] = None
 _published_cache: Optional[Dict[str, Any]] = None  # {record, fetched_at}
@@ -616,6 +576,12 @@ def save_draft(raw_config: Dict[str, Any], actor: AdminPrincipal) -> DraftConfig
     return get_config_repository().save_draft(validated, actor)
 
 
+def _finalize_published_commit(published: PublishedConfigRecord) -> PublishedConfigRecord:
+    reset_config_cache(reset_quota_breaker=False)
+    _write_cross_worker_stamp(published.revision)
+    return published
+
+
 def publish_draft(
     *,
     expected_base_revision: int,
@@ -637,9 +603,7 @@ def publish_draft(
         actor=actor,
         config=validated,
     )
-    reset_config_cache(reset_quota_breaker=False)
-    _write_cross_worker_stamp(published.revision)
-    return published
+    return _finalize_published_commit(published)
 
 
 def rollback_revision(
@@ -655,9 +619,7 @@ def rollback_revision(
         summary=summary,
         actor=actor,
     )
-    reset_config_cache(reset_quota_breaker=False)
-    _write_cross_worker_stamp(published.revision)
-    return published
+    return _finalize_published_commit(published)
 
 
 def get_admin_overview() -> Dict[str, Any]:
@@ -754,17 +716,22 @@ def try_get_active_maintenance_nonblocking() -> Tuple[bool, Optional[Maintenance
     return True, None
 
 
-def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
-    """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
+def _get_policy_section_if_configured(selector, default_factory):
     if not _is_repo_configured_fast():
-        return None
+        return default_factory()
     try:
         record = get_published_policy_cached()
     except Exception:
-        return None
-    maint = record.config.maintenance
+        return default_factory()
+    return selector(record.config)
+
+
+def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
+    """Return active partial/full MaintenanceConfig if configured and enabled, failing open if store unavailable."""
+    maint = _get_policy_section_if_configured(lambda cfg: cfg.maintenance, lambda: None)
     if (
-        maint.enabled
+        maint is not None
+        and maint.enabled
         and maint.mode in ("partial", "full")
         and is_notice_active_at(maint.starts_at, maint.ends_at, maint.expires_at)
     ):
@@ -774,13 +741,9 @@ def get_active_maintenance_if_configured() -> Optional[MaintenanceConfig]:
 
 def get_analytics_control_if_configured() -> AnalyticsControlConfig:
     """Return authoritative AnalyticsControlConfig (defaulting enabled=True if store is unconfigured/unavailable)."""
-    if not _is_repo_configured_fast():
-        return AnalyticsControlConfig(collectionEnabled=True)
-    try:
-        record = get_published_policy_cached()
-    except Exception:
-        return AnalyticsControlConfig(collectionEnabled=True)
-    return record.config.analytics
+    return _get_policy_section_if_configured(
+        lambda cfg: cfg.analytics, lambda: AnalyticsControlConfig(collectionEnabled=True)
+    )
 
 
 def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
@@ -797,47 +760,23 @@ def get_authoritative_analytics_control_for_ingest() -> AnalyticsControlConfig:
 
 def get_notifications_control_if_configured() -> NotificationIntelligenceControlConfig:
     """Return authoritative NotificationIntelligenceControlConfig (defaulting safely if unconfigured)."""
-    if not _is_repo_configured_fast():
-        return NotificationIntelligenceControlConfig()
-    try:
-        record = get_published_policy_cached()
-    except Exception:
-        return NotificationIntelligenceControlConfig()
-    return record.config.notifications
+    return _get_policy_section_if_configured(lambda cfg: cfg.notifications, NotificationIntelligenceControlConfig)
 
 
 def get_retention_policy_if_configured() -> RetentionPolicyConfig:
     """Return authoritative RetentionPolicyConfig (defaulting safely if unconfigured)."""
-    if not _is_repo_configured_fast():
-        return RetentionPolicyConfig()
-    try:
-        record = get_published_policy_cached()
-    except Exception:
-        return RetentionPolicyConfig()
-    return record.config.retention
+    return _get_policy_section_if_configured(lambda cfg: cfg.retention, RetentionPolicyConfig)
 
 
 def get_experiments_control_if_configured() -> ExperimentControlConfig:
     """Return authoritative ExperimentControlConfig (defaulting safely if unconfigured)."""
-    if not _is_repo_configured_fast():
-        return ExperimentControlConfig()
-    try:
-        record = get_published_policy_cached()
-    except Exception:
-        return ExperimentControlConfig()
-    return record.config.experiments
+    return _get_policy_section_if_configured(lambda cfg: cfg.experiments, ExperimentControlConfig)
 
 
 def get_enforcement_version_policy_if_configured() -> Optional[VersionPolicy]:
     """Return active monitor/enforce VersionPolicy if configured and minimumSupportedVersionCode > 0."""
-    if not _is_repo_configured_fast():
-        return None
-    try:
-        record = get_published_policy_cached()
-    except Exception:
-        return None
-    vp = record.config.versionPolicy
-    if vp.minimumSupportedVersionCode <= 0:
+    vp = _get_policy_section_if_configured(lambda cfg: cfg.versionPolicy, lambda: None)
+    if vp is None or vp.minimumSupportedVersionCode <= 0:
         return None
     effective_mode = "enforce" if vp.enforcementEnabled else vp.enforcementMode
     if effective_mode in ("monitor", "enforce"):

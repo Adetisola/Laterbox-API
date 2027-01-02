@@ -12,7 +12,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import api
@@ -26,8 +25,7 @@ from config import service as config_service
 from config.models import AdminPrincipal, ConfigPayload, MaintenanceConfig
 from config.repository import FirestoreConfigRepository
 from config.validation import filter_config_for_client
-from ei.v3_models import CatalogRecordV3, CatalogShardV3, ProviderPresenceV3
-from ei.v3_repository import EiV3Repository
+from ei.v3_models import CatalogShardV3, ProviderPresenceV3
 from gateway.adapters import classify_http_error
 from gateway.models import (
     DecisionQuestionNoul,
@@ -47,12 +45,20 @@ from segments.resolver import _verify_mapping
 from status_monitoring import checker as status_checker
 from status_monitoring import repository as status_repo_mod
 from status_monitoring.models import ServiceCheckResult, StatusCheckRun
-from storage.sqlite_firestore import SqliteFirestoreClient
 from watch_party import routes as watch_party_routes
 from watch_party.repository import (
     SOLE_ACTIVE_CALIBRATION_LIVE_MS,
     WatchPartyRepository,
     set_watch_party_repository_for_testing,
+)
+from tests.test_support import (
+    FakeAsyncStreamResponse,
+    InMemoryFirestoreDb,
+    make_catalog_record,
+    make_ei_v3_repository,
+    make_fake_httpx,
+    make_sqlite_client,
+    make_test_client,
 )
 
 
@@ -113,20 +119,9 @@ class PlatformAuditFixesTests(unittest.TestCase):
                 engine._create_httpx_session()
             self.assertNotIn("http2", captured_kwargs)
 
-            class FakeRemoteProtocolError(Exception):
-                pass
-
-            FakeRemoteProtocolError.__name__ = "RemoteProtocolError"
-
-            class FakePoolTimeout(Exception):
-                pass
-
-            FakePoolTimeout.__name__ = "PoolTimeout"
-
-            class FakeLocalProtocolError(Exception):
-                pass
-
-            FakeLocalProtocolError.__name__ = "LocalProtocolError"
+            FakeRemoteProtocolError = type("RemoteProtocolError", (Exception,), {})
+            FakePoolTimeout = type("PoolTimeout", (Exception,), {})
+            FakeLocalProtocolError = type("LocalProtocolError", (Exception,), {})
 
             ok_resp = MagicMock(status_code=200)
             bad_sess = MagicMock(is_closed=False)
@@ -260,7 +255,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
         # Verify _cache_gen prevents stale concurrent _read_meta from overwriting newer record_check_run
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "status.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "status.db"))
             try:
                 repo = status_repo_mod.FirestoreStatusRepository(prefix="testst", db_override=db)
                 orig_get = repo._meta_ref(db).get
@@ -509,39 +504,19 @@ class PlatformAuditFixesTests(unittest.TestCase):
         self.assertEqual(recent_by_id["playback_rebuffer_count"]["unit"], "count")
 
         # Firestore fallback branch matches InMemory/SQLite qualifiedWatch deduplication
-        written_stages = {}
-
-        class _FakeDoc:
-            def __init__(self, col_name: str, doc_id: str):
-                self._col = col_name
-                self._id = doc_id
-
-            def set(self, payload, merge=False):
-                if self._col.endswith("_watch_retention_daily"):
-                    written_stages[self._id] = payload.get("stages", {})
-
-        class _FakeCol:
-            def __init__(self, name: str):
-                self._name = name
-
-            def document(self, doc_id: str):
-                return _FakeDoc(self._name, doc_id)
-
-        class _FakeFirestoreDb:
-            def collection(self, name: str):
-                return _FakeCol(name)
-
+        fs_db = InMemoryFirestoreDb()
         fs_repo = FirestoreAnalyticsRepository(prefix="testfs")
         with patch("analytics.repository._ensure_watch_rollup_tables", return_value=False), patch(
             "analytics.repository._get_fb_firestore", return_value=None
         ):
             fs_repo._persist_watch_retention_rollups(
-                _FakeFirestoreDb(),
+                fs_db,
                 [(events[2], now_ms + 180_000), (events[3], now_ms + 300_000)],
                 now_ms + 300_000,
             )
-        self.assertEqual(len(written_stages), 1)
-        only_stages = next(iter(written_stages.values()))
+        written_docs = fs_db.collection("testfs_watch_retention_daily").docs
+        self.assertEqual(len(written_docs), 1)
+        only_stages = next(iter(written_docs.values())).get("stages", {})
         self.assertEqual(only_stages.get("qualifiedWatch"), 1)
         self.assertEqual(only_stages.get("meaningfulWatch"), 1)
         self.assertEqual(only_stages.get("completion"), 1)
@@ -684,7 +659,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
     def test_config_publish_audit_id_is_deterministic_per_revision(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "cfg.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "cfg.db"))
             try:
                 repo = FirestoreConfigRepository(db_client=db, prefix="testcfg")
                 actor = AdminPrincipal(uid="admin1", email="admin@laterbox.xyz", authMode="test")
@@ -847,7 +822,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
             raw_conn.commit()
             raw_conn.close()
 
-            client = SqliteFirestoreClient(db_path)
+            client = make_sqlite_client(db_path)
             try:
                 bt = client.execute_sql("PRAGMA busy_timeout;")[0][0]
                 jm = str(client.execute_sql("PRAGMA journal_mode;")[0][0]).lower()
@@ -861,7 +836,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
     def test_watch_party_guests_cannot_override_active_host_or_sole_calibrate(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             now = [1_700_000_000_000]
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "wp.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "wp.db"))
             repo = WatchPartyRepository(client=db, now_ms_fn=lambda: now[0], immediate_lead_seconds=10, stale_presence_ms=45_000)
             set_watch_party_repository_for_testing(repo)
             try:
@@ -874,7 +849,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
                     },
                     clear=False,
                 ), patch.object(watch_party_routes, "_runtime_lookup_fn", None):
-                    client = TestClient(api.app)
+                    client = make_test_client()
                     create_resp = client.post(
                         "/watch-party/v1/rooms",
                         headers={"X-Laterbox-Install-Id": "host-install-1"},
@@ -944,12 +919,11 @@ class PlatformAuditFixesTests(unittest.TestCase):
 
     def test_ei_v3_batch_resolve_and_cow_stream_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db = SqliteFirestoreClient(os.path.join(tmpdir, "ei.db"))
+            db = make_sqlite_client(os.path.join(tmpdir, "ei.db"))
             try:
-                repo = EiV3Repository(prefix="testei", db_override=db)
-                rec = CatalogRecordV3(
-                    canonicalId="moviebox:m1",
-                    mediaKey="moviebox:m1",
+                repo = make_ei_v3_repository("testei", db=db)
+                rec = make_catalog_record(
+                    "moviebox:m1",
                     providerId="moviebox",
                     titleId="m1",
                     title="Dune",
@@ -957,7 +931,7 @@ class PlatformAuditFixesTests(unittest.TestCase):
                         "moviebox": ProviderPresenceV3(
                             providerId="moviebox",
                             providerItemId="m1",
-                            mediaKey="moviebox:m1",
+                            media_key="moviebox:m1",
                         )
                     },
                 )
@@ -1049,42 +1023,10 @@ class PlatformAuditFixesTests(unittest.TestCase):
             )
         )
 
-        class _EmptyResp:
-            status_code = 200
-            headers = {}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def aiter_lines(self):
-                chunk = json.dumps({"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}]})
-                yield f"data: {chunk}"
-
-        class _EmptyClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            def stream(self, *a, **kw):
-                return _EmptyResp()
-
-        class _FakeHttpx:
-            TimeoutException = TimeoutError
-            HTTPError = RuntimeError
-
-            class Timeout:
-                def __init__(self, *a, **kw):
-                    pass
-
-            AsyncClient = _EmptyClient
+        empty_chunk = json.dumps({"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}]})
+        fake_httpx_empty = make_fake_httpx(
+            lambda *a, **kw: FakeAsyncStreamResponse(200, lines=[f"data: {empty_chunk}"])
+        )
 
         req = ai_orchestrator.ChatStreamRequest(
             conversationId="conv-empty-1",
@@ -1093,13 +1035,10 @@ class PlatformAuditFixesTests(unittest.TestCase):
         )
 
         async def _run_empty():
-            out = []
-            async for ev in ai_orchestrator.stream_chat_events(req):
-                out.append(ev)
-            return "".join(out)
+            return "".join([ev async for ev in ai_orchestrator.stream_chat_events(req)])
 
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch.object(
-            ai_orchestrator, "_get_httpx", return_value=_FakeHttpx
+            ai_orchestrator, "_get_httpx", return_value=fake_httpx_empty
         ), patch.object(
             ai_orchestrator, "_fetch_catalog_context_with_sources", return_value=("", [])
         ), patch("gateway.get_model_gateway", return_value=gw_empty):
@@ -1122,38 +1061,16 @@ class PlatformAuditFixesTests(unittest.TestCase):
             )
         )
 
-        class _Quota429Resp:
-            status_code = 429
-            headers = {"retry-after": "60"}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def aread(self):
-                return b'{"error":{"message":"You exceeded your current quota, please check your plan and billing details"}}'
-
-        class _QuotaClient:
-            def __init__(self, *a, **kw):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            def stream(self, method, url, *a, **kw):
-                seen_urls.append(url)
-                return _Quota429Resp()
-
-        class _FakeHttpxQuota(_FakeHttpx):
-            AsyncClient = _QuotaClient
+        def _quota_stream(_method, url, *a, **kw):
+            seen_urls.append(url)
+            return FakeAsyncStreamResponse(
+                429,
+                headers={"retry-after": "60"},
+                body=b'{"error":{"message":"You exceeded your current quota, please check your plan and billing details"}}',
+            )
 
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch.object(
-            ai_orchestrator, "_get_httpx", return_value=_FakeHttpxQuota
+            ai_orchestrator, "_get_httpx", return_value=make_fake_httpx(_quota_stream)
         ), patch.object(
             ai_orchestrator, "_fetch_catalog_context_with_sources", return_value=("", [])
         ), patch("gateway.get_model_gateway", return_value=gw_quota):

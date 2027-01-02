@@ -12,21 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, List, Optional
-
-from fastapi.testclient import TestClient
+from typing import Any, Dict, List
 
 import api
 import security
-from config import auth as config_auth
-from config.models import AdminPrincipal
 from ei import v3_catalog
 from ei.repository import InMemoryEiRepository, set_ei_repository_for_testing
 from ei.v3_models import (
-    CatalogRecordV3,
     CatalogShardV3,
     ConsentUpdateRequestV3,
-    EiV3Event,
     FeedbackEventV3,
     HomepageCompositionV3,
 )
@@ -40,110 +34,17 @@ from gateway.models import (
     TaskRouteConfig,
 )
 from tests.test_model_gateway import _MockAdapter
+from tests.test_support import (
+    FirestoreDocRef as _MemDocRef,
+    FirestoreQuery as _MemQuery,
+    InMemoryFirestoreDb,
+    NonTransactionalFirestore,
+    make_test_client,
+)
 
 
-class _MemSnap:
-    def __init__(self, doc_id: str, data: Optional[Dict[str, Any]], ref: Any) -> None:
-        self.id = doc_id
-        self._data = dict(data) if data is not None else None
-        self.exists = data is not None
-        self.reference = ref
-
-    def to_dict(self) -> Optional[Dict[str, Any]]:
-        return dict(self._data) if self._data is not None else None
-
-
-class _MemDocRef:
-    def __init__(self, store: Dict[str, Dict[str, Any]], path: str, doc_id: str) -> None:
-        self._store = store
-        self._path = path
-        self.id = doc_id
-
-    def collection(self, name: str) -> "_MemCollectionRef":
-        return _MemCollectionRef(self._store, f"{self._path}/{name}")
-
-    def get(self, transaction: Any = None) -> _MemSnap:
-        return _MemSnap(self.id, self._store.get(self._path), self)
-
-    def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-        if merge and isinstance(self._store.get(self._path), dict):
-            merged = dict(self._store[self._path])
-            merged.update(data)
-            self._store[self._path] = merged
-        else:
-            self._store[self._path] = dict(data)
-
-    def delete(self) -> None:
-        self._store.pop(self._path, None)
-
-
-class _MemQuery:
-    def __init__(self, store: Dict[str, Dict[str, Any]], prefix: str, limit_n: Optional[int] = None) -> None:
-        self._store = store
-        self._prefix = prefix
-        self._limit_n = limit_n
-
-    def order_by(self, *args, **kwargs):
-        return self
-
-    def limit(self, n: int):
-        return _MemQuery(self._store, self._prefix, n)
-
-    def stream(self):
-        out = []
-        pfx = f"{self._prefix}/"
-        for k, v in list(self._store.items()):
-            if k.startswith(pfx) and "/" not in k[len(pfx) :]:
-                doc_id = k[len(pfx) :]
-                out.append(_MemSnap(doc_id, v, _MemDocRef(self._store, k, doc_id)))
-        return out[: self._limit_n] if self._limit_n is not None else out
-
-
-class _MemCollectionRef:
-    def __init__(self, store: Dict[str, Dict[str, Any]], path: str) -> None:
-        self._store = store
-        self._path = path
-
-    def document(self, doc_id: str) -> _MemDocRef:
-        return _MemDocRef(self._store, f"{self._path}/{doc_id}", doc_id)
-
-    def order_by(self, *args, **kwargs):
-        return _MemQuery(self._store, self._path)
-
-    def stream(self):
-        return _MemQuery(self._store, self._path).stream()
-
-
-class _MemBatch:
-    def __init__(self) -> None:
-        self._ops: List[Any] = []
-
-    def set(self, ref: _MemDocRef, data: Dict[str, Any], merge: bool = False) -> None:
-        self._ops.append(("set", ref, data, merge))
-
-    def delete(self, ref: _MemDocRef) -> None:
-        self._ops.append(("del", ref))
-
-    def commit(self) -> None:
-        for op in self._ops:
-            if op[0] == "set":
-                op[1].set(op[2], merge=op[3])
-            else:
-                op[1].delete()
-
-
-class _MemFirestore:
-    def __init__(self) -> None:
-        self.docs: Dict[str, Dict[str, Any]] = {}
-
-    def collection(self, name: str) -> _MemCollectionRef:
-        return _MemCollectionRef(self.docs, name)
-
-    def get_all(self, refs: List[_MemDocRef]):
-        return [r.get() for r in refs]
-
-    def batch(self) -> _MemBatch:
-        return _MemBatch()
+def _MemFirestore() -> NonTransactionalFirestore:
+    return NonTransactionalFirestore(InMemoryFirestoreDb())
 
 
 def test_per_title_storage_legacy_migration_canonical_upgrade_and_cold_start_stats():
@@ -318,7 +219,7 @@ def test_guest_ei_v3_routes_maintenance_exemption_and_v3_guest_linking(monkeypat
     assert ("POST", "/ei/v3/compose") in security.GUEST_ALLOWED_ROUTES
     assert ("POST", "/ei/v3/admin/catalog/sync") not in security.GUEST_ALLOWED_ROUTES
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     guest_headers = {"X-Firebase-Auth": "fake-guest-jwt"}
     opt_in_res = client.post(
         "/ei/v3/consent",

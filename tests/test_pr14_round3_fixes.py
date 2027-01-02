@@ -25,6 +25,66 @@ from gateway.models import GatewayErrorKind, GatewayRuntimeConfig
 from gateway.service import ModelGateway
 from status_monitoring.repository import FirestoreStatusRepository
 from status_monitoring import routes as status_routes
+from tests.test_support import (
+    FakeAsyncStreamResponse,
+    FirestoreSnapshot,
+    InMemoryFirestoreDb,
+    NonTransactionalFirestore,
+    make_fake_httpx,
+)
+
+
+def _make_fake_gw(
+    *,
+    is_open=lambda model: False,
+    recorded: List[Dict[str, Any]] | None = None,
+    project_quota_open_until: float = 0.0,
+):
+    class _FakeGw:
+        _project_quota_open_until = project_quota_open_until
+
+        def get_policy(self):
+            return GatewayRuntimeConfig(disabledModels=[])
+
+        def _is_circuit_open(self, model: str) -> bool:
+            return is_open(model)
+
+        def record_external_call(self, **kwargs):
+            if recorded is None:
+                raise AssertionError("Unexpected record_external_call")
+            recorded.append(kwargs)
+
+    return _FakeGw()
+
+
+def _run_orch_stream(
+    req: ChatStreamRequest,
+    *,
+    gw: Any,
+    httpx_mod: Any,
+    models: List[str],
+    reset_search_cooldown: bool = False,
+    assert_search_cooldown_zero: bool = False,
+) -> str:
+    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
+    if reset_search_cooldown:
+        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
+
+    async def _run() -> str:
+        with patch("gateway.get_model_gateway", return_value=gw), \
+             patch.object(ai_orch, "_get_httpx", return_value=httpx_mod), \
+             patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
+             patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=models):
+            return "".join([ev async for ev in ai_orch.stream_chat_events(req)])
+
+    try:
+        out = asyncio.run(_run())
+        if assert_search_cooldown_zero:
+            assert ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL == 0.0
+        return out
+    finally:
+        if reset_search_cooldown:
+            ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
 
 
 # ---------------------------------------------------------------------------
@@ -32,65 +92,20 @@ from status_monitoring import routes as status_routes
 # ---------------------------------------------------------------------------
 
 
-class _FakeRef:
-    def __init__(self, doc_id: str, parent: Any = None):
-        self.id = doc_id
-        self._parent = parent
-
-    def collection(self, name: str):
-        return _FakeCol(name, parent=self)
-
-    def get(self):
-        return _FakeSnap(self, False, None)
-
-
-class _FakeCol:
-    def __init__(self, name: str, parent: Any = None):
-        self.name = name
-        self._parent = parent
-
-    def document(self, doc_id: str):
-        return _FakeRef(doc_id, parent=self)
-
-    def stream(self):
-        return []
-
-
-class _FakeSnap:
-    def __init__(self, ref: _FakeRef, exists: bool, data: Dict[str, Any] | None):
-        self.reference = ref
-        self.id = ref.id
-        self.exists = exists
-        self._data = data
-
-    def to_dict(self):
-        return self._data
-
-
-class _QuotaFailBatch:
-    def set(self, ref, data, merge=False):
-        pass
-
-    def delete(self, ref):
-        pass
-
-    def commit(self):
-        raise RuntimeError("429 Quota exceeded RESOURCE_EXHAUSTED")
-
-
-class _FakeDbQuotaFail:
-    def collection(self, name: str):
-        return _FakeCol(name)
-
-    def get_all(self, refs):
-        return [_FakeSnap(r, False, None) for r in refs]
-
-    def batch(self):
-        return _QuotaFailBatch()
-
-
 def test_upsert_catalog_records_does_not_mutate_memory_on_firestore_failure_and_counts_quota():
-    repo = EiV3Repository(db_override=_FakeDbQuotaFail())
+    class _QuotaFailBatch:
+        def set(self, ref, data, merge=False):
+            pass
+
+        def delete(self, ref):
+            pass
+
+        def commit(self):
+            raise RuntimeError("429 Quota exceeded RESOURCE_EXHAUSTED")
+
+    db = InMemoryFirestoreDb()
+    db.batch = lambda: _QuotaFailBatch()  # type: ignore[method-assign]
+    repo = EiV3Repository(db_override=NonTransactionalFirestore(db))
     rec = CatalogRecordV3(
         canonicalId="imdb:tt9999001",
         mediaKey="moviebox:9999001",
@@ -133,27 +148,24 @@ def test_resolve_catalog_records_batch_and_manifest_load_use_id_keyed_lookup():
         title="Beta",
     )
 
-    class _ReversedGetAllDb:
-        def collection(self, name: str):
-            return _FakeCol(name)
-
+    class _ReversedGetAllDb(InMemoryFirestoreDb):
         def get_all(self, refs):
             snaps = []
             for r in reversed(list(refs)):
                 if r.id == _safe_doc_id("imdb:tt0000001"):
-                    snaps.append(_FakeSnap(r, True, rec_a.model_dump(mode="json")))
+                    snaps.append(FirestoreSnapshot(r.id, rec_a.model_dump(mode="json"), reference=r))
                 elif r.id == _safe_doc_id("imdb:tt0000002"):
-                    snaps.append(_FakeSnap(r, True, rec_b.model_dump(mode="json")))
+                    snaps.append(FirestoreSnapshot(r.id, rec_b.model_dump(mode="json"), reference=r))
                 elif r.id.startswith("shard_"):
                     snaps.append(
-                        _FakeSnap(
-                            r,
-                            True,
+                        FirestoreSnapshot(
+                            r.id,
                             {"shardId": r.id, "canonicalIds": [f"cid_{r.id}"], "records": {}},
+                            reference=r,
                         )
                     )
                 else:
-                    snaps.append(_FakeSnap(r, False, None))
+                    snaps.append(FirestoreSnapshot(r.id, None, reference=r))
             return snaps
 
     repo = EiV3Repository(db_override=_ReversedGetAllDb())
@@ -243,54 +255,16 @@ def test_gateway_transient_error_never_shortens_longer_quota_cooldown():
 
 def test_orchestrator_all_circuits_open_emits_cooldown_without_phantom_server_error():
     recorded: List[Dict[str, Any]] = []
-
-    class _FakeGw:
-        _project_quota_open_until = 0.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return True
-
-        def record_external_call(self, **kwargs):
-            recorded.append(kwargs)
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, *args, **kwargs):
-            raise AssertionError("Should never stream when all models are circuit-open")
-
-    class _FakeHttpx:
-        Timeout = lambda *a, **kw: None
-        AsyncClient = _FakeAsyncClient
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
     req = ChatStreamRequest(
         conversationId="conv_test_open",
         messages=[ChatTurnInput(role="user", text="Recommend a thriller")],
     )
-
-    async def _run():
-        events = []
-        with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-             patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-             patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-             patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
-            async for ev in ai_orch.stream_chat_events(req):
-                events.append(ev)
-        return events
-
-    out = "".join(asyncio.run(_run()))
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(is_open=lambda _m: True, recorded=recorded),
+        httpx_mod=make_fake_httpx(lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should never stream when all models are circuit-open"))),
+        models=["m1", "m2"],
+    )
     assert recorded == []
     assert '"MODEL_COOLDOWN"' in out
     assert '"retryable": true' in out.lower()
@@ -300,73 +274,27 @@ def test_orchestrator_grounded_all_quota_exhausted_skips_ungrounded_and_records_
     recorded: List[Dict[str, Any]] = []
     stream_calls: List[bool] = []
 
-    class _FakeResp:
-        status_code = 429
-        headers = {"retry-after": "45"}
-
-        async def aread(self):
-            return b'{"error": {"message": "Exceeded your current quota per_day"}}'
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None, json=None):
-            stream_calls.append(bool(json and json.get("tools")))
-            return _FakeResp()
-
-    class _FakeHttpx:
-        Timeout = lambda *a, **kw: None
-        AsyncClient = _FakeAsyncClient
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
-    class _FakeGw:
-        _project_quota_open_until = 0.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return False
-
-        def record_external_call(self, **kwargs):
-            recorded.append(kwargs)
+    def _stream(method, url, headers=None, json=None):
+        stream_calls.append(bool(json and json.get("tools")))
+        return FakeAsyncStreamResponse(
+            429,
+            headers={"retry-after": "45"},
+            body=b'{"error": {"message": "Exceeded your current quota per_day"}}',
+        )
 
     req = ChatStreamRequest(
         conversationId="conv_test_quota",
         messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
     )
-
-    async def _run():
-        events = []
-        with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-             patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-             patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-             patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m_only"]):
-            async for ev in ai_orch.stream_chat_events(req):
-                events.append(ev)
-        return events
-
-    out = "".join(asyncio.run(_run()))
-    # Only the grounded call happened; ungrounded pass was skipped
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(recorded=recorded),
+        httpx_mod=make_fake_httpx(_stream),
+        models=["m_only"],
+    )
     assert stream_calls == [True]
-    # Recorded exactly once (no double record)
     assert len(recorded) == 1
     assert recorded[0]["error_kind"] == GatewayErrorKind.QUOTA_EXHAUSTED
-    # Emits QUOTA_EXHAUSTED with retryable=False and retryAfterSeconds=45
     assert '"code": "QUOTA_EXHAUSTED"' in out
     assert '"retryable": false' in out
     assert '"retryAfterSeconds": 45' in out
@@ -479,88 +407,27 @@ def test_orchestrator_pass1_open_circuits_no_double_record_and_no_search_cooldow
     open_models: set[str] = set()
     calls: List[tuple[str, bool]] = []
 
-    class _FakeResp:
-        def __init__(self, status_code: int, body: bytes):
-            self.status_code = status_code
-            self.headers: Dict[str, str] = {}
-            self._body = body
-
-        async def aread(self):
-            return self._body
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None, json=None):
-            model = url.split("/")[-1].split(":")[0]
-            has_tools = bool(json and json.get("tools"))
-            calls.append((model, has_tools))
-            if model == "m1":
-                # Transient RPM 429 on m1 advances to m2 (and we simulate circuit opening afterward)
-                open_models.add("m1")
-                return _FakeResp(429, b'{"error": {"message": "Rate limit per minute"}}')
-            # Final model m2 hits hard daily QUOTA_EXHAUSTED, opening its circuit
-            open_models.add("m2")
-            return _FakeResp(429, b'{"error": {"message": "Exceeded your current quota per_day"}}')
-
-    class _FakeHttpx:
-        Timeout = lambda *a, **kw: None
-        AsyncClient = _FakeAsyncClient
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
-    class _FakeGw:
-        _project_quota_open_until = 0.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return model in open_models
-
-        def record_external_call(self, **kwargs):
-            recorded.append(kwargs)
+    def _stream(method, url, headers=None, json=None):
+        model = url.split("/")[-1].split(":")[0]
+        calls.append((model, bool(json and json.get("tools"))))
+        open_models.add(model)
+        if model == "m1":
+            return FakeAsyncStreamResponse(429, body=b'{"error": {"message": "Rate limit per minute"}}')
+        return FakeAsyncStreamResponse(429, body=b'{"error": {"message": "Exceeded your current quota per_day"}}')
 
     req = ChatStreamRequest(
         conversationId="conv_round4_pass1",
         messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
     )
-
-    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
-    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
-    try:
-        async def _run():
-            events = []
-            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
-                async for ev in ai_orch.stream_chat_events(req):
-                    events.append(ev)
-            return events
-
-        out = "".join(asyncio.run(_run()))
-        # Grounding cooldown must NOT be set when last error is QUOTA_EXHAUSTED
-        assert ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL == 0.0
-    finally:
-        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
-
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(is_open=lambda m: m in open_models, recorded=recorded),
+        httpx_mod=make_fake_httpx(_stream),
+        models=["m1", "m2"],
+        reset_search_cooldown=True,
+        assert_search_cooldown_zero=True,
+    )
     assert calls == [("m1", True), ("m2", True)]
-    # Grounded RPM 429 on m1 is intentionally not recorded as a circuit failure;
-    # m2's QUOTA_EXHAUSTED is recorded exactly once (never double-recorded when Pass 1 skips open circuits)!
     assert [r["model"] for r in recorded] == ["m2"]
     assert [r["error_kind"] for r in recorded] == [GatewayErrorKind.QUOTA_EXHAUSTED]
     assert '"code": "QUOTA_EXHAUSTED"' in out
@@ -570,82 +437,26 @@ def test_orchestrator_same_model_400_retry_does_not_inflate_pass_attempted():
     recorded: List[Dict[str, Any]] = []
     calls: List[tuple[bool, bool]] = []
 
-    class _FakeResp:
-        def __init__(self, status_code: int, body: bytes):
-            self.status_code = status_code
-            self.headers: Dict[str, str] = {}
-            self._body = body
-
-        async def aread(self):
-            return self._body
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-    class _FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, method, url, headers=None, json=None):
-            has_tools = bool(json and json.get("tools"))
-            has_thinking = bool(json and (json.get("generationConfig") or {}).get("thinkingConfig"))
-            calls.append((has_tools, has_thinking))
-            if has_thinking:
-                return _FakeResp(400, b'{"error": {"message": "thinkingConfig unsupported"}}')
-            return _FakeResp(429, b'{"error": {"message": "Exceeded your current quota per_day"}}')
-
-    class _FakeHttpx:
-        Timeout = lambda *a, **kw: None
-        AsyncClient = _FakeAsyncClient
-        TimeoutException = TimeoutError
-        HTTPError = RuntimeError
-
-    class _FakeGw:
-        _project_quota_open_until = 0.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return False
-
-        def record_external_call(self, **kwargs):
-            recorded.append(kwargs)
+    def _stream(method, url, headers=None, json=None):
+        has_tools = bool(json and json.get("tools"))
+        has_thinking = bool(json and (json.get("generationConfig") or {}).get("thinkingConfig"))
+        calls.append((has_tools, has_thinking))
+        if has_thinking:
+            return FakeAsyncStreamResponse(400, body=b'{"error": {"message": "thinkingConfig unsupported"}}')
+        return FakeAsyncStreamResponse(429, body=b'{"error": {"message": "Exceeded your current quota per_day"}}')
 
     req = ChatStreamRequest(
         conversationId="conv_round4_retry",
         messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
     )
-
-    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
-    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
-    try:
-        async def _run():
-            events = []
-            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m_only"]):
-                async for ev in ai_orch.stream_chat_events(req):
-                    events.append(ev)
-            return events
-
-        out = "".join(asyncio.run(_run()))
-        assert ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL == 0.0
-    finally:
-        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
-
-    # First call fails 400 (thinkingConfig), same-model retry fails 429 QUOTA_EXHAUSTED;
-    # distinct attempted model count is 1 so ungrounded pass is skipped!
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(recorded=recorded),
+        httpx_mod=make_fake_httpx(_stream),
+        models=["m_only"],
+        reset_search_cooldown=True,
+        assert_search_cooldown_zero=True,
+    )
     assert len(calls) == 2
     assert all(has_tools for has_tools, _ in calls)
     assert len(recorded) == 1
@@ -696,60 +507,16 @@ def test_watch_party_initial_non_live_room_ended_event_includes_code():
 
 
 def test_orchestrator_project_quota_open_emits_retry_after_and_clears_timeout():
-    import time as _t
-
-    class _FakeHttpx:
-        class TimeoutException(Exception):
-            pass
-
-        class HTTPError(Exception):
-            pass
-
-        class Timeout:
-            def __init__(self, *args, **kwargs):
-                pass
-
-        class AsyncClient:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            def stream(self, *args, **kwargs):
-                raise AssertionError("Should short-circuit on project quota cooldown")
-
-    class _FakeGw:
-        _project_quota_open_until = _t.monotonic() + 75.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return False
-
-        def record_external_call(self, **kwargs):
-            raise AssertionError("Should not record external call when project quota is open")
-
     req = ChatStreamRequest(
         conversationId="conv_proj_quota_ra",
         messages=[ChatTurnInput(role="user", text="Hi")],
     )
-
-    async def _run():
-        events = []
-        with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-             patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-             patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-             patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
-            async for ev in ai_orch.stream_chat_events(req):
-                events.append(ev)
-        return "".join(events)
-
-    out = asyncio.run(_run())
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(project_quota_open_until=time.monotonic() + 75.0),
+        httpx_mod=make_fake_httpx(lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should short-circuit on project quota cooldown"))),
+        models=["m1", "m2"],
+    )
     assert '"code": "QUOTA_EXHAUSTED"' in out
     assert '"retryable": false' in out
     data_lines = [line for line in out.splitlines() if line.startswith("data: ")]
@@ -758,8 +525,7 @@ def test_orchestrator_project_quota_open_emits_retry_after_and_clears_timeout():
 
 
 def test_orchestrator_grounded_http_error_does_not_leak_stale_timeout():
-
-    recorded = []
+    recorded: List[Dict[str, Any]] = []
     open_circuits: set[str] = set()
 
     class _FakeTimeout(Exception):
@@ -768,65 +534,24 @@ def test_orchestrator_grounded_http_error_does_not_leak_stale_timeout():
     class _FakeHttpErr(Exception):
         pass
 
-    class _FakeHttpx:
-        TimeoutException = _FakeTimeout
-        HTTPError = _FakeHttpErr
-
-        class Timeout:
-            def __init__(self, *args, **kwargs):
-                pass
-
-        class AsyncClient:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            def stream(self, method, url, **kwargs):
-                if "m1" in url:
-                    open_circuits.add("m1")
-                    raise _FakeTimeout("m1 timed out")
-                open_circuits.add("m2")
-                raise _FakeHttpErr("m2 transport drop")
-
-    class _FakeGw:
-        _project_quota_open_until = 0.0
-
-        def get_policy(self):
-            return GatewayRuntimeConfig(disabledModels=[])
-
-        def _is_circuit_open(self, model: str) -> bool:
-            return model in open_circuits
-
-        def record_external_call(self, **kwargs):
-            recorded.append(kwargs)
+    def _stream(method, url, **kwargs):
+        if "m1" in url:
+            open_circuits.add("m1")
+            raise _FakeTimeout("m1 timed out")
+        open_circuits.add("m2")
+        raise _FakeHttpErr("m2 transport drop")
 
     req = ChatStreamRequest(
         conversationId="conv_grounded_httperr",
         messages=[ChatTurnInput(role="user", text="Who won Best Picture in 2026?")],
     )
-
-    prev_cooldown = ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL
-    ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = 0.0
-    try:
-        async def _run():
-            events = []
-            with patch("gateway.get_model_gateway", return_value=_FakeGw()), \
-                 patch.object(ai_orch, "_get_httpx", return_value=_FakeHttpx()), \
-                 patch.object(ai_titles, "get_gemini_api_key", return_value="test-key"), \
-                 patch.object(ai_orch, "get_gemini_chat_model_candidates", return_value=["m1", "m2"]):
-                async for ev in ai_orch.stream_chat_events(req):
-                    events.append(ev)
-            return "".join(events)
-
-        out = asyncio.run(_run())
-    finally:
-        ai_orch._GOOGLE_SEARCH_COOLDOWN_UNTIL = prev_cooldown
-
+    out = _run_orch_stream(
+        req,
+        gw=_make_fake_gw(is_open=lambda m: m in open_circuits, recorded=recorded),
+        httpx_mod=make_fake_httpx(_stream, timeout_exc=_FakeTimeout, http_error_exc=_FakeHttpErr),
+        models=["m1", "m2"],
+        reset_search_cooldown=True,
+    )
     assert [r["error_kind"] for r in recorded] == [GatewayErrorKind.TIMEOUT, GatewayErrorKind.CONNECTION_ERROR]
     assert '"code": "UPSTREAM_ERROR"' in out
     assert '"code": "TIMEOUT"' not in out

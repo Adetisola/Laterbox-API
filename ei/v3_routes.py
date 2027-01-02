@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,7 +13,7 @@ import security
 from config import auth as config_auth
 from config.models import AdminPrincipal
 from ei import v3_composer, v3_ingestion, v3_understanding
-from ei.repository import EiPersistenceError
+from ei.repository import EiPersistenceError, translate_ei_persistence_errors
 from ei.v3_models import (
     AccountDataDeletionStatusV3,
     AdminCatalogSyncRequestV3,
@@ -41,51 +40,15 @@ logger = logging.getLogger("laterbox_ei.v3_routes")
 router = APIRouter(prefix="/ei/v3", tags=["experience-intelligence-v3"])
 
 
-@contextmanager
 def _translate_v3_persistence_errors(*, allow_cached_reads: bool = False) -> Iterator[None]:
-    from firestore_telemetry import (
-        get_firestore_quota_retry_after,
-        is_firestore_quota_error,
-        trip_firestore_quota_breaker,
+    return translate_ei_persistence_errors(
+        repository="ei_v3",
+        collection="ei_v3",
+        unavailable_code="ei_v3_persistence_unavailable",
+        noun="storage",
+        log=logger,
+        allow_cached_reads=allow_cached_reads,
     )
-
-    from storage.sqlite_firestore import is_sqlite_backend_enabled
-
-    if not allow_cached_reads and not is_sqlite_backend_enabled():
-        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
-        if retry_after > 0:
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={"Retry-After": str(retry_after)},
-            )
-    try:
-        yield
-    except EiPersistenceError as exc:
-        if is_firestore_quota_error(exc):
-            backoff = trip_firestore_quota_breaker(repository="ei_v3", collection="ei_v3")
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "firestore_quota_exceeded",
-                    "message": "Experience Intelligence storage is temporarily throttled due to Firestore quota.",
-                    "retry_after_seconds": backoff,
-                },
-                headers={"Retry-After": str(backoff)},
-            ) from exc
-        cause_name = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
-        logger.warning("EI v3 persistence error (%s): %s", cause_name, str(exc)[:160])
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "ei_v3_persistence_unavailable",
-                "message": "Experience Intelligence storage is temporarily unavailable.",
-            },
-        ) from exc
 
 
 @router.get("/consent", dependencies=[Depends(security.require_api_auth)])

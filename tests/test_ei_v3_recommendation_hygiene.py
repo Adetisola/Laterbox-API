@@ -21,7 +21,7 @@ from ei.v3_models import (
 )
 from ei.v3_repository import EiV3Repository, reset_ei_v3_repository_for_testing
 from gateway import GatewayRuntimeConfig, ModelGateway, reset_model_gateway_for_testing
-from storage.sqlite_firestore import SqliteFirestoreClient
+from tests.test_support import make_sqlite_client
 from tests.test_model_gateway import _MockAdapter
 
 
@@ -29,7 +29,7 @@ def _setup(monkeypatch, tmp_path: Path, adapter: _MockAdapter | None = None):
     monkeypatch.setenv("LATERBOX_EI_REQUIRE_PERSISTENT_STORAGE", "false")
     v3_ingestion.reset_ingestion_state_for_testing()
     set_ei_repository_for_testing(InMemoryEiRepository())
-    db = SqliteFirestoreClient(str(tmp_path / "ei_hygiene_test.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="ei_hygiene_test.db")
     repo = reset_ei_v3_repository_for_testing(EiV3Repository(db_override=db))
     pol = GatewayRuntimeConfig()
     gw = reset_model_gateway_for_testing(

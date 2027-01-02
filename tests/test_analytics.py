@@ -696,7 +696,7 @@ def test_analytics_canonical_errors_http_status_all_metrics_and_histogram_p95(mo
 
 def test_analytics_ingest_requires_auth_and_allows_guest_emulator_compatibility(monkeypatch):
     import security
-    from tests.test_security import _generate_rsa_jwk, _mint_appcheck_token
+    from tests.test_support import generate_rsa_jwk, make_test_client, mint_appcheck_token
 
     monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "1")
@@ -704,13 +704,13 @@ def test_analytics_ingest_requires_auth_and_allows_guest_emulator_compatibility(
     monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "1")
     security.reset_jwks_cache()
     security.reset_guest_rate_limits()
-    priv, jwk = _generate_rsa_jwk("kid-an")
+    priv, jwk = generate_rsa_jwk("kid-an")
     monkeypatch.setattr(security, "_fetch_appcheck_jwks", lambda: {"keys": [jwk]})
 
     now_ms = int(time.time() * 1000)
     repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
     set_analytics_repository_for_testing(repo)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     payload = {
         "events": [
@@ -730,7 +730,7 @@ def test_analytics_ingest_requires_auth_and_allows_guest_emulator_compatibility(
         assert client.post("/analytics/v1/ingest", json=payload).status_code == 401
 
         # Verified App Check accepted
-        appcheck = _mint_appcheck_token(priv, kid="kid-an")
+        appcheck = mint_appcheck_token(priv, kid="kid-an")
         r_ac = client.post(
             "/analytics/v1/ingest",
             headers={"X-Firebase-AppCheck": appcheck},

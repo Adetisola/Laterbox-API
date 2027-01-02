@@ -238,188 +238,37 @@ def test_ei_v2_routes_permanent_consent_and_backup_sync(monkeypatch):
 
 
 def test_movie_watch_cycle_monotonic_union_and_rewatch_count_max():
-    # Use a minimal Firestore fake supporting .where()/.order_by()/.limit() for pull_sync_items
-    from tests.test_ei_v3_storage_concurrency_security import _MemBatch, _MemSnap
-
-    class _FilterQuery:
-        def __init__(self, store, path, filters=None, limit_n=None):
-            self._store = store
-            self._path = path
-            self._filters = list(filters or [])
-            self._limit_n = limit_n
-
-        def where(self, field, op, val):
-            return _FilterQuery(self._store, self._path, self._filters + [(field, op, val)], self._limit_n)
-
-        def order_by(self, *args, **kwargs):
-            return self
-
-        def limit(self, n):
-            return _FilterQuery(self._store, self._path, self._filters, n)
-
-        def stream(self):
-            pfx = f"{self._path}/"
-            out = []
-            for k, v in list(self._store.items()):
-                if not (k.startswith(pfx) and "/" not in k[len(pfx):]):
-                    continue
-                ok = True
-                for f, op, val in self._filters:
-                    fv = v.get(f, 0)
-                    if op == ">" and not (fv > val):
-                        ok = False
-                    elif op == "==" and not (fv == val):
-                        ok = False
-                if ok:
-                    doc_id = k[len(pfx):]
-                    out.append(_MemSnap(doc_id, v, _SyncDocRef(self._store, k, doc_id)))
-            return out[: self._limit_n] if self._limit_n is not None else out
-
-    class _SyncDocRef:
-        def __init__(self, store, path, doc_id):
-            self._store = store
-            self._path = path
-            self.id = doc_id
-
-        def collection(self, name):
-            return _SyncColRef(self._store, f"{self._path}/{name}")
-
-        def get(self):
-            return _MemSnap(self.id, self._store.get(self._path), self)
-
-        def set(self, data, merge=False):
-            if merge and isinstance(self._store.get(self._path), dict):
-                merged = dict(self._store[self._path])
-                merged.update(data)
-                self._store[self._path] = merged
-            else:
-                self._store[self._path] = dict(data)
-
-        def delete(self):
-            self._store.pop(self._path, None)
-
-    class _SyncColRef(_FilterQuery):
-        def document(self, doc_id):
-            return _SyncDocRef(self._store, f"{self._path}/{doc_id}", doc_id)
-
-    class _SyncDb:
-        def __init__(self):
-            self.docs = {}
-
-        def collection(self, name):
-            return _SyncColRef(self.docs, name)
-
-        def get_all(self, refs):
-            return [r.get() for r in refs]
-
-        def batch(self):
-            return _MemBatch()
-
-    db = _SyncDb()
+    db = _MemFirestore()
     repo = FirestoreEiRepository(db_override=db)
     scope = "acct:sync1"
 
+    def _upsert(entity_type, entity_id, updated_at_ms, payload, *, deleted=False):
+        repo.upsert_sync_items(
+            scope,
+            [SyncEntityEnvelope(entityType=entity_type, entityId=entity_id, updatedAtMs=updated_at_ms, deleted=deleted, payload=payload)],
+        )
+
+    def _pull(entity_type, entity_id):
+        items, _, _ = repo.pull_sync_items(scope, since_ms=0)
+        return next(i for i in items if i.entityType == entity_type and i.entityId == entity_id)
+
     # 1. Single-cycle envelope: COMPLETED never regresses to ACTIVE or gets deleted by newer LWW
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_cycle",
-                entityId="c1",
-                updatedAtMs=1000,
-                payload={"cycleId": "c1", "status": "COMPLETED", "completedAtMs": 900, "verifiedRewatchCount": 2},
-            )
-        ],
-    )
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_cycle",
-                entityId="c1",
-                updatedAtMs=2000,
-                deleted=True,
-                payload={"cycleId": "c1", "status": "ACTIVE", "verifiedRewatchCount": 1},
-            )
-        ],
-    )
-    items, _, _ = repo.pull_sync_items(scope, since_ms=0)
-    c1 = next(i for i in items if i.entityType == "movie_watch_cycle" and i.entityId == "c1")
-    assert c1.deleted is False
-    assert c1.payload["status"] == "COMPLETED"
-    assert c1.payload["verifiedRewatchCount"] == 2
-    assert c1.payload["completedAtMs"] == 900
+    _upsert("movie_watch_cycle", "c1", 1000, {"cycleId": "c1", "status": "COMPLETED", "completedAtMs": 900, "verifiedRewatchCount": 2})
+    _upsert("movie_watch_cycle", "c1", 2000, {"cycleId": "c1", "status": "ACTIVE", "verifiedRewatchCount": 1}, deleted=True)
+    c1 = _pull("movie_watch_cycle", "c1")
+    assert c1.deleted is False and c1.payload["status"] == "COMPLETED"
+    assert c1.payload["verifiedRewatchCount"] == 2 and c1.payload["completedAtMs"] == 900
 
     # 2. List-based cycle union merge keeps distinct cycles and never regresses completed cycle
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_cycle",
-                entityId="mb_show",
-                updatedAtMs=1000,
-                payload={"cycles": [{"cycleId": "cy_a", "status": "COMPLETED", "completedAtMs": 800}]},
-            )
-        ],
-    )
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_cycle",
-                entityId="mb_show",
-                updatedAtMs=1500,
-                payload={
-                    "cycles": [
-                        {"cycleId": "cy_a", "status": "ACTIVE"},
-                        {"cycleId": "cy_b", "status": "ACTIVE", "startedAtMs": 1400},
-                    ]
-                },
-            )
-        ],
-    )
-    items2, _, _ = repo.pull_sync_items(scope, since_ms=0)
-    show_cycles = next(i for i in items2 if i.entityType == "movie_watch_cycle" and i.entityId == "mb_show")
-    by_cid = {c["cycleId"]: c for c in show_cycles.payload["cycles"]}
-    assert set(by_cid.keys()) == {"cy_a", "cy_b"}
-    assert by_cid["cy_a"]["status"] == "COMPLETED"
+    _upsert("movie_watch_cycle", "mb_show", 1000, {"cycles": [{"cycleId": "cy_a", "status": "COMPLETED", "completedAtMs": 800}]})
+    _upsert("movie_watch_cycle", "mb_show", 1500, {"cycles": [{"cycleId": "cy_a", "status": "ACTIVE"}, {"cycleId": "cy_b", "status": "ACTIVE", "startedAtMs": 1400}]})
+    by_cid = {c["cycleId"]: c for c in _pull("movie_watch_cycle", "mb_show").payload["cycles"]}
+    assert set(by_cid.keys()) == {"cy_a", "cy_b"} and by_cid["cy_a"]["status"] == "COMPLETED"
 
     # 3. movie_watch_history verifiedRewatchCount uses max() even when incoming ts is older or newer
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_history",
-                entityId="mb_film",
-                updatedAtMs=5000,
-                payload={"title": "Inception", "verifiedRewatchCount": 3},
-            )
-        ],
-    )
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_history",
-                entityId="mb_film",
-                updatedAtMs=6000,
-                payload={"title": "Inception", "verifiedRewatchCount": 1},
-            )
-        ],
-    )
-    repo.upsert_sync_items(
-        scope,
-        [
-            SyncEntityEnvelope(
-                entityType="movie_watch_history",
-                entityId="mb_film",
-                updatedAtMs=4000,
-                payload={"title": "Inception", "verifiedRewatchCount": 5},
-            )
-        ],
-    )
-    items3, _, _ = repo.pull_sync_items(scope, since_ms=0)
-    hist = next(i for i in items3 if i.entityType == "movie_watch_history" and i.entityId == "mb_film")
+    for ts, count in ((5000, 3), (6000, 1), (4000, 5)):
+        _upsert("movie_watch_history", "mb_film", ts, {"title": "Inception", "verifiedRewatchCount": count})
+    hist = _pull("movie_watch_history", "mb_film")
     assert hist.updatedAtMs == 6000
     assert hist.payload["verifiedRewatchCount"] == 5
 

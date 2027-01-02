@@ -53,18 +53,25 @@ def counted_db(monkeypatch: pytest.MonkeyPatch):
     counter = _Counter()
     orig_get = _stub._MemDocRef.get
     orig_stream = _stub._MemQuery.stream
+    orig_get_all = _stub.InMemoryFirestoreDb.get_all
 
     def _get(self, transaction: Any = None):  # noqa: ANN001
         snap = orig_get(self, transaction)
-        counter.doc_reads.append(self._path)
+        counter.doc_reads.append("/".join(self._path))
         return snap
+
+    def _get_all(self, refs):  # noqa: ANN001
+        ref_list = list(refs)
+        counter.doc_reads.extend("/".join(r._path) for r in ref_list)
+        return orig_get_all(self, ref_list)
 
     def _stream(self):  # noqa: ANN001
         out = orig_stream(self)
-        counter.stream_docs.extend(f"{self._prefix}/{s.id}" for s in out)
+        counter.stream_docs.extend(f"{'/'.join(self._path)}/{s.id}" for s in out)
         return out
 
     monkeypatch.setattr(_stub._MemDocRef, "get", _get)
+    monkeypatch.setattr(_stub.InMemoryFirestoreDb, "get_all", _get_all)
     monkeypatch.setattr(_stub._MemQuery, "stream", _stream)
 
     db = _stub._MemFirestore()

@@ -10,7 +10,8 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Set, Tuple
 
 from config.auth import get_firebase_app
 from ei.models import (
@@ -83,6 +84,130 @@ def _safe_doc_id(raw: str) -> str:
         return clean
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
     return f"{clean[:120]}_{digest}"
+
+
+def _batch_get_docs(db: Any, refs: Sequence[Any], *, chunk_size: int = 200) -> List[Any]:
+    if not refs:
+        return []
+    snaps: List[Any] = []
+    use_get_all = hasattr(db, "get_all")
+    for idx in range(0, len(refs), chunk_size):
+        chunk = list(refs[idx : idx + chunk_size])
+        if use_get_all:
+            snaps.extend(list(db.get_all(chunk)))
+        else:
+            snaps.extend(r.get() for r in chunk)
+    return snaps
+
+
+def _batch_set_docs(
+    db: Any,
+    writes: Sequence[Tuple[Any, Dict[str, Any], bool]],
+    *,
+    chunk_size: int = 400,
+) -> int:
+    if not writes:
+        return 0
+    count = 0
+    use_batch = hasattr(db, "batch")
+    for idx in range(0, len(writes), chunk_size):
+        chunk = writes[idx : idx + chunk_size]
+        if use_batch:
+            batch = db.batch()
+            for ref, data, merge in chunk:
+                batch.set(ref, data, merge=merge)
+            batch.commit()
+        else:
+            for ref, data, merge in chunk:
+                ref.set(data, merge=merge)
+        count += len(chunk)
+    return count
+
+
+def _batch_delete_docs(db: Any, refs: Sequence[Any], *, chunk_size: int = 400) -> int:
+    if not refs:
+        return 0
+    count = 0
+    use_batch = hasattr(db, "batch")
+    for idx in range(0, len(refs), chunk_size):
+        chunk = refs[idx : idx + chunk_size]
+        if use_batch:
+            batch = db.batch()
+            for ref in chunk:
+                batch.delete(ref)
+            batch.commit()
+        else:
+            for ref in chunk:
+                ref.delete()
+        count += len(chunk)
+    return count
+
+
+def _detect_storage_backend(db: Any) -> str:
+    if db is None:
+        return "in_memory"
+    try:
+        from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+        if is_sqlite_backend_enabled():
+            return "sqlite"
+    except Exception:
+        pass
+    return "firestore"
+
+
+@contextmanager
+def translate_ei_persistence_errors(
+    *,
+    repository: str,
+    collection: str,
+    unavailable_code: str,
+    noun: str,
+    log: logging.Logger,
+    allow_cached_reads: bool = False,
+) -> Iterator[None]:
+    from fastapi import HTTPException
+
+    from firestore_telemetry import (
+        get_firestore_quota_retry_after,
+        is_firestore_quota_error,
+        trip_firestore_quota_breaker,
+    )
+    from storage.sqlite_firestore import is_sqlite_backend_enabled
+
+    def _quota_http(retry_after: int) -> HTTPException:
+        return HTTPException(
+            status_code=429,
+            detail={
+                "code": "firestore_quota_exceeded",
+                "message": f"Experience Intelligence {noun} is temporarily throttled due to Firestore quota.",
+                "retry_after_seconds": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    if not allow_cached_reads and not is_sqlite_backend_enabled():
+        retry_after = get_firestore_quota_retry_after(record_short_circuit=True)
+        if retry_after > 0:
+            raise _quota_http(retry_after)
+    try:
+        yield
+    except EiPersistenceError as exc:
+        if is_firestore_quota_error(exc):
+            backoff = trip_firestore_quota_breaker(repository=repository, collection=collection)
+            raise _quota_http(backoff) from exc
+        cause_name = type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__
+        if repository == "ei_v3":
+            log.warning("EI v3 persistence error (%s): %s", cause_name, str(exc)[:160])
+        else:
+            log.warning("EI v2 persistence error (%s)", cause_name)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": unavailable_code,
+                "message": f"Experience Intelligence {noun} is temporarily unavailable.",
+            },
+        ) from exc
 
 
 def _encode_sync_cursor(updated_at_ms: int, entity_key: str) -> str:
@@ -711,46 +836,15 @@ class FirestoreEiRepository:
 
     @staticmethod
     def _batch_get(db: Any, refs: List[Any]) -> List[Any]:
-        if not refs:
-            return []
-        snaps: List[Any] = []
-        for idx in range(0, len(refs), 200):
-            chunk = refs[idx : idx + 200]
-            if hasattr(db, "get_all"):
-                snaps.extend(list(db.get_all(chunk)))
-            else:
-                snaps.extend([r.get() for r in chunk])
-        return snaps
+        return _batch_get_docs(db, refs)
 
     @staticmethod
     def _batch_set(db: Any, writes: List[Tuple[Any, Dict[str, Any], bool]]) -> None:
-        if not writes:
-            return
-        for idx in range(0, len(writes), 400):
-            chunk = writes[idx : idx + 400]
-            if hasattr(db, "batch"):
-                batch = db.batch()
-                for ref, data, merge in chunk:
-                    batch.set(ref, data, merge=merge)
-                batch.commit()
-            else:
-                for ref, data, merge in chunk:
-                    ref.set(data, merge=merge)
+        _batch_set_docs(db, writes)
 
     @staticmethod
     def _batch_delete_refs(db: Any, refs: List[Any]) -> None:
-        if not refs:
-            return
-        for idx in range(0, len(refs), 400):
-            chunk = refs[idx : idx + 400]
-            if hasattr(db, "batch"):
-                batch = db.batch()
-                for ref in chunk:
-                    batch.delete(ref)
-                batch.commit()
-            else:
-                for ref in chunk:
-                    ref.delete()
+        _batch_delete_docs(db, refs)
 
     def get_profile(self, scope_key: str) -> Optional[CloudUserProfile]:
         db = self._require_db_or_fallback()
@@ -931,6 +1025,20 @@ class FirestoreEiRepository:
         except Exception as exc:
             self._record_and_raise("list_recent_signals", exc)
 
+    def _record_media_cache_locked(self, keys: Sequence[str], *, hit: bool) -> None:
+        if not keys:
+            return
+        ttl = self._MEDIA_HIT_TTL_SEC if hit else self._MEDIA_MISS_TTL_SEC
+        target = self._media_hit_until if hit else self._media_miss_until
+        other = self._media_miss_until if hit else self._media_hit_until
+        exp = time.monotonic() + ttl
+        if len(target) + len(keys) > self._MAX_MEDIA_MISS_ENTRIES:
+            target.clear()
+        for k in keys:
+            if k:
+                target[k] = exp
+                other.pop(k, None)
+
     def get_media_profile(self, media_key: str) -> Optional[MediaContentProfileV2]:
         clean = (media_key or "").strip()
         now = time.monotonic()
@@ -953,21 +1061,14 @@ class FirestoreEiRepository:
             snap = self._media_col(db).document(_safe_doc_id(media_key)).get()
             if not getattr(snap, "exists", False):
                 with self._cache_lock:
-                    if len(self._media_miss_until) >= self._MAX_MEDIA_MISS_ENTRIES:
-                        self._media_miss_until.clear()
-                    if clean:
-                        self._media_miss_until[clean] = time.monotonic() + self._MEDIA_MISS_TTL_SEC
-                        self._media_hit_until.pop(clean, None)
+                    self._record_media_cache_locked([clean], hit=False)
                 return None
             data = snap.to_dict()
             if isinstance(data, dict):
                 prof = MediaContentProfileV2.model_validate(data)
                 self._fallback.save_media_profile(prof)
                 with self._cache_lock:
-                    if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
-                        self._media_hit_until.clear()
-                    self._media_hit_until[prof.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
-                    self._media_miss_until.pop(prof.mediaKey, None)
+                    self._record_media_cache_locked([prof.mediaKey], hit=True)
                 self._last_error = None
                 return prof
             return None
@@ -1012,7 +1113,7 @@ class FirestoreEiRepository:
         try:
             refs = [media_col.document(_safe_doc_id(k)) for k in missing_keys]
             id_to_key = {_safe_doc_id(k): k for k in missing_keys}
-            found_keys: Set[str] = set()
+            found_keys: List[str] = []
             for snap in self._batch_get(db, refs):
                 if not getattr(snap, "exists", False):
                     continue
@@ -1023,24 +1124,13 @@ class FirestoreEiRepository:
                 key = prof.mediaKey or id_to_key.get(getattr(snap, "id", ""), "")
                 if key:
                     out[key] = prof
-                    found_keys.add(key)
+                    found_keys.append(key)
                 self._fallback.save_media_profile(prof)
-            missed = [k for k in missing_keys if k not in found_keys]
-            exp_hit = time.monotonic() + self._MEDIA_HIT_TTL_SEC
-            exp_miss = time.monotonic() + self._MEDIA_MISS_TTL_SEC
+            found_set = set(found_keys)
+            missed = [k for k in missing_keys if k not in found_set]
             with self._cache_lock:
-                if found_keys:
-                    if len(self._media_hit_until) + len(found_keys) > self._MAX_MEDIA_MISS_ENTRIES:
-                        self._media_hit_until.clear()
-                    for fk in found_keys:
-                        self._media_hit_until[fk] = exp_hit
-                        self._media_miss_until.pop(fk, None)
-                if missed:
-                    if len(self._media_miss_until) + len(missed) > self._MAX_MEDIA_MISS_ENTRIES:
-                        self._media_miss_until.clear()
-                    for mk in missed:
-                        self._media_miss_until[mk] = exp_miss
-                        self._media_hit_until.pop(mk, None)
+                self._record_media_cache_locked(found_keys, hit=True)
+                self._record_media_cache_locked(missed, hit=False)
             self._last_error = None
         except Exception as exc:
             if _requires_persistent_storage():
@@ -1058,18 +1148,12 @@ class FirestoreEiRepository:
 
         if not is_sqlite_backend_enabled() and get_firestore_quota_retry_after(record_short_circuit=True) > 0:
             with self._cache_lock:
-                if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
-                    self._media_hit_until.clear()
-                self._media_hit_until[stored.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
-                self._media_miss_until.pop(stored.mediaKey, None)
+                self._record_media_cache_locked([stored.mediaKey], hit=True)
             return self._fallback.save_media_profile(stored)
         try:
             self._media_col(db).document(_safe_doc_id(stored.mediaKey)).set(stored.model_dump(mode="json"))
             with self._cache_lock:
-                if len(self._media_hit_until) >= self._MAX_MEDIA_MISS_ENTRIES:
-                    self._media_hit_until.clear()
-                self._media_hit_until[stored.mediaKey] = time.monotonic() + self._MEDIA_HIT_TTL_SEC
-                self._media_miss_until.pop(stored.mediaKey, None)
+                self._record_media_cache_locked([stored.mediaKey], hit=True)
             self._last_error = None
         except Exception as exc:
             self._record_and_raise("save_media_profile", exc)
@@ -1374,17 +1458,7 @@ class FirestoreEiRepository:
 
     def get_operational_stats(self) -> Dict[str, Any]:
         stats = self._fallback.get_operational_stats()
-        db = self._get_client()
-        backend = "in_memory"
-        if db is not None:
-            backend = "firestore"
-            try:
-                from storage.sqlite_firestore import is_sqlite_backend_enabled
-
-                if is_sqlite_backend_enabled():
-                    backend = "sqlite"
-            except Exception:
-                pass
+        backend = _detect_storage_backend(self._get_client())
         stats["storageBackend"] = backend
         stats["firestoreConfigured"] = backend == "firestore"
         stats["persistentStorageRequired"] = _requires_persistent_storage()

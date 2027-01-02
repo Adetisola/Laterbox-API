@@ -19,7 +19,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -346,6 +346,32 @@ def _validate_or_fallback_reason(
     return clean[:240], ev_type
 
 
+def _decision_base_kwargs(
+    rec: CatalogRecordV3,
+    *,
+    reason: str,
+    evidence_type: str,
+    confidence: float,
+    score: float,
+) -> Dict[str, Any]:
+    return {
+        "mediaKey": rec.mediaKey,
+        "canonicalId": rec.canonicalId or rec.mediaKey,
+        "title": rec.title,
+        "posterUrl": rec.posterUrl,
+        "backdropUrl": rec.backdropUrl,
+        "kind": rec.format,
+        "runtimeMinutes": rec.runtimeMinutes,
+        "genres": rec.genres[:6],
+        "moodTags": rec.themes[:6],
+        "streamStatus": _best_stream_status(rec),
+        "whyThisReason": reason[:240],
+        "evidenceType": evidence_type,
+        "confidence": round(max(0.0, min(1.0, confidence)), 3),
+        "score": round(float(score), 3),
+    }
+
+
 def _to_nbw_decision(
     rec: CatalogRecordV3,
     *,
@@ -355,20 +381,9 @@ def _to_nbw_decision(
     score: float,
 ) -> NextBestWatchDecisionV3:
     return NextBestWatchDecisionV3(
-        mediaKey=rec.mediaKey,
-        canonicalId=rec.canonicalId or rec.mediaKey,
-        title=rec.title,
-        posterUrl=rec.posterUrl,
-        backdropUrl=rec.backdropUrl,
-        kind=rec.format,
-        runtimeMinutes=rec.runtimeMinutes,
-        genres=rec.genres[:6],
-        moodTags=rec.themes[:6],
-        streamStatus=_best_stream_status(rec),  # type: ignore[arg-type]
-        whyThisReason=reason[:240],
-        evidenceType=evidence_type,
-        confidence=round(max(0.0, min(1.0, confidence)), 3),
-        score=round(float(score), 3),
+        **_decision_base_kwargs(
+            rec, reason=reason, evidence_type=evidence_type, confidence=confidence, score=score
+        )
     )
 
 
@@ -383,20 +398,9 @@ def _to_tonights_pick(
     score: float,
 ) -> TonightsPickV3:
     return TonightsPickV3(
-        mediaKey=rec.mediaKey,
-        canonicalId=rec.canonicalId or rec.mediaKey,
-        title=rec.title,
-        posterUrl=rec.posterUrl,
-        backdropUrl=rec.backdropUrl,
-        kind=rec.format,
-        runtimeMinutes=rec.runtimeMinutes,
-        genres=rec.genres[:6],
-        moodTags=rec.themes[:6],
-        streamStatus=_best_stream_status(rec),  # type: ignore[arg-type]
-        whyThisReason=reason[:240],
-        evidenceType=evidence_type,
-        confidence=round(max(0.0, min(1.0, confidence)), 3),
-        score=round(float(score), 3),
+        **_decision_base_kwargs(
+            rec, reason=reason, evidence_type=evidence_type, confidence=confidence, score=score
+        ),
         slotRole=slot_role,
         reasonTag=reason_tag,
     )
@@ -472,16 +476,19 @@ def _build_next_best_watch_and_tonights_picks(
     if nbw_rec is None:
         nbw_rec = ranked[0]
 
-    nbw_reason, nbw_ev = _validate_or_fallback_reason(
-        nbw_raw_reason,
-        nbw_rec,
-        profile=profile,
-        personalized=personalized,
-        completed_keys=completed_keys,
-        watchlist_keys=watchlist_keys,
-        has_watch_evidence=has_watch_evidence,
-        verified_episode_keys=verified_episode_keys,
-    )
+    def _validate_reason(raw_r: str, rec: CatalogRecordV3) -> Tuple[str, str]:
+        return _validate_or_fallback_reason(
+            raw_r,
+            rec,
+            profile=profile,
+            personalized=personalized,
+            completed_keys=completed_keys,
+            watchlist_keys=watchlist_keys,
+            has_watch_evidence=has_watch_evidence,
+            verified_episode_keys=verified_episode_keys,
+        )
+
+    nbw_reason, nbw_ev = _validate_reason(nbw_raw_reason, nbw_rec)
     nbw_conf = d1_fit_scores.get(nbw_rec.mediaKey, 0.84 if personalized else 0.58)
     nbw = _to_nbw_decision(
         nbw_rec,
@@ -502,16 +509,7 @@ def _build_next_best_watch_and_tonights_picks(
 
     def _append_t3(rec: CatalogRecordV3, raw_r: str) -> None:
         idx = len(tonights_three)
-        reason_txt, ev_t = _validate_or_fallback_reason(
-            raw_r,
-            rec,
-            profile=profile,
-            personalized=personalized,
-            completed_keys=completed_keys,
-            watchlist_keys=watchlist_keys,
-            has_watch_evidence=has_watch_evidence,
-            verified_episode_keys=verified_episode_keys,
-        )
+        reason_txt, ev_t = _validate_reason(raw_r, rec)
         role = slot_roles[min(idx, len(slot_roles) - 1)]
         tag = reason_tags[min(idx, len(reason_tags) - 1)]
         if rec.runtimeMinutes is not None and 0 < rec.runtimeMinutes <= 105 and idx > 0:
@@ -537,36 +535,51 @@ def _build_next_best_watch_and_tonights_picks(
         if rec.genres:
             primary_genres_used.add(rec.genres[0].lower())
 
-    if personalized and gemini_plan and gemini_plan.tonightsThreeKeys:
-        for i, mk in enumerate(gemini_plan.tonightsThreeKeys):
-            if len(tonights_three) >= 3:
+    def _seed_from_plan(
+        keys: Sequence[str],
+        reasons: Sequence[str],
+        target_list: List[TonightsPickV3],
+        seen_m: Set[str],
+        seen_c: Set[str],
+        seen_t: Set[str],
+        append_fn: Callable[[CatalogRecordV3, str], None],
+    ) -> None:
+        if not (personalized and keys):
+            return
+        for i, mk in enumerate(keys):
+            if len(target_list) >= 3:
                 break
             cand = candidates_by_key.get(mk)
             if cand is None or cand.mediaKey in excluded_keys or cand.mediaKey in d1_rejected:
                 continue
-            if _is_dup(cand, used_m, used_c, used_t):
+            if _is_dup(cand, seen_m, seen_c, seen_t):
                 continue
-            raw_r = gemini_plan.tonightsThreeReasons[i] if i < len(gemini_plan.tonightsThreeReasons) else ""
-            _append_t3(cand, raw_r)
+            append_fn(cand, reasons[i] if i < len(reasons) else "")
 
-    # First fill pass prefers distinct primary genres for variety
-    if len(tonights_three) < 3:
+    if gemini_plan:
+        _seed_from_plan(
+            gemini_plan.tonightsThreeKeys,
+            gemini_plan.tonightsThreeReasons,
+            tonights_three,
+            used_m,
+            used_c,
+            used_t,
+            _append_t3,
+        )
+
+    # First fill pass prefers distinct primary genres; second relaxes uniqueness if pool is small.
+    for require_distinct_genre in (True, False):
+        if len(tonights_three) >= 3:
+            break
         for cand in ranked:
             if len(tonights_three) >= 3:
                 break
             if _is_dup(cand, used_m, used_c, used_t):
                 continue
-            pg = cand.genres[0].lower() if cand.genres else ""
-            if pg and pg in primary_genres_used:
-                continue
-            _append_t3(cand, "")
-    # Second fill pass relaxes genre uniqueness if pool is small
-    if len(tonights_three) < 3:
-        for cand in ranked:
-            if len(tonights_three) >= 3:
-                break
-            if _is_dup(cand, used_m, used_c, used_t):
-                continue
+            if require_distinct_genre:
+                pg = cand.genres[0].lower() if cand.genres else ""
+                if pg and pg in primary_genres_used:
+                    continue
             _append_t3(cand, "")
 
     # 3. Tonight's Backups (up to 3 distinct swap picks NOT in Tonight's 3 or NBW)
@@ -577,16 +590,7 @@ def _build_next_best_watch_and_tonights_picks(
     tonights_backups: List[TonightsPickV3] = []
 
     def _append_backup(rec: CatalogRecordV3, raw_r: str) -> None:
-        reason_txt, ev_t = _validate_or_fallback_reason(
-            raw_r,
-            rec,
-            profile=profile,
-            personalized=personalized,
-            completed_keys=completed_keys,
-            watchlist_keys=watchlist_keys,
-            has_watch_evidence=has_watch_evidence,
-            verified_episode_keys=verified_episode_keys,
-        )
+        reason_txt, ev_t = _validate_reason(raw_r, rec)
         tonights_backups.append(
             _to_tonights_pick(
                 rec,
@@ -600,17 +604,16 @@ def _build_next_best_watch_and_tonights_picks(
         )
         _mark(rec, backup_used_m, backup_used_c, backup_used_t)
 
-    if personalized and gemini_plan and gemini_plan.tonightsBackupKeys:
-        for i, mk in enumerate(gemini_plan.tonightsBackupKeys):
-            if len(tonights_backups) >= 3:
-                break
-            cand = candidates_by_key.get(mk)
-            if cand is None or cand.mediaKey in excluded_keys or cand.mediaKey in d1_rejected:
-                continue
-            if _is_dup(cand, backup_used_m, backup_used_c, backup_used_t):
-                continue
-            raw_r = gemini_plan.tonightsBackupReasons[i] if i < len(gemini_plan.tonightsBackupReasons) else ""
-            _append_backup(cand, raw_r)
+    if gemini_plan:
+        _seed_from_plan(
+            gemini_plan.tonightsBackupKeys,
+            gemini_plan.tonightsBackupReasons,
+            tonights_backups,
+            backup_used_m,
+            backup_used_c,
+            backup_used_t,
+            _append_backup,
+        )
 
     if len(tonights_backups) < 3:
         for cand in ranked:
@@ -887,47 +890,26 @@ def _build_non_personalized_composition(
     rails: List[HomepageRailV3] = []
     top_items = _take_unique(by_top, 10)
     pop_items = _take_unique(by_popular, 10, balance_origins=True)
-    if pop_items:
-        rid = f"rec_np_pop_{uuid.uuid4().hex[:8]}"
-        rails.append(
-            HomepageRailV3(
-                id="popular_catalogue",
-                title="Popular on Laterbox",
-                strategy="catalogue_popular",
-                reasoning="Popular across Laterbox right now",
-                priority=10,
-                maxItems=10,
-                recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in pop_items],
-            )
-        )
     recent_items = _take_unique(by_recent, 10)
-    if recent_items:
-        rid = f"rec_np_new_{uuid.uuid4().hex[:8]}"
+    rail_specs = (
+        ("popular_catalogue", "Popular on Laterbox", "catalogue_popular", "Popular across Laterbox right now", 10, pop_items, "rec_np_pop_"),
+        ("recently_added", "Recently Added", "catalogue_recent", "Freshly added to the catalogue", 20, recent_items, "rec_np_new_"),
+        ("top_rated", "Top Rated", "catalogue_top_rated", "Highest-rated movies & series", 30, top_items, "rec_np_top_"),
+    )
+    for rail_id, title, strategy, reasoning, priority, items, rid_prefix in rail_specs:
+        if not items:
+            continue
+        rid = f"{rid_prefix}{uuid.uuid4().hex[:8]}"
         rails.append(
             HomepageRailV3(
-                id="recently_added",
-                title="Recently Added",
-                strategy="catalogue_recent",
-                reasoning="Freshly added to the catalogue",
-                priority=20,
+                id=rail_id,
+                title=title,
+                strategy=strategy,
+                reasoning=reasoning,
+                priority=priority,
                 maxItems=10,
                 recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in recent_items],
-            )
-        )
-    if top_items:
-        rid = f"rec_np_top_{uuid.uuid4().hex[:8]}"
-        rails.append(
-            HomepageRailV3(
-                id="top_rated",
-                title="Top Rated",
-                strategy="catalogue_top_rated",
-                reasoning="Highest-rated movies & series",
-                priority=30,
-                maxItems=10,
-                recommendationId=rid,
-                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in top_items],
+                items=[_to_rail_item(r, recommendation_id=rid, confidence=0.55) for r in items],
             )
         )
     surprise_pick = _take_unique(by_popular, 1)
@@ -1480,6 +1462,19 @@ async def compose_homepage_v3(
             for ev in recent_events
             if ev.targetKey and ev.signalType.strip().upper() in ("EPISODE_RELEASED", "NEW_EPISODE_VERIFIED")
         }
+
+        def _validate_reason(raw_reason: str, rec: CatalogRecordV3) -> str:
+            txt, _ = _validate_or_fallback_reason(
+                raw_reason,
+                rec,
+                profile=profile,
+                personalized=True,
+                completed_keys=completed_keys,
+                watchlist_keys=watchlist_keys_set,
+                has_watch_evidence=has_watch_evidence,
+                verified_episode_keys=verified_ep_keys,
+            )
+            return txt
         profile_has_signals = bool(
             any(v > 0.1 for v in (profile.longTermInterests or {}).values())
             or any(v > 0.1 for v in (profile.recentInterests or {}).values())
@@ -1493,6 +1488,17 @@ async def compose_homepage_v3(
             or bool(req.recentSearchHints)
             or bool(profile.sessionIntent.recentQueries)
         )
+
+        def _filter_items_for_anchor(
+            items: List[HomepageRailItemV3],
+            dedicated_matches: Sequence[CatalogRecordV3],
+        ) -> List[HomepageRailItemV3]:
+            allowed_keys = {k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k}
+            return [
+                it for it in items
+                if it.mediaKey in allowed_keys
+                or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_keys)
+            ]
 
         # Original language is independent of audio tracks. In broad rails, popularity
         # and a model's choices can otherwise consume all slots from one market.
@@ -1539,16 +1545,7 @@ async def compose_homepage_v3(
                         continue
                     if origin:
                         origin_counts[origin] += 1
-                    item_reason, _ = _validate_or_fallback_reason(
-                        rplan.reasoning,
-                        cand,
-                        profile=profile,
-                        personalized=True,
-                        completed_keys=completed_keys,
-                        watchlist_keys=watchlist_keys_set,
-                        has_watch_evidence=has_watch_evidence,
-                        verified_episode_keys=verified_ep_keys,
-                    )
+                    item_reason = _validate_reason(rplan.reasoning, cand)
                     valid_items.append(
                         _to_rail_item(
                             cand,
@@ -1642,14 +1639,7 @@ async def compose_homepage_v3(
                                     final_rail_title = f"Because You're Watching {anchor_display_title}"[:120]
                                 else:
                                     final_rail_title = f"Because You Watched {anchor_display_title}"[:120]
-                            allowed_anchor_keys = {
-                                k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
-                            }
-                            valid_items = [
-                                it for it in valid_items
-                                if it.mediaKey in allowed_anchor_keys
-                                or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
-                            ]
+                            valid_items = _filter_items_for_anchor(valid_items, dedicated_matches)
                             if not valid_items:
                                 continue
                         elif anchor_titles_by_key:
@@ -1717,14 +1707,7 @@ async def compose_homepage_v3(
                                 final_rail_title = f"Because You're Watching {anchor_title}"[:120]
                             else:
                                 final_rail_title = f"Because You Watched {anchor_title}"[:120]
-                            allowed_anchor_keys = {
-                                k for m in dedicated_matches for k in (m.mediaKey, m.canonicalId) if k
-                            }
-                            valid_items = [
-                                it for it in valid_items
-                                if it.mediaKey in allowed_anchor_keys
-                                or (candidates_by_key.get(it.mediaKey) and candidates_by_key[it.mediaKey].canonicalId in allowed_anchor_keys)
-                            ]
+                            valid_items = _filter_items_for_anchor(valid_items, dedicated_matches)
                             if not valid_items:
                                 continue
                         else:
@@ -1747,16 +1730,7 @@ async def compose_homepage_v3(
                     if rail_reasoning_clean and valid_items:
                         rail_rec_for_check = candidates_by_key.get(valid_items[0].mediaKey)
                         if rail_rec_for_check is not None:
-                            rail_reasoning_clean, _ = _validate_or_fallback_reason(
-                                rail_reasoning_clean,
-                                rail_rec_for_check,
-                                profile=profile,
-                                personalized=True,
-                                completed_keys=completed_keys,
-                                watchlist_keys=watchlist_keys_set,
-                                has_watch_evidence=has_watch_evidence,
-                                verified_episode_keys=verified_ep_keys,
-                            )
+                            rail_reasoning_clean = _validate_reason(rail_reasoning_clean, rail_rec_for_check)
                     validated_rails.append(
                         HomepageRailV3(
                             id=_sanitize_id(rplan.id) or f"rail_{len(validated_rails) + 1}",
@@ -2101,15 +2075,8 @@ async def compose_homepage_v3(
                         conf = 0.72
                         if mk in d1_fit_scores:
                             conf = round((conf + d1_fit_scores[mk]) / 2.0, 3)
-                        bf_reason, _ = _validate_or_fallback_reason(
-                            rail.reasoning or "Matched to your discovery profile.",
-                            cand,
-                            profile=profile,
-                            personalized=True,
-                            completed_keys=completed_keys,
-                            watchlist_keys=watchlist_keys_set,
-                            has_watch_evidence=has_watch_evidence,
-                            verified_episode_keys=verified_ep_keys,
+                        bf_reason = _validate_reason(
+                            rail.reasoning or "Matched to your discovery profile.", cand
                         )
                         target_list.append(
                             _to_rail_item(
@@ -2201,46 +2168,29 @@ async def compose_homepage_v3(
                 # Populate up to 6 reserve items per rail so client dedup against Hero/Watchlist/Continue Watching
                 # can seamlessly replenish rails back to 8-10 cards without leaving 1-card orphan rails.
                 reserve_list: List[HomepageRailItemV3] = []
+
+                def _fill_reserve(pool: List[CatalogRecordV3], *, allow_zero: bool = False, relax_origin: bool = False) -> None:
+                    _try_append_pool(
+                        pool,
+                        allow_watched=False,
+                        target_list=reserve_list,
+                        target_cap=6,
+                        mark_global=False,
+                        allow_zero_affinity=allow_zero,
+                        relax_origin_cap=relax_origin,
+                    )
+
                 if rail.strategy == "because_you_enjoyed" and rail.anchorMediaKey:
                     dedicated_pool = anchor_candidates_by_key.get(rail.anchorMediaKey)
                     if dedicated_pool:
-                        _try_append_pool(
-                            dedicated_pool,
-                            allow_watched=False,
-                            target_list=reserve_list,
-                            target_cap=6,
-                            mark_global=False,
-                            allow_zero_affinity=True,
-                        )
+                        _fill_reserve(dedicated_pool, allow_zero=True)
                 else:
                     if is_exploration_rail and exploration_candidates:
-                        _try_append_pool(
-                            exploration_candidates,
-                            allow_watched=False,
-                            target_list=reserve_list,
-                            target_cap=6,
-                            mark_global=False,
-                            allow_zero_affinity=True,
-                        )
+                        _fill_reserve(exploration_candidates, allow_zero=True)
                     if len(reserve_list) < 6:
-                        _try_append_pool(
-                            candidates,
-                            allow_watched=False,
-                            target_list=reserve_list,
-                            target_cap=6,
-                            mark_global=False,
-                            allow_zero_affinity=is_exploration_rail,
-                        )
+                        _fill_reserve(candidates, allow_zero=is_exploration_rail)
                     if balance_origins and len(reserve_list) < 6:
-                        _try_append_pool(
-                            candidates,
-                            allow_watched=False,
-                            target_list=reserve_list,
-                            target_cap=6,
-                            mark_global=False,
-                            allow_zero_affinity=is_exploration_rail,
-                            relax_origin_cap=True,
-                        )
+                        _fill_reserve(candidates, allow_zero=is_exploration_rail, relax_origin=True)
                 rail.reserveItems = reserve_list[:6]
 
         # If Gemini failed or returned zero valid rails: preserve last valid snapshot before falling back
@@ -2273,15 +2223,9 @@ async def compose_homepage_v3(
                 and (not s_cand.canonicalId or s_cand.canonicalId not in used_canonicals)
                 and (not s_nt or s_nt not in used_titles)
             ):
-                surprise_reason, _ = _validate_or_fallback_reason(
+                surprise_reason = _validate_reason(
                     gemini_plan.surpriseReason or "Picked as an exploratory discovery beyond your usual queue.",
                     s_cand,
-                    profile=profile,
-                    personalized=True,
-                    completed_keys=completed_keys,
-                    watchlist_keys=watchlist_keys_set,
-                    has_watch_evidence=has_watch_evidence,
-                    verified_episode_keys=verified_ep_keys,
                 )
                 surprise_item = _to_rail_item(
                     s_cand,
@@ -2338,16 +2282,7 @@ async def compose_homepage_v3(
                 if human_dims
                 else "Picked for you based on your viewing taste."
             )
-            hero_reason, _ = _validate_or_fallback_reason(
-                raw_hero_reason,
-                cand,
-                profile=profile,
-                personalized=True,
-                completed_keys=completed_keys,
-                watchlist_keys=watchlist_keys_set,
-                has_watch_evidence=has_watch_evidence,
-                verified_episode_keys=verified_ep_keys,
-            )
+            hero_reason = _validate_reason(raw_hero_reason, cand)
             ei_hero_picks.append(
                 _to_rail_item(
                     cand,

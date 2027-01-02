@@ -32,34 +32,31 @@ CATALOGUE_DEGRADED_LATENCY_MS = 4500
 FIRESTORE_DEGRADED_LATENCY_MS = 2500
 
 
-def _extract_error_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
-    out: Dict[str, int] = {}
+def _extract_metric_map(
+    analytics_overview: Optional[Dict[str, Any]],
+    field: str,
+    *,
+    as_count: bool = True,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
     if not isinstance(analytics_overview, dict):
         return out
-    for item in analytics_overview.get("errorBreakdown") or []:
+    for item in analytics_overview.get(field) or []:
         if isinstance(item, dict) and item.get("id"):
-            out[str(item["id"])] = int(item.get("count", 0) or 0)
+            out[str(item["id"])] = int(item.get("count", 0) or 0) if as_count else item
     return out
+
+
+def _extract_error_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    return _extract_metric_map(analytics_overview, "errorBreakdown", as_count=True)
 
 
 def _extract_perf_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
-    if not isinstance(analytics_overview, dict):
-        return out
-    for item in analytics_overview.get("performanceSummary") or []:
-        if isinstance(item, dict) and item.get("id"):
-            out[str(item["id"])] = item
-    return out
+    return _extract_metric_map(analytics_overview, "performanceSummary", as_count=False)
 
 
 def _extract_feature_map(analytics_overview: Optional[Dict[str, Any]]) -> Dict[str, int]:
-    out: Dict[str, int] = {}
-    if not isinstance(analytics_overview, dict):
-        return out
-    for item in analytics_overview.get("topFeatures") or []:
-        if isinstance(item, dict) and item.get("id"):
-            out[str(item["id"])] = int(item.get("count", 0) or 0)
-    return out
+    return _extract_metric_map(analytics_overview, "topFeatures", as_count=True)
 
 
 def _extract_probe_subject_from_home(data: Dict[str, Any]) -> Optional[str]:
@@ -107,6 +104,40 @@ def _catalogue_failure_priority(failure_category: Optional[str]) -> int:
     return 3
 
 
+def _http_call_with_transient_retry(
+    eng: Any,
+    method: str,
+    url: str,
+    **kwargs: Any,
+) -> Tuple[Any, int, Optional[Exception]]:
+    """Executes an engine HTTP probe with one session-reset retry on transient socket drops.
+
+    Returns (response_or_none, final_attempt_latency_ms, exception_or_none) so failed retry
+    latency measures only the final attempt rather than including attempt 1 + session reset.
+    """
+    http_fn = getattr(eng, method)
+    for attempt in range(2):
+        attempt_t0 = time.perf_counter()
+        try:
+            try:
+                resp = http_fn(url, retry_transient=False, **kwargs)
+            except TypeError:
+                resp = http_fn(url, **kwargs)
+            return resp, int((time.perf_counter() - attempt_t0) * 1000), None
+        except Exception as exc:
+            lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
+            if attempt == 0 and _is_transient_connection_error(exc):
+                reset_fn = getattr(eng, "reset_http_session", None)
+                if callable(reset_fn):
+                    try:
+                        reset_fn()
+                    except Exception:
+                        pass
+                continue
+            return None, lat_ms, exc
+    return None, 0, RuntimeError("Probe retry loop terminated unexpectedly")
+
+
 def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str], Optional[str]]:
     """Bounded read-only probe of upstream MovieBox home catalogue endpoint.
     Returns (ok, latency_ms, diagnostic, failure_category, sample_movie_subject_id).
@@ -143,49 +174,20 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
                 )
                 continue
             any_non_cooled = True
-            resp = None
-            attempt_t0 = time.perf_counter()
-            for attempt in range(2):
-                attempt_t0 = time.perf_counter()
-                try:
-                    try:
-                        resp = eng._http_get(
-                            url,
-                            headers=headers,
-                            timeout=PROBE_TIMEOUT_SEC,
-                            retry_transient=False,
-                        )
-                    except TypeError:
-                        resp = eng._http_get(
-                            url,
-                            headers=headers,
-                            timeout=PROBE_TIMEOUT_SEC,
-                        )
-                    break
-                except Exception as exc:
-                    if attempt == 0 and _is_transient_connection_error(exc):
-                        reset_fn = getattr(eng, "reset_http_session", None)
-                        if callable(reset_fn):
-                            try:
-                                reset_fn()
-                            except Exception:
-                                pass
-                        continue
-                    lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
-                    _record_failure(
-                        (
-                            False,
-                            lat_ms,
-                            f"Catalogue probe error ({type(exc).__name__}).",
-                            "probe_exception",
-                            None,
-                        )
+            resp, lat_ms, err = _http_call_with_transient_retry(
+                eng, "_http_get", url, headers=headers, timeout=PROBE_TIMEOUT_SEC
+            )
+            if err is not None:
+                _record_failure(
+                    (
+                        False,
+                        lat_ms,
+                        f"Catalogue probe error ({type(err).__name__}).",
+                        "probe_exception",
+                        None,
                     )
-                    resp = None
-                    break
-            if resp is None:
+                )
                 continue
-            lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
             code = int(getattr(resp, "status_code", 0) or 0)
             if code == 200:
                 try:
@@ -340,37 +342,16 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
         url = f"{_api.API_BASE}/subject/search-suggest"
         if eng._host_cooldown_remaining(url) > 0:
             return (False, int((time.perf_counter() - t0) * 1000), "Upstream search host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit")
-        resp = None
-        for attempt in range(2):
-            attempt_t0 = time.perf_counter()
-            try:
-                try:
-                    resp = eng._http_post(
-                        url,
-                        headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-                        json={"keyword": "dune", "perPage": 3},
-                        timeout=PROBE_TIMEOUT_SEC,
-                        retry_transient=False,
-                    )
-                except TypeError:
-                    resp = eng._http_post(
-                        url,
-                        headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-                        json={"keyword": "dune", "perPage": 3},
-                        timeout=PROBE_TIMEOUT_SEC,
-                    )
-                break
-            except Exception as exc:
-                if attempt == 0 and _is_transient_connection_error(exc):
-                    reset_fn = getattr(eng, "reset_http_session", None)
-                    if callable(reset_fn):
-                        try:
-                            reset_fn()
-                        except Exception:
-                            pass
-                    continue
-                raise
-        lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
+        resp, lat_ms, err = _http_call_with_transient_retry(
+            eng,
+            "_http_post",
+            url,
+            headers={"User-Agent": _api.WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            json={"keyword": "dune", "perPage": 3},
+            timeout=PROBE_TIMEOUT_SEC,
+        )
+        if err is not None:
+            return (False, lat_ms, f"Search probe error ({type(err).__name__}).", "probe_exception")
         code = int(getattr(resp, "status_code", 0) or 0)
         if code == 200:
             return (True, lat_ms, f"Upstream search suggest responded HTTP 200 ({lat_ms}ms).", None)
@@ -450,6 +431,108 @@ def _finalize_service(
         failureStreak=next_streak,
         checkedAtMs=checked_at_ms,
     )
+
+
+def _finalize_streaming_check(
+    *,
+    service_id: str,
+    prev_streaks: Dict[str, int],
+    checked_at_ms: int,
+    syn_probe: Optional[Tuple[bool, Optional[int], str, Optional[str]]],
+    errs: int,
+    samples: int,
+    avg_ms: Optional[int],
+    latency_threshold_ms: int,
+    error_category: str,
+    outage_diag_fn: Callable[[int, int, int, float], str],
+    degraded_diag_fn: Callable[[int, int, float], str],
+    slow_diag_fn: Callable[[int, int], str],
+    healthy_telemetry_diag_fn: Callable[[int, int, float], str],
+    unknown_diag: str,
+    syn_ok_diag_fn: Callable[[str, int, int], str],
+    syn_fail_status_fn: Callable[[Optional[str]], Tuple[ServiceStatus, str, bool]],
+    syn_ok_source_pair: Tuple[str, str],
+    syn_ok_degrades_on_latency: bool = False,
+) -> ServiceCheckResult:
+    def _fin(raw_status: ServiceStatus, **kwargs: Any) -> ServiceCheckResult:
+        return _finalize_service(
+            service_id=service_id,
+            raw_status=raw_status,
+            prev_streaks=prev_streaks,
+            checked_at_ms=checked_at_ms,
+            **kwargs,
+        )
+
+    total = samples + errs
+    if total > 0 and errs >= 3 and (errs / total) >= 0.40:
+        fail_rate = (errs / total) * 100.0
+        return _fin(
+            "outage",
+            latency_ms=avg_ms,
+            success_rate=100.0 - fail_rate,
+            sample_count=total,
+            diagnostic=outage_diag_fn(errs, samples, total, fail_rate),
+            failure_category=error_category,
+            source="telemetry",
+            hard_outage=(fail_rate >= 70.0 and errs >= 5),
+        )
+    if syn_probe is not None and not syn_probe[0]:
+        raw_st, src, is_mon_err = syn_fail_status_fn(syn_probe[3])
+        return _fin(
+            raw_st,
+            latency_ms=syn_probe[1],
+            diagnostic=syn_probe[2],
+            failure_category=syn_probe[3],
+            source=src,
+            monitoring_error=is_mon_err,
+        )
+    if total > 0 and ((errs >= 2 and (errs / total) >= 0.15) or (errs >= 1 and (errs / total) >= 0.50)):
+        fail_rate = (errs / total) * 100.0
+        return _fin(
+            "degraded",
+            latency_ms=avg_ms,
+            success_rate=100.0 - fail_rate,
+            sample_count=total,
+            diagnostic=degraded_diag_fn(errs, total, fail_rate),
+            failure_category=error_category,
+            source="telemetry",
+        )
+    if samples >= 5 and avg_ms is not None and avg_ms > latency_threshold_ms:
+        return _fin(
+            "degraded",
+            latency_ms=avg_ms,
+            success_rate=100.0 - (errs / total * 100.0),
+            sample_count=total,
+            diagnostic=slow_diag_fn(avg_ms, samples),
+            failure_category="high_latency",
+            source="telemetry",
+        )
+    if syn_probe is not None and syn_probe[0]:
+        sr = (100.0 - (errs / total * 100.0)) if total > 0 else None
+        raw_st: ServiceStatus = (
+            "degraded"
+            if (syn_ok_degrades_on_latency and syn_probe[1] is not None and syn_probe[1] > latency_threshold_ms)
+            else "operational"
+        )
+        return _fin(
+            raw_st,
+            latency_ms=avg_ms if avg_ms is not None else syn_probe[1],
+            success_rate=sr,
+            sample_count=total or 1,
+            diagnostic=syn_ok_diag_fn(syn_probe[2], samples, errs),
+            source=syn_ok_source_pair[0] if total > 0 else syn_ok_source_pair[1],
+        )
+    if total > 0:
+        success_rate = 100.0 - (errs / total * 100.0)
+        return _fin(
+            "operational",
+            latency_ms=avg_ms,
+            success_rate=success_rate,
+            sample_count=total,
+            diagnostic=healthy_telemetry_diag_fn(samples, errs, success_rate),
+            source="telemetry",
+        )
+    return _fin("unknown", diagnostic=unknown_diag, source="telemetry")
 
 
 def run_status_check(
@@ -758,97 +841,26 @@ def run_status_check(
     sr_perf = perf_map.get("stream_resolve_ms")
     sr_samples = int(sr_perf.get("count", 0) or 0) if isinstance(sr_perf, dict) else 0
     sr_avg_ms = int(sr_perf.get("avgMs", 0)) if isinstance(sr_perf, dict) and sr_perf.get("avgMs") is not None else None
-    sr_total = sr_samples + sr_errs
-
-    if sr_total > 0 and sr_errs >= 3 and (sr_errs / sr_total) >= 0.40:
-        sr_fail_rate = (sr_errs / sr_total) * 100.0
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="outage",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=sr_avg_ms,
-            success_rate=100.0 - sr_fail_rate,
-            sample_count=sr_total,
-            diagnostic=f"High stream-resolution failure rate: {sr_errs}/{sr_total} failed ({sr_fail_rate:.1f}%).",
-            failure_category="stream_resolution_failed",
-            source="telemetry",
-            hard_outage=(sr_fail_rate >= 70.0 and sr_errs >= 5),
-        )
-    elif syn_res is not None and not syn_res[0]:
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="outage",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=syn_res[1],
-            diagnostic=syn_res[2],
-            failure_category=syn_res[3],
-            source="synthetic_probe",
-        )
-    elif sr_total > 0 and ((sr_errs >= 2 and (sr_errs / sr_total) >= 0.15) or (sr_errs >= 1 and (sr_errs / sr_total) >= 0.50)):
-        sr_fail_rate = (sr_errs / sr_total) * 100.0
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="degraded",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=sr_avg_ms,
-            success_rate=100.0 - sr_fail_rate,
-            sample_count=sr_total,
-            diagnostic=f"Elevated stream-resolution failures: {sr_errs}/{sr_total} ({sr_fail_rate:.1f}%).",
-            failure_category="stream_resolution_failed",
-            source="telemetry",
-        )
-    elif sr_samples >= 5 and sr_avg_ms is not None and sr_avg_ms > 5000:
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="degraded",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=sr_avg_ms,
-            success_rate=100.0 - (sr_errs / sr_total * 100.0),
-            sample_count=sr_total,
-            diagnostic=f"Slow stream resolution (avg {sr_avg_ms}ms across {sr_samples} samples).",
-            failure_category="high_latency",
-            source="telemetry",
-        )
-    elif syn_res is not None and syn_res[0]:
-        sr_lat_eff = sr_avg_ms if sr_avg_ms is not None else syn_res[1]
-        sr_sr = (100.0 - (sr_errs / sr_total * 100.0)) if sr_total > 0 else None
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="degraded" if (syn_res[1] is not None and syn_res[1] > 5000) else "operational",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=sr_lat_eff,
-            success_rate=sr_sr,
-            sample_count=sr_total or 1,
-            diagnostic=syn_res[2],
-            source="synthetic_and_telemetry" if sr_total > 0 else "synthetic_probe",
-        )
-    elif sr_total > 0:
-        sr_success_rate = 100.0 - (sr_errs / sr_total * 100.0)
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="operational",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=sr_avg_ms,
-            success_rate=sr_success_rate,
-            sample_count=sr_total,
-            diagnostic=f"Stream resolution healthy ({sr_success_rate:.1f}% success across {sr_total} observed attempts).",
-            source="telemetry",
-        )
-    else:
-        results["streaming_resolution"] = _finalize_service(
-            service_id="streaming_resolution",
-            raw_status="unknown",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            diagnostic=f"No stream-resolution telemetry reported in the last {window_label}; API health does not confirm stream resolution.",
-            source="telemetry",
-        )
+    results["streaming_resolution"] = _finalize_streaming_check(
+        service_id="streaming_resolution",
+        prev_streaks=streaks,
+        checked_at_ms=cur_ms,
+        syn_probe=syn_res,
+        errs=sr_errs,
+        samples=sr_samples,
+        avg_ms=sr_avg_ms,
+        latency_threshold_ms=5000,
+        error_category="stream_resolution_failed",
+        outage_diag_fn=lambda e, _s, t, r: f"High stream-resolution failure rate: {e}/{t} failed ({r:.1f}%).",
+        degraded_diag_fn=lambda e, t, r: f"Elevated stream-resolution failures: {e}/{t} ({r:.1f}%).",
+        slow_diag_fn=lambda lat, s: f"Slow stream resolution (avg {lat}ms across {s} samples).",
+        healthy_telemetry_diag_fn=lambda s, e, sr: f"Stream resolution healthy ({sr:.1f}% success across {s + e} observed attempts).",
+        unknown_diag=f"No stream-resolution telemetry reported in the last {window_label}; API health does not confirm stream resolution.",
+        syn_ok_diag_fn=lambda msg, _s, _e: msg,
+        syn_fail_status_fn=lambda _cat: ("outage", "synthetic_probe", False),
+        syn_ok_source_pair=("synthetic_and_telemetry", "synthetic_probe"),
+        syn_ok_degrades_on_latency=True,
+    )
 
     # --- Service 5: Streaming (Playback Delivery) ---
     # Combines client playback telemetry with synthetic CDN HEAD/range reachability. NEVER fabricates green!
@@ -856,106 +868,31 @@ def run_status_check(
     pb_perf = perf_map.get("player_first_frame_ms")
     pb_starts = int(pb_perf.get("count", 0) or 0) if isinstance(pb_perf, dict) else 0
     pb_avg_ms = int(pb_perf.get("avgMs", 0)) if isinstance(pb_perf, dict) and pb_perf.get("avgMs") is not None else None
-    pb_total = pb_starts + pb_errs
 
-    if pb_total > 0 and pb_errs >= 3 and (pb_errs / pb_total) >= 0.40:
-        pb_fail_rate = (pb_errs / pb_total) * 100.0
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="outage",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=pb_avg_ms,
-            success_rate=100.0 - pb_fail_rate,
-            sample_count=pb_total,
-            diagnostic=f"Playback delivery failing: {pb_errs} playback errors vs {pb_starts} successful starts ({pb_fail_rate:.1f}% failure).",
-            failure_category="playback_error",
-            source="telemetry",
-            hard_outage=(pb_fail_rate >= 70.0 and pb_errs >= 5),
-        )
-    elif syn_cdn is not None and not syn_cdn[0]:
-        is_mon_err = syn_cdn[3] == "probe_exception"
-        raw_cdn: ServiceStatus = (
-            "degraded" if syn_cdn[3] in ("cdn_rate_limit", "cdn_primary_degraded") else "outage"
-        )
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status=raw_cdn,
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=syn_cdn[1],
-            diagnostic=syn_cdn[2],
-            failure_category=syn_cdn[3],
-            source="monitor_error" if is_mon_err else "synthetic_cdn_probe",
-            monitoring_error=is_mon_err,
-        )
-    elif pb_total > 0 and ((pb_errs >= 2 and (pb_errs / pb_total) >= 0.15) or (pb_errs >= 1 and (pb_errs / pb_total) >= 0.50)):
-        pb_fail_rate = (pb_errs / pb_total) * 100.0
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="degraded",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=pb_avg_ms,
-            success_rate=100.0 - pb_fail_rate,
-            sample_count=pb_total,
-            diagnostic=f"Intermittent playback failures: {pb_errs} errors across {pb_total} playback events ({pb_fail_rate:.1f}%).",
-            failure_category="playback_error",
-            source="telemetry",
-        )
-    elif pb_starts >= 5 and pb_avg_ms is not None and pb_avg_ms > 8000:
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="degraded",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=pb_avg_ms,
-            success_rate=100.0 - (pb_errs / pb_total * 100.0),
-            sample_count=pb_total,
-            diagnostic=f"Slow playback startup (avg first frame {pb_avg_ms}ms across {pb_starts} starts).",
-            failure_category="high_latency",
-            source="telemetry",
-        )
-    elif syn_cdn is not None and syn_cdn[0]:
-        pb_sr = (100.0 - (pb_errs / pb_total * 100.0)) if pb_total > 0 else None
-        client_note = (
-            f" Client playback: {pb_starts} starts, {pb_errs} errors."
-            if pb_total > 0
-            else " No recent client playback telemetry."
-        )
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="operational",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=pb_avg_ms if pb_avg_ms is not None else syn_cdn[1],
-            success_rate=pb_sr,
-            sample_count=pb_total or 1,
-            diagnostic=f"{syn_cdn[2]}{client_note}",
-            source="synthetic_cdn_and_telemetry" if pb_total > 0 else "synthetic_cdn_probe",
-        )
-    elif pb_total > 0:
-        pb_success_rate = 100.0 - (pb_errs / pb_total * 100.0)
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="operational",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            latency_ms=pb_avg_ms,
-            success_rate=pb_success_rate,
-            sample_count=pb_total,
-            diagnostic=f"Playback telemetry healthy ({pb_starts} starts, {pb_errs} errors; {pb_success_rate:.1f}% success).",
-            source="telemetry",
-        )
-    else:
-        results["streaming_playback"] = _finalize_service(
-            service_id="streaming_playback",
-            raw_status="unknown",
-            prev_streaks=streaks,
-            checked_at_ms=cur_ms,
-            diagnostic=f"Unverified — no recent playback telemetry (player_first_frame_ms or playback_error) in the last {window_label}.",
-            source="telemetry",
-        )
+    def _cdn_fail_status(cat: Optional[str]) -> Tuple[ServiceStatus, str, bool]:
+        is_mon_err = cat == "probe_exception"
+        raw_cdn: ServiceStatus = "degraded" if cat in ("cdn_rate_limit", "cdn_primary_degraded") else "outage"
+        return (raw_cdn, "monitor_error" if is_mon_err else "synthetic_cdn_probe", is_mon_err)
+
+    results["streaming_playback"] = _finalize_streaming_check(
+        service_id="streaming_playback",
+        prev_streaks=streaks,
+        checked_at_ms=cur_ms,
+        syn_probe=syn_cdn,
+        errs=pb_errs,
+        samples=pb_starts,
+        avg_ms=pb_avg_ms,
+        latency_threshold_ms=8000,
+        error_category="playback_error",
+        outage_diag_fn=lambda e, s, _t, r: f"Playback delivery failing: {e} playback errors vs {s} successful starts ({r:.1f}% failure).",
+        degraded_diag_fn=lambda e, t, r: f"Intermittent playback failures: {e} errors across {t} playback events ({r:.1f}%).",
+        slow_diag_fn=lambda lat, s: f"Slow playback startup (avg first frame {lat}ms across {s} starts).",
+        healthy_telemetry_diag_fn=lambda s, e, sr: f"Playback telemetry healthy ({s} starts, {e} errors; {sr:.1f}% success).",
+        unknown_diag=f"Unverified — no recent playback telemetry (player_first_frame_ms or playback_error) in the last {window_label}.",
+        syn_ok_diag_fn=lambda msg, s, e: f"{msg}" + (f" Client playback: {s} starts, {e} errors." if (s + e) > 0 else " No recent client playback telemetry."),
+        syn_fail_status_fn=_cdn_fail_status,
+        syn_ok_source_pair=("synthetic_cdn_and_telemetry", "synthetic_cdn_probe"),
+    )
 
     # --- Service 6: Download Service ---
     dl_errs = err_map.get("download_error", 0)

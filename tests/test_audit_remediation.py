@@ -9,7 +9,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
 
@@ -20,13 +19,16 @@ from ai import digest_transcribe, orchestrator, tts
 from config import auth as config_auth
 from config import models as config_models
 from config import service as config_service
-from ei import v3_repository
 from gateway.adapters import GeminiRestAdapter
 from gateway.models import GatewayRequestOptions, GatewayRuntimeConfig, TaskPriority, TaskRouteConfig
 from gateway.service import ModelGateway
-from storage.sqlite_firestore import SqliteFirestoreClient
 from watch_party import repository as wp_repo_mod
 from watch_party.validation import WatchPartyError, hash_passcode
+from tests.test_support import (
+    make_ei_v3_repository,
+    make_sqlite_client,
+    make_test_client,
+)
 
 
 def _make_scope(
@@ -57,12 +59,15 @@ def test_c1_01_detail_path_and_stream_id_validation_and_hpp_safety(monkeypatch):
     assert api._validate_detail_path("../etc/passwd") is None
     assert api._validate_stream_id("stream_123-abc") == "stream_123-abc"
     assert api._validate_stream_id("123&x=1") is None
+    assert api._validated_stream_option("   ", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) is None
+    assert api._validated_stream_option("", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) is None
+    assert api._validated_stream_option("hi", api._validate_preferred_lang, "preferred_lang", empty_to_none=True) == "hi"
 
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "0")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "0")
     monkeypatch.setattr(security, "get_api_key", lambda: "")
     monkeypatch.setattr(security, "get_firebase_project_number", lambda: "")
-    client = TestClient(api.app)
+    client = make_test_client()
 
     bad_dp = client.get("/api/stream/12345?detail_path=foo%26subjectId%3D999")
     assert bad_dp.status_code == 400
@@ -125,7 +130,7 @@ def test_c1_09_reset_http_session_preserves_caches():
 def test_c1_10_web_service_body_cap_returns_413(monkeypatch):
     monkeypatch.setenv("MOVIEBOX_REQUIRE_AUTH", "0")
     monkeypatch.setenv("MOVIEBOX_REQUIRE_APPCHECK", "0")
-    client = TestClient(api.app)
+    client = make_test_client()
     oversized = b"x" * (1024 * 1024 + 128)
     resp = client.post(
         "/movies/metadata/runtimes",
@@ -191,7 +196,7 @@ def test_c1_17_cors_wraps_maintenance_503(monkeypatch):
 
     maint = MaintenanceConfig(enabled=True, mode="full", message="Down for maintenance")
     monkeypatch.setattr(config_service, "try_get_active_maintenance_nonblocking", lambda: (True, maint))
-    client = TestClient(api.app)
+    client = make_test_client()
     resp = client.get("/search?q=test", headers={"Origin": "https://laterbox.xyz"})
     assert resp.status_code == 503
     assert resp.headers.get("access-control-allow-origin") == "https://laterbox.xyz"
@@ -199,7 +204,7 @@ def test_c1_17_cors_wraps_maintenance_503(monkeypatch):
 
 def test_c1_04_c1_05_c1_11_c1_16_watch_party_hardening(tmp_path):
     now_holder = {"ms": 1_766_000_000_000}
-    sql_client = SqliteFirestoreClient(db_path=str(tmp_path / "wp.db"))
+    sql_client = make_sqlite_client(tmp_path=tmp_path, filename="wp.db")
     repo = wp_repo_mod.WatchPartyRepository(sql_client, now_ms_fn=lambda: now_holder["ms"])
 
     # C1-16: reject URL-injection characters in subject_id
@@ -392,7 +397,7 @@ def test_c2_09_c2_10_c2_13_f04_f10_f12_contracts(monkeypatch, tmp_path):
     assert "new_episodes" in config_models.ALLOWLISTED_RAIL_IDS
 
     # C2-09: playback_start with completed=True increments both playbackStarts and completions
-    v3_repo = v3_repository.EiV3Repository(db_override=None)
+    v3_repo = make_ei_v3_repository()
     from ei.v3_models import FeedbackEventV3
 
     v3_repo.ingest_feedback(
@@ -464,7 +469,18 @@ def test_e01_and_f12_analytics_range_and_sqlite_breaker(monkeypatch):
         reset_firestore_quota_breaker()
 
 
-def test_c1_06_user_token_respects_appcheck_and_route_allowlist(monkeypatch):
+@pytest.mark.parametrize(
+    ("guest_auth", "path", "error_status"),
+    [
+        ("true", "/home", None),
+        ("true", "/non-allowlisted/admin-probe", 403),
+        ("false", "/home", 401),
+    ],
+    ids=["allowlisted", "outside-allowlist", "guest-auth-disabled"],
+)
+def test_c1_06_user_token_respects_appcheck_and_route_allowlist(
+    monkeypatch, guest_auth, path, error_status
+):
     from fastapi import HTTPException
     from starlette.responses import Response
 
@@ -482,35 +498,24 @@ def test_c1_06_user_token_respects_appcheck_and_route_allowlist(monkeypatch):
         def __init__(self, path: str) -> None:
             self.path = path
 
-    def _make_req(path: str) -> Request:
-        scope = _make_scope(
-            path=path,
-            headers=[(b"x-laterbox-user-token", b"valid-user-jwt")],
-            client_host="8.8.4.4",
-        )
-        scope["route"] = _FakeRoute(path)
-        return Request(scope)
-
-    # 1. Guest/sideloaded auth allowed + App Check required: allowlisted route succeeds
-    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "true")
-    resp_ok = Response()
-    req_ok = _make_req("/home")
-    security.require_api_auth(req_ok, resp_ok)
-    assert req_ok.state.auth_method == "firebase_account"
-    assert resp_ok.headers["X-Laterbox-Auth-Path"] == "firebase_account"
-
-    # 2. Non-allowlisted route is rejected with 403 when App Check is required and absent
-    with pytest.raises(HTTPException) as exc_403:
-        security.require_api_auth(_make_req("/non-allowlisted/admin-probe"), Response())
-    assert exc_403.value.status_code == 403
-    assert exc_403.value.detail["code"] == "appcheck_required"
-
-    # 3. When MOVIEBOX_ALLOW_GUEST_AUTH=false and App Check is required, returns 401
-    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", "false")
-    with pytest.raises(HTTPException) as exc_401:
-        security.require_api_auth(_make_req("/home"), Response())
-    assert exc_401.value.status_code == 401
-    assert exc_401.value.detail["code"] == "appcheck_required"
+    scope = _make_scope(
+        path=path,
+        headers=[(b"x-laterbox-user-token", b"valid-user-jwt")],
+        client_host="8.8.4.4",
+    )
+    scope["route"] = _FakeRoute(path)
+    request = Request(scope)
+    response = Response()
+    monkeypatch.setenv("MOVIEBOX_ALLOW_GUEST_AUTH", guest_auth)
+    if error_status is None:
+        security.require_api_auth(request, response)
+        assert request.state.auth_method == "firebase_account"
+        assert response.headers["X-Laterbox-Auth-Path"] == "firebase_account"
+    else:
+        with pytest.raises(HTTPException) as exc:
+            security.require_api_auth(request, response)
+        assert exc.value.status_code == error_status
+        assert exc.value.detail["code"] == "appcheck_required"
 
 
 def test_pass7_leave_room_session_id_and_streaming_413_and_gateway_budget(tmp_path):
@@ -518,7 +523,7 @@ def test_pass7_leave_room_session_id_and_streaming_413_and_gateway_budget(tmp_pa
 
     # 1. P1 #3: leave_room rejects superseded session_id without evicting active session
     now_holder = {"ms": 1_766_000_000_000}
-    sql_client = SqliteFirestoreClient(db_path=str(tmp_path / "wp_leave.db"))
+    sql_client = make_sqlite_client(tmp_path=tmp_path, filename="wp_leave.db")
     repo = wp_repo_mod.WatchPartyRepository(sql_client, now_ms_fn=lambda: now_holder["ms"])
     validated = repo.validate_create_inputs(
         party_name="Leave Guard",

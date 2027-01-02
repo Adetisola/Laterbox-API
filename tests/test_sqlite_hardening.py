@@ -12,16 +12,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 from analytics.repository import InMemoryAnalyticsRepository, set_analytics_repository_for_testing
 from ei.v3_repository import EiV3Repository
-from storage.sqlite_firestore import SqliteFirestoreClient, SqliteTransaction
+from storage.sqlite_firestore import SqliteTransaction
+from tests.test_support import make_sqlite_client, make_test_client
 
 
 def test_sqlite_transaction_commit_and_rollback(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "tx.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="tx.db")
     try:
         ref = db.collection("leases").document("scope_1")
         counter_ref = db.collection("counters").document("c1")
@@ -74,8 +74,8 @@ def test_sqlite_transaction_firestore_transactional_decorator_and_concurrent_lea
     from google.cloud import firestore as fb_fs
 
     db_path = str(tmp_path / "leases.db")
-    db1 = SqliteFirestoreClient(db_path)
-    db2 = SqliteFirestoreClient(db_path)
+    db1 = make_sqlite_client(db_path)
+    db2 = make_sqlite_client(db_path)
     try:
         # 1. Direct @fb_fs.transactional compatibility including rollback on error
         target = db1.collection("txn_demo").document("d1")
@@ -122,7 +122,7 @@ def test_sqlite_transaction_firestore_transactional_decorator_and_concurrent_lea
         assert all(reason == "lease_held" for _, reason in losers)
 
         # 3. Concurrent refresh lease acquisition across separate connections (simulating multi-worker processes)
-        clients = [db1, db2] + [SqliteFirestoreClient(db_path) for _ in range(2)]
+        clients = [db1, db2] + [make_sqlite_client(db_path) for _ in range(2)]
         try:
             repos = [EiV3Repository(prefix="testlb", db_override=c) for c in clients]
             barrier_multi = threading.Barrier(len(repos))
@@ -154,7 +154,7 @@ def test_sqlite_transaction_firestore_transactional_decorator_and_concurrent_lea
 
 def test_rollup_tables_schema_indexes_and_sql_helpers(tmp_path: Path):
     db_path = str(tmp_path / "rollups.db")
-    db = SqliteFirestoreClient(db_path)
+    db = make_sqlite_client(db_path)
     try:
         tables = {
             row[0]
@@ -246,7 +246,7 @@ def test_rollup_tables_schema_indexes_and_sql_helpers(tmp_path: Path):
         db.close()
 
     # Re-opening verifies idempotent schema init
-    db_reopen = SqliteFirestoreClient(db_path)
+    db_reopen = make_sqlite_client(db_path)
     try:
         assert len(db_reopen.execute_sql("SELECT * FROM lb_ei_reaction_daily")) == 2
     finally:
@@ -254,7 +254,7 @@ def test_rollup_tables_schema_indexes_and_sql_helpers(tmp_path: Path):
 
 
 def test_prune_expired_docs_and_hourly_throttle(tmp_path: Path):
-    db = SqliteFirestoreClient(str(tmp_path / "prune.db"))
+    db = make_sqlite_client(tmp_path=tmp_path, filename="prune.db")
     try:
         assert db.get_last_pruned_at_ms() is None
 
@@ -331,7 +331,7 @@ def test_analytics_ingest_bypasses_firestore_quota_breaker_on_sqlite(monkeypatch
     now_ms = int(time.time() * 1000)
     repo = InMemoryAnalyticsRepository(clock_ms=lambda: now_ms)
     set_analytics_repository_for_testing(repo)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     payload = {
         "events": [
             {

@@ -2,121 +2,50 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
-
-from fastapi.testclient import TestClient
-
 import api
-from analytics.models import AnalyticsEventInput
 from analytics.repository import FirestoreAnalyticsRepository
-from config import auth as config_auth
 from config import service as config_service
-from config.models import AdminPrincipal, DraftConfigRecord, PublishedConfigRecord, default_config_payload
+from config.models import PublishedConfigRecord, default_config_payload
 from ei.v3_repository import USER_STATE_CACHE_TTL_SEC
 from firestore_telemetry import (
     get_firestore_telemetry_snapshot,
     reset_firestore_telemetry_for_testing,
 )
+from tests.test_support import (
+    FirestoreCollectionRef,
+    FirestoreQuery,
+    InMemoryFirestoreDb,
+    make_analytics_event,
+    make_test_client,
+)
 
 
-class _Snap:
-    def __init__(self, doc_id: str, data: Dict[str, Any] | None) -> None:
-        self.id = doc_id
-        self._data = dict(data) if data is not None else None
-        self.exists = data is not None
+class _NoOpFilterCollection(FirestoreCollectionRef):
+    """Preserves historical _CountingDb.where() no-op behavior for audit tests."""
 
-    def to_dict(self) -> Dict[str, Any] | None:
-        return dict(self._data) if self._data is not None else None
+    def where(self, *args, **kwargs):
+        return FirestoreQuery(self._db, self._path)
 
 
-class _DocRef:
-    def __init__(self, col: "_Col", doc_id: str) -> None:
-        self._col = col
-        self.id = doc_id
-
-    def get(self) -> _Snap:
-        self._col.db.reads_by_col[self._col.name] = self._col.db.reads_by_col.get(self._col.name, 0) + 1
-        return _Snap(self.id, self._col.docs.get(self.id))
-
-    def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-        self._col.db.writes_by_col[self._col.name] = self._col.db.writes_by_col.get(self._col.name, 0) + 1
-        if merge and self.id in self._col.docs:
-            self._col.docs[self.id].update(data)
-        else:
-            self._col.docs[self.id] = dict(data)
+class _CountingDb(InMemoryFirestoreDb):
+    def _collection_for_path(self, path):
+        col = self.cols.get(path)
+        if col is None:
+            col = _NoOpFilterCollection(self, path)
+            self.cols[path] = col
+        return col
 
 
-class _Query:
-    def __init__(self, col: "_Col") -> None:
-        self._col = col
-        self._limit: int | None = None
-
-    def where(self, *args: Any, **kwargs: Any) -> "_Query":
-        return self
-
-    def limit(self, n: int) -> "_Query":
-        self._limit = n
-        return self
-
-    def stream(self) -> List[_Snap]:
-        items = list(self._col.docs.items())
-        if self._limit is not None:
-            items = items[: self._limit]
-        self._col.db.reads_by_col[self._col.name] = self._col.db.reads_by_col.get(self._col.name, 0) + len(items)
-        return [_Snap(k, v) for k, v in items]
-
-
-class _Col:
-    def __init__(self, db: "_CountingDb", name: str) -> None:
-        self.db = db
-        self.name = name
-        self.docs: Dict[str, Dict[str, Any]] = {}
-
-    def document(self, doc_id: str) -> _DocRef:
-        return _DocRef(self, doc_id)
-
-    def where(self, *args: Any, **kwargs: Any) -> _Query:
-        return _Query(self)
-
-
-class _WriteBatch:
-    def __init__(self) -> None:
-        self._ops: List[tuple[_DocRef, Dict[str, Any], bool]] = []
-
-    def set(self, ref: _DocRef, data: Dict[str, Any], merge: bool = False) -> None:
-        self._ops.append((ref, data, merge))
-
-    def commit(self) -> None:
-        for ref, data, merge in self._ops:
-            ref.set(data, merge=merge)
-
-
-class _CountingDb:
-    def __init__(self) -> None:
-        self.cols: Dict[str, _Col] = {}
-        self.reads_by_col: Dict[str, int] = {}
-        self.writes_by_col: Dict[str, int] = {}
-
-    def collection(self, name: str) -> _Col:
-        return self.cols.setdefault(name, _Col(self, name))
-
-    def get_all(self, refs: List[_DocRef]) -> List[_Snap]:
-        return [r.get() for r in refs]
-
-    def batch(self) -> _WriteBatch:
-        return _WriteBatch()
-
-
-def _hb_event(eid: str, sid: str, ts_ms: int, *, offline: bool = False) -> AnalyticsEventInput:
-    return AnalyticsEventInput(
-        eventId=eid,
-        eventType="app_session_heartbeat",
-        installId="install_0001",
-        sessionId=sid,
-        versionName="1.0.95",
-        versionCode=95,
-        timestampMs=ts_ms,
-        isOfflineReplay=offline,
+def _hb_event(eid: str, sid: str, ts_ms: int, *, offline: bool = False):
+    return make_analytics_event(
+        eid,
+        "app_session_heartbeat",
+        ts_ms=ts_ms,
+        install_id="install_0001",
+        session_id=sid,
+        version_name="1.0.95",
+        version_code=95,
+        is_offline_replay=offline,
     )
 
 
@@ -148,7 +77,7 @@ def test_heartbeat_only_batch_skips_events_installs_and_windows_reads():
     assert res_stale["acceptedCount"] == 1
     assert res_stale["liveUpdated"] == 0
     assert db.writes_by_col.get("testlb_analytics_live_sessions", 0) == 0
-    assert db.cols["testlb_analytics_live_sessions"].docs["session_0001"]["lastHeartbeatAtMs"] == now_ms
+    assert db.store["testlb_analytics_live_sessions"]["session_0001"]["lastHeartbeatAtMs"] == now_ms
 
     # Offline-replayed heartbeat triggers zero Firestore reads at all
     db.reads_by_col.clear()
@@ -225,7 +154,7 @@ def test_ei_v3_user_state_cache_ttl_increased():
 
 def test_firestore_telemetry_records_route_and_low_cardinality_ops():
     reset_firestore_telemetry_for_testing()
-    app_client = TestClient(api.app)
+    app_client = make_test_client(api.app)
     app_client.get("/health")
     snap = get_firestore_telemetry_snapshot()
     assert "totals" in snap
@@ -364,81 +293,31 @@ def test_ei_v3_serving_pool_avoids_full_shard_scan_on_cold_start():
 
 
 def test_analytics_batch_merges_multiple_same_day_daily_writes_into_one():
-    from analytics.models import AnalyticsEventInput
-    from analytics.repository import FirestoreAnalyticsRepository
-
-    class _Snap:
-        def __init__(self, doc_id: str, data=None):
-            self.id = doc_id
-            self._data = data
-            self.exists = data is not None
-
-        def to_dict(self):
-            return self._data
-
-    class _DocRef:
-        def __init__(self, col_name: str, doc_id: str):
-            self.col_name = col_name
-            self.id = doc_id
-
-    class _Col:
-        def __init__(self, name: str):
-            self.name = name
-
-        def document(self, doc_id: str):
-            return _DocRef(self.name, doc_id)
-
-    class _Batch:
-        def __init__(self, log: list):
-            self._log = log
-
-        def set(self, ref, data, merge=False):
-            self._log.append((ref.col_name, ref.id, data, merge))
-
-        def commit(self):
-            pass
-
-    class _Db:
-        def __init__(self):
-            self.writes: list = []
-
-        def collection(self, name: str):
-            return _Col(name)
-
-        def get_all(self, refs):
-            return [_Snap(r.id, None) for r in refs]
-
-        def batch(self):
-            return _Batch(self.writes)
-
-    db = _Db()
+    db = _CountingDb()
     repo = FirestoreAnalyticsRepository(prefix="testlb")
     repo._db = lambda: db  # type: ignore[method-assign]
 
     now_ms = 1_765_000_000_000
     events = [
-        AnalyticsEventInput(
-            eventId=f"ev_merge_{i}",
-            installId="inst_merge_1",
-            sessionId="sess_merge_1",
-            eventType="screen_viewed",
-            screenId="inbox",
-            timestampMs=now_ms + i * 1000,
-            versionName="2.6.0",
-            versionCode=260,
+        make_analytics_event(
+            f"ev_merge_{i}",
+            "screen_viewed",
+            ts_ms=now_ms + i * 1000,
+            install_id="inst_merge_1",
+            session_id="sess_merge_1",
+            screen_id="inbox",
+            version_name="2.6.0",
+            version_code=260,
         )
         for i in range(10)
     ]
 
     res = repo.ingest_events(events, now_ms=now_ms + 15_000)
     assert res["acceptedCount"] == 10
-    daily_writes = [w for w in db.writes if w[0] == "testlb_analytics_daily"]
-    assert len(daily_writes) == 1
-    daily_payload = daily_writes[0][2]
-    ev_inc = daily_payload["eventsCount"]
-    assert getattr(ev_inc, "value", ev_inc) == 10
-    screen_inc = daily_payload["screens"]["inbox"]
-    assert getattr(screen_inc, "value", screen_inc) == 10
+    assert db.writes_by_col.get("testlb_analytics_daily", 0) == 1
+    daily_payload = db.store["testlb_analytics_daily"][next(iter(db.store["testlb_analytics_daily"]))]
+    assert daily_payload["eventsCount"] == 10
+    assert daily_payload["screens"]["inbox"] == 10
 
 
 def test_shared_firestore_quota_breaker_short_circuits_analytics_notifications_and_ei_v3_with_429(monkeypatch):
@@ -460,7 +339,7 @@ def test_shared_firestore_quota_breaker_short_circuits_analytics_notifications_a
     monkeypatch.setattr("notifications_intel.routes.get_notifications_repository", lambda: notif_repo)
     monkeypatch.setattr("ei.v3_routes.get_ei_v3_repository", lambda: ei_repo)
 
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
     headers = {"X-API-Key": "test-key", "X-Laterbox-Install-Id": "inst_breaker_1"}
 
     try:

@@ -1002,29 +1002,58 @@ def _prune_bucket_map(buckets: "OrderedDict[str, deque]", now: float) -> None:
         buckets.popitem(last=False)
 
 
+def _touch_sliding_bucket_locked(
+    buckets: "OrderedDict[str, deque]",
+    key: str,
+    cutoff: float,
+    now: float,
+    *,
+    create: bool = True,
+    prune: bool = False,
+) -> Optional[deque]:
+    if prune:
+        _prune_bucket_map(buckets, now)
+    entries = buckets.get(key)
+    if entries is None:
+        if not create:
+            return None
+        entries = deque()
+        buckets[key] = entries
+        return entries
+    while entries and entries[0] <= cutoff:
+        entries.popleft()
+    if not entries and not create:
+        buckets.pop(key, None)
+        return None
+    buckets.move_to_end(key)
+    return entries
+
+
+def _raise_rate_limited(code: str, message: str, window: float, now: float, oldest: float) -> None:
+    retry_after = max(1, int(round(window - (now - oldest))))
+    raise HTTPException(
+        status_code=429,
+        detail={
+            "code": code,
+            "message": message,
+            "retry_after_seconds": retry_after,
+        },
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 def _check_auth_failure_rate_limit(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
     with _guest_rate_lock:
-        entries = _guest_failure_buckets.get(ip)
-        if entries is None:
-            return
-        while entries and entries[0] <= cutoff:
-            entries.popleft()
-        if not entries:
-            _guest_failure_buckets.pop(ip, None)
-            return
-        _guest_failure_buckets.move_to_end(ip)
-        if len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
-            retry_after = max(1, int(round(_GUEST_FAILURE_WINDOW_SECONDS - (now - entries[0]))))
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "auth_rate_limited",
-                    "message": "Too many failed authentication attempts. Please try again later.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={"Retry-After": str(retry_after)},
+        entries = _touch_sliding_bucket_locked(_guest_failure_buckets, ip, cutoff, now, create=False)
+        if entries is not None and len(entries) >= _GUEST_FAILURE_MAX_ATTEMPTS:
+            _raise_rate_limited(
+                "auth_rate_limited",
+                "Too many failed authentication attempts. Please try again later.",
+                _GUEST_FAILURE_WINDOW_SECONDS,
+                now,
+                entries[0],
             )
 
 
@@ -1032,15 +1061,8 @@ def _record_auth_failure(ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _GUEST_FAILURE_WINDOW_SECONDS
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_failure_buckets, now)
-        entries = _guest_failure_buckets.get(ip)
-        if entries is None:
-            entries = deque()
-            _guest_failure_buckets[ip] = entries
-        else:
-            while entries and entries[0] <= cutoff:
-                entries.popleft()
-            _guest_failure_buckets.move_to_end(ip)
+        entries = _touch_sliding_bucket_locked(_guest_failure_buckets, ip, cutoff, now, create=True, prune=True)
+        assert entries is not None
         entries.append(now)
 
 
@@ -1048,48 +1070,16 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
     max_uid, max_ip, window = _GUEST_CATEGORY_LIMITS.get(category, (60, 120, 60.0))
     now = time.monotonic()
     cutoff = now - window
-    uid_key = f"uid:{category}:{uid}"
-    ip_key = f"ip:{category}:{ip}"
     with _guest_rate_lock:
-        _prune_bucket_map(_guest_rate_buckets, now)
-        uid_entries = _guest_rate_buckets.get(uid_key)
-        if uid_entries is None:
-            uid_entries = deque()
-            _guest_rate_buckets[uid_key] = uid_entries
-        else:
-            while uid_entries and uid_entries[0] <= cutoff:
-                uid_entries.popleft()
-            _guest_rate_buckets.move_to_end(uid_key)
-        ip_entries = _guest_rate_buckets.get(ip_key)
-        if ip_entries is None:
-            ip_entries = deque()
-            _guest_rate_buckets[ip_key] = ip_entries
-        else:
-            while ip_entries and ip_entries[0] <= cutoff:
-                ip_entries.popleft()
-            _guest_rate_buckets.move_to_end(ip_key)
-        if len(uid_entries) >= max_uid:
-            retry_after = max(1, int(round(window - (now - uid_entries[0]))))
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "guest_rate_limited",
-                    "message": "Session rate limit reached. Please wait a moment and try again.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={"Retry-After": str(retry_after)},
-            )
-        if len(ip_entries) >= max_ip:
-            retry_after = max(1, int(round(window - (now - ip_entries[0]))))
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "code": "guest_rate_limited",
-                    "message": "Network rate limit reached. Please wait a moment and try again.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={"Retry-After": str(retry_after)},
-            )
+        uid_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, f"uid:{category}:{uid}", cutoff, now, prune=True)
+        ip_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, f"ip:{category}:{ip}", cutoff, now, prune=False)
+        assert uid_entries is not None and ip_entries is not None
+        for entries, limit, msg in (
+            (uid_entries, max_uid, "Session rate limit reached. Please wait a moment and try again."),
+            (ip_entries, max_ip, "Network rate limit reached. Please wait a moment and try again."),
+        ):
+            if len(entries) >= limit:
+                _raise_rate_limited("guest_rate_limited", msg, window, now, entries[0])
         uid_entries.append(now)
         ip_entries.append(now)
 

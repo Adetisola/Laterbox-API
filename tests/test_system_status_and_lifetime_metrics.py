@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
-from analytics.models import AnalyticsEventInput
 from analytics.repository import FirestoreAnalyticsRepository, InMemoryAnalyticsRepository
 from config import auth as config_auth
 from config.models import AdminPrincipal
@@ -19,11 +17,15 @@ from status_monitoring.models import (
     sanitize_diagnostic,
 )
 from status_monitoring.repository import (
-    FirestoreStatusRepository,
     InMemoryStatusRepository,
     set_status_repository_for_testing,
 )
 from status_monitoring.routes import reset_status_rate_limits_for_testing
+from tests.test_support import (
+    InMemoryFirestoreDb,
+    make_analytics_event,
+    make_test_client,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -36,15 +38,13 @@ def _mk_event(
     session_id: str,
     ts_ms: int,
     event_type: str = "app_session_started",
-) -> AnalyticsEventInput:
-    return AnalyticsEventInput(
-        eventId=event_id,
-        eventType=event_type,
-        installId=install_id,
-        sessionId=session_id,
-        versionCode=97,
-        versionName="1.0.97",
-        timestampMs=ts_ms,
+):
+    return make_analytics_event(
+        event_id,
+        event_type,
+        ts_ms=ts_ms,
+        install_id=install_id,
+        session_id=session_id,
     )
 
 
@@ -58,6 +58,25 @@ def _fail_probe(err_code: str = "http_503", msg: str = "Upstream returned HTTP 5
 
 def _ok_auth():
     return lambda: (True, "Firebase auth ready.")
+
+
+def _check(**overrides: Any):
+    import time
+
+    defaults: Dict[str, Any] = {
+        "now_ms": int(time.time() * 1000),
+        "analytics_overview": {"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
+        "maintenance_state": (False, "none"),
+        "firestore_telemetry_snapshot": {"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+        "ei_sync_state": {},
+        "gateway_metrics": {},
+        "catalogue_probe_fn": _ok_probe(120),
+        "search_probe_fn": _ok_probe(100),
+        "firestore_probe_fn": _ok_probe(40),
+        "auth_ready_fn": _ok_auth(),
+    }
+    defaults.update(overrides)
+    return run_status_check(**defaults)
 
 
 # ---------------------------------------------------------------------------
@@ -104,77 +123,23 @@ def test_firestore_lifetime_install_counter_seeds_via_count_and_avoids_fabricati
         def get(self):
             return [[_AggItem(self._n)]]
 
-    class _Snap:
-        def __init__(self, doc_id: str, data: Optional[Dict[str, Any]]) -> None:
-            self.id = doc_id
-            self._data = dict(data) if data is not None else None
-            self.exists = data is not None
-
-        def to_dict(self):
-            return dict(self._data) if self._data is not None else None
-
-    class _DocRef:
-        def __init__(self, col: "_Col", doc_id: str) -> None:
-            self._col = col
-            self.id = doc_id
-
-        def get(self, transaction=None):
-            return _Snap(self.id, self._col.docs.get(self.id))
-
-        def set(self, data: Dict[str, Any], merge: bool = False):
-            if merge and self.id in self._col.docs:
-                self._col.docs[self.id].update(data)
-            else:
-                self._col.docs[self.id] = dict(data)
-
-    class _Col:
-        def __init__(self, name: str, with_count: bool) -> None:
-            self.name = name
-            self.docs: Dict[str, Dict[str, Any]] = {}
-            self._with_count = with_count
-
-        def document(self, doc_id: str) -> _DocRef:
-            return _DocRef(self, doc_id)
-
-        def where(self, *args, **kwargs):
-            return self
-
-        def limit(self, n: int):
-            return self
-
-        def stream(self):
-            return [_Snap(k, v) for k, v in self.docs.items()]
-
-        def count(self):
-            if not self._with_count:
-                raise AttributeError("no count")
-            return _CountQuery(len(self.docs))
-
-    class _Transaction:
-        def run(self, fn):
-            return fn(self)
-
-        def set(self, ref, data, merge=False):
-            ref.set(data, merge=merge)
-
-    class _Db:
-        def transaction(self):
-            return _Transaction()
-
+    class _CountDb(InMemoryFirestoreDb):
         def __init__(self, with_count: bool) -> None:
-            self.cols: Dict[str, _Col] = {}
+            super().__init__()
             self._with_count = with_count
 
-        def collection(self, name: str) -> _Col:
-            return self.cols.setdefault(name, _Col(name, self._with_count))
-
-        def get_all(self, refs):
-            return [r.get() for r in refs]
+        def collection(self, name: str):
+            col = super().collection(name)
+            if self._with_count:
+                col.count = lambda c=col: _CountQuery(len(c.docs))  # type: ignore[attr-defined]
+            elif hasattr(col, "count"):
+                delattr(col, "count")
+            return col
 
     now_ms = 1_760_000_000_000
 
     # Case A: count() available -> seeds exact lifetime counter (including installs older than 45d)
-    db_exact = _Db(with_count=True)
+    db_exact = _CountDb(with_count=True)
     inst_col = db_exact.collection("t_analytics_installs")
     inst_col.docs["old_inst_1"] = {"installId": "old_inst_1", "lastSeenAtMs": now_ms - 60 * 86_400_000}
     inst_col.docs["new_inst_2"] = {"installId": "new_inst_2", "firstSeenAtMs": now_ms - 3600_000, "lastSeenAtMs": now_ms - 1000}
@@ -189,7 +154,7 @@ def test_firestore_lifetime_install_counter_seeds_via_count_and_avoids_fabricati
     assert ov["kpis"]["newInstalls24h"] == 1
 
     # Case B: count() unavailable and no counter doc -> never fabricates an all-time number
-    db_no_count = _Db(with_count=False)
+    db_no_count = _CountDb(with_count=False)
     db_no_count.collection("t_analytics_installs").docs["new_inst_2"] = {
         "installId": "new_inst_2",
         "lastSeenAtMs": now_ms - 1000,
@@ -265,17 +230,11 @@ def test_api_health_never_implies_streaming_playback_operational():
     now_ms = 1_760_000_000_000
     # Empty telemetry: API, catalogue, search, firestore, auth are healthy,
     # but streaming_resolution and streaming_playback MUST be 'unknown' (never fabricated green).
-    run = run_status_check(
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+    run = _check(
         ei_sync_state={"lastStatus": "COMPLETED", "lastCompletedAtMs": now_ms - 3600_000},
-        gateway_metrics={"globalPaused": False, "circuitBreakers": {}},
         catalogue_probe_fn=_ok_probe(150),
         search_probe_fn=_ok_probe(140),
         firestore_probe_fn=_ok_probe(45),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["core_api"].status == "operational"
     assert run.services["catalogue"].status == "operational"
@@ -300,17 +259,9 @@ def test_streaming_resolution_vs_playback_delivery_failure_distinguishable():
         ],
         "topFeatures": [],
     }
-    run = run_status_check(
-        now_ms=now_ms,
+    run = _check(
         analytics_overview=analytics_ov,
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
         ei_sync_state={"lastStatus": "COMPLETED", "lastCompletedAtMs": now_ms - 1800_000},
-        gateway_metrics={"globalPaused": False, "circuitBreakers": {}},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(110),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["core_api"].status == "operational"
     assert run.services["streaming_resolution"].status == "operational"
@@ -320,17 +271,11 @@ def test_streaming_resolution_vs_playback_delivery_failure_distinguishable():
 
 def test_latency_threshold_triggers_degraded_and_monitoring_error_flagged():
     now_ms = 1_760_000_000_000
-    run = run_status_check(
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
+    run = _check(
         ei_sync_state={"lastStatus": "COMPLETED", "lastCompletedAtMs": now_ms - 1800_000},
-        gateway_metrics={"globalPaused": False, "circuitBreakers": {}},
         catalogue_probe_fn=_fail_probe("probe_exception", "Catalogue probe error (ReadTimeout)."),
         search_probe_fn=_ok_probe(3200),  # above 2500ms threshold
         firestore_probe_fn=_ok_probe(50),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["catalogue"].monitoringError is True
     assert run.services["catalogue"].source == "monitor_error"
@@ -354,18 +299,11 @@ def test_status_repo_lock_cooldown_timelines_and_incident_recovery():
     assert ok2 is False and reason2 == "locked"
 
     # Record outage run (streak=1 so search confirms outage)
-    run_outage = run_status_check(
+    run_outage = _check(
         prev_streaks={"search": 1},
         now_ms=t0,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
         catalogue_probe_fn=_ok_probe(100),
         search_probe_fn=_fail_probe("http_503", "Upstream search returned HTTP 503."),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     repo.record_check_run(run_outage)
 
@@ -377,18 +315,10 @@ def test_status_repo_lock_cooldown_timelines_and_incident_recovery():
     t1 = t0 + 35 * 60 * 1000
     ok_next, _ = repo.try_acquire_refresh_lock(now_ms=t1)
     assert ok_next is True
-    run_recover = run_status_check(
+    run_recover = _check(
         prev_streaks=repo.get_failure_streaks(),
         now_ms=t1,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
         catalogue_probe_fn=_ok_probe(100),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     repo.record_check_run(run_recover)
 
@@ -420,7 +350,7 @@ def test_status_endpoints_require_admin_auth_and_enforce_rate_limits(monkeypatch
     reset_status_rate_limits_for_testing()
     repo = InMemoryStatusRepository()
     set_status_repository_for_testing(repo)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     try:
         # Unauthenticated requests must be rejected (401)
@@ -436,21 +366,16 @@ def test_status_endpoints_require_admin_auth_and_enforce_rate_limits(monkeypatch
         # Patch run_status_check inside routes to avoid network calls
         import status_monitoring.routes as status_routes
 
-        def _fake_check(prev_streaks=None):
-            return run_status_check(
+        monkeypatch.setattr(
+            status_routes,
+            "run_status_check",
+            lambda prev_streaks=None: _check(
                 prev_streaks=prev_streaks,
-                analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-                maintenance_state=(False, "none"),
-                firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-                ei_sync_state={},
-                gateway_metrics={},
                 catalogue_probe_fn=_ok_probe(80),
                 search_probe_fn=_ok_probe(90),
                 firestore_probe_fn=_ok_probe(30),
-                auth_ready_fn=_ok_auth(),
-            )
-
-        monkeypatch.setattr(status_routes, "run_status_check", _fake_check)
+            ),
+        )
 
         r_get = client.get("/config/v1/admin/status/overview?range=24h")
         assert r_get.status_code == 200
@@ -493,43 +418,27 @@ def test_synthetic_stream_and_cdn_probe_distinguishes_resolution_vs_cdn_delivery
     now_ms = 1_760_000_000_000
 
     # Case A: Both synthetic resolution & CDN HEAD check pass even with zero client telemetry
-    run_ok = run_status_check(
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
+    run_ok = _check(
         catalogue_probe_fn=lambda: (True, 120, "Catalogue OK", None, "sub_123"),
         search_probe_fn=_ok_probe(110),
-        firestore_probe_fn=_ok_probe(40),
         stream_probe_fn=lambda sid: (
             (True, 320, f"Resolved 3 streams for {sid}", None),
             (True, 180, "CDN playback URL reachable (HTTP 206, 180ms).", None),
         ),
-        auth_ready_fn=_ok_auth(),
     )
     assert run_ok.services["streaming_resolution"].status == "operational"
     assert run_ok.services["streaming_playback"].status == "operational"
     assert run_ok.overallStatus == "operational"
 
     # Case B: Resolution succeeds, but CDN returns HTTP 403 on 2nd consecutive check -> partial_outage
-    run_cdn_fail = run_status_check(
+    run_cdn_fail = _check(
         prev_streaks={"streaming_playback": 1},
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
         catalogue_probe_fn=lambda: (True, 120, "Catalogue OK", None, "sub_123"),
         search_probe_fn=_ok_probe(110),
-        firestore_probe_fn=_ok_probe(40),
         stream_probe_fn=lambda sid: (
             (True, 300, "Resolved 2 streams", None),
             (False, 210, "CDN playback URL returned HTTP 403 (210ms).", "cdn_http_403"),
         ),
-        auth_ready_fn=_ok_auth(),
     )
     assert run_cdn_fail.services["streaming_resolution"].status == "operational"
     assert run_cdn_fail.services["streaming_playback"].status == "outage"
@@ -550,35 +459,16 @@ def test_whatsapp_alerts_fire_only_on_confirmed_outage_and_recovery(monkeypatch:
 
     now_ms = 1_760_000_000_000
     # 1. Degraded transition -> NO WhatsApp alert
-    run_deg = run_status_check(
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(100),
-        search_probe_fn=_ok_probe(3200),  # degraded
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
-    )
+    run_deg = _check(catalogue_probe_fn=_ok_probe(100), search_probe_fn=_ok_probe(3200))
     ev_deg = evaluate_and_send_transition_alerts({"search": "operational"}, run_deg, http_get_fn=_mock_get)
     assert ev_deg == []
     assert len(sent_urls) == 0
 
     # 2. Confirmed outage transition (streak=1 -> outage) -> sends 1 WhatsApp outage alert
-    run_out = run_status_check(
+    run_out = _check(
         prev_streaks={"search": 1},
-        now_ms=now_ms,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
         catalogue_probe_fn=_ok_probe(100),
         search_probe_fn=_fail_probe("http_503", "Search failed calling https://secret.example.com?token=xyz"),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     ev_out = evaluate_and_send_transition_alerts({"search": "degraded"}, run_out, http_get_fn=_mock_get)
     assert len(ev_out) == 1 and ev_out[0]["transition"] == "outage" and ev_out[0]["sent"] is True
@@ -591,18 +481,7 @@ def test_whatsapp_alerts_fire_only_on_confirmed_outage_and_recovery(monkeypatch:
     assert len(sent_urls) == 1
 
     # 4. Recovery (outage -> operational) -> sends 1 recovery alert
-    run_rec = run_status_check(
-        now_ms=now_ms + 60_000,
-        analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(100),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
-    )
+    run_rec = _check(now_ms=now_ms + 60_000, catalogue_probe_fn=_ok_probe(100))
     ev_rec = evaluate_and_send_transition_alerts({"search": "outage"}, run_rec, http_get_fn=_mock_get)
     assert len(ev_rec) == 1 and ev_rec[0]["transition"] == "recovered" and ev_rec[0]["sent"] is True
     assert len(sent_urls) == 2
@@ -614,7 +493,7 @@ def test_internal_tick_secret_and_test_alert_endpoints(monkeypatch: pytest.Monke
     reset_status_rate_limits_for_testing()
     repo = InMemoryStatusRepository()
     set_status_repository_for_testing(repo)
-    client = TestClient(api.app)
+    client = make_test_client(api.app)
 
     try:
         # Unconfigured secret -> 503
@@ -633,17 +512,11 @@ def test_internal_tick_secret_and_test_alert_endpoints(monkeypatch: pytest.Monke
         monkeypatch.setattr(
             status_routes,
             "run_status_check",
-            lambda prev_streaks=None: run_status_check(
+            lambda prev_streaks=None: _check(
                 prev_streaks=prev_streaks,
-                analytics_overview={"kpis": {"totalEvents": 0}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-                maintenance_state=(False, "none"),
-                firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-                ei_sync_state={},
-                gateway_metrics={},
                 catalogue_probe_fn=_ok_probe(90),
                 search_probe_fn=_ok_probe(80),
                 firestore_probe_fn=_ok_probe(30),
-                auth_ready_fn=_ok_auth(),
             ),
         )
         r_ok = client.post(
@@ -736,9 +609,8 @@ def test_ntfy_push_alert_delivery_and_priority(monkeypatch: pytest.MonkeyPatch):
 def test_client_network_timeouts_alone_never_declare_core_api_major_outage():
     now_ms = 1_760_000_000_000
     # 52 client network_timeout events (e.g. offline mobile users) and 0 api_http_error
-    run = run_status_check(
+    run = _check(
         prev_streaks={"core_api": 2},
-        now_ms=now_ms,
         analytics_overview={
             "windowHours": 2,
             "kpis": {"totalEvents": 128},
@@ -746,14 +618,6 @@ def test_client_network_timeouts_alone_never_declare_core_api_major_outage():
             "performanceSummary": [],
             "topFeatures": [],
         },
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["core_api"].status == "operational"
     assert run.overallStatus == "operational"
@@ -761,9 +625,8 @@ def test_client_network_timeouts_alone_never_declare_core_api_major_outage():
 
 def test_download_service_fifty_percent_failure_reports_degraded_not_operational():
     now_ms = 1_760_000_000_000
-    run = run_status_check(
+    run = _check(
         prev_streaks={"downloads": 2},
-        now_ms=now_ms,
         analytics_overview={
             "windowHours": 2,
             "kpis": {"totalEvents": 10},
@@ -771,14 +634,6 @@ def test_download_service_fifty_percent_failure_reports_degraded_not_operational
             "performanceSummary": [],
             "topFeatures": [{"id": "media_download", "count": 1}],
         },
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["downloads"].status == "degraded"
     assert "Elevated download errors" in run.services["downloads"].diagnostic
@@ -787,9 +642,8 @@ def test_download_service_fifty_percent_failure_reports_degraded_not_operational
 def test_download_service_isolates_social_and_retry_errors_and_dampens_retry_amplification():
     now_ms = 1_760_000_000_000
     # 1. Social-link and retry errors alone must NOT trigger a global Download Service outage
-    run_isolated = run_status_check(
+    run_isolated = _check(
         prev_streaks={"downloads": 2},
-        now_ms=now_ms,
         analytics_overview={
             "windowHours": 2,
             "kpis": {"totalEvents": 40},
@@ -800,23 +654,14 @@ def test_download_service_isolates_social_and_retry_errors_and_dampens_retry_amp
             "performanceSummary": [],
             "topFeatures": [{"id": "media_download", "count": 8}],
         },
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run_isolated.services["downloads"].status == "operational"
     assert "15 social-link" in run_isolated.services["downloads"].diagnostic
     assert "12 retry" in run_isolated.services["downloads"].diagnostic
 
     # 2. Legacy-client retry/batch amplification (32 errors across only 8 starts) dampens to degraded
-    run_amp = run_status_check(
+    run_amp = _check(
         prev_streaks={"downloads": 3},
-        now_ms=now_ms,
         analytics_overview={
             "windowHours": 2,
             "kpis": {"totalEvents": 40},
@@ -824,14 +669,6 @@ def test_download_service_isolates_social_and_retry_errors_and_dampens_retry_amp
             "performanceSummary": [],
             "topFeatures": [{"id": "media_download", "count": 8}],
         },
-        maintenance_state=(False, "none"),
-        firestore_telemetry_snapshot={"quotaBreakerActive": False, "totals": {"quotaErrors": 0}},
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run_amp.services["downloads"].status == "degraded"
     assert "retry/batch amplified" in run_amp.services["downloads"].diagnostic
@@ -857,18 +694,11 @@ def test_firestore_status_uses_rolling_recent_quota_errors(monkeypatch):
     assert snap_expired["recentQuotaErrors"] == 0
 
     now_ms = int(time.time() * 1000)
-    run = run_status_check(
+    run = _check(
         prev_streaks={"firestore": 1},
         now_ms=now_ms,
         analytics_overview={"windowHours": 2, "kpis": {"totalEvents": 10}, "errorBreakdown": [], "performanceSummary": [], "topFeatures": []},
-        maintenance_state=(False, "none"),
         firestore_telemetry_snapshot=snap_expired,
-        ei_sync_state={},
-        gateway_metrics={},
-        catalogue_probe_fn=_ok_probe(120),
-        search_probe_fn=_ok_probe(100),
-        firestore_probe_fn=_ok_probe(40),
-        auth_ready_fn=_ok_auth(),
     )
     assert run.services["firestore"].status == "operational"
     ft.reset_firestore_telemetry_for_testing()

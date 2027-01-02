@@ -442,18 +442,17 @@ def normalize_language_value(raw: Any) -> Tuple[str, str]:
     return _normalize_language_str(text)
 
 
-def split_languages(raw: Any) -> List[str]:
-    """Splits and normalizes a string/list of languages into ordered unique ISO/normalized codes."""
+def _split_raw_items(raw: Any) -> List[Any]:
     if not raw:
         return []
-    items: List[Any]
-    if isinstance(raw, (list, tuple, set)):
-        items = list(raw)
-    else:
-        items = _SPLIT_RE.split(str(raw))
+    return list(raw) if isinstance(raw, (list, tuple, set)) else _SPLIT_RE.split(str(raw))
+
+
+def split_languages(raw: Any) -> List[str]:
+    """Splits and normalizes a string/list of languages into ordered unique ISO/normalized codes."""
     out: List[str] = []
     seen: set[str] = set()
-    for item in items:
+    for item in _split_raw_items(raw):
         code, name = normalize_language_value(item)
         val = code or (name.lower() if name else "")
         if val and val not in seen:
@@ -464,16 +463,9 @@ def split_languages(raw: Any) -> List[str]:
 
 def normalize_countries(raw: Any) -> List[str]:
     """Normalizes country scalars/lists (including co-productions) to ordered unique ISO-3166 alpha-2 or cleaned names."""
-    if not raw:
-        return []
-    items: List[Any]
-    if isinstance(raw, (list, tuple, set)):
-        items = list(raw)
-    else:
-        items = _SPLIT_RE.split(str(raw))
     out: List[str] = []
     seen: set[str] = set()
-    for entry in items:
+    for entry in _split_raw_items(raw):
         if isinstance(entry, dict):
             cand = entry.get("iso_3166_1") or entry.get("code") or entry.get("name") or ""
         else:

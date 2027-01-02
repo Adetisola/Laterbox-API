@@ -1336,6 +1336,97 @@ def _tokenize_profile_keywords(
     return weights
 
 
+def _load_scoring_index_with_fallback(
+    repo: Any,
+    *,
+    records: Optional[Sequence[CatalogRecordV3]] = None,
+) -> Tuple[List[Any], Dict[str, CatalogRecordV3]]:
+    """Loads compact CatalogIndexEntry list from SQLite/RAM or falls back to serving_pool."""
+    from ei.v3_repository import CatalogIndexEntry
+
+    if records is not None:
+        src = list(records)
+        if not src:
+            return [], {}
+        return [CatalogIndexEntry.from_record(r) for r in src], {(r.canonicalId or r.mediaKey): r for r in src}
+    index_entries = (
+        repo.get_catalog_scoring_index(include_unavailable=False)
+        if hasattr(repo, "get_catalog_scoring_index")
+        else None
+    )
+    if index_entries is None:
+        pool = repo.get_catalog_serving_pool(include_unavailable=False)
+        if not pool:
+            return [], {}
+        return [CatalogIndexEntry.from_record(r) for r in pool], {(r.canonicalId or r.mediaKey): r for r in pool}
+    return index_entries, {}
+
+
+def _expand_canonical_keys(repo: Any, keys: Iterable[str]) -> Set[str]:
+    out: Set[str] = {k.strip() for k in keys if k and k.strip()}
+    if not out:
+        return out
+    if hasattr(repo, "resolve_canonical_ids_cached"):
+        out.update(repo.resolve_canonical_ids_cached(out))
+    else:
+        for k in list(out):
+            resolved = repo.resolve_canonical_id(k)
+            if resolved:
+                out.add(resolved)
+    return out
+
+
+def _entry_in_keyset(entry: Any, keyset: Set[str]) -> bool:
+    return bool(
+        keyset
+        and (
+            entry.canonicalId in keyset
+            or entry.mediaKey in keyset
+            or (entry.providerMediaKeys and any(pmk in keyset for pmk in entry.providerMediaKeys))
+        )
+    )
+
+
+def _extract_negative_preferences(
+    profile: Optional[UserUnderstandingProfileV3],
+    *,
+    hard_exclude_threshold: float,
+) -> Tuple[Dict[str, float], Dict[str, float], Set[str]]:
+    neg_tokens: Dict[str, float] = {}
+    neg_title_penalties: Dict[str, float] = {}
+    hard_excl: Set[str] = set()
+    if profile is None:
+        return neg_tokens, neg_title_penalties, hard_excl
+    for k, v in (profile.negativePreferences or {}).items():
+        ck = k.strip()
+        if ck.startswith("title:"):
+            target_id = ck.removeprefix("title:").strip()
+            if target_id:
+                fv = float(v)
+                neg_title_penalties[target_id] = max(neg_title_penalties.get(target_id, 0.0), fv)
+                if fv >= hard_exclude_threshold:
+                    hard_excl.add(target_id)
+            continue
+        fv = float(v)
+        for tok in _TOKEN_RE.findall(ck.lower()):
+            neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), fv)
+    return neg_tokens, neg_title_penalties, hard_excl
+
+
+def _hydrate_selected_entries(
+    repo: Any,
+    selected: Sequence[Any],
+    records_by_cid: Dict[str, CatalogRecordV3],
+) -> List[CatalogRecordV3]:
+    if not selected:
+        return []
+    if records_by_cid:
+        return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]
+    wanted_ids = [e.canonicalId for e in selected]
+    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
+    return [hydrated_map[cid] for cid in wanted_ids if cid in hydrated_map]
+
+
 async def retrieve_candidates_for_user(
     profile: Optional[UserUnderstandingProfileV3],
     *,
@@ -1361,47 +1452,18 @@ async def retrieve_candidates_for_user(
     `CatalogRecordV3` objects only for the winning finalists. Falls back to the 1-read Firestore
     `serving_pool` doc when running on cold remote Firestore.
     """
-    from ei.v3_repository import CatalogIndexEntry
-
     repo = get_ei_v3_repository()
-    index_entries: Optional[List[CatalogIndexEntry]] = None
-    source_records: Optional[List[CatalogRecordV3]] = None
-    records_by_cid: Dict[str, CatalogRecordV3] = {}
-    if records is not None:
-        source_records = list(records)
-        if not source_records:
-            return [], False
-        index_entries = [CatalogIndexEntry.from_record(r) for r in source_records]
-        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in source_records}
-    else:
-        if hasattr(repo, "get_catalog_scoring_index"):
-            index_entries = repo.get_catalog_scoring_index(include_unavailable=False)
-        if index_entries is None:
-            source_records = repo.get_catalog_serving_pool(include_unavailable=False)
-            if not source_records:
-                return [], False
-            index_entries = [CatalogIndexEntry.from_record(r) for r in source_records]
-            records_by_cid = {(r.canonicalId or r.mediaKey): r for r in source_records}
-        elif not index_entries:
-            return [], False
+    index_entries, records_by_cid = _load_scoring_index_with_fallback(repo, records=records)
+    if not index_entries:
+        return [], False
 
     gateway = get_model_gateway()
     policy = gateway.get_policy()
-    if allow_unknown_stream_status is None:
-        allow_unknown = policy.allowUnknownStreamStatusInRecommendations
-    else:
-        allow_unknown = allow_unknown_stream_status
+    allow_unknown = policy.allowUnknownStreamStatusInRecommendations if allow_unknown_stream_status is None else allow_unknown_stream_status
 
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
     excl.update(k.strip() for k in (completed_keys or ()) if k and k.strip())
-    exposed_set: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
-    if exposed_set and hasattr(repo, "resolve_canonical_ids_cached"):
-        exposed_set.update(repo.resolve_canonical_ids_cached(exposed_set))
-    else:
-        for ek in list(exposed_set):
-            resolved_ek = repo.resolve_canonical_id(ek)
-            if resolved_ek:
-                exposed_set.add(resolved_ek)
+    exposed_set = _expand_canonical_keys(repo, recent_exposed_keys or ())
 
     merged_searches = list(dict.fromkeys([*query_hints, *recent_searches]))
     pos_weights = _tokenize_profile_keywords(profile, merged_searches)
@@ -1417,26 +1479,11 @@ async def retrieve_candidates_for_user(
     soft_lang_boosts: Dict[str, float] = {}
     soft_cluster_boosts: Dict[str, float] = {}
     if soft_seed_keys and index_entries:
-        seed_set = set(soft_seed_keys)
-        if hasattr(repo, "resolve_canonical_ids_cached"):
-            seed_set.update(repo.resolve_canonical_ids_cached(seed_set))
-        else:
-            for sk in list(seed_set):
-                rcid = repo.resolve_canonical_id(sk)
-                if rcid:
-                    seed_set.add(rcid)
+        seed_set = _expand_canonical_keys(repo, soft_seed_keys)
         active_set = {k.strip() for k in (active_series_keys or ()) if k and k.strip()}
         for e in index_entries:
-            if (
-                e.canonicalId in seed_set
-                or e.mediaKey in seed_set
-                or (e.providerMediaKeys and any(pmk in seed_set for pmk in e.providerMediaKeys))
-            ):
-                is_active_seed = (
-                    e.canonicalId in active_set
-                    or e.mediaKey in active_set
-                    or (e.providerMediaKeys and any(pmk in active_set for pmk in e.providerMediaKeys))
-                )
+            if _entry_in_keyset(e, seed_set):
+                is_active_seed = _entry_in_keyset(e, active_set)
                 seed_w = 0.55 if is_active_seed else 0.30
                 for g in e.genres[:3]:
                     for tok in _TOKEN_RE.findall(g.lower()):
@@ -1452,28 +1499,11 @@ async def retrieve_candidates_for_user(
                     soft_cluster_boosts[cl] = min(
                         1.0, soft_cluster_boosts.get(cl, 0.0) + (0.45 if is_active_seed else 0.25)
                     )
-    neg_tokens: Dict[str, float] = {}
-    neg_title_penalties: Dict[str, float] = {}
-    if profile is not None:
-        for k, v in profile.negativePreferences.items():
-            clean_k = k.strip()
-            if clean_k.startswith("title:"):
-                target_id = clean_k.removeprefix("title:").strip()
-                if target_id:
-                    neg_title_penalties[target_id] = max(neg_title_penalties.get(target_id, 0.0), float(v))
-                    if float(v) >= 1.2:
-                        excl.add(target_id)
-                continue
-            for tok in _TOKEN_RE.findall(clean_k.lower()):
-                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
-
-    if excl and hasattr(repo, "resolve_canonical_ids_cached"):
-        excl.update(repo.resolve_canonical_ids_cached(excl))
-    else:
-        for k in list(excl):
-            resolved = repo.resolve_canonical_id(k)
-            if resolved:
-                excl.add(resolved)
+    neg_tokens, neg_title_penalties, hard_neg_excl = _extract_negative_preferences(
+        profile, hard_exclude_threshold=1.2
+    )
+    excl.update(hard_neg_excl)
+    excl = _expand_canonical_keys(repo, excl)
 
     q_vec: Optional[List[float]] = list(query_embedding) if query_embedding else None
     used_embeddings = bool(q_vec)
@@ -1565,9 +1595,7 @@ async def retrieve_candidates_for_user(
 
     scored: List[Tuple[float, float, CatalogIndexEntry]] = []
     for rec in index_entries:
-        if rec.canonicalId in excl or rec.mediaKey in excl:
-            continue
-        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
+        if _entry_in_keyset(rec, excl):
             continue
         if format_filter and rec.contentType != format_filter:
             continue
@@ -1637,18 +1665,7 @@ async def retrieve_candidates_for_user(
         avail_bonus = 0.25 if avail_tier == 2 else 0.0
         hyd_bonus = 0.25 if rec.hydrationStatus == "COMPLETE" else (0.1 if rec.hydrationStatus == "PARTIAL" else 0.0)
         cam_penalty = 1.85 if rec.isCam else 0.0
-        exposure_penalty = (
-            0.55
-            if (
-                exposed_set
-                and (
-                    rec.canonicalId in exposed_set
-                    or rec.mediaKey in exposed_set
-                    or (rec.providerMediaKeys and any(pmk in exposed_set for pmk in rec.providerMediaKeys))
-                )
-            )
-            else 0.0
-        )
+        exposure_penalty = 0.55 if _entry_in_keyset(rec, exposed_set) else 0.0
 
         personal_relevance = (
             lexical_score * 1.65
@@ -1781,18 +1798,7 @@ async def retrieve_candidates_for_user(
                 prefix_origins[origin] = prefix_origins.get(origin, 0) + 1
         selected_entries = prefix + remainder
 
-    if records_by_cid:
-        hydrated = [records_by_cid[e.canonicalId] for e in selected_entries if e.canonicalId in records_by_cid]
-        return hydrated, used_embeddings
-
-    wanted_ids = [e.canonicalId for e in selected_entries]
-    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
-    hydrated_ordered: List[CatalogRecordV3] = []
-    for cid in wanted_ids:
-        rec_obj = hydrated_map.get(cid)
-        if rec_obj is not None:
-            hydrated_ordered.append(rec_obj)
-    return hydrated_ordered, used_embeddings
+    return _hydrate_selected_entries(repo, selected_entries, records_by_cid), used_embeddings
 
 
 def retrieve_similar_candidates_for_anchor(
@@ -1807,8 +1813,6 @@ def retrieve_similar_candidates_for_anchor(
 ) -> List[CatalogRecordV3]:
     """Dedicated per-anchor retrieval against the full lightweight scoring index for
     'Because You Enjoyed <Anchor>' rails, ensuring tight thematic/regional/genre matches."""
-    from ei.v3_repository import CatalogIndexEntry
-
     repo = get_ei_v3_repository()
     policy = get_model_gateway().get_policy()
     allow_unknown = (
@@ -1817,19 +1821,8 @@ def retrieve_similar_candidates_for_anchor(
         else allow_unknown_stream_status
     )
 
-    records_by_cid: Dict[str, CatalogRecordV3] = {}
-    index_entries = (
-        repo.get_catalog_scoring_index(include_unavailable=False)
-        if hasattr(repo, "get_catalog_scoring_index")
-        else None
-    )
-    if index_entries is None:
-        pool = repo.get_catalog_serving_pool(include_unavailable=False)
-        if not pool:
-            return []
-        index_entries = [CatalogIndexEntry.from_record(r) for r in pool]
-        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in pool}
-    elif not index_entries:
+    index_entries, records_by_cid = _load_scoring_index_with_fallback(repo)
+    if not index_entries:
         return []
 
     excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
@@ -1865,16 +1858,10 @@ def retrieve_similar_candidates_for_anchor(
         if field_text:
             anchor_tokens.update(_TOKEN_RE.findall(field_text.lower()))
 
-    neg_tokens: Dict[str, float] = {}
-    if profile is not None:
-        for k, v in profile.negativePreferences.items():
-            ck = k.strip()
-            if ck.startswith("title:"):
-                if float(v) >= 0.8:
-                    excl.add(ck.removeprefix("title:").strip())
-                continue
-            for tok in _TOKEN_RE.findall(ck.lower()):
-                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
+    neg_tokens, _neg_title_pen, hard_neg_excl = _extract_negative_preferences(
+        profile, hard_exclude_threshold=0.8
+    )
+    excl.update(hard_neg_excl)
 
     today_iso = datetime.now(timezone.utc).date().isoformat()
     now_ms = int(time.time() * 1000)
@@ -1882,9 +1869,7 @@ def retrieve_similar_candidates_for_anchor(
     anchor_unit_len = len(anchor_unit) if anchor_unit is not None else 0
     scored: List[Tuple[float, CatalogIndexEntry]] = []
     for rec in index_entries:
-        if rec.canonicalId in excl or rec.mediaKey in excl:
-            continue
-        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
+        if _entry_in_keyset(rec, excl):
             continue
         rec_norm = rec.normalizedTitle or _norm_title(rec.title)
         if anchor_title_norm and rec_norm == anchor_title_norm:
@@ -1955,11 +1940,7 @@ def retrieve_similar_candidates_for_anchor(
         if len(selected) >= limit:
             break
 
-    if records_by_cid:
-        return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]
-    wanted_ids = [e.canonicalId for e in selected]
-    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
-    return [hydrated_map[cid] for cid in wanted_ids if cid in hydrated_map]
+    return _hydrate_selected_entries(repo, selected, records_by_cid)
 
 
 def retrieve_exploration_candidates_for_user(
@@ -1977,20 +1958,9 @@ def retrieve_exploration_candidates_for_user(
     titles, penalizes recently exposed items, and selects high-quality adjacent discoveries
     with strong genre/country diversity.
     """
-    from ei.v3_repository import CatalogIndexEntry
-
     repo = get_ei_v3_repository()
-    index_entries: Optional[List[CatalogIndexEntry]] = None
-    records_by_cid: Dict[str, CatalogRecordV3] = {}
-    if hasattr(repo, "get_catalog_scoring_index"):
-        index_entries = repo.get_catalog_scoring_index(include_unavailable=False)
-    if index_entries is None:
-        pool = repo.get_catalog_serving_pool(include_unavailable=False)
-        if not pool:
-            return []
-        index_entries = [CatalogIndexEntry.from_record(r) for r in pool]
-        records_by_cid = {(r.canonicalId or r.mediaKey): r for r in pool}
-    elif not index_entries:
+    index_entries, records_by_cid = _load_scoring_index_with_fallback(repo)
+    if not index_entries:
         return []
 
     policy = get_model_gateway().get_policy()
@@ -2000,38 +1970,17 @@ def retrieve_exploration_candidates_for_user(
         else allow_unknown_stream_status
     )
 
-    excl: Set[str] = {k.strip() for k in (excluded_keys or ()) if k and k.strip()}
-    excl.update(k.strip() for k in (already_used_keys or ()) if k and k.strip())
-    if excl and hasattr(repo, "resolve_canonical_ids_cached"):
-        excl.update(repo.resolve_canonical_ids_cached(excl))
-    else:
-        for k in list(excl):
-            rcid = repo.resolve_canonical_id(k)
-            if rcid:
-                excl.add(rcid)
+    excl = _expand_canonical_keys(repo, (*(excluded_keys or ()), *(already_used_keys or ())))
+    exposed = _expand_canonical_keys(repo, recent_exposed_keys or ())
 
-    exposed: Set[str] = {k.strip() for k in (recent_exposed_keys or ()) if k and k.strip()}
-    if exposed and hasattr(repo, "resolve_canonical_ids_cached"):
-        exposed.update(repo.resolve_canonical_ids_cached(exposed))
-    else:
-        for k in list(exposed):
-            rcid = repo.resolve_canonical_id(k)
-            if rcid:
-                exposed.add(rcid)
-
-    neg_tokens: Dict[str, float] = {}
+    neg_tokens, _neg_title_pen, hard_neg_excl = _extract_negative_preferences(
+        profile, hard_exclude_threshold=0.8
+    )
+    excl.update(hard_neg_excl)
     top_genres: Set[str] = set()
     preferred_langs: Set[str] = set()
     preferred_clusters: Set[str] = set()
     if profile is not None:
-        for k, v in (profile.negativePreferences or {}).items():
-            ck = k.strip()
-            if ck.startswith("title:"):
-                if float(v) >= 0.8:
-                    excl.add(ck.removeprefix("title:").strip())
-                continue
-            for tok in _TOKEN_RE.findall(ck.lower()):
-                neg_tokens[tok] = max(neg_tokens.get(tok, 0.0), float(v))
         for k, v in sorted((profile.longTermInterests or {}).items(), key=lambda kv: -kv[1])[:3]:
             if v > 0.35:
                 top_genres.add(k.strip().lower())
@@ -2046,9 +1995,7 @@ def retrieve_exploration_candidates_for_user(
     now_ms = int(time.time() * 1000)
     scored: List[Tuple[float, CatalogIndexEntry]] = []
     for rec in index_entries:
-        if rec.canonicalId in excl or rec.mediaKey in excl:
-            continue
-        if rec.providerMediaKeys and any(pmk in excl for pmk in rec.providerMediaKeys):
+        if _entry_in_keyset(rec, excl):
             continue
         eligible, avail_tier = rec.is_eligible(
             allow_unknown_stream_status=allow_unknown,
@@ -2081,18 +2028,7 @@ def retrieve_exploration_candidates_for_user(
         elif preferred_clusters and any(cl in preferred_clusters for cl in rec.cinemaIndustryClusters):
             novelty_bonus += 0.30
 
-        exp_pen = (
-            0.70
-            if (
-                exposed
-                and (
-                    rec.canonicalId in exposed
-                    or rec.mediaKey in exposed
-                    or (rec.providerMediaKeys and any(pmk in exposed for pmk in rec.providerMediaKeys))
-                )
-            )
-            else 0.0
-        )
+        exp_pen = 0.70 if _entry_in_keyset(rec, exposed) else 0.0
 
         total = quality_score + pop_sweet_spot + avail_bonus + hyd_bonus + novelty_bonus - neg_pen * 1.6 - exp_pen
         scored.append((total, rec))
@@ -2141,8 +2077,4 @@ def retrieve_exploration_candidates_for_user(
             selected_ids.add(rec.canonicalId)
             selected.append(rec)
 
-    if records_by_cid:
-        return [records_by_cid[e.canonicalId] for e in selected if e.canonicalId in records_by_cid]
-    wanted_ids = [e.canonicalId for e in selected]
-    hydrated_map = repo.get_catalog_records_by_ids(wanted_ids)
-    return [hydrated_map[cid] for cid in wanted_ids if cid in hydrated_map]
+    return _hydrate_selected_entries(repo, selected, records_by_cid)

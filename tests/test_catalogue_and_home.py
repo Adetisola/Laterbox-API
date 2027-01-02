@@ -1,15 +1,9 @@
-from fastapi.testclient import TestClient
-
 import api
+from tests.test_support import MockHttpResponse, make_test_client
 
 
-class _RecordingResponse:
-    def __init__(self, status_code=200, json_data=None):
-        self.status_code = status_code
-        self._json = json_data if json_data is not None else {}
-
-    def json(self):
-        return self._json
+def _RecordingResponse(status_code=200, json_data=None):
+    return MockHttpResponse(status_code, json_data, headers={})
 
 
 def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
@@ -48,7 +42,7 @@ def test_movies_and_tv_series_send_verified_top_level_filters(monkeypatch):
 
         monkeypatch.setattr(eng, "_create_session", lambda: _FilterSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         r_movies = client.get("/movies?page=2&per_page=12&sort=POPULAR&genre=action&country=United%20States&year=2024")
         assert r_movies.status_code == 200
@@ -113,7 +107,7 @@ def test_catalogue_rejects_unverified_or_free_text_filters(monkeypatch):
     try:
         monkeypatch.delenv("MOVIEBOX_API_KEY", raising=False)
         monkeypatch.delenv("MOVIEBOX_REQUIRE_AUTH", raising=False)
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         assert client.get("/movies?genre=SpaceOpera").status_code == 400
         assert client.get("/movies?country=Atlantis").status_code == 400
@@ -204,7 +198,7 @@ def test_home_retains_short_tv_excludes_sports_and_promo_and_supports_kind_filte
 
         monkeypatch.setattr(eng, "_create_session", lambda: _HomeSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         all_resp = client.get("/home")
         assert all_resp.status_code == 200
@@ -277,7 +271,7 @@ def test_search_suggest_returns_null_for_keyword_items_and_search_deduplicates(m
         monkeypatch.setattr(eng, "_create_session", lambda: _SearchSession())
         monkeypatch.setattr(eng, "api_request", fake_api_request)
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         sug_resp = client.get("/search/suggest?q=av")
         assert sug_resp.status_code == 200
@@ -349,7 +343,7 @@ def test_home_and_tv_series_failover_caching_and_compound_genre_fallback(monkeyp
 
         monkeypatch.setattr(eng, "_create_session", lambda: _FailoverSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         # /home fails over to mirror, caches payload, and serves filtered view without re-hitting upstream
         h1 = client.get("/home")
@@ -418,7 +412,7 @@ def test_movies_catalogue_forwards_description_and_imdb_id(monkeypatch):
 
         monkeypatch.setattr(eng, "_create_session", lambda: _MetaSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         res = client.get("/movies?sort=Popular")
         assert res.status_code == 200
@@ -515,7 +509,7 @@ def test_home_preserves_banner_dimensions_and_serves_stale_cache_on_upstream_fai
 
         monkeypatch.setattr(eng, "_create_session", lambda: _BannerAndStaleSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         first = client.get("/home")
         assert first.status_code == 200
@@ -610,7 +604,7 @@ def test_home_preserves_multi_group_banners_anime_fallbacks_and_rail_stills_dime
 
         monkeypatch.setattr(eng, "_create_session", lambda: _MultiBannerSession())
         eng.reset_session()
-        client = TestClient(api.app)
+        client = make_test_client(api.app)
 
         resp = client.get("/home")
         assert resp.status_code == 200

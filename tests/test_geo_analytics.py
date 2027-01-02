@@ -5,10 +5,8 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List
 
 import pytest
-from fastapi.testclient import TestClient
 
 import api
 from analytics.geo import (
@@ -18,7 +16,7 @@ from analytics.geo import (
     extract_trusted_geo_context,
     normalize_nigeria_state_code,
 )
-from analytics.models import AnalyticsEventInput, LIVE_SESSION_WINDOW_MS
+from analytics.models import LIVE_SESSION_WINDOW_MS
 from analytics.repository import (
     FirestoreAnalyticsRepository,
     InMemoryAnalyticsRepository,
@@ -26,6 +24,11 @@ from analytics.repository import (
 from config import auth as config_auth
 from config import service as config_service
 from config.models import AdminPrincipal, AnalyticsControlConfig
+from tests.test_support import (
+    InMemoryFirestoreDb,
+    make_analytics_event,
+    make_test_client,
+)
 
 
 def _make_event(
@@ -39,24 +42,18 @@ def _make_event(
     feature_id: str | None = None,
     error_category: str | None = None,
     is_offline_replay: bool = False,
-) -> AnalyticsEventInput:
-    kwargs: Dict[str, Any] = {
-        "eventId": event_id,
-        "eventType": event_type,
-        "installId": install_id,
-        "sessionId": session_id,
-        "versionCode": 97,
-        "versionName": "1.0.97",
-        "timestampMs": ts_ms,
-        "isOfflineReplay": is_offline_replay,
-    }
-    if event_type == "screen_viewed":
-        kwargs["screenId"] = screen_id or "movies"
-    elif event_type == "feature_used":
-        kwargs["featureId"] = feature_id or "assistant_chat"
-    elif event_type == "app_error_observed":
-        kwargs["errorCategory"] = error_category or "playback_error"
-    return AnalyticsEventInput(**kwargs)
+):
+    return make_analytics_event(
+        event_id,
+        event_type,
+        ts_ms=ts_ms,
+        install_id=install_id,
+        session_id=session_id,
+        screen_id=screen_id,
+        feature_id=feature_id,
+        error_category=error_category,
+        is_offline_replay=is_offline_replay,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +297,7 @@ def test_collection_pause_privacy_and_admin_auth(monkeypatch):
     monkeypatch.setattr("analytics.routes.security.require_api_auth", lambda: None)
 
     app = api.app
-    client = TestClient(app)
+    client = make_test_client(app)
 
     # Pause analytics collection -> no new geographic activity collected
     monkeypatch.setattr(
@@ -427,101 +424,11 @@ def test_collection_pause_privacy_and_admin_auth(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-class _FakeSnap:
-    def __init__(self, doc_id: str, data: Dict[str, Any] | None):
-        self.id = doc_id
-        self._data = data
-        self.exists = data is not None
-
-    def to_dict(self) -> Dict[str, Any] | None:
-        return dict(self._data) if self._data is not None else None
-
-
-class _FakeDocRef:
-    def __init__(self, col: "_FakeCollection", doc_id: str):
-        self._col = col
-        self.id = doc_id
-
-    def get(self, transaction: Any = None) -> _FakeSnap:
-        return _FakeSnap(self.id, self._col.docs.get(self.id))
-
-    def set(self, data: Dict[str, Any], merge: bool = False) -> None:
-        if not merge or self.id not in self._col.docs:
-            self._col.docs[self.id] = _deep_apply({}, data)
-        else:
-            self._col.docs[self.id] = _deep_apply(self._col.docs[self.id], data)
-
-
-def _deep_apply(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
-    out = dict(base)
-    for k, v in patch.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _deep_apply(out[k], v)
-        elif isinstance(v, dict):
-            out[k] = _deep_apply({}, v)
-        elif hasattr(v, "value"):  # Firestore Increment sentinel
-            out[k] = int(out.get(k, 0) or 0) + int(v.value)
-        else:
-            out[k] = v
-    return out
-
-
-class _FakeQuery:
-    def __init__(self, col: "_FakeCollection"):
-        self._col = col
-
-    def where(self, *args: Any, **kwargs: Any) -> "_FakeQuery":
-        return self
-
-    def limit(self, n: int) -> "_FakeQuery":
-        return self
-
-    def stream(self):
-        return [_FakeSnap(k, v) for k, v in self._col.docs.items()]
-
-
-class _FakeCollection:
-    def __init__(self):
-        self.docs: Dict[str, Dict[str, Any]] = {}
-
-    def document(self, doc_id: str) -> _FakeDocRef:
-        return _FakeDocRef(self, doc_id)
-
-    def where(self, *args: Any, **kwargs: Any) -> _FakeQuery:
-        return _FakeQuery(self)
-
-
-class _FakeBatch:
-    def __init__(self):
-        self.ops: List[tuple[_FakeDocRef, Dict[str, Any], bool]] = []
-
-    def set(self, ref: _FakeDocRef, data: Dict[str, Any], merge: bool = False) -> None:
-        self.ops.append((ref, data, merge))
-
-    def commit(self) -> None:
-        for ref, data, merge in self.ops:
-            ref.set(data, merge=merge)
-
-
-class _FakeFirestoreDB:
-    def __init__(self):
-        self.collections: Dict[str, _FakeCollection] = {}
-
-    def collection(self, name: str) -> _FakeCollection:
-        return self.collections.setdefault(name, _FakeCollection())
-
-    def batch(self) -> _FakeBatch:
-        return _FakeBatch()
-
-    def get_all(self, refs: List[_FakeDocRef]):
-        return [r.get() for r in refs]
-
-
 def test_firestore_geo_adds_zero_extra_reads_and_writes():
     now_ms = int(datetime(2026, 12, 13, 14, 30, 0, tzinfo=timezone.utc).timestamp() * 1000)
 
-    def _run_scenario(geo_ctx: GeoContext | None) -> tuple[int, int, int, int, Dict[str, Any]]:
-        db = _FakeFirestoreDB()
+    def _run_scenario(geo_ctx: GeoContext | None) -> tuple[int, int, int, int, dict]:
+        db = InMemoryFirestoreDb()
         repo = FirestoreAnalyticsRepository(prefix="test")
         repo._db = lambda: db  # type: ignore[method-assign]
         repo.ingest_events(
