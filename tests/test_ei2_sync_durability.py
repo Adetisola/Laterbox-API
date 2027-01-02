@@ -343,21 +343,6 @@ def test_fail_closed_503_on_firestore_errors_and_required_persistent_storage(mon
     pull_res = client.get("/ei/v2/sync/pull", params={"sinceMs": 0})
     assert pull_res.status_code == 503
 
-    sig_res = client.post(
-        "/ei/v2/signals/batch",
-        json={
-            "deviceId": "dev-1",
-            "events": [
-                {
-                    "eventId": "ev-fail-1",
-                    "signalType": "DWELL_READ",
-                    "surfaceScope": "LIBRARY",
-                    "entityId": "k1",
-                    "createdAtMs": 1000,
-                }
-            ],
-        },
-    )
     # Ingest checks existing docs with get_all first; failing * triggers 503 cleanly.
     fake_db.fail_on_op = "*"
     sig_res = client.post(

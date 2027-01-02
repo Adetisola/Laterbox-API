@@ -203,6 +203,29 @@ def _find_tmdb_id_by_imdb(
     return tmdb_id
 
 
+def _build_episode_entry(
+    *,
+    season: int,
+    episode: int,
+    title: Optional[str],
+    overview: Optional[str],
+    runtime: Any,
+    air_date: Optional[str],
+    still_url: Optional[str],
+    source: str,
+) -> Dict[str, Any]:
+    return {
+        "season": season,
+        "episode": episode,
+        "title": _clean_optional_str(title),
+        "overview": overview,
+        "runtime_minutes": int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None,
+        "air_date": _clean_optional_str(air_date),
+        "still_url": still_url,
+        "source": source,
+    }
+
+
 def _fetch_tmdb_season_episodes(
     client: httpx.Client,
     imdb_id: str,
@@ -243,17 +266,16 @@ def _fetch_tmdb_season_episodes(
             if isinstance(still_path, str) and still_path.startswith("/")
             else None
         )
-        runtime = ep.get("runtime")
-        by_ep[ep_num] = {
-            "season": season,
-            "episode": ep_num,
-            "title": _clean_optional_str(ep.get("name")),
-            "overview": _clean_optional_str(ep.get("overview")),
-            "runtime_minutes": int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None,
-            "air_date": _clean_optional_str(ep.get("air_date")),
-            "still_url": still_url,
-            "source": "tmdb",
-        }
+        by_ep[ep_num] = _build_episode_entry(
+            season=season,
+            episode=ep_num,
+            title=ep.get("name"),
+            overview=_clean_optional_str(ep.get("overview")),
+            runtime=ep.get("runtime"),
+            air_date=ep.get("air_date"),
+            still_url=still_url,
+            source="tmdb",
+        )
     return by_ep
 
 
@@ -304,17 +326,16 @@ def _fetch_tvmaze_season_episodes(
         still_url = img.get("medium") or img.get("original")
         if not isinstance(still_url, str) or not still_url.startswith("http"):
             still_url = None
-        runtime = ep.get("runtime")
-        by_ep[ep_num] = {
-            "season": season,
-            "episode": ep_num,
-            "title": _clean_optional_str(ep.get("name")),
-            "overview": _strip_html(ep.get("summary")),
-            "runtime_minutes": int(runtime) if isinstance(runtime, (int, float)) and runtime > 0 else None,
-            "air_date": _clean_optional_str(ep.get("airdate")),
-            "still_url": still_url,
-            "source": "tvmaze",
-        }
+        by_ep[ep_num] = _build_episode_entry(
+            season=season,
+            episode=ep_num,
+            title=ep.get("name"),
+            overview=_strip_html(ep.get("summary")),
+            runtime=ep.get("runtime"),
+            air_date=ep.get("airdate"),
+            still_url=still_url,
+            source="tvmaze",
+        )
     return by_ep
 
 

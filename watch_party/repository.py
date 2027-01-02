@@ -1008,35 +1008,10 @@ class WatchPartyRepository:
         # Pre-check active hosted party BEFORE running expensive scrypt hashing so callers
         # who already host a room cannot bypass rate limits to burn CPU on scrypt.
         with client.sql_transaction() as conn:
-            existing_rows = conn.execute(
-                f"""
-                {_ROOM_SELECT_SQL}
-                WHERE host_identity_key = ?
-                AND state IN ('SCHEDULED', 'LIVE')
-                ORDER BY created_at_ms DESC
-                """,
-                (host_identity_key,),
-            ).fetchall()
-            for existing_row in existing_rows:
-                existing_room = _row_to_dict(_ROOM_COLUMNS, existing_row)
-                existing_participants = self._fetch_participants_locked(conn, existing_room["room_id"])
-                existing_room, _ = self._evaluate_room_state_locked(
-                    conn, existing_room, existing_participants, current_ms
-                )
-                if existing_room["state"] in ("SCHEDULED", "LIVE"):
-                    self._create_limiter.release_last(host_identity_key, current_ms)
-                    raise WatchPartyError(
-                        "active_hosted_party_exists",
-                        "You already have an active Watch Party. Finish or cancel it before creating another.",
-                        409,
-                        extra={
-                            "active_room": {
-                                "invite_token": existing_room["invite_token"],
-                                "party_name": existing_room["party_name"],
-                                "state": existing_room["state"],
-                            }
-                        },
-                    )
+            existing_room = self._find_active_hosted_room_locked(conn, host_identity_key, current_ms)
+            if existing_room is not None:
+                self._create_limiter.release_last(host_identity_key, current_ms)
+                self._raise_active_hosted_conflict(existing_room)
 
         if validated["passcode"] is not None:
             with _SCRYPT_SEMAPHORE:
@@ -1055,34 +1030,9 @@ class WatchPartyRepository:
 
         try:
             with client.sql_transaction() as conn:
-                existing_rows = conn.execute(
-                    f"""
-                    {_ROOM_SELECT_SQL}
-                    WHERE host_identity_key = ?
-                    AND state IN ('SCHEDULED', 'LIVE')
-                    ORDER BY created_at_ms DESC
-                    """,
-                    (host_identity_key,),
-                ).fetchall()
-                for existing_row in existing_rows:
-                    existing_room = _row_to_dict(_ROOM_COLUMNS, existing_row)
-                    existing_participants = self._fetch_participants_locked(conn, existing_room["room_id"])
-                    existing_room, _ = self._evaluate_room_state_locked(
-                        conn, existing_room, existing_participants, current_ms
-                    )
-                    if existing_room["state"] in ("SCHEDULED", "LIVE"):
-                        raise WatchPartyError(
-                            "active_hosted_party_exists",
-                            "You already have an active Watch Party. Finish or cancel it before creating another.",
-                            409,
-                            extra={
-                                "active_room": {
-                                    "invite_token": existing_room["invite_token"],
-                                    "party_name": existing_room["party_name"],
-                                    "state": existing_room["state"],
-                                }
-                            },
-                        )
+                existing_room = self._find_active_hosted_room_locked(conn, host_identity_key, current_ms)
+                if existing_room is not None:
+                    self._raise_active_hosted_conflict(existing_room)
 
                 invite_token = generate_invite_token()
                 for _ in range(5):
@@ -1154,6 +1104,70 @@ class WatchPartyRepository:
             now_ms=current_ms,
         )
 
+    def _find_active_hosted_room_locked(
+        self,
+        conn: sqlite3.Connection,
+        host_identity_key: str,
+        current_ms: int,
+    ) -> Optional[Dict[str, Any]]:
+        existing_rows = conn.execute(
+            f"""
+            {_ROOM_SELECT_SQL}
+            WHERE host_identity_key = ?
+            AND state IN ('SCHEDULED', 'LIVE')
+            ORDER BY created_at_ms DESC
+            """,
+            (host_identity_key,),
+        ).fetchall()
+        for existing_row in existing_rows:
+            existing_room = _row_to_dict(_ROOM_COLUMNS, existing_row)
+            existing_participants = self._fetch_participants_locked(conn, existing_room["room_id"])
+            existing_room, _ = self._evaluate_room_state_locked(
+                conn, existing_room, existing_participants, current_ms
+            )
+            if existing_room["state"] in ("SCHEDULED", "LIVE"):
+                return existing_room
+        return None
+
+    @staticmethod
+    def _raise_active_hosted_conflict(existing_room: Dict[str, Any]) -> None:
+        raise WatchPartyError(
+            "active_hosted_party_exists",
+            "You already have an active Watch Party. Finish or cancel it before creating another.",
+            409,
+            extra={
+                "active_room": {
+                    "invite_token": existing_room["invite_token"],
+                    "party_name": existing_room["party_name"],
+                    "state": existing_room["state"],
+                }
+            },
+        )
+
+    def _fetch_active_rooms_for_identity_locked(
+        self,
+        conn: sqlite3.Connection,
+        identity_key: str,
+    ) -> List[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+        rows = conn.execute(
+            f"""
+            {_ROOM_SELECT_SQL}
+            WHERE (
+                host_identity_key = ?
+                OR room_id IN (
+                    SELECT room_id FROM lb_watch_party_participants
+                    WHERE identity_key = ?
+                )
+            )
+            AND state IN ('SCHEDULED', 'LIVE')
+            """,
+            (identity_key, identity_key),
+        ).fetchall()
+        pairs: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        for row in rows:
+            room = _row_to_dict(_ROOM_COLUMNS, row)
+            pairs.append((room, self._fetch_participants_locked(conn, room["room_id"])))
+        return pairs
     def _needs_room_eval_write(self, room: Dict[str, Any], participants: List[Dict[str, Any]], now_ms: int) -> bool:
         state = room["state"]
         if state != "EXPIRED" and now_ms >= int(room["expires_at_ms"]):
@@ -1177,58 +1191,25 @@ class WatchPartyRepository:
         results: List[WatchPartyRoomResponse] = []
         needs_write = False
         with client.sql_read() as conn:
-            rows = conn.execute(
-                f"""
-                {_ROOM_SELECT_SQL}
-                WHERE (
-                    host_identity_key = ?
-                    OR room_id IN (
-                        SELECT room_id FROM lb_watch_party_participants
-                        WHERE identity_key = ?
-                    )
-                )
-                AND state IN ('SCHEDULED', 'LIVE')
-                """,
-                (identity_key, identity_key),
-            ).fetchall()
-            read_pairs: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
-            for row in rows:
-                room = _row_to_dict(_ROOM_COLUMNS, row)
-                participants = self._fetch_participants_locked(conn, room["room_id"])
-                if self._needs_room_eval_write(room, participants, current_ms):
-                    needs_write = True
-                    break
-                read_pairs.append((room, participants))
+            read_pairs = self._fetch_active_rooms_for_identity_locked(conn, identity_key)
+            needs_write = any(
+                self._needs_room_eval_write(room, participants, current_ms)
+                for room, participants in read_pairs
+            )
             if not needs_write:
-                for room, participants in read_pairs:
-                    results.append(
-                        self._build_room_response(
-                            room,
-                            participants,
-                            caller_identity_key=identity_key,
-                            now_ms=current_ms,
-                        )
+                results = [
+                    self._build_room_response(
+                        room,
+                        participants,
+                        caller_identity_key=identity_key,
+                        now_ms=current_ms,
                     )
+                    for room, participants in read_pairs
+                ]
         if needs_write:
             results = []
             with client.sql_transaction() as conn:
-                rows = conn.execute(
-                    f"""
-                    {_ROOM_SELECT_SQL}
-                    WHERE (
-                        host_identity_key = ?
-                        OR room_id IN (
-                            SELECT room_id FROM lb_watch_party_participants
-                            WHERE identity_key = ?
-                        )
-                    )
-                    AND state IN ('SCHEDULED', 'LIVE')
-                    """,
-                    (identity_key, identity_key),
-                ).fetchall()
-                for row in rows:
-                    room = _row_to_dict(_ROOM_COLUMNS, row)
-                    participants = self._fetch_participants_locked(conn, room["room_id"])
+                for room, participants in self._fetch_active_rooms_for_identity_locked(conn, identity_key):
                     room, participants = self._evaluate_room_state_locked(conn, room, participants, current_ms)
                     if room["state"] in ("SCHEDULED", "LIVE"):
                         results.append(
@@ -1273,48 +1254,15 @@ class WatchPartyRepository:
         client = self._get_client()
 
         # First check whether any still-active rooms for this identity need time-based transition.
-        needs_eval_write = False
         with client.sql_read() as conn:
-            active_rows = conn.execute(
-                f"""
-                {_ROOM_SELECT_SQL}
-                WHERE (
-                    host_identity_key = ?
-                    OR room_id IN (
-                        SELECT room_id FROM lb_watch_party_participants
-                        WHERE identity_key = ?
-                    )
-                )
-                AND state IN ('SCHEDULED', 'LIVE')
-                """,
-                (identity_key, identity_key),
-            ).fetchall()
-            for row in active_rows:
-                room = _row_to_dict(_ROOM_COLUMNS, row)
-                participants = self._fetch_participants_locked(conn, room["room_id"])
-                if self._needs_room_eval_write(room, participants, current_ms):
-                    needs_eval_write = True
-                    break
+            needs_eval_write = any(
+                self._needs_room_eval_write(room, participants, current_ms)
+                for room, participants in self._fetch_active_rooms_for_identity_locked(conn, identity_key)
+            )
 
         if needs_eval_write:
             with client.sql_transaction() as conn:
-                active_rows = conn.execute(
-                    f"""
-                    {_ROOM_SELECT_SQL}
-                    WHERE (
-                        host_identity_key = ?
-                        OR room_id IN (
-                            SELECT room_id FROM lb_watch_party_participants
-                            WHERE identity_key = ?
-                        )
-                    )
-                    AND state IN ('SCHEDULED', 'LIVE')
-                    """,
-                    (identity_key, identity_key),
-                ).fetchall()
-                for row in active_rows:
-                    room = _row_to_dict(_ROOM_COLUMNS, row)
-                    participants = self._fetch_participants_locked(conn, room["room_id"])
+                for room, participants in self._fetch_active_rooms_for_identity_locked(conn, identity_key):
                     self._evaluate_room_state_locked(conn, room, participants, current_ms)
 
         sort_expr = "COALESCE(completed_at_ms, updated_at_ms, scheduled_start_at_ms, created_at_ms)"

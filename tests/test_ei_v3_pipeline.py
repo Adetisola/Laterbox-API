@@ -348,25 +348,28 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
 
     # Feedback & impression tracking
     rec_id = comp1["rails"][0]["recommendationId"]
+
+    def _fb_event(fid, action, pos, ts, **extra):
+        return {
+            "feedbackId": fid, "recommendationId": rec_id, "snapshotId": comp1["snapshotId"],
+            "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri",
+            "action": action, "positionIndex": pos, "createdAtMs": ts, **extra,
+        }
+
     fb = client.post("/ei/v3/feedback", headers=headers, json={
         "events": [
-            {"feedbackId": "fb-001", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "impression", "positionIndex": 1, "createdAtMs": now + 100},
-            {"feedbackId": "fb-002", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "open", "positionIndex": 1, "createdAtMs": now + 200},
-            {"feedbackId": "fb-003", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "playback_complete", "completed": True, "watchDurationMs": 5400000, "genres": ["Thriller"], "createdAtMs": now + 300},
+            _fb_event("fb-001", "impression", 1, now + 100),
+            _fb_event("fb-002", "open", 1, now + 200),
+            _fb_event("fb-003", "playback_complete", 1, now + 300, completed=True, watchDurationMs=5400000, genres=["Thriller"]),
             # Duplicate feedbackId ignored idempotently
-            {"feedbackId": "fb-002", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "open", "positionIndex": 1, "createdAtMs": now + 200},
+            _fb_event("fb-002", "open", 1, now + 200),
         ]
     })
-    assert fb.status_code == 200
-    assert fb.json()["acceptedCount"] == 3
-    assert fb.json()["deduplicatedCount"] == 1
+    assert fb.status_code == 200 and fb.json()["acceptedCount"] == 3 and fb.json()["deduplicatedCount"] == 1
 
     m = client.get("/ei/v3/metrics", headers=headers).json()["metrics"]
-    assert m["impressions"] == 1
-    assert m["opens"] == 1
-    assert m["completions"] == 1
-    assert m["openRate"] == 1.0
-    assert m["totalWatchDurationMs"] == 5400000
+    assert m["impressions"] == 1 and m["opens"] == 1 and m["completions"] == 1
+    assert m["openRate"] == 1.0 and m["totalWatchDurationMs"] == 5400000
 
     # Passive impression-only feedback must NOT mark a clean profile dirty
     scope_key = client.get("/ei/v3/consent", headers=headers).json()["scopeKey"]
@@ -374,14 +377,8 @@ def test_v3_end_to_end_catalog_understanding_compose_cache_and_feedback_loop(mon
     assert prof is not None
     prof.dirty = False
     repo_v3.save_profile(scope_key, prof)
-    fb_imp = client.post("/ei/v3/feedback", headers=headers, json={
-        "events": [
-            {"feedbackId": "fb-imp-only-1", "recommendationId": rec_id, "snapshotId": comp1["snapshotId"], "railId": "picked_for_you", "strategy": "picked_for_you", "mediaKey": "moviebox:m_pri", "action": "impression", "positionIndex": 2, "createdAtMs": now + 400},
-        ]
-    })
-    assert fb_imp.status_code == 200
-    assert fb_imp.json()["acceptedCount"] == 1
-    assert fb_imp.json()["profileDirty"] is False
+    fb_imp = client.post("/ei/v3/feedback", headers=headers, json={"events": [_fb_event("fb-imp-only-1", "impression", 2, now + 400)]})
+    assert fb_imp.status_code == 200 and fb_imp.json()["acceptedCount"] == 1 and fb_imp.json()["profileDirty"] is False
     prof_after = repo_v3.get_profile(scope_key)
     assert prof_after is not None and prof_after.dirty is False
 
@@ -527,4 +524,45 @@ def test_single_flight_lease_refresh_status_transitions_and_rate_limit(monkeypat
     ok_3, reason_3 = repo_v3.try_acquire_refresh_lease(scope_key, owner_id="w3", max_per_hour=2)
     assert ok_3 is False
     assert reason_3 == "hourly_rate_limited"
+
+
+def test_patch_scoring_index_does_not_overwrite_existing_alias_with_top_level_or_map_keys():
+    from ei.v3_models import CatalogRecordV3, ProviderPresenceV3
+
+    repo = EiV3Repository(db_override=None)
+    with repo._lock:
+        repo._scoring_index = []
+        repo._scoring_index_pos = {}
+        repo._provider_to_canonical = {
+            "moviebox:shared_top": "cid_owner",
+            "alt:shared_map_key": "cid_owner",
+        }
+        rec = CatalogRecordV3(
+            canonicalId="cid_new",
+            mediaKey="moviebox:new_media",
+            providerId="moviebox",
+            titleId="shared_top",
+            title="New Title",
+            providers={
+                "moviebox": ProviderPresenceV3(
+                    providerId="moviebox",
+                    providerItemId="new_item",
+                    mediaKey="moviebox:new_provider_media",
+                ),
+                "alt:shared_map_key": ProviderPresenceV3(
+                    providerId="other",
+                    providerItemId="other_item",
+                    mediaKey="other:other_media",
+                ),
+            },
+        )
+        repo._patch_scoring_index_locked([rec])
+
+        assert repo._provider_to_canonical["moviebox:shared_top"] == "cid_owner"
+        assert repo._provider_to_canonical["alt:shared_map_key"] == "cid_owner"
+        assert repo._provider_to_canonical["moviebox:new_media"] == "cid_new"
+        assert repo._provider_to_canonical["moviebox:new_item"] == "cid_new"
+        assert repo._provider_to_canonical["moviebox:new_provider_media"] == "cid_new"
+        assert repo._provider_to_canonical["other:other_item"] == "cid_new"
+        assert repo._provider_to_canonical["other:other_media"] == "cid_new"
 

@@ -423,92 +423,34 @@ def test_resource_position_v2_blocks_episodic_without_explicit_se_ep_and_preserv
     try:
         stub_url = "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4"
 
-        def fake_api_episodic(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
-            if "/resource/v2?" in path_or_url:
-                return {
-                    "data": {
-                        "list": [
-                            {
-                                "resourceId": "rid-ep",
-                                "se": 1,
-                                "ep": 3,
-                                "resolution": 720,
-                                "resourceLink": stub_url,
-                                "size": 500_000,
-                                "duration": 21,
-                            }
-                        ]
-                    }
-                }
-            if "/resource-position/v2?" in path_or_url:
-                return {
-                    "data": {
-                        "list": [
-                            {
-                                "resourceId": "rp-no-ep",
-                                "resolution": 720,
-                                "resourceLink": "https://bcdn.hakunaymatata.com/rp_missing_ep.mp4",
-                                "size": 200_000_000,
-                            },
-                            {
-                                "resourceId": "rp-only-se",
-                                "se": 1,
-                                "resolution": 720,
-                                "resourceLink": "https://bcdn.hakunaymatata.com/rp_only_se.mp4",
-                                "size": 200_000_000,
-                            },
-                            {
-                                "resourceId": "rp-exact",
-                                "se": 1,
-                                "ep": 3,
-                                "resolution": 720,
-                                "resourceLink": "https://bcdn.hakunaymatata.com/rp_exact_s1e3.mp4",
-                                "size": 200_000_000,
-                            },
-                        ]
-                    }
-                }
-            return {"data": {}}
+        def _make_api(v2_item, rp_items):
+            def _fake(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
+                if "/resource/v2?" in path_or_url:
+                    return {"data": {"list": [v2_item]}}
+                if "/resource-position/v2?" in path_or_url:
+                    return {"data": {"list": rp_items}}
+                return {"data": {}}
+            return _fake
 
         eng.session = _EmptyH5Sess()
-        monkeypatch.setattr(eng, "api_request", fake_api_episodic)
+        monkeypatch.setattr(eng, "api_request", _make_api(
+            {"resourceId": "rid-ep", "se": 1, "ep": 3, "resolution": 720, "resourceLink": stub_url, "size": 500_000, "duration": 21},
+            [
+                {"resourceId": "rp-no-ep", "resolution": 720, "resourceLink": "https://bcdn.hakunaymatata.com/rp_missing_ep.mp4", "size": 200_000_000},
+                {"resourceId": "rp-only-se", "se": 1, "resolution": 720, "resourceLink": "https://bcdn.hakunaymatata.com/rp_only_se.mp4", "size": 200_000_000},
+                {"resourceId": "rp-exact", "se": 1, "ep": 3, "resolution": 720, "resourceLink": "https://bcdn.hakunaymatata.com/rp_exact_s1e3.mp4", "size": 200_000_000},
+            ],
+        ))
         ep_streams = eng.get_streams("ep_rec_1", season=1, episode=3, detail_path="show", use_cache=False)
         assert [s["url"] for s in ep_streams] == ["https://bcdn.hakunaymatata.com/rp_exact_s1e3.mp4"]
         assert ep_streams[0]["origin_pathway"] == "native_resource_position_v2"
         assert ep_streams[0]["verification_tier"] == "verified_explicit"
 
         # Movie recovery preserves items even when se/ep are omitted
-        def fake_api_movie(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
-            if "/resource/v2?" in path_or_url:
-                return {
-                    "data": {
-                        "list": [
-                            {
-                                "resourceId": "rid-mv",
-                                "resolution": 1080,
-                                "resourceLink": stub_url,
-                                "size": 500_000,
-                                "duration": 21,
-                            }
-                        ]
-                    }
-                }
-            if "/resource-position/v2?" in path_or_url:
-                return {
-                    "data": {
-                        "list": [
-                            {
-                                "resourceId": "rp-mv-ok",
-                                "resolution": 1080,
-                                "resourceLink": "https://bcdn.hakunaymatata.com/rp_movie_1080.mp4",
-                                "size": 800_000_000,
-                            }
-                        ]
-                    }
-                }
-            return {"data": {}}
-
-        monkeypatch.setattr(eng, "api_request", fake_api_movie)
+        monkeypatch.setattr(eng, "api_request", _make_api(
+            {"resourceId": "rid-mv", "resolution": 1080, "resourceLink": stub_url, "size": 500_000, "duration": 21},
+            [{"resourceId": "rp-mv-ok", "resolution": 1080, "resourceLink": "https://bcdn.hakunaymatata.com/rp_movie_1080.mp4", "size": 800_000_000}],
+        ))
         mv_streams = eng.get_streams("mv_rec_1", season=0, episode=0, detail_path="movie", use_cache=False)
         assert [s["url"] for s in mv_streams] == ["https://bcdn.hakunaymatata.com/rp_movie_1080.mp4"]
         assert mv_streams[0]["origin_pathway"] == "native_resource_position_v2"
@@ -902,38 +844,9 @@ def test_stream_cache_deep_copies_headers_and_separates_keys(monkeypatch):
     eng = _fresh_engine()
     try:
         def fake_api(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
-            if "se=1&ep=1" in path_or_url:
-                return {
-                    "data": {
-                        "streams": [
-                            {
-                                "id": "s1e1",
-                                "se": 1,
-                                "ep": 1,
-                                "url": "https://bcdn.hakunaymatata.com/s1e1.mp4",
-                                "format": "MP4",
-                                "resolution": 720,
-                                "size": 100_000_000,
-                            }
-                        ]
-                    }
-                }
-            if "se=1&ep=2" in path_or_url:
-                return {
-                    "data": {
-                        "streams": [
-                            {
-                                "id": "s1e2",
-                                "se": 1,
-                                "ep": 2,
-                                "url": "https://bcdn.hakunaymatata.com/s1e2.mp4",
-                                "format": "MP4",
-                                "resolution": 720,
-                                "size": 100_000_000,
-                            }
-                        ]
-                    }
-                }
+            for ep in (1, 2):
+                if f"se=1&ep={ep}" in path_or_url:
+                    return {"data": {"streams": [{"id": f"s1e{ep}", "se": 1, "ep": ep, "url": f"https://bcdn.hakunaymatata.com/s1e{ep}.mp4", "format": "MP4", "resolution": 720, "size": 100_000_000}]}}
             return {"data": {}}
 
         eng.session = _EmptyH5Sess()
@@ -944,11 +857,8 @@ def test_stream_cache_deep_copies_headers_and_separates_keys(monkeypatch):
         first[0]["url"] = "https://evil.example/hijacked.mp4"
 
         cached_again = eng.get_streams("sep_1", season=1, episode=1, detail_path="sep", use_cache=True)
-        assert cached_again[0]["url"] == "https://bcdn.hakunaymatata.com/s1e1.mp4"
-        assert "X-Mutated" not in cached_again[0]["headers"]
-
-        ep2 = eng.get_streams("sep_1", season=1, episode=2, detail_path="sep", use_cache=True)
-        assert ep2[0]["url"] == "https://bcdn.hakunaymatata.com/s1e2.mp4"
+        assert cached_again[0]["url"] == "https://bcdn.hakunaymatata.com/s1e1.mp4" and "X-Mutated" not in cached_again[0]["headers"]
+        assert eng.get_streams("sep_1", season=1, episode=2, detail_path="sep", use_cache=True)[0]["url"] == "https://bcdn.hakunaymatata.com/s1e2.mp4"
     finally:
         api.MovieBoxEngine.reset_instance()
 
@@ -959,26 +869,13 @@ def test_reset_session_clears_stream_caches_and_512_cap_evicts_oldest(monkeypatc
         now = time.monotonic()
         with eng._stream_cache_lock:
             for i in range(512):
-                key = (f"sid_{i}", 0, 0)
-                exp = now + (5.0 if i == 0 else 500.0 + i)
+                key, exp = (f"sid_{i}", 0, 0), now + (5.0 if i == 0 else 500.0 + i)
                 eng._stream_id_cache[key] = (exp, f"id_{i}")
                 eng._marker_cache[key] = (exp, {"intro_start_ms": i, "intro_end_ms": None, "recap_start_ms": None, "recap_end_ms": None})
 
         def fake_api(method, path_or_url, body_dict=None, use_token=True, retry_auth=True):
             if "play-info/v2" in path_or_url:
-                return {
-                    "data": {
-                        "streams": [
-                            {
-                                "id": "new_512",
-                                "url": "https://bcdn.hakunaymatata.com/new_512.mp4",
-                                "format": "MP4",
-                                "resolution": 720,
-                                "size": 100_000_000,
-                            }
-                        ]
-                    }
-                }
+                return {"data": {"streams": [{"id": "new_512", "url": "https://bcdn.hakunaymatata.com/new_512.mp4", "format": "MP4", "resolution": 720, "size": 100_000_000}]}}
             return {"data": {}}
 
         eng.session = _EmptyH5Sess()
@@ -986,18 +883,13 @@ def test_reset_session_clears_stream_caches_and_512_cap_evicts_oldest(monkeypatc
         eng.get_streams("sid_new", season=0, episode=0, detail_path="new", use_cache=True)
 
         with eng._stream_cache_lock:
-            assert len(eng._stream_id_cache) == 512
-            assert len(eng._marker_cache) == 512
-            assert ("sid_0", 0, 0) not in eng._stream_id_cache
-            assert ("sid_0", 0, 0) not in eng._marker_cache
-            assert ("sid_new", 0, 0) in eng._stream_id_cache
-            assert ("sid_new", 0, 0) in eng._marker_cache
+            assert len(eng._stream_id_cache) == 512 and len(eng._marker_cache) == 512
+            assert ("sid_0", 0, 0) not in eng._stream_id_cache and ("sid_0", 0, 0) not in eng._marker_cache
+            assert ("sid_new", 0, 0) in eng._stream_id_cache and ("sid_new", 0, 0) in eng._marker_cache
 
         eng.reset_session()
         with eng._stream_cache_lock:
-            assert len(eng._stream_cache) == 0
-            assert len(eng._stream_id_cache) == 0
-            assert len(eng._marker_cache) == 0
+            assert not eng._stream_cache and not eng._stream_id_cache and not eng._marker_cache
     finally:
         api.MovieBoxEngine.reset_instance()
 

@@ -195,6 +195,28 @@ def _build_revision_record(data: Dict[str, Any], cfg: ConfigPayload, *, default_
     )
 
 
+def _build_hero_asset_record(
+    asset: ValidatedHeroAsset, url: str, now: str, actor: AdminPrincipal, *, encode_b64: bool
+) -> Dict[str, Any]:
+    data_key, data_val = (
+        ("dataB64", base64.b64encode(asset.data).decode("ascii")) if encode_b64 else ("data", asset.data)
+    )
+    return {
+        "assetId": asset.asset_id,
+        "url": url,
+        "contentType": asset.content_type,
+        "width": asset.width,
+        "height": asset.height,
+        "sizeBytes": asset.size_bytes,
+        "sha256": asset.sha256,
+        "filename": asset.filename,
+        "uploadedAt": now,
+        "uploadedByUid": actor.uid,
+        "uploadedByEmail": actor.email,
+        data_key: data_val,
+    }
+
+
 def _build_hero_asset_metadata(
     asset: ValidatedHeroAsset, url: str, now: str, actor: AdminPrincipal
 ) -> HeroAssetMetadata:
@@ -314,6 +336,34 @@ class InMemoryConfigRepository:
             )
             return self._draft.model_copy(deep=True)
 
+    def _apply_published_bundle_locked(
+        self,
+        *,
+        next_rev: int,
+        config: ConfigPayload,
+        summary: str,
+        actor: AdminPrincipal,
+        action: str,
+        now: str,
+        rollback_from_revision: Optional[int] = None,
+    ) -> PublishedConfigRecord:
+        new_pub, rev_rec, new_draft, audit = _build_published_bundle(
+            current_config=self._published.config,
+            next_rev=next_rev,
+            config=config,
+            summary=summary,
+            actor=actor,
+            action=action,
+            now=now,
+            rollback_from_revision=rollback_from_revision,
+            deep_copy=True,
+        )
+        self._published = new_pub
+        self._revisions[next_rev] = rev_rec
+        self._draft = new_draft
+        self._audit.insert(0, audit)
+        return self._published.model_copy(deep=True)
+
     def publish_draft(
         self,
         *,
@@ -331,22 +381,14 @@ class InMemoryConfigRepository:
                 if config is not None
                 else self._draft.config.model_copy(deep=True)
             )
-            eff_summary = summary.strip() or f"Published update #{next_rev}"
-            new_pub, rev_rec, new_draft, audit = _build_published_bundle(
-                current_config=self._published.config,
+            return self._apply_published_bundle_locked(
                 next_rev=next_rev,
                 config=candidate,
-                summary=eff_summary,
+                summary=summary.strip() or f"Published update #{next_rev}",
                 actor=actor,
                 action="publish",
                 now=now,
-                deep_copy=True,
             )
-            self._published = new_pub
-            self._revisions[next_rev] = rev_rec
-            self._draft = new_draft
-            self._audit.insert(0, audit)
-            return self._published.model_copy(deep=True)
 
     def list_revisions(self, limit: int = 30) -> List[RevisionRecord]:
         with self._lock:
@@ -372,25 +414,15 @@ class InMemoryConfigRepository:
             target = self._revisions.get(target_revision)
             if target is None:
                 raise HTTPException(status_code=404, detail=f"Revision {target_revision} was not found.")
-            next_rev = self._published.revision + 1
-            restored = target.config.model_copy(deep=True)
-            eff_summary = summary.strip() or f"Rolled back to revision {target_revision}"
-            new_pub, rev_rec, new_draft, audit = _build_published_bundle(
-                current_config=self._published.config,
-                next_rev=next_rev,
-                config=restored,
-                summary=eff_summary,
+            return self._apply_published_bundle_locked(
+                next_rev=self._published.revision + 1,
+                config=target.config.model_copy(deep=True),
+                summary=summary.strip() or f"Rolled back to revision {target_revision}",
                 actor=actor,
                 action="rollback",
                 now=now,
                 rollback_from_revision=target_revision,
-                deep_copy=True,
             )
-            self._published = new_pub
-            self._revisions[next_rev] = rev_rec
-            self._draft = new_draft
-            self._audit.insert(0, audit)
-            return self._published.model_copy(deep=True)
 
     def list_audit_events(self, limit: int = 50) -> List[AuditEventRecord]:
         with self._lock:
@@ -400,20 +432,7 @@ class InMemoryConfigRepository:
         now = utc_now_iso()
         url = f"/config/v1/assets/{asset.asset_id}"
         with self._lock:
-            self._hero_assets[asset.asset_id] = {
-                "assetId": asset.asset_id,
-                "url": url,
-                "contentType": asset.content_type,
-                "width": asset.width,
-                "height": asset.height,
-                "sizeBytes": asset.size_bytes,
-                "sha256": asset.sha256,
-                "filename": asset.filename,
-                "uploadedAt": now,
-                "uploadedByUid": actor.uid,
-                "uploadedByEmail": actor.email,
-                "data": asset.data,
-            }
+            self._hero_assets[asset.asset_id] = _build_hero_asset_record(asset, url, now, actor, encode_b64=False)
         return _build_hero_asset_metadata(asset, url, now, actor)
 
     def get_hero_asset(self, asset_id: str) -> Optional[Dict[str, Any]]:
@@ -970,20 +989,7 @@ class FirestoreConfigRepository:
             db = self._db()
             now = utc_now_iso()
             url = f"/config/v1/assets/{asset.asset_id}"
-            doc = {
-                "assetId": asset.asset_id,
-                "url": url,
-                "contentType": asset.content_type,
-                "width": asset.width,
-                "height": asset.height,
-                "sizeBytes": asset.size_bytes,
-                "sha256": asset.sha256,
-                "filename": asset.filename,
-                "uploadedAt": now,
-                "uploadedByUid": actor.uid,
-                "uploadedByEmail": actor.email,
-                "dataB64": base64.b64encode(asset.data).decode("ascii"),
-            }
+            doc = _build_hero_asset_record(asset, url, now, actor, encode_b64=True)
             self._set_with_timeout(self._hero_assets_collection(db).document(asset.asset_id), doc)
             return _build_hero_asset_metadata(asset, url, now, actor)
 

@@ -372,6 +372,27 @@ class ModelGateway:
             },
         )
 
+    def _accumulate_usage_locked(
+        self,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int,
+        cost: float,
+    ) -> Dict[str, Any]:
+        tot_tok = input_tokens + output_tokens
+        self._daily_tokens += tot_tok
+        self._monthly_tokens += tot_tok
+        self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
+        self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
+        ms = self._ensure_model_stats_locked(model)
+        ms["inputTokens"] += input_tokens
+        ms["outputTokens"] += output_tokens
+        ms["cachedTokens"] += cached_tokens
+        ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
+        return ms
+
     def _record_success(
         self,
         *,
@@ -394,19 +415,16 @@ class ModelGateway:
             self._model_open_until.pop(model, None)
             self._quota_streaks.pop(model, None)
             self._daily_requests += 1
-            tot_tok = input_tokens + output_tokens
-            self._daily_tokens += tot_tok
-            self._monthly_tokens += tot_tok
-            self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
-            self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
             self._task_counts[task] = self._task_counts.get(task, 0) + 1
             self._task_costs[task] = round(self._task_costs.get(task, 0.0) + cost, 6)
-            ms = self._ensure_model_stats_locked(model)
+            ms = self._accumulate_usage_locked(
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+                cost=cost,
+            )
             ms["requests"] += 1
-            ms["inputTokens"] += input_tokens
-            ms["outputTokens"] += output_tokens
-            ms["cachedTokens"] += cached_tokens
-            ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
             ms["totalLatencyMs"] += latency_ms
         return cost
 
@@ -428,16 +446,13 @@ class ModelGateway:
         )
         with self._lock:
             self._roll_periods_if_needed_locked()
-            tot_tok = input_tokens + output_tokens
-            self._daily_tokens += tot_tok
-            self._monthly_tokens += tot_tok
-            self._daily_cost_usd = round(self._daily_cost_usd + cost, 6)
-            self._monthly_cost_usd = round(self._monthly_cost_usd + cost, 6)
-            ms = self._ensure_model_stats_locked(model)
-            ms["inputTokens"] += input_tokens
-            ms["outputTokens"] += output_tokens
-            ms["cachedTokens"] += cached_tokens
-            ms["estimatedCostUsd"] = round(ms["estimatedCostUsd"] + cost, 6)
+            self._accumulate_usage_locked(
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+                cost=cost,
+            )
 
     def _seconds_until_pacific_midnight(self, now_utc: Optional[datetime] = None) -> float:
         la = ZoneInfo("America/Los_Angeles")
@@ -1029,6 +1044,58 @@ class ModelGateway:
 
         return await self._run_with_singleflight(options.idempotencyKey or options.cacheKey, _execute)
 
+    def _check_model_gate(
+        self,
+        model: str,
+        provider_id: str,
+        policy: GatewayPolicy,
+        *,
+        check_disabled: bool = False,
+    ) -> Tuple[Optional[GatewayError], bool]:
+        """Returns (error_if_blocked, should_break_outer_loop)."""
+        quota_err = self._project_quota_cooldown_error(time.monotonic(), provider_id)
+        if quota_err is not None:
+            return quota_err, True
+        if check_disabled and model in (policy.disabledModels or []):
+            return (
+                GatewayError(
+                    GatewayErrorKind.MODEL_DISABLED,
+                    f"Model '{model}' is disabled by administrator policy.",
+                    retryable=False,
+                    model=model,
+                    provider=provider_id,
+                ),
+                False,
+            )
+        circuit_err = self._circuit_open_error(model, provider_id)
+        if circuit_err is not None:
+            return circuit_err, False
+        return None, False
+
+    async def _handle_simple_attempt_error(
+        self,
+        model: str,
+        exc: GatewayError,
+        policy: GatewayPolicy,
+        task: str,
+        attempt: int,
+        attempts: int,
+        *,
+        include_schema_mismatch: bool = False,
+    ) -> bool:
+        """Records failure and returns True when the caller should retry the same model."""
+        self._record_failure(model, exc, policy, task=task)
+        if self._is_model_fallback_invalid_request(exc):
+            return False
+        if self._is_fatal_gateway_error(exc, include_schema_mismatch=include_schema_mismatch):
+            raise exc
+        if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
+            return False
+        if exc.retryable and attempt + 1 < attempts:
+            await asyncio.sleep(self._retry_sleep_sec(exc, attempt, max_sec=3.5, jitter_hi=0.2))
+            return True
+        return False
+
     async def decide(
         self,
         *,
@@ -1076,22 +1143,11 @@ class ModelGateway:
             attempts = 1 + max(0, policy.maxRetriesPerModel)
             async with sem:
                 for idx, model in enumerate(models):
-                    quota_err = self._project_quota_cooldown_error(time.monotonic(), provider_id)
-                    if quota_err is not None:
-                        last_err = quota_err
-                        break
-                    if model in (policy.disabledModels or []):
-                        last_err = GatewayError(
-                            GatewayErrorKind.MODEL_DISABLED,
-                            f"Model '{model}' is disabled by administrator policy.",
-                            retryable=False,
-                            model=model,
-                            provider=provider_id,
-                        )
-                        continue
-                    circuit_err = self._circuit_open_error(model, provider_id)
-                    if circuit_err is not None:
-                        last_err = circuit_err
+                    gate_err, should_break = self._check_model_gate(model, provider_id, policy, check_disabled=True)
+                    if gate_err is not None:
+                        last_err = gate_err
+                        if should_break:
+                            break
                         continue
 
                     for attempt in range(attempts):
@@ -1126,16 +1182,10 @@ class ModelGateway:
                         except asyncio.CancelledError:
                             raise
                         except GatewayError as exc:
-                            self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
-                            if self._is_model_fallback_invalid_request(exc):
-                                break
-                            if self._is_fatal_gateway_error(exc, include_schema_mismatch=True):
-                                raise exc
-                            if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
-                                break
-                            if exc.retryable and attempt + 1 < attempts:
-                                await asyncio.sleep(self._retry_sleep_sec(exc, attempt, max_sec=3.5, jitter_hi=0.2))
+                            if await self._handle_simple_attempt_error(
+                                model, exc, policy, options.task, attempt, attempts, include_schema_mismatch=True
+                            ):
                                 continue
                             break
 
@@ -1185,15 +1235,13 @@ class ModelGateway:
             attempt_errors: List[str] = []
             async with sem:
                 for idx, model in enumerate(models):
-                    quota_err = self._project_quota_cooldown_error(time.monotonic(), provider_id)
-                    if quota_err is not None:
-                        last_err = quota_err
-                        attempt_errors.append(f"{model}:PROJECT_QUOTA_COOLDOWN")
-                        break
-                    circuit_err = self._circuit_open_error(model, provider_id)
-                    if circuit_err is not None:
-                        last_err = circuit_err
-                        attempt_errors.append(f"{model}:CIRCUIT_OPEN")
+                    gate_err, should_break = self._check_model_gate(model, provider_id, policy)
+                    if gate_err is not None:
+                        last_err = gate_err
+                        tag = "PROJECT_QUOTA_COOLDOWN" if should_break else "CIRCUIT_OPEN"
+                        attempt_errors.append(f"{model}:{tag}")
+                        if should_break:
+                            break
                         continue
 
                     attempts = 1 + max(0, policy.maxRetriesPerModel)
@@ -1258,17 +1306,11 @@ class ModelGateway:
                         except asyncio.CancelledError:
                             raise
                         except GatewayError as exc:
-                            self._record_failure(model, exc, policy, task=options.task)
                             last_err = exc
                             attempt_errors.append(f"{model}:{exc.kind.value}")
-                            if self._is_model_fallback_invalid_request(exc):
-                                break
-                            if self._is_fatal_gateway_error(exc):
-                                raise exc
-                            if exc.kind == GatewayErrorKind.QUOTA_EXHAUSTED:
-                                break
-                            if exc.retryable and attempt + 1 < attempts:
-                                await asyncio.sleep(self._retry_sleep_sec(exc, attempt, max_sec=3.5, jitter_hi=0.2))
+                            if await self._handle_simple_attempt_error(
+                                model, exc, policy, options.task, attempt, attempts
+                            ):
                                 continue
                             break
 

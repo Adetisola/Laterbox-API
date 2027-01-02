@@ -576,6 +576,12 @@ def save_draft(raw_config: Dict[str, Any], actor: AdminPrincipal) -> DraftConfig
     return get_config_repository().save_draft(validated, actor)
 
 
+def _finalize_published_commit(published: PublishedConfigRecord) -> PublishedConfigRecord:
+    reset_config_cache(reset_quota_breaker=False)
+    _write_cross_worker_stamp(published.revision)
+    return published
+
+
 def publish_draft(
     *,
     expected_base_revision: int,
@@ -597,9 +603,7 @@ def publish_draft(
         actor=actor,
         config=validated,
     )
-    reset_config_cache(reset_quota_breaker=False)
-    _write_cross_worker_stamp(published.revision)
-    return published
+    return _finalize_published_commit(published)
 
 
 def rollback_revision(
@@ -615,9 +619,7 @@ def rollback_revision(
         summary=summary,
         actor=actor,
     )
-    reset_config_cache(reset_quota_breaker=False)
-    _write_cross_worker_stamp(published.revision)
-    return published
+    return _finalize_published_commit(published)
 
 
 def get_admin_overview() -> Dict[str, Any]:

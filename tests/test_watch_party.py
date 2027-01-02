@@ -475,99 +475,68 @@ def test_passcode_protection_and_rate_limiting(wp_env):
     for i in range(10):
         cr = client.post("/watch-party/v1/rooms", json=_create_payload(party_name=f"Spam Room {i}"), headers=_headers("inst_creator_spam"))
         assert cr.status_code == 201
-        cancel_res = client.post(
-            f"/watch-party/v1/rooms/{cr.json()['invite_token']}/cancel",
-            headers=_headers("inst_creator_spam"),
-        )
-        assert cancel_res.status_code == 200
+        assert client.post(f"/watch-party/v1/rooms/{cr.json()['invite_token']}/cancel", headers=_headers("inst_creator_spam")).status_code == 200
     cr_blocked = client.post("/watch-party/v1/rooms", json=_create_payload(party_name="Spam Room 10"), headers=_headers("inst_creator_spam"))
-    assert cr_blocked.status_code == 429
-    assert cr_blocked.json()["detail"]["code"] == "rate_limited"
+    assert cr_blocked.status_code == 429 and cr_blocked.json()["detail"]["code"] == "rate_limited"
 
-
-# ---------------------------------------------------------------------------
-# 4. Alias allocation, NFKC collisions, leave/rejoin, and cross-device dedup
-# ---------------------------------------------------------------------------
 
 def test_alias_allocation_collision_leave_rejoin_and_dedup(wp_env):
     client = wp_env["client"]
-
-    # Creator without alias gets "Anonymous"
     created = client.post("/watch-party/v1/rooms", json=_create_payload(host_alias=None), headers=_headers("inst_al_host"))
     assert created.status_code == 201
     token = created.json()["invite_token"]
     assert created.json()["my_participant"]["display_alias"] == "Anonymous"
     assert created.json()["my_participant"]["is_anonymous"] is True
 
-    # Creator passing Android client field name "alias" sets host display alias
     created_alias = client.post(
-        "/watch-party/v1/rooms",
-        json={**_create_payload(host_alias=None), "alias": "TimiHost"},
-        headers=_headers("inst_al_host_alias"),
+        "/watch-party/v1/rooms", json={**_create_payload(host_alias=None), "alias": "TimiHost"}, headers=_headers("inst_al_host_alias")
     )
     assert created_alias.status_code == 201
     assert created_alias.json()["my_participant"]["display_alias"] == "TimiHost"
     assert created_alias.json()["host_alias"] == "TimiHost"
 
-    # Guest explicitly claims "Anonymous 2"
-    g_exp = client.post(f"/watch-party/v1/rooms/{token}/join", json={"alias": "Anonymous 2"}, headers=_headers("inst_al_g2"))
-    assert g_exp.status_code == 200
-    assert g_exp.json()["my_participant"]["display_alias"] == "Anonymous 2"
+    def _join(inst, body=None):
+        return client.post(f"/watch-party/v1/rooms/{token}/join", json=body or {}, headers=_headers(inst))
+
+    g_exp = _join("inst_al_g2", {"alias": "Anonymous 2"})
+    assert g_exp.status_code == 200 and g_exp.json()["my_participant"]["display_alias"] == "Anonymous 2"
     assert g_exp.json()["my_participant"]["is_anonymous"] is False
 
-    # Anonymous guest skips "Anonymous" and "Anonymous 2" -> gets "Anonymous 3"
-    g_anon = client.post(f"/watch-party/v1/rooms/{token}/join", json={}, headers=_headers("inst_al_g3"))
-    assert g_anon.status_code == 200
-    assert g_anon.json()["my_participant"]["display_alias"] == "Anonymous 3"
+    g_anon = _join("inst_al_g3")
+    assert g_anon.status_code == 200 and g_anon.json()["my_participant"]["display_alias"] == "Anonymous 3"
     assert g_anon.json()["my_participant"]["is_anonymous"] is True
 
-    # Explicit alias collision with case/NFKC/whitespace folding
-    g_maya = client.post(f"/watch-party/v1/rooms/{token}/join", json={"alias": "Maya  Lin"}, headers=_headers("inst_al_maya"))
+    g_maya = _join("inst_al_maya", {"alias": "Maya  Lin"})
     assert g_maya.status_code == 200
-    collision = client.post(f"/watch-party/v1/rooms/{token}/join", json={"alias": "  𝐦aya lin "}, headers=_headers("inst_al_impostor"))
-    assert collision.status_code == 409
-    assert collision.json()["detail"]["code"] == "alias_taken"
+    collision = _join("inst_al_impostor", {"alias": "  𝐦aya lin "})
+    assert collision.status_code == 409 and collision.json()["detail"]["code"] == "alias_taken"
 
-    # Explicit leave removes from active count but preserves alias on rejoin
     left = client.post(f"/watch-party/v1/rooms/{token}/leave", headers=_headers("inst_al_maya"))
-    assert left.status_code == 200
-    assert left.json()["my_participant"]["presence"] == "left"
-    assert left.json()["active_participant_count"] == 3
-    assert left.json()["is_member"] is False
-    assert left.json()["can_rejoin"] is True
+    assert left.status_code == 200 and left.json()["my_participant"]["presence"] == "left"
+    assert left.json()["active_participant_count"] == 3 and left.json()["is_member"] is False and left.json()["can_rejoin"] is True
 
-    # State/heartbeat rejected while left
     st_left = client.get(f"/watch-party/v1/rooms/{token}/state", headers=_headers("inst_al_maya"))
-    assert st_left.status_code == 403
-    assert st_left.json()["detail"]["code"] == "not_member"
+    assert st_left.status_code == 403 and st_left.json()["detail"]["code"] == "not_member"
 
-    # Another user still cannot steal Maya's alias while she is left
-    steal = client.post(f"/watch-party/v1/rooms/{token}/join", json={"alias": "maya lin"}, headers=_headers("inst_al_thief"))
-    assert steal.status_code == 409
-    assert steal.json()["detail"]["code"] == "alias_taken"
+    steal = _join("inst_al_thief", {"alias": "maya lin"})
+    assert steal.status_code == 409 and steal.json()["detail"]["code"] == "alias_taken"
 
-    # Maya rejoins smoothly with same alias and rotated session_id
-    old_session = g_maya.json()["my_participant"]["session_id"]
-    rejoined = client.post(f"/watch-party/v1/rooms/{token}/join", json={"alias": "DifferentName"}, headers=_headers("inst_al_maya"))
-    assert rejoined.status_code == 200
-    assert rejoined.json()["my_participant"]["display_alias"] == "Maya  Lin"
-    assert rejoined.json()["my_participant"]["session_id"] != old_session
+    rejoined = _join("inst_al_maya", {"alias": "DifferentName"})
+    assert rejoined.status_code == 200 and rejoined.json()["my_participant"]["display_alias"] == "Maya  Lin"
+    assert rejoined.json()["my_participant"]["session_id"] != g_maya.json()["my_participant"]["session_id"]
     assert rejoined.json()["active_participant_count"] == 4
 
-    # Cross-device same-account dedup
     repo = wp_env["repo"]
-    validated = repo.validate_create_inputs(**_create_payload(host_alias="Alex"), now_ms=BASE_NOW_MS)
-    acct_room = repo.create_room(host_identity_key="account:uid_alex", validated=validated, now_ms=BASE_NOW_MS)
-    rejoin_same_acct = repo.join_room(
-        invite_token=acct_room.invite_token,
-        caller_identity_key="account:uid_alex",
-        client_ip="10.0.0.2",
-        alias="AlexPhone2",
+    acct_room = repo.create_room(
+        host_identity_key="account:uid_alex",
+        validated=repo.validate_create_inputs(**_create_payload(host_alias="Alex"), now_ms=BASE_NOW_MS),
+        now_ms=BASE_NOW_MS,
     )
-    assert rejoin_same_acct.active_participant_count == 1
-    assert len(rejoin_same_acct.participants) == 1
-    assert rejoin_same_acct.my_participant is not None
-    assert rejoin_same_acct.my_participant.display_alias == "Alex"
+    rejoin_same_acct = repo.join_room(
+        invite_token=acct_room.invite_token, caller_identity_key="account:uid_alex", client_ip="10.0.0.2", alias="AlexPhone2"
+    )
+    assert rejoin_same_acct.active_participant_count == 1 and len(rejoin_same_acct.participants) == 1
+    assert rejoin_same_acct.my_participant is not None and rejoin_same_acct.my_participant.display_alias == "Alex"
 
 
 # ---------------------------------------------------------------------------
@@ -1001,113 +970,64 @@ def test_persistent_active_rooms_history_rehost_and_one_hosted_party(wp_env, mon
     assert g1.status_code == 200
 
     # 2. One-active-hosted-party blocks 2nd creation while SCHEDULED (and does not burn rate limit)
-    dup = client.post(
-        "/watch-party/v1/rooms",
-        json=_create_payload(party_name="Second Party", start_mode="now"),
-        headers=_headers("inst_host_persist"),
-    )
+    dup = client.post("/watch-party/v1/rooms", json=_create_payload(party_name="Second Party", start_mode="now"), headers=_headers("inst_host_persist"))
     assert dup.status_code == 409
     dup_detail = dup.json()["detail"]
     assert dup_detail["code"] == "active_hosted_party_exists"
-    assert dup_detail["active_room"]["invite_token"] == token1
-    assert dup_detail["active_room"]["party_name"] == "Sci-Fi Night"
-    assert dup_detail["active_room"]["state"] == "SCHEDULED"
+    assert dup_detail["active_room"] == {"invite_token": token1, "party_name": "Sci-Fi Night", "state": "SCHEDULED"}
 
     # 3. Host can STILL join another person's room while hosting
-    other = client.post(
-        "/watch-party/v1/rooms",
-        json=_create_payload(party_name="Other Host Party", host_alias="HostTwo"),
-        headers=_headers("inst_other_host"),
-    )
+    other = client.post("/watch-party/v1/rooms", json=_create_payload(party_name="Other Host Party", host_alias="HostTwo"), headers=_headers("inst_other_host"))
     assert other.status_code == 201
-    other_token = other.json()["invite_token"]
-    join_other = client.post(
-        f"/watch-party/v1/rooms/{other_token}/join",
-        json={"alias": "VisitingHost"},
-        headers=_headers("inst_host_persist"),
-    )
-    assert join_other.status_code == 200
+    assert client.post(f"/watch-party/v1/rooms/{other.json()['invite_token']}/join", json={"alias": "VisitingHost"}, headers=_headers("inst_host_persist")).status_code == 200
 
     # 4. Advance to LIVE, then BOTH host and guest leave -> 0 active participants
     clock.now_ms = sched_at + 10_000
-    assert client.post(f"/watch-party/v1/rooms/{token1}/leave", headers=_headers("inst_host_persist")).status_code == 200
-    assert client.post(f"/watch-party/v1/rooms/{token1}/leave", headers=_headers("inst_guest_persist")).status_code == 200
+    for inst in ("inst_host_persist", "inst_guest_persist"):
+        assert client.post(f"/watch-party/v1/rooms/{token1}/leave", headers=_headers(inst)).status_code == 200
 
     # Room remains in my-active for BOTH host and guest even with presence='left' and 0 active participants
-    host_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
-    assert host_active.status_code == 200
-    host_active_map = {r["invite_token"]: r for r in host_active.json()["rooms"]}
-    assert token1 in host_active_map
-    assert host_active_map[token1]["state"] == "LIVE"
-    assert host_active_map[token1]["active_participant_count"] == 0
-    assert host_active_map[token1]["can_rejoin"] is True
+    host_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist")).json()["rooms"]
+    host_active_map = {r["invite_token"]: r for r in host_active}
+    assert token1 in host_active_map and host_active_map[token1]["state"] == "LIVE"
+    assert host_active_map[token1]["active_participant_count"] == 0 and host_active_map[token1]["can_rejoin"] is True
     assert host_active_map[token1]["my_participant"]["presence"] == "left"
 
-    guest_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_guest_persist"))
-    assert guest_active.status_code == 200
-    assert [r["invite_token"] for r in guest_active.json()["rooms"]] == [token1]
-    assert guest_active.json()["rooms"][0]["can_rejoin"] is True
+    guest_active = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_guest_persist")).json()["rooms"]
+    assert [r["invite_token"] for r in guest_active] == [token1] and guest_active[0]["can_rejoin"] is True
 
     # Host STILL cannot create a second room after leaving the LIVE room
-    dup_live = client.post(
-        "/watch-party/v1/rooms",
-        json=_create_payload(party_name="Duplicate Live"),
-        headers=_headers("inst_host_persist"),
-    )
-    assert dup_live.status_code == 409
-    assert dup_live.json()["detail"]["code"] == "active_hosted_party_exists"
+    dup_live = client.post("/watch-party/v1/rooms", json=_create_payload(party_name="Duplicate Live"), headers=_headers("inst_host_persist"))
+    assert dup_live.status_code == 409 and dup_live.json()["detail"]["code"] == "active_hosted_party_exists"
 
     # Also remains visible when presence='inactive'
-    rejoin_h = client.post(f"/watch-party/v1/rooms/{token1}/join", json={}, headers=_headers("inst_host_persist"))
-    assert rejoin_h.status_code == 200
+    assert client.post(f"/watch-party/v1/rooms/{token1}/join", json={}, headers=_headers("inst_host_persist")).status_code == 200
     clock.advance(60_000)  # exceeds STALE_PRESENCE_MS -> inactive
-    host_active_inactive = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
-    h_room = next(r for r in host_active_inactive.json()["rooms"] if r["invite_token"] == token1)
-    assert h_room["my_participant"]["presence"] == "inactive"
-    assert h_room["is_member"] is True
+    h_room = next(r for r in client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist")).json()["rooms"] if r["invite_token"] == token1)
+    assert h_room["my_participant"]["presence"] == "inactive" and h_room["is_member"] is True
 
     # Share metadata returns 200 for LIVE
-    monkeypatch_share = {"X-Laterbox-Share-Key": "share-key-wp-test"}
-    sm_live = client.get(f"/share/v1/watch-party/{token1}", headers=monkeypatch_share)
-    assert sm_live.status_code == 200
-    assert sm_live.json()["state"] == "LIVE"
+    share_hdr = {"X-Laterbox-Share-Key": "share-key-wp-test"}
+    sm_live = client.get(f"/share/v1/watch-party/{token1}", headers=share_hdr)
+    assert sm_live.status_code == 200 and sm_live.json()["state"] == "LIVE"
 
     # 5. Advance past completion -> room leaves my-active and enters history
     clock.now_ms = sched_at + 60 * 60 * 1000 + 5_000
-    host_active_after = client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist"))
-    assert token1 not in [r["invite_token"] for r in host_active_after.json()["rooms"]]
+    assert token1 not in [r["invite_token"] for r in client.get("/watch-party/v1/rooms/my-active", headers=_headers("inst_host_persist")).json()["rooms"]]
 
     # History for host & guest classifies roles properly and leaks no secrets
-    host_hist = client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_host_persist"))
-    assert host_hist.status_code == 200
-    hist_items = host_hist.json()["rooms"]
-    t1_host_hist = next(i for i in hist_items if i["invite_token"] == token1)
-    assert t1_host_hist["state"] == "COMPLETED"
-    assert t1_host_hist["my_role"] == "host"
-    assert t1_host_hist["my_alias"] == "HostOne"
-    assert t1_host_hist["duration_source"] == "client_canonical"
-    assert t1_host_hist["start_mode"] == "scheduled"
-    assert t1_host_hist["requires_passcode"] is True
-    assert "passcode_hash" not in str(t1_host_hist)
-    assert "session_id" not in str(t1_host_hist)
-    assert "room_id" not in str(t1_host_hist)
+    t1_host_hist = next(i for i in client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_host_persist")).json()["rooms"] if i["invite_token"] == token1)
+    assert t1_host_hist["state"] == "COMPLETED" and t1_host_hist["my_role"] == "host" and t1_host_hist["my_alias"] == "HostOne"
+    assert t1_host_hist["duration_source"] == "client_canonical" and t1_host_hist["start_mode"] == "scheduled" and t1_host_hist["requires_passcode"] is True
+    for forbidden in ("passcode_hash", "session_id", "room_id"):
+        assert forbidden not in str(t1_host_hist)
 
-    guest_hist = client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_guest_persist"))
-    assert guest_hist.status_code == 200
-    assert len(guest_hist.json()["rooms"]) == 1
-    assert guest_hist.json()["rooms"][0]["my_role"] == "guest"
-    assert guest_hist.json()["rooms"][0]["my_alias"] == "GuestOne"
+    guest_hist = client.get("/watch-party/v1/rooms/history?limit=15", headers=_headers("inst_guest_persist")).json()["rooms"]
+    assert len(guest_hist) == 1 and guest_hist[0]["my_role"] == "guest" and guest_hist[0]["my_alias"] == "GuestOne"
 
     # 6. Now host CAN create a new room (and concurrent creates allow exactly 1x201 and 3x409)
-    def _try_create(idx: int):
-        return client.post(
-            "/watch-party/v1/rooms",
-            json=_create_payload(party_name=f"Concurrent {idx}"),
-            headers=_headers("inst_host_persist"),
-        ).status_code
-
     with ThreadPoolExecutor(max_workers=4) as pool:
-        statuses = list(pool.map(_try_create, range(4)))
+        statuses = list(pool.map(lambda idx: client.post("/watch-party/v1/rooms", json=_create_payload(party_name=f"Concurrent {idx}"), headers=_headers("inst_host_persist")).status_code, range(4)))
     assert sorted(statuses) == [201, 409, 409, 409]
 
     # Cancel that newly created room -> appears in history, pagination works (limit=1)
@@ -1117,24 +1037,16 @@ def test_persistent_active_rooms_history_rehost_and_one_hosted_party(wp_env, mon
     assert client.post(f"/watch-party/v1/rooms/{tok_cancel}/cancel", headers=_headers("inst_host_persist")).status_code == 200
 
     p1 = client.get("/watch-party/v1/rooms/history?limit=1", headers=_headers("inst_host_persist")).json()
-    assert len(p1["rooms"]) == 1
-    assert p1["has_more"] is True
-    assert p1["next_cursor"]
+    assert len(p1["rooms"]) == 1 and p1["has_more"] is True and p1["next_cursor"]
     p2 = client.get(f"/watch-party/v1/rooms/history?limit=1&cursor={p1['next_cursor']}", headers=_headers("inst_host_persist")).json()
-    assert len(p2["rooms"]) >= 1
-    assert p2["rooms"][0]["invite_token"] != p1["rooms"][0]["invite_token"]
+    assert len(p2["rooms"]) >= 1 and p2["rooms"][0]["invite_token"] != p1["rooms"][0]["invite_token"]
 
     # Share metadata returns 200 for COMPLETED/CANCELLED and 410 for EXPIRED
-    sm_cancelled = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=monkeypatch_share)
-    assert sm_cancelled.status_code == 200
-    assert sm_cancelled.json()["state"] == "CANCELLED"
-
+    sm_cancelled = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=share_hdr)
+    assert sm_cancelled.status_code == 200 and sm_cancelled.json()["state"] == "CANCELLED"
     clock.advance(8 * 24 * 60 * 60 * 1000)
-    sm_expired = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=monkeypatch_share)
-    assert sm_expired.status_code == 410
-    assert sm_expired.json()["detail"]["code"] == "room_expired"
-
-    # Malformed cursor returns 400
+    sm_expired = client.get(f"/share/v1/watch-party/{tok_cancel}", headers=share_hdr)
+    assert sm_expired.status_code == 410 and sm_expired.json()["detail"]["code"] == "room_expired"
     assert client.get("/watch-party/v1/rooms/history?cursor=badcursor", headers=_headers("inst_host_persist")).status_code == 400
     _ = repo
 

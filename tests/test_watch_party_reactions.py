@@ -293,62 +293,61 @@ def test_reaction_ttl_pruning_and_per_room_cap(rx_env):
     assert db.execute_sql("SELECT COUNT(*) FROM lb_watch_party_reactions")[0][0] == 0
 
 
-def test_reaction_sse_ready_live_event_and_room_ended(rx_env):
-    client = rx_env["client"]
-    clock = rx_env["clock"]
-    repo: WatchPartyRepository = rx_env["repo"]
+def _open_sse_stream(tok: str, install_id: str, query_string: str = ""):
+    start_headers: Dict[str, str] = {}
+    status_code: List[int] = []
+    chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    disconnect_event = asyncio.Event()
+    receive_sent = False
 
-    r = _create_live_room(client, clock, "inst_sse_host")
-    tok = r["invite_token"]
-    g = client.post(
-        f"/watch-party/v1/rooms/{tok}/join",
-        json={"alias": "SseGuest"},
-        headers=_headers("inst_sse_guest"),
-    ).json()
-    guest_sess = g["my_participant"]["session_id"]
+    async def _receive():
+        nonlocal receive_sent
+        if not receive_sent:
+            receive_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnect_event.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: Dict[str, Any]):
+        if message["type"] == "http.response.start":
+            status_code.append(int(message["status"]))
+            for k, v in message.get("headers", []):
+                start_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+        elif message["type"] == "http.response.body":
+            body = message.get("body", b"")
+            if body:
+                await chunk_queue.put(body)
+            if not message.get("more_body", False):
+                await chunk_queue.put(None)
+
+    path = f"/watch-party/v1/rooms/{tok}/reactions/stream"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query_string.encode("ascii"),
+        "headers": [(b"x-laterbox-install-id", install_id.encode("ascii"))],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    return asyncio.create_task(api.app(scope, _receive, _send)), chunk_queue, disconnect_event, status_code, start_headers
+
+
+def test_reaction_sse_ready_live_event_and_room_ended(rx_env):
+    client, clock, repo = rx_env["client"], rx_env["clock"], rx_env["repo"]
+    tok = _create_live_room(client, clock, "inst_sse_host")["invite_token"]
+    guest_sess = client.post(
+        f"/watch-party/v1/rooms/{tok}/join", json={"alias": "SseGuest"}, headers=_headers("inst_sse_guest")
+    ).json()["my_participant"]["session_id"]
 
     async def _run_sse():
-        start_headers: Dict[str, str] = {}
-        status_code: List[int] = []
-        chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        disconnect_event = asyncio.Event()
-        receive_sent = False
-
-        async def _receive():
-            nonlocal receive_sent
-            if not receive_sent:
-                receive_sent = True
-                return {"type": "http.request", "body": b"", "more_body": False}
-            await disconnect_event.wait()
-            return {"type": "http.disconnect"}
-
-        async def _send(message: Dict[str, Any]):
-            if message["type"] == "http.response.start":
-                status_code.append(int(message["status"]))
-                for k, v in message.get("headers", []):
-                    start_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
-            elif message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                if body:
-                    await chunk_queue.put(body)
-                if not message.get("more_body", False):
-                    await chunk_queue.put(None)
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "GET",
-            "scheme": "http",
-            "path": f"/watch-party/v1/rooms/{tok}/reactions/stream",
-            "raw_path": f"/watch-party/v1/rooms/{tok}/reactions/stream".encode("ascii"),
-            "query_string": f"session_id={guest_sess}".encode("ascii"),
-            "headers": [(b"x-laterbox-install-id", b"inst_sse_guest")],
-            "client": ("127.0.0.1", 12345),
-            "server": ("testserver", 80),
-        }
-
-        app_task = asyncio.create_task(api.app(scope, _receive, _send))
+        app_task, chunk_queue, disconnect_event, status_code, start_headers = _open_sse_stream(
+            tok, "inst_sse_guest", f"session_id={guest_sess}"
+        )
         received: List[tuple[str, Dict[str, Any]]] = []
         buf = ""
 
@@ -357,8 +356,7 @@ def test_reaction_sse_ready_live_event_and_room_ended(rx_env):
             while True:
                 while "\n\n" in buf:
                     frame, buf = buf.split("\n\n", 1)
-                    ev_name = ""
-                    ev_data = ""
+                    ev_name = ev_data = ""
                     for line in frame.splitlines():
                         if line.startswith("event:"):
                             ev_name = line.split(":", 1)[1].strip()
@@ -372,93 +370,38 @@ def test_reaction_sse_ready_live_event_and_room_ended(rx_env):
                 buf += chunk.decode("utf-8")
 
         try:
-            # Wait for ready frame first
             received.append(await _next_event())
             assert status_code == [200]
             assert "text/event-stream" in start_headers.get("content-type", "")
             assert start_headers.get("x-accel-buffering") == "no"
             assert "content-encoding" not in start_headers
 
-            # Send reaction synchronously via repo -> triggers waiter immediately
-            await asyncio.to_thread(
-                repo.send_reaction,
-                invite_token=tok,
-                caller_identity_key="install:inst_sse_host",
-                reaction_id="mind_blown",
-            )
+            await asyncio.to_thread(repo.send_reaction, invite_token=tok, caller_identity_key="install:inst_sse_host", reaction_id="mind_blown")
             received.append(await _next_event())
-
-            # Cancel room -> emits room_ended and exits cleanly
-            await asyncio.to_thread(
-                repo.cancel_room,
-                invite_token=tok,
-                caller_identity_key="install:inst_sse_host",
-            )
+            await asyncio.to_thread(repo.cancel_room, invite_token=tok, caller_identity_key="install:inst_sse_host")
             received.append(await _next_event())
             await asyncio.wait_for(app_task, timeout=5.0)
         finally:
             if not app_task.done():
                 disconnect_event.set()
                 await asyncio.wait_for(app_task, timeout=5.0)
-
         assert not repo._reaction_waiters
         return received
 
     events = asyncio.run(_run_sse())
-    event_names = [e[0] for e in events]
-    assert event_names == ["ready", "reaction", "room_ended"]
-    assert events[1][1]["reaction_id"] == "mind_blown"
-    assert events[2][1]["room_state"] == "CANCELLED"
+    assert [e[0] for e in events] == ["ready", "reaction", "room_ended"]
+    assert events[1][1]["reaction_id"] == "mind_blown" and events[2][1]["room_state"] == "CANCELLED"
 
 
 def test_reaction_sse_disconnect_unregisters_waiter(rx_env):
-    client = rx_env["client"]
-    clock = rx_env["clock"]
-    repo: WatchPartyRepository = rx_env["repo"]
-
-    r = _create_live_room(client, clock, "inst_disc_host")
-    tok = r["invite_token"]
+    client, clock, repo = rx_env["client"], rx_env["clock"], rx_env["repo"]
+    tok = _create_live_room(client, clock, "inst_disc_host")["invite_token"]
 
     async def _run_disconnect():
-        chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        disconnect_event = asyncio.Event()
-        receive_sent = False
-
-        async def _receive():
-            nonlocal receive_sent
-            if not receive_sent:
-                receive_sent = True
-                return {"type": "http.request", "body": b"", "more_body": False}
-            await disconnect_event.wait()
-            return {"type": "http.disconnect"}
-
-        async def _send(message: Dict[str, Any]):
-            if message["type"] == "http.response.body":
-                body = message.get("body", b"")
-                if body:
-                    await chunk_queue.put(body)
-                if not message.get("more_body", False):
-                    await chunk_queue.put(None)
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "GET",
-            "scheme": "http",
-            "path": f"/watch-party/v1/rooms/{tok}/reactions/stream",
-            "raw_path": f"/watch-party/v1/rooms/{tok}/reactions/stream".encode("ascii"),
-            "query_string": b"",
-            "headers": [(b"x-laterbox-install-id", b"inst_disc_host")],
-            "client": ("127.0.0.1", 12345),
-            "server": ("testserver", 80),
-        }
-
-        app_task = asyncio.create_task(api.app(scope, _receive, _send))
+        app_task, chunk_queue, disconnect_event, _status_code, _headers_out = _open_sse_stream(tok, "inst_disc_host")
         first_chunk = await asyncio.wait_for(chunk_queue.get(), timeout=5.0)
         assert first_chunk is not None and b"event: ready" in first_chunk
         assert len(repo._reaction_waiters) == 1
-
         disconnect_event.set()
         await asyncio.wait_for(app_task, timeout=5.0)
         assert len(repo._reaction_waiters) == 0

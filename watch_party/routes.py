@@ -117,7 +117,17 @@ def _extract_duration_ms_from_details(details: Optional[Dict[str, Any]]) -> Opti
     return None
 
 
-def _run_repo_call(request: Request, fn: Callable[[Any, str], Any]) -> Any:
+def _run_repo_call(
+    request: Request,
+    fn: Callable[[Any, str], Any],
+    *,
+    catch_setup: bool = False,
+) -> Any:
+    if catch_setup:
+        try:
+            return fn(get_watch_party_repository(), _resolve_caller_identity_key(request))
+        except WatchPartyError as exc:
+            _raise_http(exc)
     repo = get_watch_party_repository()
     identity_key = _resolve_caller_identity_key(request)
     try:
@@ -222,13 +232,12 @@ def join_watch_party_room(
     payload: JoinWatchPartyRequest,
     request: Request,
 ) -> WatchPartyRoomResponse:
-    client_ip = _resolve_client_ip(request)
     return _run_repo_call(
         request,
         lambda repo, identity_key: repo.join_room(
             invite_token=invite_token,
             caller_identity_key=identity_key,
-            client_ip=client_ip,
+            client_ip=_resolve_client_ip(request),
             alias=payload.alias,
             passcode=payload.passcode,
         ),
@@ -241,7 +250,6 @@ def verify_watch_party_passcode(
     payload: VerifyPasscodeRequest,
     request: Request,
 ) -> VerifyPasscodeResponse:
-    client_ip = _resolve_client_ip(request)
     return _run_repo_call(
         request,
         lambda repo, identity_key: VerifyPasscodeResponse(
@@ -249,7 +257,7 @@ def verify_watch_party_passcode(
                 invite_token=invite_token,
                 passcode=payload.passcode,
                 caller_identity_key=identity_key,
-                client_ip=client_ip,
+                client_ip=_resolve_client_ip(request),
             )
         ),
     )
@@ -294,6 +302,7 @@ def update_watch_party_queue(invite_token: str, payload: QueueUpdateRequest, req
             items=payload.queue,
             session_id=payload.session_id,
         ),
+        catch_setup=True,
     )
 
 
@@ -308,6 +317,7 @@ def advance_watch_party_queue(invite_token: str, payload: QueueAdvanceRequest, r
             items=None,
             session_id=payload.session_id,
         ),
+        catch_setup=True,
     )
 
 

@@ -109,10 +109,13 @@ def _http_call_with_transient_retry(
     method: str,
     url: str,
     **kwargs: Any,
-) -> Tuple[Any, int]:
-    """Executes an engine HTTP probe with one session-reset retry on transient socket drops."""
+) -> Tuple[Any, int, Optional[Exception]]:
+    """Executes an engine HTTP probe with one session-reset retry on transient socket drops.
+
+    Returns (response_or_none, final_attempt_latency_ms, exception_or_none) so failed retry
+    latency measures only the final attempt rather than including attempt 1 + session reset.
+    """
     http_fn = getattr(eng, method)
-    attempt_t0 = time.perf_counter()
     for attempt in range(2):
         attempt_t0 = time.perf_counter()
         try:
@@ -120,8 +123,9 @@ def _http_call_with_transient_retry(
                 resp = http_fn(url, retry_transient=False, **kwargs)
             except TypeError:
                 resp = http_fn(url, **kwargs)
-            return resp, int((time.perf_counter() - attempt_t0) * 1000)
+            return resp, int((time.perf_counter() - attempt_t0) * 1000), None
         except Exception as exc:
+            lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
             if attempt == 0 and _is_transient_connection_error(exc):
                 reset_fn = getattr(eng, "reset_http_session", None)
                 if callable(reset_fn):
@@ -130,8 +134,8 @@ def _http_call_with_transient_retry(
                     except Exception:
                         pass
                 continue
-            raise
-    raise RuntimeError("Probe retry loop terminated unexpectedly")
+            return None, lat_ms, exc
+    return None, 0, RuntimeError("Probe retry loop terminated unexpectedly")
 
 
 def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str], Optional[str]]:
@@ -170,18 +174,15 @@ def _default_catalogue_probe() -> Tuple[bool, Optional[int], str, Optional[str],
                 )
                 continue
             any_non_cooled = True
-            attempt_t0 = time.perf_counter()
-            try:
-                resp, lat_ms = _http_call_with_transient_retry(
-                    eng, "_http_get", url, headers=headers, timeout=PROBE_TIMEOUT_SEC
-                )
-            except Exception as exc:
-                lat_ms = int((time.perf_counter() - attempt_t0) * 1000)
+            resp, lat_ms, err = _http_call_with_transient_retry(
+                eng, "_http_get", url, headers=headers, timeout=PROBE_TIMEOUT_SEC
+            )
+            if err is not None:
                 _record_failure(
                     (
                         False,
                         lat_ms,
-                        f"Catalogue probe error ({type(exc).__name__}).",
+                        f"Catalogue probe error ({type(err).__name__}).",
                         "probe_exception",
                         None,
                     )
@@ -341,7 +342,7 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
         url = f"{_api.API_BASE}/subject/search-suggest"
         if eng._host_cooldown_remaining(url) > 0:
             return (False, int((time.perf_counter() - t0) * 1000), "Upstream search host in rate-limit cooldown (HTTP 429).", "upstream_rate_limit")
-        resp, lat_ms = _http_call_with_transient_retry(
+        resp, lat_ms, err = _http_call_with_transient_retry(
             eng,
             "_http_post",
             url,
@@ -349,6 +350,8 @@ def _default_search_probe() -> Tuple[bool, Optional[int], str, Optional[str]]:
             json={"keyword": "dune", "perPage": 3},
             timeout=PROBE_TIMEOUT_SEC,
         )
+        if err is not None:
+            return (False, lat_ms, f"Search probe error ({type(err).__name__}).", "probe_exception")
         code = int(getattr(resp, "status_code", 0) or 0)
         if code == 200:
             return (True, lat_ms, f"Upstream search suggest responded HTTP 200 ({lat_ms}ms).", None)
@@ -451,14 +454,20 @@ def _finalize_streaming_check(
     syn_ok_source_pair: Tuple[str, str],
     syn_ok_degrades_on_latency: bool = False,
 ) -> ServiceCheckResult:
+    def _fin(raw_status: ServiceStatus, **kwargs: Any) -> ServiceCheckResult:
+        return _finalize_service(
+            service_id=service_id,
+            raw_status=raw_status,
+            prev_streaks=prev_streaks,
+            checked_at_ms=checked_at_ms,
+            **kwargs,
+        )
+
     total = samples + errs
     if total > 0 and errs >= 3 and (errs / total) >= 0.40:
         fail_rate = (errs / total) * 100.0
-        return _finalize_service(
-            service_id=service_id,
-            raw_status="outage",
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            "outage",
             latency_ms=avg_ms,
             success_rate=100.0 - fail_rate,
             sample_count=total,
@@ -469,11 +478,8 @@ def _finalize_streaming_check(
         )
     if syn_probe is not None and not syn_probe[0]:
         raw_st, src, is_mon_err = syn_fail_status_fn(syn_probe[3])
-        return _finalize_service(
-            service_id=service_id,
-            raw_status=raw_st,
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            raw_st,
             latency_ms=syn_probe[1],
             diagnostic=syn_probe[2],
             failure_category=syn_probe[3],
@@ -482,11 +488,8 @@ def _finalize_streaming_check(
         )
     if total > 0 and ((errs >= 2 and (errs / total) >= 0.15) or (errs >= 1 and (errs / total) >= 0.50)):
         fail_rate = (errs / total) * 100.0
-        return _finalize_service(
-            service_id=service_id,
-            raw_status="degraded",
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            "degraded",
             latency_ms=avg_ms,
             success_rate=100.0 - fail_rate,
             sample_count=total,
@@ -495,11 +498,8 @@ def _finalize_streaming_check(
             source="telemetry",
         )
     if samples >= 5 and avg_ms is not None and avg_ms > latency_threshold_ms:
-        return _finalize_service(
-            service_id=service_id,
-            raw_status="degraded",
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            "degraded",
             latency_ms=avg_ms,
             success_rate=100.0 - (errs / total * 100.0),
             sample_count=total,
@@ -514,11 +514,8 @@ def _finalize_streaming_check(
             if (syn_ok_degrades_on_latency and syn_probe[1] is not None and syn_probe[1] > latency_threshold_ms)
             else "operational"
         )
-        return _finalize_service(
-            service_id=service_id,
-            raw_status=raw_st,
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            raw_st,
             latency_ms=avg_ms if avg_ms is not None else syn_probe[1],
             success_rate=sr,
             sample_count=total or 1,
@@ -527,25 +524,15 @@ def _finalize_streaming_check(
         )
     if total > 0:
         success_rate = 100.0 - (errs / total * 100.0)
-        return _finalize_service(
-            service_id=service_id,
-            raw_status="operational",
-            prev_streaks=prev_streaks,
-            checked_at_ms=checked_at_ms,
+        return _fin(
+            "operational",
             latency_ms=avg_ms,
             success_rate=success_rate,
             sample_count=total,
             diagnostic=healthy_telemetry_diag_fn(samples, errs, success_rate),
             source="telemetry",
         )
-    return _finalize_service(
-        service_id=service_id,
-        raw_status="unknown",
-        prev_streaks=prev_streaks,
-        checked_at_ms=checked_at_ms,
-        diagnostic=unknown_diag,
-        source="telemetry",
-    )
+    return _fin("unknown", diagnostic=unknown_diag, source="telemetry")
 
 
 def run_status_check(

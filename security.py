@@ -1070,28 +1070,16 @@ def _check_guest_rate_limits(uid: str, ip: str, category: str) -> None:
     max_uid, max_ip, window = _GUEST_CATEGORY_LIMITS.get(category, (60, 120, 60.0))
     now = time.monotonic()
     cutoff = now - window
-    uid_key = f"uid:{category}:{uid}"
-    ip_key = f"ip:{category}:{ip}"
     with _guest_rate_lock:
-        uid_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, uid_key, cutoff, now, create=True, prune=True)
-        ip_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, ip_key, cutoff, now, create=True, prune=False)
+        uid_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, f"uid:{category}:{uid}", cutoff, now, prune=True)
+        ip_entries = _touch_sliding_bucket_locked(_guest_rate_buckets, f"ip:{category}:{ip}", cutoff, now, prune=False)
         assert uid_entries is not None and ip_entries is not None
-        if len(uid_entries) >= max_uid:
-            _raise_rate_limited(
-                "guest_rate_limited",
-                "Session rate limit reached. Please wait a moment and try again.",
-                window,
-                now,
-                uid_entries[0],
-            )
-        if len(ip_entries) >= max_ip:
-            _raise_rate_limited(
-                "guest_rate_limited",
-                "Network rate limit reached. Please wait a moment and try again.",
-                window,
-                now,
-                ip_entries[0],
-            )
+        for entries, limit, msg in (
+            (uid_entries, max_uid, "Session rate limit reached. Please wait a moment and try again."),
+            (ip_entries, max_ip, "Network rate limit reached. Please wait a moment and try again."),
+        ):
+            if len(entries) >= limit:
+                _raise_rate_limited("guest_rate_limited", msg, window, now, entries[0])
         uid_entries.append(now)
         ip_entries.append(now)
 

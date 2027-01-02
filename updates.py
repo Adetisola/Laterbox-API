@@ -1548,17 +1548,24 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
             if inner and not force_refresh and (time.monotonic() - inner["fetched_at"]) < cache_ttl:
                 return {**inner["payload"], "cache": {"status": "hit", "cachedAt": inner["cached_epoch"]}}
 
+        def _stale_response() -> Optional[Dict[str, Any]]:
+            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
+                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            return None
+
         url = f"{_GITHUB_API_BASE}/repos/{repo}/releases?per_page=100"
         try:
             resp = _github_request("GET", url, repo=repo)
         except _UpdateUpstreamError:
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise
 
         if resp.status_code != 200:
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",
@@ -1570,8 +1577,9 @@ def get_release_catalogue(force_refresh: bool = False) -> Dict[str, Any]:
         except Exception:
             parsed_list = None
         if not isinstance(parsed_list, list):
-            if inner and (time.monotonic() - inner["fetched_at"]) <= stale_max_age:
-                return {**inner["payload"], "cache": {"status": "stale", "cachedAt": inner["cached_epoch"]}}
+            stale = _stale_response()
+            if stale is not None:
+                return stale
             raise _UpdateUpstreamError(
                 502,
                 "github_upstream_error",

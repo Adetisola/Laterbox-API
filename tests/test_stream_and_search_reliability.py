@@ -656,6 +656,10 @@ def test_build_auth_headers_attaches_x_client_build_and_decodes_fail_url():
     assert "%3A%2F%2F" not in canon
 
 
+def _mock_json_resp(data, status_code=200, **kwargs):
+    return _MockResp(status_code, {"code": 0, "data": data}, **kwargs)
+
+
 def test_native_v4_resource_v2_and_resource_position_v2_recover_bcdn_mp4_and_reject_stubs():
     eng = _fresh_engine()
     try:
@@ -669,68 +673,30 @@ def test_native_v4_resource_v2_and_resource_position_v2_recover_bcdn_mp4_and_rej
                 if "/wefeed-mobile-bff/subject-api/resource/v2" in url:
                     assert "se=0&epFrom=0&epTo=0&isVip=true" in url
                     assert headers and "x-client-build" in {k.lower() for k in headers}
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "list": [
-                                    {
-                                        "resourceId": "rid-stub-1080",
-                                        "resolution": 1080,
-                                        "size": "824720",
-                                        "duration": 23,
-                                        "resourceLink": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
-                                    }
-                                ]
-                            },
-                        },
-                    )
+                    return _mock_json_resp({
+                        "list": [{
+                            "resourceId": "rid-stub-1080", "resolution": 1080, "size": "824720", "duration": 23,
+                            "resourceLink": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
+                        }]
+                    })
                 if "/wefeed-mobile-bff/subject-api/resource-position/v2" in url:
-                    assert "resourceId=rid-stub-1080" in url
-                    assert "failCode=404" in url
-                    assert "isVip=true" in url
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "list": [
-                                    {
-                                        "resourceId": "rid-stub-1080",
-                                        "resolution": 1080,
-                                        "size": "1206633838",
-                                        "duration": 6394,
-                                        "codecName": "h265",
-                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_1080.mp4?sign=ok",
-                                    }
-                                ]
-                            },
-                        },
-                    )
+                    assert "resourceId=rid-stub-1080" in url and "failCode=404" in url and "isVip=true" in url
+                    return _mock_json_resp({
+                        "list": [{
+                            "resourceId": "rid-stub-1080", "resolution": 1080, "size": "1206633838", "duration": 6394,
+                            "codecName": "h265", "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_1080.mp4?sign=ok",
+                        }]
+                    })
                 if "/wefeed-mobile-bff/subject-api/play-info/v2" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "streams": [
-                                    {
-                                        "id": "st-stub",
-                                        "size": "824720",
-                                        "duration": 23,
-                                        "url": "https://macdn.aoneroom.com/other/notice.mp4",
-                                    }
-                                ]
-                            },
-                        },
-                    )
+                    return _mock_json_resp({
+                        "streams": [{"id": "st-stub", "size": "824720", "duration": 23, "url": "https://macdn.aoneroom.com/other/notice.mp4"}]
+                    })
                 return _MockResp(404)
 
             def post(self, url, headers=None, data=None, json=None, timeout=None):
                 calls.append(("POST", url, dict(headers or {})))
                 if "/wefeed-mobile-bff/user-api/visitor-login" in url:
-                    return _MockResp(200, {"code": 0, "data": {"token": "vis_tok_v4"}})
+                    return _mock_json_resp({"token": "vis_tok_v4"})
                 return _MockResp(404)
 
         eng.session = _V4RecoverySess()
@@ -875,84 +841,22 @@ def test_resource_v1_fallback_recovers_bcdn_mp4_when_resource_v2_returns_empty_l
         class _V1FallbackSess:
             def get(self, url, headers=None, timeout=None):
                 if "/wefeed-h5api-bff/" in url or "/subject/play" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "streams": [
-                                    {
-                                        "format": "MP4",
-                                        "resolutions": "480",
-                                        "size": "58666800",
-                                        "url": "https://bcdnxw.hakunaymatata.com/resource/throttled-480.mp4?sign=x&t=1999999999",
-                                    }
-                                ]
-                            },
-                        },
-                    )
+                    return _mock_json_resp({
+                        "streams": [{"format": "MP4", "resolutions": "480", "size": "58666800", "url": "https://bcdnxw.hakunaymatata.com/resource/throttled-480.mp4?sign=x&t=1999999999"}]
+                    })
                 if "/wefeed-mobile-bff/subject-api/resource/v2" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "collectionResolutions": [{"resolution": 480}, {"resolution": 720}],
-                                "list": [
-                                    {
-                                        "se": 4,
-                                        "ep": 15,
-                                        "resolution": 480,
-                                        "size": "58666800",
-                                        "resourceId": "0",
-                                        "resourceLink": "",
-                                    }
-                                ],
-                            },
-                        },
-                    )
+                    return _mock_json_resp({
+                        "collectionResolutions": [{"resolution": 480}, {"resolution": 720}],
+                        "list": [{"se": 4, "ep": 15, "resolution": 480, "size": "58666800", "resourceId": "0", "resourceLink": ""}],
+                    })
                 if "/wefeed-mobile-bff/subject-api/resource?" in url:
                     if "resolution=480" in url:
-                        return _MockResp(
-                            200,
-                            {
-                                "code": 0,
-                                "data": {
-                                    "list": [
-                                        {
-                                            "se": 4,
-                                            "ep": 15,
-                                            "resolution": 480,
-                                            "size": "58666800",
-                                            "resourceId": "r-480",
-                                            "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-480.mp4?sign=ok&t=1999999999",
-                                        }
-                                    ]
-                                },
-                            },
-                        )
+                        return _mock_json_resp({"list": [{"se": 4, "ep": 15, "resolution": 480, "size": "58666800", "resourceId": "r-480", "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-480.mp4?sign=ok&t=1999999999"}]})
                     if "resolution=720" in url:
-                        return _MockResp(
-                            200,
-                            {
-                                "code": 0,
-                                "data": {
-                                    "list": [
-                                        {
-                                            "se": 4,
-                                            "ep": 15,
-                                            "resolution": 720,
-                                            "size": "348819649",
-                                            "resourceId": "r-720",
-                                            "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-720.mp4?sign=ok&t=1999999999",
-                                        }
-                                    ]
-                                },
-                            },
-                        )
-                    return _MockResp(200, {"code": 0, "data": {"list": []}})
+                        return _mock_json_resp({"list": [{"se": 4, "ep": 15, "resolution": 720, "size": "348819649", "resourceId": "r-720", "resourceLink": "https://bcdn.hakunaymatata.com/resource/h264/ep415-720.mp4?sign=ok&t=1999999999"}]})
+                    return _mock_json_resp({"list": []})
                 if "/wefeed-mobile-bff/subject-api/play-info/v2" in url:
-                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                    return _mock_json_resp({"streams": []})
                 return _MockResp(404, {})
 
         eng.session = _V1FallbackSess()
@@ -960,13 +864,9 @@ def test_resource_v1_fallback_recovers_bcdn_mp4_when_resource_v2_returns_empty_l
         res = eng.resolve_streams_with_dub_fallback("3606022413219152976", season=4, episode=15)["streams"]
         mp4s = [s for s in res if s["format"] == "MP4"]
         assert len(mp4s) >= 2
-        # Primary 720p and 480p must be bcdn.hakunaymatata.com with okhttp UA (ahead of bcdnxw)
-        first_720 = next(s for s in mp4s if s["quality"] == "720p")
-        first_480 = next(s for s in mp4s if s["quality"] == "480p")
-        assert "bcdn.hakunaymatata.com" in first_720["url"]
-        assert first_720["headers"]["User-Agent"] == "okhttp/4.9.3"
-        assert "bcdn.hakunaymatata.com" in first_480["url"]
-        assert first_480["headers"]["User-Agent"] == "okhttp/4.9.3"
+        for qual in ("720p", "480p"):
+            first = next(s for s in mp4s if s["quality"] == qual)
+            assert "bcdn.hakunaymatata.com" in first["url"] and first["headers"]["User-Agent"] == "okhttp/4.9.3"
     finally:
         api.MovieBoxEngine.reset_instance()
 
@@ -975,9 +875,8 @@ def test_native_v4_stub_only_rotates_identity_recovers_and_never_sets_global_coo
     eng = _fresh_engine()
     try:
         login_tokens = ["tok_burned", "tok_fresh"]
-        seen_login_devices = []
-        seen_login_gaids = []
-        seen_hosts = []
+        seen_login_devices, seen_login_gaids, seen_hosts = [], [], []
+        stub_url = "https://macdn.aoneroom.com/other/notice.mp4"
 
         class _ShadowStubSess:
             def post(self, url, headers=None, data=None, json=None, timeout=None):
@@ -986,104 +885,31 @@ def test_native_v4_stub_only_rotates_identity_recovers_and_never_sets_global_coo
                     info = _json.loads((headers or {}).get("x-client-info", "{}"))
                     seen_login_devices.append(info.get("device_id"))
                     seen_login_gaids.append(info.get("gaid"))
-                    return _MockResp(200, {"code": 0, "data": {"token": login_tokens.pop(0)}})
+                    return _mock_json_resp({"token": login_tokens.pop(0)})
                 return _MockResp(404)
 
             def get(self, url, headers=None, timeout=None):
                 if "/wefeed-h5api-bff/" in url or "/subject/play" in url or "/subject/download" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "streams": [
-                                    {
-                                        "id": "stub-web",
-                                        "url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4",
-                                        "size": 824720,
-                                        "duration": 23,
-                                    }
-                                ]
-                            },
-                        },
-                    )
+                    return _mock_json_resp({"streams": [{"id": "stub-web", "url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4", "size": 824720, "duration": 23}]})
                 auth = (headers or {}).get("authorization")
                 seen_hosts.append((auth, url.split("/wefeed-mobile-bff/")[0]))
                 if auth == "Bearer tok_burned":
                     if "/resource/v2" in url:
-                        return _MockResp(
-                            200,
-                            {
-                                "code": 0,
-                                "data": {
-                                    "list": [
-                                        {
-                                            "resourceId": "rid-1",
-                                            "resolution": 480,
-                                            "size": "824720",
-                                            "duration": 23,
-                                            "resourceLink": "https://macdn.aoneroom.com/other/notice.mp4",
-                                        }
-                                    ]
-                                },
-                            },
-                        )
+                        return _mock_json_resp({"list": [{"resourceId": "rid-1", "resolution": 480, "size": "824720", "duration": 23, "resourceLink": stub_url}]})
                     if "/play-info/v2" in url:
-                        return _MockResp(
-                            200,
-                            {
-                                "code": 0,
-                                "data": {
-                                    "streams": [
-                                        {
-                                            "id": "st-stub",
-                                            "size": "824720",
-                                            "duration": 23,
-                                            "url": "https://macdn.aoneroom.com/other/notice.mp4",
-                                        }
-                                    ]
-                                },
-                            },
-                        )
-                    return _MockResp(200, {"code": 0, "data": {"list": []}})
-
-                # Rotated fresh visitor identity returns real streams
+                        return _mock_json_resp({"streams": [{"id": "st-stub", "size": "824720", "duration": 23, "url": stub_url}]})
+                    return _mock_json_resp({"list": []})
                 if "/resource/v2" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "subjectId": "8124018725868688152",
-                                "list": [
-                                    {
-                                        "resourceId": "rid-real",
-                                        "se": 3,
-                                        "ep": 2,
-                                        "resolution": 480,
-                                        "size": "145954353",
-                                        "duration": 2776,
-                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_ep.mp4?sign=ok",
-                                    }
-                                ],
-                            },
-                        },
-                    )
+                    return _mock_json_resp({"subjectId": "8124018725868688152", "list": [{"resourceId": "rid-real", "se": 3, "ep": 2, "resolution": 480, "size": "145954353", "duration": 2776, "resourceLink": "https://bcdn.hakunaymatata.com/resource/h265/real_ep.mp4?sign=ok"}]})
                 if "/play-info/v2" in url:
-                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
-                return _MockResp(200, {"code": 0, "data": {}})
+                    return _mock_json_resp({"streams": []})
+                return _mock_json_resp({})
 
         eng.session = _ShadowStubSess()
         streams = eng.get_streams("8124018725868688152", season=3, episode=2, detail_path="heartbreak-high", use_cache=False)
-
-        assert len(streams) == 1
-        assert "real_ep.mp4" in streams[0]["url"]
-        # Must rotate device_id + gaid and NEVER set global 15-minute blackout
-        assert len(seen_login_devices) == 2
-        assert seen_login_devices[0] != seen_login_devices[1]
-        assert seen_login_gaids[0] != seen_login_gaids[1]
-        assert eng._native_stub_cooldown_until == 0.0
-        # Fresh token advanced to next host in NATIVE_HOST_POOL
+        assert len(streams) == 1 and "real_ep.mp4" in streams[0]["url"]
+        assert len(seen_login_devices) == 2 and seen_login_devices[0] != seen_login_devices[1]
+        assert seen_login_gaids[0] != seen_login_gaids[1] and eng._native_stub_cooldown_until == 0.0
         fresh_hosts = [h for a, h in seen_hosts if a == "Bearer tok_fresh"]
         assert fresh_hosts and fresh_hosts[0] == api.NATIVE_HOST_POOL[1]
     finally:
@@ -1100,56 +926,25 @@ def test_native_v4_genuinely_stubbed_title_does_not_blackhole_subsequent_titles(
                 nonlocal tok_counter
                 if "/visitor-login" in url:
                     tok_counter += 1
-                    return _MockResp(200, {"code": 0, "data": {"token": f"tok_{tok_counter}"}})
+                    return _mock_json_resp({"token": f"tok_{tok_counter}"})
                 return _MockResp(404)
 
             def get(self, url, headers=None, timeout=None):
                 if "/wefeed-h5api-bff/" in url or "/subject/play" in url or "/subject/download" in url:
-                    return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                    return _mock_json_resp({"streams": []})
                 if "subjectId=bad_title" in url:
                     if "/play-info/v2" in url:
-                        return _MockResp(
-                            200,
-                            {
-                                "code": 0,
-                                "data": {
-                                    "streams": [
-                                        {"url": "https://macdn.aoneroom.com/other/notice.mp4", "size": 824720, "duration": 23}
-                                    ]
-                                },
-                            },
-                        )
-                    return _MockResp(200, {"code": 0, "data": {"list": []}})
+                        return _mock_json_resp({"streams": [{"url": "https://macdn.aoneroom.com/other/notice.mp4", "size": 824720, "duration": 23}]})
+                    return _mock_json_resp({"list": []})
                 if "subjectId=good_title" in url and "/resource/v2" in url:
-                    return _MockResp(
-                        200,
-                        {
-                            "code": 0,
-                            "data": {
-                                "subjectId": "good_title",
-                                "list": [
-                                    {
-                                        "resourceId": "rid-good",
-                                        "resolution": 720,
-                                        "size": "400000000",
-                                        "duration": 5400,
-                                        "resourceLink": "https://bcdn.hakunaymatata.com/resource/good.mp4?sign=ok",
-                                    }
-                                ],
-                            },
-                        },
-                    )
-                return _MockResp(200, {"code": 0, "data": {"streams": []}})
+                    return _mock_json_resp({"subjectId": "good_title", "list": [{"resourceId": "rid-good", "resolution": 720, "size": "400000000", "duration": 5400, "resourceLink": "https://bcdn.hakunaymatata.com/resource/good.mp4?sign=ok"}]})
+                return _mock_json_resp({"streams": []})
 
         eng.session = _SingleBadTitleSess()
-        bad_streams = eng.get_streams("bad_title", season=0, episode=0, detail_path="bad", use_cache=False)
-        assert bad_streams == []
+        assert eng.get_streams("bad_title", season=0, episode=0, detail_path="bad", use_cache=False) == []
         assert eng._native_stub_cooldown_until == 0.0
-
-        # Immediately following title must still use Native v4 and succeed
         good_streams = eng.get_streams("good_title", season=0, episode=0, detail_path="good", use_cache=False)
-        assert len(good_streams) == 1
-        assert "good.mp4" in good_streams[0]["url"]
+        assert len(good_streams) == 1 and "good.mp4" in good_streams[0]["url"]
     finally:
         api.MovieBoxEngine.reset_instance()
 
