@@ -902,6 +902,16 @@ async def run_catalog_sync_cycle(
                 logger.debug("Deterministic regional backfill skipped: %s", type(bf_exc).__name__)
 
         # 1. Bounded Resumable Catalog Discovery Sweep
+        def _advance_sweep_cursor(cur_idx: int, *, allow_cycle_inc: bool = True) -> None:
+            next_idx = cur_idx + 1
+            if next_idx >= len(slices):
+                next_idx = 0
+                if allow_cycle_inc:
+                    state.cursor.completedFullCycleCount += 1
+            state.cursor.sliceIndex = next_idx
+            state.cursor.page = 1
+            state.cursor.lastPageSignature = ""
+
         skipped_invalid_slices = 0
         while pages_processed < max_pages:
             if time.monotonic() > deadline - 3.5:
@@ -945,13 +955,7 @@ async def run_catalog_sync_cycle(
                     state.failedJobsCount += 1
                     state.lastError = f"sweep_skip_{code}:{label}"
                     logger.warning("Skipping invalid EI sweep slice %s (HTTP %s): %s", label, code, exc)
-                    next_idx = idx + 1
-                    if next_idx >= len(slices):
-                        next_idx = 0
-                        state.cursor.completedFullCycleCount += 1
-                    state.cursor.sliceIndex = next_idx
-                    state.cursor.page = 1
-                    state.cursor.lastPageSignature = ""
+                    _advance_sweep_cursor(idx)
                     skipped_invalid_slices += 1
                     if skipped_invalid_slices >= len(slices):
                         stopped_reason = f"all_slices_invalid:{code}"
@@ -995,19 +999,19 @@ async def run_catalog_sync_cycle(
             )
             state.cursor.lastPageSignature = sig
             if advance_slice:
-                next_idx = idx + 1
-                if next_idx >= len(slices):
-                    next_idx = 0
-                    if not targeted_categories:
-                        state.cursor.completedFullCycleCount += 1
-                state.cursor.sliceIndex = next_idx
-                state.cursor.page = 1
-                state.cursor.lastPageSignature = ""
+                _advance_sweep_cursor(idx, allow_cycle_inc=not targeted_categories)
             else:
                 state.cursor.page += 1
 
             if not targeted_categories:
                 repo.save_catalog_sync_state(state)
+
+        def _bump_hydration_error(target_rec: CatalogRecordV3, err: str) -> None:
+            copy = target_rec.model_copy(deep=True)
+            copy.hydrationAttempts += 1
+            copy.lastHydrationAttemptAtMs = int(time.time() * 1000)
+            copy.lastHydrationError = err[:120]
+            repo.upsert_catalog_records([copy])
 
         # 2. Selective Detail Hydration (incomplete high-priority titles)
         if req.hydrateDetails and max_hydrate > 0 and not circuit.is_circuit_open():
@@ -1126,11 +1130,7 @@ async def run_catalog_sync_cycle(
                         details_hydrated += 1
                         state.detailsHydratedTotal += 1
                     if not extracted or not matched_target:
-                        empty_copy = rec.model_copy(deep=True)
-                        empty_copy.hydrationAttempts += 1
-                        empty_copy.lastHydrationAttemptAtMs = int(time.time() * 1000)
-                        empty_copy.lastHydrationError = "empty_detail_payload"
-                        repo.upsert_catalog_records([empty_copy])
+                        _bump_hydration_error(rec, "empty_detail_payload")
                 except Exception as exc:
                     code, _, cat, ra = _classify_exception(exc)
                     circuit.record_failure(status_code=code, retry_after_sec=ra)
@@ -1140,11 +1140,7 @@ async def run_catalog_sync_cycle(
                         state.upstream5xxCount += 1
                     else:
                         state.failedJobsCount += 1
-                    failed_copy = rec.model_copy(deep=True)
-                    failed_copy.hydrationAttempts += 1
-                    failed_copy.lastHydrationAttemptAtMs = int(time.time() * 1000)
-                    failed_copy.lastHydrationError = cat[:120]
-                    repo.upsert_catalog_records([failed_copy])
+                    _bump_hydration_error(rec, cat)
 
         # 3. Async Selective Gemini Catalog Enrichment
         if req.runEnrichment and max_enrich > 0 and time.monotonic() < deadline - 2.5:
