@@ -1905,35 +1905,74 @@ class EiV3Repository:
                 existing["scopeHashes"] = list(existing.get("scopeHashes") or [])
             doc = existing
 
-        if db is not None:
-            try:
-                snap = self._daily_stats_col(db).document(day).get()
-                with self._lock:
-                    self._fs_reads += 1
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    remote = snap.to_dict() or {}
-                    for k in ("titleLikes", "titleDislikes", "episodeLikes", "episodeDislikes", "dismissals", "unhides", "reactionsCleared"):
-                        doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
-                    merged_hashes = list(dict.fromkeys([*(remote.get("scopeHashes") or []), *(doc.get("scopeHashes") or [])]))
-                    doc["scopeHashes"] = merged_hashes[-5000:]
-            except Exception as exc:
-                logger.debug("Daily reaction rollup read skipped (%s): %s", day, type(exc).__name__)
+        def _merge_daily(base_doc: Dict[str, Any]) -> Dict[str, Any]:
+            merged = dict(base_doc)
+            merged["day"] = day
+            for k in ("titleLikes", "titleDislikes", "episodeLikes", "episodeDislikes", "dismissals", "unhides", "reactionsCleared"):
+                merged[k] = int(merged.get(k) or 0)
+            merged[target_field] = int(merged.get(target_field) or 0) + 1
+            hashes = list(merged.get("scopeHashes") or [])
+            if scope_hash and scope_hash not in hashes:
+                hashes.append(scope_hash)
+                hashes = hashes[-5000:]
+            merged["scopeHashes"] = hashes
+            merged["scopesWithReactions"] = len(hashes)
+            merged["updatedAtMs"] = max(int(merged.get("updatedAtMs") or 0), cur_ms)
+            return merged
 
-        doc[target_field] = int(doc.get(target_field) or 0) + 1
-        hashes = list(doc.get("scopeHashes") or [])
-        if scope_hash and scope_hash not in hashes:
-            hashes.append(scope_hash)
-            doc["scopeHashes"] = hashes[-5000:]
-        doc["scopesWithReactions"] = len(doc["scopeHashes"])
-        doc["updatedAtMs"] = max(int(doc.get("updatedAtMs") or 0), cur_ms)
-
+        persisted_tx = False
         if db is not None:
+            doc_ref = self._daily_stats_col(db).document(day)
             try:
-                self._daily_stats_col(db).document(day).set(doc, merge=True)
-                with self._lock:
-                    self._fs_writes += 1
+                fb_fs = None
+                try:
+                    from firebase_admin import firestore as fb_fs  # type: ignore
+                except Exception:
+                    fb_fs = None
+
+                def _tx_apply(tx: Any) -> Dict[str, Any]:
+                    snap = doc_ref.get(transaction=tx)
+                    with self._lock:
+                        self._fs_reads += 1
+                    remote = snap.to_dict() if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict) else {}
+                    updated_doc = _merge_daily(remote)
+                    tx.set(doc_ref, updated_doc, merge=True)
+                    with self._lock:
+                        self._fs_writes += 1
+                    return updated_doc
+
+                doc = self._run_db_tx(db, fb_fs, _tx_apply)
+                persisted_tx = True
+            except RuntimeError:
+                persisted_tx = False
             except Exception as exc:
-                logger.debug("Daily reaction rollup write skipped (%s): %s", day, type(exc).__name__)
+                logger.debug("Daily reaction rollup tx skipped (%s): %s", day, type(exc).__name__)
+                persisted_tx = False
+
+        if not persisted_tx:
+            if db is not None:
+                try:
+                    snap = self._daily_stats_col(db).document(day).get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                        remote = snap.to_dict() or {}
+                        for k in ("titleLikes", "titleDislikes", "episodeLikes", "episodeDislikes", "dismissals", "unhides", "reactionsCleared"):
+                            doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
+                        merged_hashes = list(dict.fromkeys([*(remote.get("scopeHashes") or []), *(doc.get("scopeHashes") or [])]))
+                        doc["scopeHashes"] = merged_hashes[-5000:]
+                except Exception as exc:
+                    logger.debug("Daily reaction rollup read skipped (%s): %s", day, type(exc).__name__)
+
+            doc = _merge_daily(doc)
+
+            if db is not None:
+                try:
+                    self._daily_stats_col(db).document(day).set(doc, merge=True)
+                    with self._lock:
+                        self._fs_writes += 1
+                except Exception as exc:
+                    logger.debug("Daily reaction rollup write skipped (%s): %s", day, type(exc).__name__)
 
         with self._lock:
             self._daily_stats_by_day[day] = doc
@@ -1958,63 +1997,99 @@ class EiV3Repository:
             doc = dict(self._aggregate_quality_rollup) if self._aggregate_quality_rollup else {}
             doc["activeScopeHashes"] = list(doc.get("activeScopeHashes") or [])
 
+        def _merge_agg(base_doc: Dict[str, Any]) -> Dict[str, Any]:
+            merged = dict(base_doc)
+            for ev in events:
+                if ev.action == "impression":
+                    merged["impressions"] = int(merged.get("impressions") or 0) + 1
+                elif ev.action == "open":
+                    merged["opens"] = int(merged.get("opens") or 0) + 1
+                elif ev.action == "dismiss":
+                    merged["dismissals"] = int(merged.get("dismissals") or 0) + 1
+                elif ev.action == "playback_start":
+                    merged["playbackStarts"] = int(merged.get("playbackStarts") or 0) + 1
+                    if ev.completed:
+                        merged["completions"] = int(merged.get("completions") or 0) + 1
+                elif ev.action == "playback_complete":
+                    merged["completions"] = int(merged.get("completions") or 0) + 1
+                elif ev.action == "watchlist_add":
+                    merged["watchlistAdds"] = int(merged.get("watchlistAdds") or 0) + 1
+                elif ev.action == "explicit_like":
+                    merged["explicitLikes"] = int(merged.get("explicitLikes") or 0) + 1
+                elif ev.action == "explicit_dislike":
+                    merged["explicitDislikes"] = int(merged.get("explicitDislikes") or 0) + 1
+                elif ev.action == "reaction_cleared":
+                    merged["reactionsCleared"] = int(merged.get("reactionsCleared") or 0) + 1
+                elif ev.action == "unhide":
+                    merged["unhides"] = int(merged.get("unhides") or 0) + 1
+
+            hashes = list(merged.get("activeScopeHashes") or [])
+            if scope_hash and scope_hash not in hashes:
+                hashes.append(scope_hash)
+                hashes = hashes[-5000:]
+            merged["activeScopeHashes"] = hashes
+            imp = int(merged.get("impressions") or 0)
+            opn = int(merged.get("opens") or 0)
+            cmp_ = int(merged.get("completions") or 0)
+            merged["activeScopesSampled"] = len(hashes)
+            merged["openRate"] = round(opn / imp, 4) if imp > 0 else None
+            merged["completionRate"] = round(cmp_ / imp, 4) if imp > 0 else None
+            merged["updatedAtMs"] = max(int(merged.get("updatedAtMs") or 0), cur_ms)
+            return merged
+
+        persisted_tx = False
         if db is not None:
+            agg_ref = self._global_meta_doc(db, "aggregate_quality")
             try:
-                snap = self._global_meta_doc(db, "aggregate_quality").get()
-                with self._lock:
-                    self._fs_reads += 1
-                if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
-                    remote = snap.to_dict() or {}
-                    for k in ("impressions", "opens", "dismissals", "playbackStarts", "completions", "watchlistAdds", "explicitLikes", "explicitDislikes", "reactionsCleared", "unhides"):
-                        doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
-                    merged_hashes = list(dict.fromkeys([*(remote.get("activeScopeHashes") or []), *(doc.get("activeScopeHashes") or [])]))
-                    doc["activeScopeHashes"] = merged_hashes[-5000:]
+                fb_fs = None
+                try:
+                    from firebase_admin import firestore as fb_fs  # type: ignore
+                except Exception:
+                    fb_fs = None
+
+                def _tx_apply_agg(tx: Any) -> Dict[str, Any]:
+                    snap = agg_ref.get(transaction=tx)
+                    with self._lock:
+                        self._fs_reads += 1
+                    remote = snap.to_dict() if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict) else {}
+                    updated_doc = _merge_agg(remote)
+                    tx.set(agg_ref, updated_doc, merge=True)
+                    with self._lock:
+                        self._fs_writes += 1
+                    return updated_doc
+
+                doc = self._run_db_tx(db, fb_fs, _tx_apply_agg)
+                persisted_tx = True
+            except RuntimeError:
+                persisted_tx = False
             except Exception as exc:
-                logger.debug("Aggregate quality rollup read skipped: %s", type(exc).__name__)
+                logger.debug("Aggregate quality rollup tx skipped: %s", type(exc).__name__)
+                persisted_tx = False
 
-        for ev in events:
-            if ev.action == "impression":
-                doc["impressions"] = int(doc.get("impressions") or 0) + 1
-            elif ev.action == "open":
-                doc["opens"] = int(doc.get("opens") or 0) + 1
-            elif ev.action == "dismiss":
-                doc["dismissals"] = int(doc.get("dismissals") or 0) + 1
-            elif ev.action == "playback_start":
-                doc["playbackStarts"] = int(doc.get("playbackStarts") or 0) + 1
-                if ev.completed:
-                    doc["completions"] = int(doc.get("completions") or 0) + 1
-            elif ev.action == "playback_complete":
-                doc["completions"] = int(doc.get("completions") or 0) + 1
-            elif ev.action == "watchlist_add":
-                doc["watchlistAdds"] = int(doc.get("watchlistAdds") or 0) + 1
-            elif ev.action == "explicit_like":
-                doc["explicitLikes"] = int(doc.get("explicitLikes") or 0) + 1
-            elif ev.action == "explicit_dislike":
-                doc["explicitDislikes"] = int(doc.get("explicitDislikes") or 0) + 1
-            elif ev.action == "reaction_cleared":
-                doc["reactionsCleared"] = int(doc.get("reactionsCleared") or 0) + 1
-            elif ev.action == "unhide":
-                doc["unhides"] = int(doc.get("unhides") or 0) + 1
+        if not persisted_tx:
+            if db is not None:
+                try:
+                    snap = self._global_meta_doc(db, "aggregate_quality").get()
+                    with self._lock:
+                        self._fs_reads += 1
+                    if getattr(snap, "exists", False) and isinstance(snap.to_dict(), dict):
+                        remote = snap.to_dict() or {}
+                        for k in ("impressions", "opens", "dismissals", "playbackStarts", "completions", "watchlistAdds", "explicitLikes", "explicitDislikes", "reactionsCleared", "unhides"):
+                            doc[k] = max(int(doc.get(k) or 0), int(remote.get(k) or 0))
+                        merged_hashes = list(dict.fromkeys([*(remote.get("activeScopeHashes") or []), *(doc.get("activeScopeHashes") or [])]))
+                        doc["activeScopeHashes"] = merged_hashes[-5000:]
+                except Exception as exc:
+                    logger.debug("Aggregate quality rollup read skipped: %s", type(exc).__name__)
 
-        hashes = list(doc.get("activeScopeHashes") or [])
-        if scope_hash and scope_hash not in hashes:
-            hashes.append(scope_hash)
-            doc["activeScopeHashes"] = hashes[-5000:]
-        imp = int(doc.get("impressions") or 0)
-        opn = int(doc.get("opens") or 0)
-        cmp_ = int(doc.get("completions") or 0)
-        doc["activeScopesSampled"] = len(doc["activeScopeHashes"])
-        doc["openRate"] = round(opn / imp, 4) if imp > 0 else None
-        doc["completionRate"] = round(cmp_ / imp, 4) if imp > 0 else None
-        doc["updatedAtMs"] = cur_ms
+            doc = _merge_agg(doc)
 
-        if db is not None:
-            try:
-                self._global_meta_doc(db, "aggregate_quality").set(doc, merge=True)
-                with self._lock:
-                    self._fs_writes += 1
-            except Exception as exc:
-                logger.debug("Aggregate quality rollup write skipped: %s", type(exc).__name__)
+            if db is not None:
+                try:
+                    self._global_meta_doc(db, "aggregate_quality").set(doc, merge=True)
+                    with self._lock:
+                        self._fs_writes += 1
+                except Exception as exc:
+                    logger.debug("Aggregate quality rollup write skipped: %s", type(exc).__name__)
 
         with self._lock:
             self._aggregate_quality_rollup = doc

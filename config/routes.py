@@ -130,10 +130,14 @@ def get_published_config(
 
 @router.get("/stream", dependencies=[Depends(security.require_api_auth)])
 async def stream_published_config(
+    request: Request,
     lastRevision: Optional[int] = Query(default=None, ge=0),
 ):
     return StreamingResponse(
-        config_service.stream_published_config_events(last_known_revision=lastRevision),
+        config_service.stream_published_config_events(
+            last_known_revision=lastRevision,
+            is_disconnected=request.is_disconnected,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
