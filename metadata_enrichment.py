@@ -328,9 +328,10 @@ def resolve_season_episode_metadata(
     tmdb_key = (os.getenv("TMDB_API_KEY") or "").strip()
     merged: Dict[int, Dict[str, Any]] = {}
     primary_source: Optional[str] = None
+    had_upstream_error = False
 
     def _run_season_fetch(client: httpx.Client) -> None:
-        nonlocal primary_source
+        nonlocal primary_source, had_upstream_error
         if tmdb_key:
             try:
                 tmdb_eps = _fetch_tmdb_season_episodes(client, norm_imdb, season, tmdb_key)
@@ -338,7 +339,7 @@ def resolve_season_episode_metadata(
                     merged.update(tmdb_eps)
                     primary_source = "tmdb"
             except Exception:
-                pass
+                had_upstream_error = True
 
         # Fallback or fill gaps from TVMaze when TMDB is unavailable or lacks episode stills
         needs_tvmaze = (not merged) or (include_stills_fallback and any(not ep.get("still_url") for ep in merged.values()))
@@ -364,7 +365,7 @@ def resolve_season_episode_metadata(
                                 if not existing.get("air_date") and fallback_ep.get("air_date"):
                                     existing["air_date"] = fallback_ep["air_date"]
             except Exception:
-                pass
+                had_upstream_error = True
 
     if http_client_factory is not None:
         with http_client_factory() as client:
@@ -380,8 +381,9 @@ def resolve_season_episode_metadata(
         "source": primary_source,
         "episodes": ordered,
     }
-    ttl = _CACHE_HIT_TTL_SEC if ordered else _CACHE_MISS_TTL_SEC
-    _cache_set(_episode_cache, cache_key, payload, ttl)
+    if ordered or not had_upstream_error:
+        ttl = _CACHE_HIT_TTL_SEC if ordered else _CACHE_MISS_TTL_SEC
+        _cache_set(_episode_cache, cache_key, payload, ttl)
     return payload
 
 

@@ -231,6 +231,24 @@ class _SelectiveGZipMiddleware:
 app.add_middleware(_SelectiveGZipMiddleware, minimum_size=2048, compresslevel=4)
 
 
+_VALID_RELEASE_YEAR_RE = re.compile(r"(?<!\d)(18\d{2}|19\d{2}|20\d{2}|2100)(?!\d)")
+
+
+def _extract_valid_release_year(release_date: Any, explicit_year: Any = None) -> Optional[str]:
+    """Return a verified 4-digit year string (1888..2100) or None. Never emits 2-digit or malformed slices."""
+    for candidate in (release_date, explicit_year):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        text = str(candidate).strip()
+        if not text:
+            continue
+        for match in _VALID_RELEASE_YEAR_RE.finditer(text):
+            yr = int(match.group(1))
+            if 1888 <= yr <= 2100:
+                return str(yr)
+    return None
+
+
 _MAINTENANCE_EXEMPT_EXACT = {
     "/health",
     "/notices",
@@ -2910,7 +2928,7 @@ class MovieBoxEngine:
                     "imdb_id": sub.get("imdbId") or sub.get("imdb_id"),
                     "original_title": sub.get("originalTitle"),
                     "is_dub": sub.get("isDub") is True or sub.get("isDubbed") is True,
-                    "year": sub.get("releaseDate", "")[:4] if sub.get("releaseDate") else None,
+                    "year": _extract_valid_release_year(sub.get("releaseDate"), sub.get("year")),
                     "release_date": sub.get("releaseDate"),
                     "duration": sub.get("duration"),
                     "language": sub.get("language"),
@@ -6570,12 +6588,16 @@ def get_episode_metadata(
             resolved_imdb = metadata_enrichment.normalize_imdb_id(details.get("imdb_id"))
         except Exception:
             resolved_imdb = None
-    response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
-    return metadata_enrichment.resolve_season_episode_metadata(
+    payload = metadata_enrichment.resolve_season_episode_metadata(
         subject_id=clean_id,
         season=se,
         imdb_id=resolved_imdb,
     )
+    if payload.get("episodes"):
+        response.headers["Cache-Control"] = "private, max-age=60, stale-while-revalidate=120"
+    else:
+        response.headers["Cache-Control"] = "no-store"
+    return payload
 
 
 @app.get("/staff/{staff_id}/titles", dependencies=[Depends(security.require_api_auth)])
@@ -7704,7 +7726,7 @@ def _fetch_filter_catalogue(
                 "rating": s.get("imdbRatingValue") or s.get("rating"),
                 "rating_count": ei_v3_catalog.catalog_rating_count(s),
                 "popularity": s.get("popularity") or s.get("heat") or s.get("hotScore"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
+                "year": _extract_valid_release_year(s.get("releaseDate"), s.get("year")),
                 "release_date": s.get("releaseDate"),
                 "duration": s.get("duration"),
                 "language": s.get("language"),
